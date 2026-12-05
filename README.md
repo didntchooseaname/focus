@@ -69,7 +69,7 @@ Both open the same folder, so you do not have to choose: Focus on the desktop, O
 | Systems | Linux; Windows builds, never run on Windows yet | Windows, macOS, Linux, iOS, Android |
 | Extensions | None | Community plugins and themes |
 | Canvas | Read for its links, not drawn | Drawn and edited |
-| Sync | Any tool that syncs a folder | Obsidian Sync (paid) or any tool that syncs a folder |
+| Sync | [Any tool that syncs a folder](#backup-and-sync) | Obsidian Sync (paid) or any tool that syncs a folder |
 | Price | Free | Free; Sync, Publish and a commercial license are paid options |
 
 Obsidian is the better choice when you need a phone, macOS, canvases or a workflow built on plugins.
@@ -217,6 +217,41 @@ Open a folder with `--vault`, or pick one on the first launch screen. Focus writ
 | `/` | slash menu in the source editor |
 
 The full list is in `locales/en/templates/help/keyboard-shortcuts.md`.
+
+## Backup and sync
+
+Focus neither syncs nor backs up a vault: both are up to you, with the tools you choose. A vault is a folder of files, so any tool that syncs a folder works with it, and Focus is made to live next to one:
+
+- a note rewritten on disk while it is open reloads, and the text it showed is kept as a version first;
+- when you had unsaved changes, a banner offers "Reload", "Keep my version", "Keep both" and "Merge", and no conflict marker is ever written into a note;
+- the conflict copies left by Syncthing and Obsidian Sync are listed in "Versions" beside the note.
+
+Focus keeps nothing of its own in the vault: settings, caches and note versions are in `~/.config/focus/`, `~/.cache/focus/` and `~/.local/share/focus/`, and stay on each machine. Obsidian rewrites `.obsidian/workspace.json` and `.obsidian/workspace-mobile.json` as you move around in it; leaving those two files out of the sync avoids needless conflicts. Folders whose name starts with a dot, such as Syncthing's `.stversions`, are not read as notes.
+
+### Sync
+
+| Tool | Desktop | Phone, with Obsidian | Cost |
+|---|---|---|---|
+| [Syncthing](https://syncthing.net) | Linux, Windows, macOS | Android: Syncthing-Fork; iOS: SyncTrain or Möbius Sync | Free, open source |
+| [Nextcloud](https://nextcloud.com) | The desktop client syncs a folder | The Remotely Save plugin over WebDAV | Free when self-hosted |
+| [Proton Drive](https://proton.me/drive) | The official application on Windows and macOS; on Linux, no official sync client yet: the official command line tool uploads and downloads, and rclone has an unofficial `protondrive` backend | No sync of a local folder | Free plan, paid plans for more storage |
+| S3 or WebDAV storage | [`rclone bisync`](https://rclone.org/bisync/) | The Remotely Save plugin | Set by the provider; free when self-hosted |
+| [Obsidian Sync](https://obsidian.md/sync) | `obsidian-headless` (open beta, Node.js 22 or newer), with no Obsidian window | Obsidian | Paid |
+| git | Any git client, by hand or on a timer | Possible; conflicts are resolved by hand | Free |
+
+Syncthing needs no server: two devices sync whenever both are on. A device that stays on, a machine at home or a server, lets the others sync without being on at the same time, and it can be declared untrusted so that it keeps only an encrypted copy.
+
+A client that can leave files online only, such as Nextcloud with virtual files, must keep the vault folder available offline: Focus reads every note when it opens a vault, to build its index. With `rclone bisync`, the first run needs `--resync`, which merges both sides: run it once with `--dry-run` and read what it would do. Obsidian's documentation asks not to run `obsidian-headless` on a device where Obsidian also syncs the vault.
+
+### Backup
+
+A sync carries a deletion or a damaged file to every device. A backup is a copy the sync cannot reach, kept with its history:
+
+- a snapshot tool such as [restic](https://restic.net) or [borg](https://www.borgbackup.org) on a timer, to another disk or another machine;
+- a git repository of the vault, committed on a timer and pushed to another machine;
+- Syncthing's file versioning on one device, which keeps replaced and deleted files in `.stversions`.
+
+The note versions of Focus are not a backup. They hold the previous text of a note Focus replaced or saw replaced, at most one every 5 minutes, 14 days and 200 MB per vault by default, on that machine only.
 
 ## Connect an agent
 
