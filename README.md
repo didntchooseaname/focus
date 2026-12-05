@@ -163,6 +163,18 @@ minisign -Vm SHA256SUMS.txt -p assets/release.pub
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
+### Nix
+
+The repository is a flake for x86_64-linux. It builds `focus` and `focus-mcp` from source with the Rust toolchain of nixpkgs:
+
+```
+nix run github:didntchooseaname/focus
+nix profile add github:didntchooseaname/focus
+nix run github:didntchooseaname/focus#focus-mcp -- --vault <path>
+```
+
+No binary cache serves it: the first run compiles the workspace, 17 min with two cores on the development machine (2026-12-05). `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: leave "Offer updates" off and update with `nix profile upgrade --all`.
+
 ### Updates
 
 Focus can offer its own updates. The first launch asks, the answer is off until you say yes, and Settings › General › "Offer updates" changes it. When on, Focus asks GitHub for the latest release 10 seconds after launch and every hour, and shows a banner with the running version, the new one, a link to the release notes and "Download". The release is offered only if its list of sums carries a valid signature of the release key; "Download" fetches the file of the package you run (the AppImage, the Linux archive, the Windows zip of your architecture), checks it against that list, replaces `focus` and `focus-mcp` where they are, and offers to restart. Nothing is replaced when a check fails. Where Focus cannot write its own folder, the banner says so and the release page has the files.
