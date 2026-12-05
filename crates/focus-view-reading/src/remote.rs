@@ -163,6 +163,7 @@ pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, Refused> {
         return Err(Refused::Scheme);
     }
     let config = ureq::Agent::config_builder()
+        .tls_config(tls())
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(MAX_REDIRECTS)
         .proxy(None)
@@ -201,6 +202,19 @@ pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, Refused> {
             ureq::Error::BodyExceedsLimit(_) => Refused::TooLarge,
             other => Refused::Failed(other.to_string()),
         })
+}
+
+fn tls() -> ureq::tls::TlsConfig {
+    let builder = ureq::tls::TlsConfig::builder();
+    #[cfg(windows)]
+    #[expect(
+        deprecated,
+        reason = "aws-lc-rs does not build for Windows with cargo-xwin and clang, ring does"
+    )]
+    let builder = builder.unversioned_rustls_crypto_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ));
+    builder.build()
 }
 
 #[cfg(test)]

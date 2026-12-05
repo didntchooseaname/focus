@@ -113,6 +113,7 @@ fn work(
 ) {
     let loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
     let mut builder = ureq::Agent::config_builder()
+        .tls_config(tls())
         .http_status_as_error(false)
         .user_agent("focus")
         .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -266,4 +267,17 @@ pub fn sleep_cancellable(duration: Duration, cancel: &Cancel) -> Result<(), Erro
     } else {
         Ok(())
     }
+}
+
+fn tls() -> ureq::tls::TlsConfig {
+    let builder = ureq::tls::TlsConfig::builder();
+    #[cfg(windows)]
+    #[expect(
+        deprecated,
+        reason = "aws-lc-rs does not build for Windows with cargo-xwin and clang, ring does"
+    )]
+    let builder = builder.unversioned_rustls_crypto_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ));
+    builder.build()
 }

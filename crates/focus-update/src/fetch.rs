@@ -17,6 +17,7 @@ const NOT_FOUND: u16 = 404;
 pub(crate) fn agent(releases: &str) -> ureq::Agent {
     let loopback = releases.starts_with("http://127.0.0.1:");
     let mut config = ureq::Agent::config_builder()
+        .tls_config(tls())
         .user_agent("focus")
         .https_only(!loopback)
         .max_redirects(MAX_REDIRECTS)
@@ -95,4 +96,17 @@ pub(crate) fn file(
         progress(Progress { received, total });
     }
     Ok(hash.finalize().into())
+}
+
+fn tls() -> ureq::tls::TlsConfig {
+    let builder = ureq::tls::TlsConfig::builder();
+    #[cfg(windows)]
+    #[expect(
+        deprecated,
+        reason = "aws-lc-rs does not build for Windows with cargo-xwin and clang, ring does"
+    )]
+    let builder = builder.unversioned_rustls_crypto_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ));
+    builder.build()
 }

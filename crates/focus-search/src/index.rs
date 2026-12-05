@@ -107,7 +107,7 @@ pub(crate) fn doc_trigrams(text: &str, buf: &mut Vec<u8>, out: &mut Vec<u32>) {
 }
 
 fn add_id(b: &mut RoaringBitmap, id: NoteId) {
-    if !b.push(id) {
+    if b.try_push(id).is_err() {
         b.insert(id);
     }
 }
