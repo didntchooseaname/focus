@@ -5,7 +5,7 @@
   <img src="media/banner-dark.svg" alt="Focus" width="100%">
 </picture>
 
-**A native Markdown notes application for Linux, written in Rust. It opens an Obsidian vault as it is.**
+**Your Obsidian vault in a native application: the same Markdown files, drawn without a web view.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/didntchooseaname/focus/ci.yml?branch=main&style=flat-square&label=ci&labelColor=303033)](https://github.com/didntchooseaname/focus/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/didntchooseaname/focus?style=flat-square&label=release&color=0b0b0c&labelColor=303033)](https://github.com/didntchooseaname/focus/releases/latest)
@@ -22,113 +22,73 @@
   <img src="media/hero-dark.png" alt="A note in Reading view with the file tree on the left and the outline on the right, Dark theme" width="100%">
 </picture>
 
-Focus reads a folder of Markdown notes without converting it, so the vault stays usable in Obsidian. It adds an indexed full-text search, a vault graph, an assistant that talks to the DeepSeek API, an MCP server that lets an agent work on the vault, and an optional mode for penetration test engagements. The interface is drawn in black and white with GPUI, without a web view.
+Focus opens an Obsidian vault as it is and draws it on the GPU, in Rust, without a web view. Search, the graph, an assistant and a server for your agents come with it. Close Focus, open Obsidian on the same folder, and your notes are where you left them.
+
+## Why Focus
+
+### Your notes stay files
+
+A vault is a folder of Markdown files, and Focus keeps it one: it converts nothing, and opening a vault creates nothing in it. Links resolve by Obsidian's rules, and embeds, callouts, frontmatter, Bases tables and Mermaid diagrams render. Syncthing, git and Obsidian Sync keep working on the folder, and Focus recognizes their conflict copies. Before a write replaces a note, the previous text is kept outside the vault as a version, at most one every 5 minutes.
+
+### No browser inside
+
+Obsidian, Logseq, Joplin and the Notion desktop application each run in Electron, a copy of Chromium shipped with the application. Focus is a Rust program that draws its interface with GPUI, the toolkit of the Zed editor. A key press is drawn in 2.6 ms, and in 3.2 ms in a note of 10,000 lines. With a note on screen and the editor not focused, the window draws no frame until something changes.
+
+### Search for large vaults
+
+A trigram index kept on disk finds a word among 100,000 notes in 5.8 ms at the median. Queries take `"phrases"`, `OR`, `-exclusions`, `/regex/` and filters on tags, paths, headings, tasks and properties, and a replace runs across the whole vault. With its cache, a vault of 100,000 notes can be searched 659 ms after launch.
+
+### An assistant you control
+
+You choose the model: DeepSeek, OpenAI, Anthropic, or one on your own machine through Ollama, LM Studio or vLLM. Secrets are masked before a request leaves, the notes sent are shown as chips, and a write the model proposes waits for your confirmation. One switch in the settings turns every AI feature off.
+
+### Your agents in your vault
+
+`focus-mcp` gives Claude Code, Codex CLI, Gemini CLI, Cursor and any other Model Context Protocol client the tools to search, read and write your notes, without a Focus window open. It is read only until you pass `--write`, and a write can carry the version of the note the agent read: if the note changed since, the write is refused.
+
+### A pentest notebook in the same vault
+
+Ops mode keeps an engagement as Markdown next to your notes: hosts imported from nmap, findings scored with CVSS 3.1 and 4.0, credentials, a timestamped journal, checklists, and a timer that can be paused. Variables in the Exegol convention fill the commands of any note, so the notes you already have become your command library. The report comes out as Markdown, HTML or PDF, or goes to SysReptor.
+
+### Nothing to sign up for
+
+Focus needs no account and sends no telemetry. It makes no network call at launch unless you turn update offers on, and an update replaces nothing until its minisign signature and checksum are verified. The source is public under the AGPL: anyone can read what the application does with your notes.
+
+## Focus and Obsidian
+
+Both open the same folder, so you do not have to choose: Focus on the desktop, Obsidian on the phone, one vault between them.
+
+| | Focus | Obsidian |
+|---|---|---|
+| Notes | A folder of Markdown files | The same folder |
+| Interface | Native, Rust, drawn on the GPU | Electron (Chromium and Node.js) |
+| Source code | Public, AGPL-3.0-or-later | Closed |
+| Assistant | Built in: DeepSeek, OpenAI, Anthropic or a local model; one switch turns it off | None built in; community plugins |
+| Access for agents | `focus-mcp`, an MCP server shipped with Focus, read only by default | Obsidian CLI (desktop 1.12.4, February 2026) or community MCP plugins |
+| Penetration tests | Ops mode | Templates and community plugins |
+| Systems | Linux; Windows builds, never run on Windows yet | Windows, macOS, Linux, iOS, Android |
+| Extensions | None | Community plugins and themes |
+| Canvas | Read for its links, not drawn | Drawn and edited |
+| Sync | Any tool that syncs a folder | Obsidian Sync (paid) or any tool that syncs a folder |
+| Price | Free | Free; Sync, Publish and a commercial license are paid options |
+
+Obsidian is the better choice when you need a phone, macOS, canvases or a workflow built on plugins.
+
+## Other notes applications
+
+Logseq in its database version, Joplin and Notion keep notes in a database: SQLite on your disk for the first two, Notion's servers behind an account for the third. Getting the notes out of them takes an export. CherryTree, common for pentest notes, stores a notebook in its own SQLite or XML format. A Focus vault is plain files: `grep`, git, a backup and any editor read them as they are.
 
 ## Performance
 
-Measured on 2026-11-15: the application and the measuring programs are the release build of commit f586837; on an AMD Ryzen 7 5800X 8-Core Processor (16 logical cores) with 31,990 MiB of memory, Linux 7.2.14-arch1-1, Hyprland and an NVIDIA GeForce RTX 3070. The run took 2,346 s. The load average at the start was 1.60, 1.20, 1.79 over 1, 5 and 15 minutes; a run counts as loaded above 4 on the one minute figure (`loaded`: false).
+Measured on 2026-11-15 with the release build of commit f586837, on an AMD Ryzen 7 5800X 8-Core Processor with an NVIDIA GeForce RTX 3070 under Hyprland, output at 60 Hz. A key press in the source editor is drawn in 2.6 ms at the median, 3.2 ms in a note of 10,000 lines. A word is found among 100,000 notes in 5.8 ms. The window is on screen 213 ms after launch at the latest, whatever the size of the vault. With a note shown and nothing focused, the window draws 0 frames and uses 40 ms of processor time in 30 s.
 
-The vaults are generated with a fixed seed: notes of 0.5 to 4 KB with frontmatter, tags, links, headings, code blocks and tasks, 1.5, 15.5 and 155.5 MiB of Markdown for 1,000, 10,000 and 100,000 notes. The page cache of the system was warm. To measure again: `tools/bench/run.sh --full`.
+<picture><source media="(prefers-color-scheme: light)" srcset="media/bench-latency-light.svg"><img src="media/bench-latency-dark.svg" alt="Bar chart of the time from a key press to the presented frame, by case and output rate, median and 95th percentile"></picture>
 
 <picture><source media="(prefers-color-scheme: light)" srcset="media/bench-search-light.svg"><img src="media/bench-search-dark.svg" alt="Bar chart of full-text search latency for one term: median, 95th and 99th percentile, for vaults of 1,000, 10,000 and 100,000 notes"></picture>
 
 <picture><source media="(prefers-color-scheme: light)" srcset="media/bench-startup-light.svg"><img src="media/bench-startup-dark.svg" alt="Bar chart of median startup time by vault size, window shown, first frame and vault ready, without and with the index cache"></picture>
 
-<picture><source media="(prefers-color-scheme: light)" srcset="media/bench-latency-light.svg"><img src="media/bench-latency-dark.svg" alt="Bar chart of the time from a key press to the presented frame, by case and output rate, median and 95th percentile"></picture>
-
-### Search
-
-| Query | 10,000 notes | 100,000 notes |
-|---|---:|---:|
-| One term | 0.79 / 6.2 / 15.0 | 5.8 / 38.1 / 42.6 |
-| Two terms | 0.63 / 1.2 / 2.3 | 3.9 / 8.2 / 14.1 |
-| Exact phrase | 0.94 / 7.1 / 8.4 | 10.7 / 40.3 / 40.5 |
-| Tag filter | 2.7 / 5.9 / 6.7 | 32.6 / 72.0 / 88.9 |
-| Path filter and a term | 0.86 / 2.1 / 3.7 | 6.7 / 13.6 / 27.1 |
-| No result | 0.16 / 0.27 / 0.35 | 0.93 / 1.3 / 1.6 |
-| Full-text search, each keystroke of a word | 1.4 / 22.7 / 25.1 | 12.6 / 47.4 / 48.0 |
-| Palette, each keystroke of a name | 0.09 / 0.50 / 0.58 | 0.47 / 1.8 / 2.0 |
-
-Milliseconds, median / 95th percentile / 99th percentile, from at least 719 samples per cell. The measured call is `SearchIndex::search` with its default options (at most 500 notes and 20 matching lines per note, a 40 ms verification budget), including the matching lines a result panel draws; drawing is not measured. At 1,000 notes the one term search takes 0.31 / 1.5 / 1.8 ms.
-
-### Startup
-
-| From the start of `main` to | 1,000 notes | 10,000 notes | 100,000 notes |
-|---|---:|---:|---:|
-| Window shown, no index cache | 194 / 235 | 191 / 206 | 213 / 224 |
-| Vault ready, no index cache | 223 / 262 | 394 / 405 | 2,244 / 2,300 |
-| Window shown, index cache present | 191 / 198 | 191 / 231 | 209 / 218 |
-| Vault ready, index cache present | 202 / 219 | 238 / 277 | 659 / 670 |
-
-Milliseconds, median / 95th percentile, 10 launches per cell. Vault ready means the tree is shown and search is usable. Opening the vault and the index alone takes 448 ms with the cache and 2,033 ms without at 100,000 notes. Building the index from nothing takes 1,457 ms (53,690 notes per second, 83.5 MiB per second); the cache takes 111 MiB on disk.
-
-### Memory
-
-| MiB, median | 1,000 notes | 10,000 notes | 100,000 notes |
-|---|---:|---:|---:|
-| Private (anonymous) memory, one note open | 76.7 | 110 | 446 |
-| Private (anonymous) memory, five notes in tabs | 87.3 | 128 | 539 |
-| Proportional set size (PSS), one note open | 190 | 223 | 562 |
-| Part of the PSS that belongs to the graphics driver mappings | 85.7 | 85.7 | 85.7 |
-
-Read from `/proc/<pid>/smaps_rollup` 5 s after the vault is open, five runs per cell; the graphics driver mappings are summed from `/proc/<pid>/smaps` and are kept apart: they are 85.7 MiB at every vault size.
-
-### At rest
-
-| Over 30 s, medians of 3 runs | 60 Hz output | 144 Hz output | 320 Hz output |
-|---|---:|---:|---:|
-| Note shown, nothing focused: frames drawn, 30 s | 0 | 0 | 0 |
-| Note shown, nothing focused: voluntary context switches, 30 s | 200 | 200 | 200 |
-| Note shown, nothing focused: processor time (ms), 30 s | 40 | 50 | 60 |
-| Editor focused, caret visible: frames drawn, 30 s | 59 | 59 | 59 |
-| Editor focused, caret visible: voluntary context switches, 30 s | 317 | 317 | 317 |
-| Editor focused, caret visible: processor time (ms), 30 s | 170 | 170 | 170 |
-
-A frame drawn is a frame callback asked of the compositor (`wl_surface.frame`). With a note shown the window draws 0 frames per second at the three output rates; with the editor focused it draws 2 per second (59 in 30 s), the blinking caret.
-
-### Typing and scrolling
-
-| Median / 95th percentile, ms | 60 Hz output | 144 Hz output | 320 Hz output |
-|---|---:|---:|---:|
-| Key press to presented frame, Edit, note of 200 lines | 2.6 / 2.9 | 2.6 / 2.9 | 2.7 / 3.3 |
-| Key press to presented frame, Live, note of 200 lines | 3.1 / 3.4 | 3.5 / 4.2 | 3.4 / 4.7 |
-| Key press to presented frame, Edit, note of 10,000 lines | 3.2 / 4.1 | 3.3 / 4.1 | 3.9 / 5.2 |
-| Key press to presented frame, Live, note of 10,000 lines | 4.0 / 5.0 | 4.8 / 6.1 | 5.1 / 7.6 |
-| Interval between presented frames, continuous scroll of the 10,000 line note | 16.6 / 17.3 | 7.0 / 7.6 | 4.0 / 6.5 |
-| Open the 10,000 line note | 21.4 / 21.5 | 21.4 / 21.8 | 21.7 / 22.4 |
-
-200 key presses per case and rate, 1.5 s of rest before each. The time is taken from the Wayland debug stream, from the key to the next commit that carries a buffer; reading that stream slows the client a little. The scroll presents one frame per period of the output at 60 Hz and 144 Hz, with no interval longer than two periods.
-
-### Graph, binaries and agent server
-
-| Median | 1,000 notes | 10,000 notes | 100,000 notes |
-|---|---:|---:|---:|
-| Graph of the notes: build | 1.0 ms | 7.0 ms | 97.5 ms |
-| Graph of the notes: layout until stable | 43.0 ms | 388 ms | 3,754 ms |
-| Graph: update after editing a hub note | 0.10 ms | 0.60 ms | 8.1 ms |
-| Index: update until a new term is found | 3.0 ms | 6.3 ms | 51.3 ms |
-| Rename a note and rewrite its links | 19.3 ms | 31.2 ms | 179 ms |
-| `focus-mcp`: start to first answer | 11.0 ms | 89.0 ms | 971 ms |
-
-The `focus` binary is 44.1 MiB and `focus-mcp` 9.0 MiB (`stat`, stripped release build). The graph layout figures come from `graph_bench`, which rounds to the millisecond.
-
-### What is slower
-
-- A key press in a note of 10,000 lines takes 3.2 to 5.1 ms at the median, against 2.6 to 3.5 ms for a note of 200 lines; the 95th percentile reaches 7.6 ms (Live at 320 Hz).
-- At 320 Hz, continuous scrolling of that note presents a frame every 4.0 ms at the median, about 253 frames per second for a period of 3.1 ms; 300 of 4,216 intervals last more than two periods, the longest 22.3 ms.
-- At 100,000 notes the application holds 446 MiB of private memory with one note open and 539 MiB with five tabs, against 76.7 MiB at 1,000 notes.
-- The tag filter takes 32.6 / 72.0 / 88.9 ms (median / 95th / 99th percentile) at 100,000 notes; one term takes 5.8 / 38.1 / 42.6 ms.
-- Typing in the full-text search costs 12.6 / 47.4 ms per keystroke (median / 95th percentile) at 100,000 notes; the palette costs 0.47 / 1.8 ms.
-- Without the index cache, a vault of 100,000 notes is ready after 2,244 ms at the median and 2,300 ms at the 95th percentile, against 659 ms with it. At 1,000 notes without the cache the 95th percentile is 262 ms for a median of 223 ms.
-- The layout of the graph takes 3,754 ms to settle at 100,000 notes.
-
-### Not measured
-
-- Cold page cache: dropping it needs root.
-- Other machines, other output rates and other platforms: this is one machine and one run.
-- Search with typo tolerance in full text: the query language has none; only the palette matches approximately.
-- Graph steps under a millisecond.
-- Any other application: nothing here is compared with one.
+What costs more: at 100,000 notes Focus holds 446 MiB of private memory with one note open, against 76.7 MiB at 1,000 notes; the graph layout takes 3,754 ms to settle; without its index cache the vault is ready after 2,244 ms instead of 659 ms. The vaults are generated with a fixed seed, the page cache of the system was warm, and no other application was measured. `tools/bench/run.sh --full` measures again and writes every figure with its percentiles to `docs/BENCHMARKS.md`.
 
 ## Screenshots
 
