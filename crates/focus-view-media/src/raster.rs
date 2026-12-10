@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::LazyLock;
 
 use image::{DynamicImage, ImageReader, RgbaImage};
 
@@ -109,27 +109,17 @@ fn reader(
 }
 
 fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, DecodeError> {
-    let options = resvg::usvg::Options {
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
+    static FONTS: LazyLock<resvg::usvg::FontdbResolver> =
+        LazyLock::new(resvg::usvg::FontdbResolver::system);
+    let resolvers = resvg::usvg::Resolvers {
+        image_href: resvg::usvg::ImageHrefResolver {
             resolve_data: resvg::usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
+            resolve_string: Box::new(|_, _, _| None),
         },
-        fontdb: fonts(),
-        ..resvg::usvg::Options::default()
+        font: &*FONTS,
     };
-    resvg::usvg::Tree::from_data(bytes, &options)
+    resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default(), &resolvers)
         .map_err(|e| DecodeError::Unreadable(e.to_string()))
-}
-
-fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
-    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            let mut db = resvg::usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        })
-        .clone()
 }
 
 pub fn dimensions(

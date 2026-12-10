@@ -59,7 +59,8 @@ impl Feed {
             releases,
             files,
             asked,
-            pair: minisign::KeyPair::generate_unencrypted_keypair().unwrap(),
+            pair: minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .unwrap(),
         }
     }
 
@@ -209,7 +210,8 @@ fn the_version_running_and_older_ones_are_not_offered() {
 fn a_list_signed_with_another_key_is_refused() {
     let feed = Feed::start();
     feed.publish("1.2.0", &[("focus-1.2.0-linux-x86_64.tar.gz", b"x")]);
-    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let other =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let source = Source {
         key: other.pk.to_box().unwrap().into_string(),
         ..feed.source()

@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         list.push_str(&format!("{digest}  {}\n", name.to_string_lossy()));
         std::fs::write(tagged.join(name), bytes)?;
     }
-    let pair = minisign::KeyPair::generate_unencrypted_keypair()?;
+    let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
     let signature = minisign::sign(
         None,
         &pair.sk,
