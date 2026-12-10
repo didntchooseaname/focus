@@ -4,8 +4,8 @@ use focus_kit::{Icon, IconButton, Tokens, ZoomControls, size};
 use focus_view_media::canvas::{Canvas, STEP};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, Pixels, Point, RenderImage, ScrollWheelEvent, Styled, Window,
-    div, img, point, prelude::FluentBuilder, px,
+    MouseMoveEvent, ParentElement, Pixels, Point, RenderImage, ScrollEvent, Styled, Window, div,
+    img, point, prelude::FluentBuilder, px,
 };
 
 use super::ReadingView;
@@ -96,7 +96,7 @@ impl ReadingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.viewer = Some(Viewer {
             image,
             width,
@@ -141,20 +141,14 @@ impl ReadingView {
                         .when(viewer.grab.is_none(), |this| {
                             this.cursor(gpui::CursorStyle::OpenHand)
                         })
-                        .on_scroll_wheel(cx.listener(
-                            |this, event: &ScrollWheelEvent, window, cx| {
-                                let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
-                                if let Some(viewer) = this.viewer.as_mut() {
-                                    viewer.zoom_by(
-                                        (delta / 200.).exp(),
-                                        at(event.position),
-                                        window,
-                                    );
-                                }
-                                cx.stop_propagation();
-                                cx.notify();
-                            },
-                        ))
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
+                            if let Some(viewer) = this.viewer.as_mut() {
+                                viewer.zoom_by((delta / 200.).exp(), at(event.position), window);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {

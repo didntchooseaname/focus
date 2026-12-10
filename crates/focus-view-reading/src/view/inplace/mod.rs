@@ -10,7 +10,7 @@ use gpui::{
     Bounds, Context, Entity, EntityInputHandler, Hsla, Pixels, Point, Task, UTF16Selection, Window,
     point, px, size,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::EditorState;
 use gpui_component::{Rope, RopeExt as _};
 
 use super::{LiveBlock, LiveKind, ReadingView};
@@ -267,7 +267,7 @@ fn element_key(at: &At, key: &Key) -> Option<Edit> {
 }
 
 impl ReadingView {
-    pub fn set_in_place(&mut self, field: Option<Entity<InputState>>, cx: &mut Context<Self>) {
+    pub fn set_in_place(&mut self, field: Option<Entity<EditorState>>, cx: &mut Context<Self>) {
         if field.is_none() {
             self.editing = None;
         }
@@ -279,11 +279,11 @@ impl ReadingView {
         self.in_place.is_some()
     }
 
-    pub fn set_note_field(&mut self, field: Entity<InputState>) {
+    pub fn set_note_field(&mut self, field: Entity<EditorState>) {
         self.note_field = Some(field);
     }
 
-    pub(super) fn field(&self) -> Option<&Entity<InputState>> {
+    pub(super) fn field(&self) -> Option<&Entity<EditorState>> {
         if self.live {
             self.in_place.as_ref()
         } else {
@@ -452,7 +452,7 @@ impl ReadingView {
                 (text.len() == source.len() && *text == **source).then(|| text.clone())
             });
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let editing = self.editing.get_or_insert_with(Editing::new);
         editing.reveal = true;
         self.restart_blink();
@@ -509,7 +509,7 @@ impl ReadingView {
             self.spot = field.and_then(|field| {
                 let field = field.read(cx);
                 Some(Spot {
-                    found: field.find_ranges(cx)?,
+                    found: focus_kit::search_matches(field.search_session())?,
                     text: field.text().clone(),
                 })
             });
@@ -526,7 +526,7 @@ impl ReadingView {
         let marked = field
             .update(cx, |field, cx| field.marked_text_range(window, cx))
             .map(|m| text.offset_utf16_to_offset(m.start)..text.offset_utf16_to_offset(m.end));
-        let found = field.read(cx).find_ranges(cx);
+        let found = focus_kit::search_matches(field.read(cx).search_session());
         let current = found
             .as_ref()
             .and_then(|(ranges, current)| ranges.get(*current).cloned());

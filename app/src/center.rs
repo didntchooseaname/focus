@@ -412,7 +412,7 @@ impl Shell {
         let font = crate::editing::EditorFont::from_choice(
             self.prefs.read(cx).choice("appearance.editor_font"),
         );
-        crate::editing::editor_surface(&note.input, font, bounds, true)
+        crate::editing::note_surface(&note.input, font, bounds, note.line_numbers)
             .h_full()
             .into_any_element()
     }
@@ -449,7 +449,7 @@ impl Shell {
             div()
                 .id(id)
                 .flex()
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_w(size::TAB_MIN)
                 .max_w(size::TAB_MAX)
                 .on_drag(dragged, |dragged, _, _, cx| {

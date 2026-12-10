@@ -89,7 +89,7 @@ impl NotePicker {
                     this.refilter(cx);
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary } => this.confirm(*secondary, false, cx),
+                InputEvent::PressEnter { secondary, .. } => this.confirm(*secondary, false, cx),
                 _ => {}
             },
         )];
@@ -217,7 +217,7 @@ impl NotePicker {
                 this.confirm(false, false, cx);
             }))
             .child(icon(Icon::FILE_TEXT, size::ICON).text_color(t.ink_3))
-            .child(div().flex_shrink().min_w_0().max_w(px(360.)).child(
+            .child(div().flex_shrink_1().min_w_0().max_w(px(360.)).child(
                 ellipsis(hit.title.clone()).highlights(hit.matched.iter().map(|r| {
                     (
                         r.clone(),
@@ -343,7 +343,7 @@ impl Render for NotePicker {
                                     }),
                                 )
                                 .h(list_height)
-                                .track_scroll(self.scroll.clone()),
+                                .track_scroll(&self.scroll),
                             )
                             .child(focus_kit::scrollbar(
                                 "note-picker-scrollbar",

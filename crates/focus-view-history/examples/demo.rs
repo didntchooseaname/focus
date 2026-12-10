@@ -7,9 +7,9 @@ use focus_core::{HistoryConfig, HistoryKind, OpenOptions, Vault};
 use focus_kit::{ActiveTokens, Mode, Type};
 use focus_view_history::{VersionsDialog, VersionsEvent, model};
 use gpui::{
-    AppContext, Application, AsyncWindowContext, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    AppContext, AsyncWindowContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
+    Keystroke, ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, px, size,
 };
 use gpui_component::Root;
 
@@ -311,11 +311,12 @@ async fn run(demo: WeakEntity<Demo>, steps: Vec<Step>, cx: &mut AsyncWindowConte
                     .await;
                 Ok(())
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(keystroke) => cx
-                    .update(|window, cx| window.dispatch_keystroke(keystroke, cx))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             },
             Step::Theme(dark) => cx
@@ -442,14 +443,14 @@ fn main() -> anyhow::Result<()> {
     )?;
     vault.set_history(&store, HistoryConfig::default())?;
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
             eprintln!("demo: {error:#}");
             cx.quit();
             return;
         }
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -457,6 +458,9 @@ fn main() -> anyhow::Result<()> {
         .detach();
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -466,7 +470,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             let demo = cx.new(|_| Demo {
                 vault: vault.clone(),
                 dialog: None,
@@ -481,10 +485,13 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        if let Err(error) = opened {
-            eprintln!("demo: opening the window: {error:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = opened.await {
+                eprintln!("demo: opening the window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     Ok(())
 }

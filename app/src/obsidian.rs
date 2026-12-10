@@ -763,7 +763,7 @@ impl Shell {
                 match plan(&vault, request, &settings, clipboard, date, time) {
                     Ok(Writing::Confirm(plan)) => {
                         self.overlay = Overlay::ObsidianWrite(Confirmation { plan });
-                        window.focus(&self.modal.primary);
+                        window.focus(&self.modal.primary, cx);
                         cx.notify();
                     }
                     Ok(Writing::OpenOrCreate {

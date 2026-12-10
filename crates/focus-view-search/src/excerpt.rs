@@ -1,9 +1,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId,
-    IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun, TextStyle, Window, px,
-    relative,
+    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId, LayoutId,
+    Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, TextStyle, TruncateFrom, Window,
+    px, relative,
 };
 
 const MARK: &str = "…";
@@ -183,30 +183,38 @@ impl Element for Excerpt {
                     shift_ranges(&self.ranges, start, MARK.len()),
                 )
             };
-            let mut runs = self.runs(&text, &ranges, &style);
+            let runs = self.runs(&text, &ranges, &style);
             let mut wrapper = window
                 .text_system()
                 .line_wrapper(style.font(), layout.font_size);
-            let cut = wrapper.truncate_line(text, width, MARK, &mut runs);
+            let (cut, runs) = wrapper.truncate_line(text, width, MARK, &runs, TruncateFrom::End);
             window
                 .text_system()
                 .shape_line(cut, layout.font_size, &runs, None)
         };
         let origin = bounds.origin;
         if let Err(error) = line
-            .paint_background(origin, layout.line_height, window, cx)
-            .and_then(|()| line.paint(origin, layout.line_height, window, cx))
+            .paint_background(
+                origin,
+                layout.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .and_then(|()| {
+                line.paint(
+                    origin,
+                    layout.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+            })
         {
             eprintln!("focus-view-search: text not painted: {error:#}");
         }
-    }
-}
-
-impl IntoElement for Excerpt {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 

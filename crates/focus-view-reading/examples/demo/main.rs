@@ -13,12 +13,12 @@ use focus_view_reading::{
     LiveKind, LiveOpen, ReadingEvent, ReadingView, ScriptMouse, Typesetting, VariableChosen,
 };
 use gpui::{
-    AppContext, Application, AsyncWindowContext, Bounds, Context, Entity, IntoElement, Keystroke,
-    ParentElement, Pixels, Point, Render, Styled, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, point, prelude::FluentBuilder, px, size,
+    AppContext, AsyncWindowContext, Bounds, Context, Entity, IntoElement, Keystroke, ParentElement,
+    Pixels, Point, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::Root;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -289,13 +289,13 @@ struct Demo {
 }
 
 struct LiveEditor {
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     lines: std::ops::Range<u32>,
     newline: bool,
     _changes: gpui::Subscription,
 }
 
-struct BlockEditor(Entity<InputState>);
+struct BlockEditor(Entity<TextareaState>);
 
 impl Render for BlockEditor {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -305,7 +305,7 @@ impl Render for BlockEditor {
             .font_family(focus_kit::typography::MONO)
             .text_size(px(13.5))
             .line_height(px(21.))
-            .child(Input::new(&self.0).appearance(false).p_0())
+            .child(Textarea::new(&self.0).appearance(false).p_0())
     }
 }
 
@@ -462,8 +462,7 @@ impl Demo {
         let caret = open.line.saturating_sub(lines.start);
         let column = open.column;
         let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .multi_line(true)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, 400)
                 .soft_wrap(true);
             state.set_value(shown, window, cx);
@@ -1139,13 +1138,13 @@ async fn run(demo: WeakEntity<Demo>, steps: Vec<(usize, Step)>, cx: &mut AsyncWi
                     .await;
                 Ok(())
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(k) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(k, cx);
-                    })
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
             },
             Step::Type(text) => cx
                 .update(|window, cx| {
@@ -1234,7 +1233,7 @@ fn main() -> anyhow::Result<()> {
         Ok("sm") => size(px(1180.), px(760.)),
         _ => size(px(1600.), px(1000.)),
     };
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         focus_i18n::init(None);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
@@ -1246,6 +1245,9 @@ fn main() -> anyhow::Result<()> {
         focus_md::mermaid::init_fonts(&focus_kit::fonts::text_faces());
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("Focus reading".into()),
@@ -1259,7 +1261,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             let demo = cx.new(|cx| Demo::new(vault, cx));
             if let Some(steps) = steps {
                 let weak = demo.downgrade();
@@ -1269,10 +1271,13 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        if let Err(error) = opened {
-            eprintln!("demo: window: {error:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = opened.await {
+                eprintln!("demo: window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     Ok(())
 }

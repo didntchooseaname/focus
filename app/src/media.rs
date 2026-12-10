@@ -265,7 +265,7 @@ impl Shell {
             Some(FileView::Pdf(view)) => gpui::Focusable::focus_handle(view.read(cx), cx),
             None => return,
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn zoom_file(&mut self, action: ZoomAction, cx: &mut Context<Self>) {
@@ -387,7 +387,7 @@ impl Shell {
         })
         .size_full()
         .py(size::S1)
-        .track_scroll(self.outline_scroll.clone());
+        .track_scroll(&self.outline_scroll);
         Some(
             div()
                 .relative()
@@ -405,7 +405,7 @@ impl Shell {
         let t = *cx.tokens();
         let path = self.file_status_path().map(|path| {
             div()
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_w_0()
                 .mono_sm_in_row()
                 .child(ellipsis(path))

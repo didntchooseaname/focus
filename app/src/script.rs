@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use focus_kit::Forced;
-use gpui::{AppContext as _, AsyncWindowContext, Keystroke, WeakEntity, Window};
+use gpui::{AppContext as _, AsyncWindowContext, Keystroke, OperatingSystem, WeakEntity, Window};
 
 use crate::editor::ViewMode;
 use crate::kit::Gallery;
@@ -529,7 +529,8 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
             "focus" => Step::Focus(need("element name")?),
             "key" => {
                 let keys = need("key")?;
-                Keystroke::parse(&keys).map_err(|e| fail(&format!("unreadable key: {e}")))?;
+                Keystroke::parse_with_os(&keys, OperatingSystem::Unknown)
+                    .map_err(|e| fail(&format!("unreadable key: {e}")))?;
                 Step::Key(keys)
             }
             "type" => Step::Type(need("text")?),
@@ -587,9 +588,7 @@ impl Shell {
             .vault_views
             .as_ref()
             .map(|views| gpui::Focusable::focus_handle(views.tree.read(cx), cx));
-        if editor.is_some_and(|e| {
-            gpui::Focusable::focus_handle(e.typing_input().read(cx), cx) == focused
-        }) {
+        if editor.is_some_and(|e| e.typing_input().focus_handle(cx) == focused) {
             "editor".into()
         } else if editor
             .is_some_and(|e| gpui::Focusable::focus_handle(e.reading.read(cx), cx) == focused)
@@ -652,12 +651,12 @@ pub async fn run(shell: WeakEntity<Shell>, steps: Vec<(usize, Step)>, cx: &mut A
                     Err(error) => Err(error),
                 }
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(keystroke) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    })
-                    .map_err(|e| e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             },
             Step::Type(text) => cx
@@ -1826,12 +1825,11 @@ impl Shell {
                 "tree" => {
                     let views = self.vault_views.as_ref().ok_or("no vault open")?;
                     let handle = gpui::Focusable::focus_handle(views.tree.read(cx), cx);
-                    window.focus(&handle);
+                    window.focus(&handle, cx);
                 }
                 "editor" => {
                     let editor = self.active_editor().cloned().ok_or("no active note")?;
-                    let input = editor.read(cx).typing_input();
-                    input.update(cx, |input, cx| input.focus(window, cx));
+                    editor.read(cx).typing_input().focus(window, cx);
                 }
                 "search" => {
                     self.search

@@ -1,13 +1,14 @@
 use std::io::Read as _;
 
 use focus_i18n::{Arg, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{Button, ButtonKind, Field, Icon, Tokens, Type, size};
 use focus_ops::targets::{self, Preview, Reason};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{InputState, Textarea, TextareaState};
 
 use super::HostsTable;
 use crate::state::error_text;
@@ -20,7 +21,7 @@ pub(super) struct Inputs {
     pub hostname: Entity<InputState>,
     pub os: Entity<InputState>,
     pub tags: Entity<InputState>,
-    pub paste: Entity<InputState>,
+    pub paste: Entity<TextareaState>,
 }
 
 impl Inputs {
@@ -38,8 +39,7 @@ impl Inputs {
             os: line("ops-targets-os", window, cx),
             tags: line("ops-targets-tags", window, cx),
             paste: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
+                TextareaState::new(window, cx)
                     .auto_grow(5, 10)
                     .placeholder(t_("ops-targets-paste-placeholder"))
             }),
@@ -48,13 +48,12 @@ impl Inputs {
 }
 
 impl Inputs {
-    pub(super) fn placeholders(&self) -> [(&Entity<InputState>, &'static str); 5] {
+    pub(super) fn placeholders(&self) -> [(&Entity<InputState>, &'static str); 4] {
         [
             (&self.address, "ops-targets-address"),
             (&self.hostname, "ops-targets-hostname"),
             (&self.os, "ops-targets-os"),
             (&self.tags, "ops-targets-tags"),
-            (&self.paste, "ops-targets-paste-placeholder"),
         ]
     }
 }
@@ -118,7 +117,7 @@ impl HostsTable {
             cx.notify();
         } else {
             for input in [&inputs.address, &inputs.hostname, &inputs.os, &inputs.tags] {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+                input.update(cx, |input, cx| set_field_value(input, "", window, cx));
             }
             self.write_targets(preview.create, cx);
         }
@@ -363,7 +362,7 @@ impl HostsTable {
                     .border_color(t.line_2)
                     .bg(t.bg_2)
                     .child(
-                        Input::new(&inputs.paste)
+                        Textarea::new(&inputs.paste)
                             .appearance(false)
                             .px_0()
                             .py_0()

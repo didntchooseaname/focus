@@ -11,10 +11,11 @@ use gpui::{
     AnyView, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, Focusable,
     MouseButton, MouseDownEvent, Subscription, WeakEntity, Window,
 };
+use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::RopeExt as _;
-use gpui_component::input::InputState;
 
 use crate::editor::{Load, NoteEditor, ViewMode};
+use crate::live::TypingField;
 use crate::notices::NoticeText;
 use crate::shell::{Overlay, Shell};
 use dialogs::{DialogEvent, MergeDialog, TagRenameDialog};
@@ -33,8 +34,8 @@ enum Purpose {
     Extract(Selection),
 }
 
-fn field_selection(
-    field: &Entity<InputState>,
+fn field_selection<M: InputModeKind>(
+    field: &Entity<InputBaseState<M>>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> Option<(Range<usize>, String)> {
@@ -44,6 +45,23 @@ fn field_selection(
         let range =
             text.offset_utf16_to_offset(selected.start)..text.offset_utf16_to_offset(selected.end);
         (!range.is_empty()).then(|| (range.clone(), text.slice(range).to_string()))
+    })
+}
+
+fn caret_outside_selection<M: InputModeKind>(
+    field: &Entity<InputBaseState<M>>,
+    position: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Option<()> {
+    field.update(cx, |input, cx| {
+        let at = input.character_index_for_point(position, window, cx)?;
+        let selected = input.selected_text_range(true, window, cx)?.range;
+        if !(selected.start <= at && at < selected.end) {
+            let byte = input.text().offset_utf16_to_offset(at);
+            input.set_selection(byte, byte, cx);
+        }
+        Some(())
     })
 }
 
@@ -86,7 +104,7 @@ impl Shell {
         V: EventEmitter<E> + Focusable + gpui::Render,
         E: 'static,
     {
-        view.read(cx).focus_handle(cx).focus(window);
+        view.read(cx).focus_handle(cx).focus(window, cx);
         let subscription: Subscription =
             cx.subscribe_in(&view, window, move |this, _, event: &E, window, cx| {
                 on_event(this, event, window, cx)
@@ -580,20 +598,17 @@ impl Shell {
             let block = e.live.as_ref().map(|b| b.input.clone());
             (e.view, block, e.input.clone())
         };
-        let field = match (view, block) {
-            (ViewMode::Source, _) => note,
-            (ViewMode::Live, Some(block)) => block,
+        let (field, pressed) = match (view, block) {
+            (ViewMode::Source, _) => {
+                let pressed = caret_outside_selection(&note, event.position, window, cx);
+                (TypingField::Note(note), pressed)
+            }
+            (ViewMode::Live, Some(block)) => {
+                let pressed = caret_outside_selection(&block, event.position, window, cx);
+                (TypingField::Block(block), pressed)
+            }
             _ => return,
         };
-        let pressed = field.update(cx, |input, cx| {
-            let at = input.character_index_for_point(event.position, window, cx)?;
-            let selected = input.selected_text_range(true, window, cx)?.range;
-            if !(selected.start <= at && at < selected.end) {
-                let byte = input.text().offset_utf16_to_offset(at);
-                input.set_selection(byte, byte, cx);
-            }
-            Some(())
-        });
         if pressed.is_none() && view == ViewMode::Live {
             return;
         }
@@ -632,7 +647,7 @@ impl Shell {
     pub(crate) fn show_editor_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,
-        field: Option<Entity<InputState>>,
+        field: Option<TypingField>,
         selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -648,7 +663,7 @@ impl Shell {
                     let action = action.boxed_clone();
                     this.overlay = Overlay::None;
                     if let Some(field) = &field {
-                        field.update(cx, |input, cx| input.focus(window, cx));
+                        field.focus(window, cx);
                         window.dispatch_action(action, cx);
                     }
                     cx.notify();
@@ -714,8 +729,7 @@ impl Shell {
                         .map(|b| b.center())
                         .ok_or("the selection is not drawn")?
                 } else {
-                    let field = editor.read(cx).typing_input();
-                    let bounds = field.read(cx).cursor_bounds();
+                    let bounds = editor.read(cx).typing_input().cursor_bounds(cx);
                     bounds
                         .map(|b| b.center() - gpui::point(gpui::px(4.), gpui::px(0.)))
                         .ok_or("the caret is not drawn")?

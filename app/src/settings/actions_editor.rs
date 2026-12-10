@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 
 use super::SettingsView;
 use super::schema::Value;
@@ -27,7 +27,7 @@ pub struct Draft {
     enabled: bool,
     label: Entity<InputState>,
     description: Entity<InputState>,
-    prompt: Entity<InputState>,
+    prompt: Entity<TextareaState>,
     model: Entity<InputState>,
     scope: usize,
     output: usize,
@@ -164,8 +164,7 @@ impl SettingsView {
             cx,
         );
         let prompt = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(4, 10)
                 .default_value(template.map(|t| t.prompt.clone()).unwrap_or_default())
         });

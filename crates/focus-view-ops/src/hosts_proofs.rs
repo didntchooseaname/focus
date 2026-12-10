@@ -1,4 +1,5 @@
 use focus_i18n::{Arg, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{Button, ButtonKind, Field, Icon, IconButton, Tokens, Type, size};
 use focus_ops::proofs::{self, Proof};
 use gpui::{AppContext as _, Context, Entity, ParentElement, Styled, Window, div};
@@ -77,7 +78,7 @@ impl HostsTable {
         };
         let machine = self.proof_machine;
         for input in [&self.proof_inputs.name, &self.proof_inputs.value] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
+            input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         }
         cx.spawn(async move |this, cx| {
             let target = path.clone();

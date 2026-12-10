@@ -1620,7 +1620,7 @@ impl ReadingView {
                                     .relative()
                                     .w(px(shown + 2.))
                                     .max_w_full()
-                                    .flex_shrink()
+                                    .flex_shrink_1()
                                     .border_1()
                                     .border_color(t.line)
                                     .child({

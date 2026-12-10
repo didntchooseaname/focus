@@ -347,7 +347,7 @@ impl Shell {
             Some(vault) if self.vault_root.as_deref() != Some(vault.as_path()) => {
                 if self.vault_root.is_some() {
                     self.overlay = Overlay::SwitchVault(VaultSwitch { to: vault, files });
-                    window.focus(&self.modal.primary);
+                    window.focus(&self.modal.primary, cx);
                     cx.notify();
                 } else {
                     self.open_paths.extend(files);

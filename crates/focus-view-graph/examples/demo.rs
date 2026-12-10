@@ -4,8 +4,8 @@ use focus_kit::{ActiveTokens, Mode};
 use focus_search::SearchIndex;
 use focus_view_graph::{GraphEvent, GraphSettings, GraphView, LocalGraph};
 use gpui::{
-    AppContext, Application, AsyncWindowContext, Bounds, Context, Entity, Focusable, IntoElement,
-    Keystroke, ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    AppContext, AsyncWindowContext, Bounds, Context, Entity, Focusable, IntoElement, Keystroke,
+    ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowOptions, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::Root;
@@ -181,7 +181,7 @@ impl Demo {
                                 cx,
                             )
                         });
-                        window.focus(&graph.focus_handle(cx));
+                        window.focus(&graph.focus_handle(cx), cx);
                         cx.subscribe(&graph, |_, _, event: &GraphEvent, _| {
                             println!("event: {event:?}")
                         })
@@ -627,13 +627,13 @@ async fn run(demo: WeakEntity<Demo>, steps: Vec<(usize, Step)>, cx: &mut AsyncWi
                     .await;
                 Ok(())
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(k) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(k, cx);
-                    })
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
             },
             Step::Type(text) => cx
                 .update(|window, cx| {
@@ -735,7 +735,7 @@ fn main() -> anyhow::Result<()> {
         Ok("sm") => size(px(1180.), px(760.)),
         _ => size(px(1600.), px(1000.)),
     };
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         focus_i18n::init(None);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
@@ -745,6 +745,9 @@ fn main() -> anyhow::Result<()> {
         }
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("Focus graph".into()),
@@ -758,7 +761,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             let demo = cx.new(|cx| Demo::new(vault, window, cx));
             if let Some(steps) = steps {
                 let weak = demo.downgrade();
@@ -768,10 +771,13 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        if let Err(error) = opened {
-            eprintln!("demo: window: {error:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = opened.await {
+                eprintln!("demo: window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     Ok(())
 }

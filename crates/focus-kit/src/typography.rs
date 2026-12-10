@@ -113,7 +113,7 @@ mod text_layout_tests {
                 glyphs: glyphs
                     .iter()
                     .map(|&(index, x)| ShapedGlyph {
-                        id: GlyphId::from(1),
+                        id: GlyphId(1),
                         position: point(px(x), px(0.)),
                         index,
                         is_emoji: false,
@@ -230,9 +230,8 @@ mod text_layout_tests {
     }
 
     fn breaks(text: &str) -> Vec<usize> {
-        let mut breaks = gpui::LineBreaks::default();
-        text.char_indices()
-            .filter_map(|(ix, c)| breaks.next(ix, c))
+        gpui::LineWrapper::break_indices(text)
+            .filter(|&ix| ix > 0 && ix < text.len())
             .collect()
     }
 

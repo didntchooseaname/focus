@@ -6,7 +6,7 @@ use std::rc::Rc;
 use focus_kit::{Icon, IconButton, MenuRow, Tokens};
 use focus_md::{Align, Block, BlockKind};
 use gpui::{
-    AnyElement, App, Bounds, Context, Corner, ElementId, FocusHandle, InteractiveElement,
+    Anchor, AnyElement, App, Bounds, Context, ElementId, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
     RenderOnce, StatefulInteractiveElement, Styled, WeakEntity, Window, div, point,
     prelude::FluentBuilder, px,
@@ -783,7 +783,7 @@ impl ReadingView {
     fn open_table_menu(
         &mut self,
         table: (usize, u32),
-        (at, corner): (Point<Pixels>, Corner),
+        (at, corner): (Point<Pixels>, Anchor),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -809,7 +809,7 @@ impl ReadingView {
             row,
             column,
         });
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -822,13 +822,13 @@ impl ReadingView {
         }
     }
 
-    fn table_menu_anchor(&self, table: (usize, u32)) -> Option<(Point<Pixels>, Corner)> {
+    fn table_menu_anchor(&self, table: (usize, u32)) -> Option<(Point<Pixels>, Anchor)> {
         let visible = self.table_menu.visible.borrow().get(&table).copied()?;
         let top = visible.top() + px(BUTTON + 6.);
         Some(if self.table_rtl(table) {
-            (point(visible.left() + px(4.), top), Corner::TopLeft)
+            (point(visible.left() + px(4.), top), Anchor::TopLeft)
         } else {
-            (point(visible.right() - px(4.), top), Corner::TopRight)
+            (point(visible.right() - px(4.), top), Anchor::TopRight)
         })
     }
 }
@@ -859,7 +859,7 @@ pub(in crate::view) struct Menus {
 struct Opened {
     table: (usize, u32),
     at: Point<Pixels>,
-    corner: Corner,
+    corner: Anchor,
     row: usize,
     column: usize,
 }
@@ -1085,7 +1085,7 @@ impl RenderOnce for TableMenu {
                         cx.stop_propagation();
                         let _ = press.update(cx, |view, cx| {
                             if view.caret_at_point(event.position, window, cx) {
-                                let at = (event.position, Corner::TopLeft);
+                                let at = (event.position, Anchor::TopLeft);
                                 view.open_table_menu(table, at, window, cx);
                             }
                         });

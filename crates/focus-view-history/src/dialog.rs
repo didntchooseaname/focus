@@ -141,7 +141,7 @@ impl VersionsDialog {
             compare_task: None,
             restore_task: None,
         };
-        window.focus(&dialog.list_focus);
+        window.focus(&dialog.list_focus, cx);
         dialog.reload(cx);
         dialog
     }
@@ -553,7 +553,7 @@ impl VersionsDialog {
                 )
                 .size_full()
                 .py(size::S1)
-                .track_scroll(self.diff_scroll.clone()),
+                .track_scroll(&self.diff_scroll),
             )
             .child(focus_kit::scrollbar(
                 "history-diff-scrollbar",
@@ -732,7 +732,7 @@ impl VersionsDialog {
                     }),
                 )
                 .size_full()
-                .track_scroll(self.list_scroll.clone()),
+                .track_scroll(&self.list_scroll),
             )
             .child(focus_kit::scrollbar(
                 "history-versions-scrollbar",

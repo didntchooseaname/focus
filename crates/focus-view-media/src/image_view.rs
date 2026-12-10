@@ -7,8 +7,8 @@ use focus_kit::{ActiveTokens, Icon, IconButton, Type, ZoomControls, size};
 use gpui::{
     App, AppContext as _, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollWheelEvent, Styled, Task, Window,
-    canvas, div, img, prelude::FluentBuilder, px,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Styled, Task, Window, canvas,
+    div, img, prelude::FluentBuilder, px,
 };
 use image::Frame;
 
@@ -264,7 +264,7 @@ impl ImageView {
         (f32::from(at.x - origin.x), f32::from(at.y - origin.y))
     }
 
-    fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (_, area) = self.area.get();
         let content = self.content();
         let delta = event.delta.pixel_delta(window.line_height());
@@ -285,7 +285,7 @@ impl ImageView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if event.click_count >= 2 {
             let (_, area) = self.area.get();
             let content = self.content();
@@ -352,7 +352,7 @@ impl Render for ImageView {
             } else {
                 CursorStyle::OpenHand
             })
-            .on_scroll_wheel(cx.listener(|this, event, window, cx| this.wheel(event, window, cx)))
+            .on_scroll(cx.listener(|this, event, window, cx| this.wheel(event, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)),

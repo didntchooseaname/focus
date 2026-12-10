@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use focus_i18n::{Arg, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, Field, Icon, IconButton, MenuRow, Tokens, TreeRow, Type, dot,
     icon, menu, size,
@@ -200,7 +201,7 @@ impl OpsSidebar {
             return;
         }
         for input in [&self.new_name, &self.new_value] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
+            input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         }
         self.save_variable(name, value, cx);
     }
@@ -242,7 +243,7 @@ impl OpsSidebar {
             .as_ref()
             .and_then(|a| a.focus_host().map(|h| h.ip.clone()));
         self.entry
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| set_field_value(input, "", window, cx));
         self.state.update(cx, |state, cx| {
             state.write(
                 cx,
@@ -787,13 +788,14 @@ impl Render for OpsSidebar {
             self.dirty_sync = false;
             let scope_text = active.engagement.scope.join(", ");
             if self.scope.read(cx).value() != scope_text {
-                self.scope
-                    .update(cx, |input, cx| input.set_value(scope_text, window, cx));
+                self.scope.update(cx, |input, cx| {
+                    set_field_value(input, scope_text, window, cx)
+                });
             }
             for (name, input) in &inputs {
                 let value = active.context.values.get(name).cloned().unwrap_or_default();
                 if input.read(cx).value() != value {
-                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    input.update(cx, |input, cx| set_field_value(input, value, window, cx));
                 }
             }
         }

@@ -105,7 +105,7 @@ struct Target {
 }
 
 fn field_selection(
-    field: &Entity<gpui_component::input::InputState>,
+    field: &Entity<gpui_component::input::EditorState>,
     window: &mut Window,
     cx: &mut App,
 ) -> Range<usize> {
@@ -148,19 +148,9 @@ impl Shell {
                     return None;
                 }
                 let area = self.editor_bounds.0.get();
-                let line = |byte: usize, window: &mut Window, cx: &mut App| {
-                    input.update(cx, |input, cx| {
-                        let text = input.text();
-                        let at = text.offset_to_offset_utf16(byte);
-                        let content = input.bounds_for_range(at..at, area, window, cx)?;
-                        Some(Bounds {
-                            origin: content.origin + input.scroll_offset(),
-                            size: content.size,
-                        })
-                    })
-                };
-                let first = line(range.start, window, cx);
-                let last = line(range.end, window, cx);
+                let line = |byte: usize, cx: &App| input.read(cx).range_to_bounds(&(byte..byte));
+                let first = line(range.start, cx);
+                let last = line(range.end, cx);
                 let first = first.map(|f| {
                     let end = match last {
                         Some(l) if (l.top() - f.top()).abs() < px(1.) => l.left(),

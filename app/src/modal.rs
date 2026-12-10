@@ -35,7 +35,7 @@ impl Shell {
             .clone()
             .filter(|giver| self.focus.contains(giver, window))
         {
-            Some(giver) => window.focus(&giver),
+            Some(giver) => window.focus(&giver, cx),
             None => self.focus_content(window, cx),
         }
     }

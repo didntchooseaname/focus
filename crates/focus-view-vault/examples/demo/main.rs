@@ -11,8 +11,8 @@ use focus_view_vault::{
     VaultViewEvent,
 };
 use gpui::{
-    AppContext, Application, AsyncWindowContext, Bounds, Context, Entity, Focusable, IntoElement,
-    Keystroke, ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    AppContext, AsyncWindowContext, Bounds, Context, Entity, Focusable, IntoElement, Keystroke,
+    ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowOptions, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::Root;
@@ -178,7 +178,7 @@ impl Demo {
             }
         })
         .detach();
-        window.focus(&tree.focus_handle(cx));
+        window.focus(&tree.focus_handle(cx), cx);
         Demo {
             vault,
             events,
@@ -265,14 +265,14 @@ impl Demo {
                 if !self.tree.update(cx, |v, cx| v.select(Path::new(path), cx)) {
                     return Err(format!("not in the tree: {path}"));
                 }
-                window.focus(&self.tree.focus_handle(cx));
+                window.focus(&self.tree.focus_handle(cx), cx);
             }
             Step::Focus(name) => match name.as_str() {
-                "bookmarks" => window.focus(&self.bookmarks.focus_handle(cx)),
-                "tags" => window.focus(&self.tags.focus_handle(cx)),
-                "tasks" => window.focus(&self.tasks.focus_handle(cx)),
-                "broken" => window.focus(&self.broken.focus_handle(cx)),
-                _ => window.focus(&self.tree.focus_handle(cx)),
+                "bookmarks" => window.focus(&self.bookmarks.focus_handle(cx), cx),
+                "tags" => window.focus(&self.tags.focus_handle(cx), cx),
+                "tasks" => window.focus(&self.tasks.focus_handle(cx), cx),
+                "broken" => window.focus(&self.broken.focus_handle(cx), cx),
+                _ => window.focus(&self.tree.focus_handle(cx), cx),
             },
             Step::OpenTag(tag) => self.tags.update(cx, |v, cx| v.toggle(tag, cx)),
             Step::TaskFilter(filter) => self.tasks.update(cx, |v, cx| v.set_filter(*filter, cx)),
@@ -495,13 +495,13 @@ async fn run(demo: WeakEntity<Demo>, steps: Vec<(usize, Step)>, cx: &mut AsyncWi
                     .await;
                 Ok(())
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(k) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(k, cx);
-                    })
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
             },
             Step::Type(text) => cx
                 .update(|window, cx| {
@@ -629,7 +629,7 @@ fn main() -> anyhow::Result<()> {
         Ok("sm") => size(px(1180.), px(760.)),
         _ => size(px(1600.), px(1000.)),
     };
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         focus_i18n::init(None);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
@@ -640,6 +640,9 @@ fn main() -> anyhow::Result<()> {
         focus_view_vault::bind(cx);
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("Focus vault".into()),
@@ -653,7 +656,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let result = cx.open_window(options, |window, cx| {
+        let result = cx.open_window(options, move |window, cx| {
             let demo = cx.new(|cx| Demo::new(opened, window, cx));
             if let Some(steps) = steps {
                 let weak = demo.downgrade();
@@ -663,10 +666,13 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        if let Err(error) = result {
-            eprintln!("demo: window: {error:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = result.await {
+                eprintln!("demo: window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     Ok(())
 }

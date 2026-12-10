@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use focus_i18n::{Arg, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, ContextChip, Field, Flow as _, Icon, IconButton, MenuRow,
     Segment, Segments, Tokens, Type, menu, size,
@@ -13,7 +14,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, anchored, deferred, div,
     prelude::FluentBuilder, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 
 use crate::event::{NoticeTone, OpsEvent};
 use crate::state::{OpsState, error_text};
@@ -122,7 +123,7 @@ pub struct FindingsList {
     technique_input: Entity<InputState>,
     cwe_input: Entity<InputState>,
     cwe_filter: Entity<InputState>,
-    body_input: Entity<InputState>,
+    body_input: Entity<TextareaState>,
     body_read: Option<focus_ops::findings::Body>,
     pending_body: Option<String>,
     body_original: String,
@@ -177,7 +178,7 @@ impl FindingsList {
             |this: &mut FindingsList, input, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let text = input.read(cx).value().to_string();
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    input.update(cx, |input, cx| set_field_value(input, "", window, cx));
                     this.add_assets(&text, cx);
                 }
             },
@@ -188,7 +189,7 @@ impl FindingsList {
             |this: &mut FindingsList, input, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let text = input.read(cx).value().to_string();
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    input.update(cx, |input, cx| set_field_value(input, "", window, cx));
                     this.add_techniques(&text, cx);
                 }
             },
@@ -209,7 +210,7 @@ impl FindingsList {
             |this: &mut FindingsList, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     let text = input.read(cx).value().to_string();
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    input.update(cx, |input, cx| set_field_value(input, "", window, cx));
                     this.add_cwe(&text, cx);
                 }
                 InputEvent::Change => cx.notify(),
@@ -222,8 +223,7 @@ impl FindingsList {
             }
         });
         let body_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(8, 18)
                 .placeholder(t_("ops-finding-body-placeholder"))
         });
@@ -293,7 +293,7 @@ impl FindingsList {
                     this.tab = Tab::Sheet;
                     this.editing = true;
                     this.cwe_input
-                        .update(cx, |input, cx| input.set_value(query, window, cx));
+                        .update(cx, |input, cx| set_field_value(input, query, window, cx));
                 })
                 .ok();
             })
@@ -700,7 +700,7 @@ impl FindingsList {
             .flex_col()
             .w(px(360.))
             .min_w(px(280.))
-            .flex_shrink()
+            .flex_shrink_1()
             .h_full()
             .gap(size::S3)
             .p(size::S4)
@@ -952,7 +952,7 @@ impl FindingsList {
                 .checked(added)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.cwe_input
-                        .update(cx, |input, cx| input.set_value("", window, cx));
+                        .update(cx, |input, cx| set_field_value(input, "", window, cx));
                     this.add_cwe(&id, cx);
                 }))
             })),
@@ -1161,7 +1161,7 @@ impl Render for FindingsList {
         self.menus.sync(self.open_filter.is_some(), window, cx);
         if let Some(text) = self.pending_body.take() {
             self.body_input
-                .update(cx, |input, cx| input.set_value(text, window, cx));
+                .update(cx, |input, cx| set_field_value(input, text, window, cx));
         }
         let t = *cx.tokens();
         if self.generation != focus_i18n::generation() {
@@ -1172,12 +1172,14 @@ impl Render for FindingsList {
             for (input, key) in [
                 (&self.cwe_input, "ops-finding-cwe-placeholder"),
                 (&self.cwe_filter, "ops-finding-cwe-filter"),
-                (&self.body_input, "ops-finding-body-placeholder"),
                 (&self.asset_input, "ops-finding-asset-placeholder"),
                 (&self.technique_input, "ops-finding-technique-placeholder"),
             ] {
                 input.update(cx, |input, cx| input.set_placeholder(t_(key), window, cx));
             }
+            self.body_input.update(cx, |input, cx| {
+                input.set_placeholder(t_("ops-finding-body-placeholder"), window, cx)
+            });
         }
 
         let Some(active) = self.state.read(cx).active.clone() else {
@@ -1429,7 +1431,7 @@ impl Render for FindingsList {
                 .id("ops-finding-rows")
                 .flex()
                 .flex_col()
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.rows_scroll)

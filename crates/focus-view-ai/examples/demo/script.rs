@@ -3,7 +3,7 @@ use std::time::Duration;
 use focus_kit::Mode;
 use focus_view_ai::AiPanel;
 use focus_view_ai::fake::FakeBackend;
-use gpui::{AppContext as _, AsyncWindowContext, Keystroke, WeakEntity, Window};
+use gpui::{AppContext as _, AsyncWindowContext, Keystroke, OperatingSystem, WeakEntity, Window};
 
 use crate::{Demo, scenarios};
 
@@ -92,7 +92,8 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
             "focus" => Step::Focus,
             "key" => {
                 let keys = need("key")?;
-                Keystroke::parse(&keys).map_err(|e| fail(&format!("unreadable key: {e}")))?;
+                Keystroke::parse_with_os(&keys, OperatingSystem::Unknown)
+                    .map_err(|e| fail(&format!("unreadable key: {e}")))?;
                 Step::Key(keys)
             }
             "type" => Step::Type(need("text")?),
@@ -123,12 +124,12 @@ pub async fn run(demo: WeakEntity<Demo>, steps: Vec<(usize, Step)>, cx: &mut Asy
                 settle(&demo, cx).await;
                 Ok(())
             }
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(keystroke) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    })
-                    .map_err(|e| e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             },
             Step::Type(text) => cx

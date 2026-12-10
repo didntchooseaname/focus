@@ -1,3 +1,4 @@
+use focus_kit::field::set_field_value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -320,7 +321,7 @@ impl SettingsView {
         if key.is_empty() {
             return;
         }
-        input.update(cx, |input, cx| input.set_value("", window, cx));
+        input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         let provider = self.provider(cx);
         let task = cx.background_spawn(async move {
             focus_ai::keystore::provider_key::store(provider, &focus_ai::ApiKey::new(key))
@@ -430,7 +431,7 @@ impl SettingsView {
                                 {
                                     if let Some(input) = this.inputs.get(setting.key).cloned() {
                                         input.update(cx, |input, cx| {
-                                            input.set_value(chosen.clone(), window, cx)
+                                            set_field_value(input, chosen.clone(), window, cx)
                                         });
                                     }
                                     this.prefs.update(cx, |prefs, cx| {
@@ -468,7 +469,7 @@ impl SettingsView {
         if key.is_empty() {
             return;
         }
-        input.update(cx, |input, cx| input.set_value("", window, cx));
+        input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         self.prefs.update(cx, |prefs, cx| {
             prefs.set("ai.key", Value::Text(key.into()), cx)
         });
@@ -478,7 +479,7 @@ impl SettingsView {
             cx.background_executor()
                 .timer(Duration::from_millis(600))
                 .await;
-            let _ = prefs.update(cx, |prefs, cx| {
+            prefs.update(cx, |prefs, cx| {
                 prefs.set("ai.key", Value::Text("".into()), cx)
             });
             cx.background_executor()
@@ -979,7 +980,7 @@ impl SettingsView {
     fn choose_model(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = self.inputs.get("ai.model").cloned() {
             input.update(cx, |input, cx| {
-                input.set_value(model.to_string(), window, cx)
+                set_field_value(input, model.to_string(), window, cx)
             });
         }
         self.prefs.update(cx, |prefs, cx| {

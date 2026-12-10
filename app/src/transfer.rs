@@ -78,7 +78,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyView, Subscription) {
-        dialog.read(cx).focus_handle(cx).focus(window);
+        dialog.read(cx).focus_handle(cx).focus(window, cx);
         let subscription = cx.subscribe_in(
             &dialog,
             window,

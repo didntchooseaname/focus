@@ -5,7 +5,7 @@ use focus_kit::{ActiveTokens, Tokens, Type, size};
 use gpui::{
     AnyElement, AppContext as _, Context, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    ScrollWheelEvent, Stateful, Styled, div, prelude::FluentBuilder, px,
+    ScrollEvent, Stateful, Styled, div, prelude::FluentBuilder, px,
 };
 
 pub(crate) const ZOOM_IN_KEY: &str = "+";
@@ -202,7 +202,7 @@ pub(crate) fn surface<V: GraphHost>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this: &mut V, e: &MouseDownEvent, window, cx| {
-                window.focus(this.focus());
+                window.focus(this.focus(), cx);
                 let new_tab = e.modifiers.control || e.modifiers.platform;
                 if this
                     .core_mut()
@@ -242,7 +242,7 @@ pub(crate) fn surface<V: GraphHost>(
                 }
             }),
         )
-        .on_scroll_wheel(cx.listener(|this: &mut V, e: &ScrollWheelEvent, _, cx| {
+        .on_scroll(cx.listener(|this: &mut V, e: &ScrollEvent, _, cx| {
             let d = e.delta.pixel_delta(px(20.));
             this.core_mut().scroll(position(e.position), f32::from(d.y));
             cx.notify();

@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, Context, Entity, EntityInputHandler, Focusable, KeystrokeEvent, Pixels,
-    ScrollHandle, Window,
+    App, Bounds, Context, Entity, EntityInputHandler, KeystrokeEvent, Pixels, ScrollHandle, Window,
 };
+use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::RopeExt as _;
-use gpui_component::input::InputState;
 
 use crate::editor::NoteEditor;
+use crate::live::TypingField;
 use crate::shell::Shell;
 use crate::slash::{self, Entry, Hit, Insert};
 
@@ -130,15 +130,51 @@ impl EditorFont {
     }
 }
 
-pub fn editor_surface(
-    input: &Entity<InputState>,
+pub fn note_surface(
+    note: &Entity<gpui_component::input::EditorState>,
     font: EditorFont,
+    bounds: &EditorBounds,
+    line_numbers: bool,
+) -> gpui::Div {
+    use gpui::{IntoElement, Styled, px, relative};
+    let gutter_gap = if line_numbers { px(10.) } else { px(0.) };
+    let element = gpui_component::input::Editor::new(note)
+        .appearance(false)
+        .gutter_style(gpui_component::input::GutterStyle::default().with_gap(gutter_gap))
+        .font_family(font.family)
+        .text_size(px(font.size))
+        .line_height(px(font.line))
+        .px_0()
+        .py_0()
+        .h(relative(1.));
+    surface(note, element.into_any_element(), bounds, true)
+}
+
+pub fn block_surface(
+    block: &Entity<gpui_component::input::TextareaState>,
+    font: EditorFont,
+    bounds: &EditorBounds,
+) -> gpui::Div {
+    use gpui::{IntoElement, Styled, px};
+    let element = gpui_component::input::Textarea::new(block)
+        .appearance(false)
+        .font_family(font.family)
+        .text_size(px(font.size))
+        .line_height(px(font.line))
+        .px_0()
+        .py_0();
+    surface(block, element.into_any_element(), bounds, false)
+}
+
+fn surface<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    field: gpui::AnyElement,
     bounds: &EditorBounds,
     fill: bool,
 ) -> gpui::Div {
     use crate::actions::*;
-    use gpui::{InteractiveElement, ParentElement, Styled, div, px};
-    let on = |f: fn(&Entity<InputState>, &mut Window, &mut App)| {
+    use gpui::{InteractiveElement, ParentElement, Styled, div};
+    let on = |f: fn(&Entity<InputBaseState<M>>, &mut Window, &mut App)| {
         let input = input.clone();
         move |window: &mut Window, cx: &mut App| f(&input, window, cx)
     };
@@ -153,19 +189,11 @@ pub fn editor_surface(
     let bullets = on(|i, w, cx| line_prefix(i, "- ", w, cx));
     let task = on(|i, w, cx| line_prefix(i, "- [ ] ", w, cx));
     let bounds = bounds.0.clone();
-    let field = gpui_component::input::Input::new(input)
-        .appearance(false)
-        .text_size(px(font.size))
-        .line_height(px(font.line))
-        .px_0()
-        .py_0();
-    let field = if fill { field.h_full() } else { field };
     div()
         .relative()
         .w_full()
         .when(fill, |this| this.h_full())
         .key_context(EDITOR_CONTEXT)
-        .font_family(font.family)
         .on_action(move |_: &FormatBold, window, cx| bold(window, cx))
         .on_action(move |_: &FormatItalic, window, cx| italic(window, cx))
         .on_action(move |_: &FormatStrike, window, cx| strike(window, cx))
@@ -183,13 +211,13 @@ pub fn editor_surface(
         )
 }
 
-fn utf16(input: &InputState, range: Range<usize>) -> Range<usize> {
+fn utf16<M: InputModeKind>(input: &InputBaseState<M>, range: Range<usize>) -> Range<usize> {
     let text = input.text();
     text.offset_to_offset_utf16(range.start)..text.offset_to_offset_utf16(range.end)
 }
 
-pub(crate) fn replace(
-    input: &Entity<InputState>,
+pub(crate) fn replace<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
     range: Range<usize>,
     text: &str,
     cursor: usize,
@@ -205,7 +233,11 @@ pub(crate) fn replace(
     });
 }
 
-fn selection(input: &Entity<InputState>, window: &mut Window, cx: &mut App) -> Range<usize> {
+fn selection<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Range<usize> {
     input.update(cx, |input, cx| {
         let selected = input
             .selected_text_range(false, window, cx)
@@ -222,7 +254,6 @@ impl Shell {
         let focused = editor
             .read(cx)
             .typing_input()
-            .read(cx)
             .focus_handle(cx)
             .is_focused(window)
             || (editor.read(cx).caret_in_view(cx) && self.reading_focused(window, cx).is_some());
@@ -239,10 +270,7 @@ impl Shell {
 
     pub fn on_edited(&mut self, editor: &Entity<NoteEditor>, cx: &mut Context<Self>) {
         let input = editor.read(cx).typing_input();
-        let (text, cursor) = {
-            let state = input.read(cx);
-            (state.text().clone(), state.cursor())
-        };
+        let (text, cursor) = (input.text(cx).clone(), input.cursor(cx));
         if let Some(menu) = &self.slash {
             let (kind, anchor) = (menu.kind, menu.anchor);
             let start = anchor + kind.trigger().len();
@@ -497,7 +525,7 @@ impl Shell {
         }
         if !matches!(self.overlay, crate::shell::Overlay::Settings { .. }) {
             let editor = self.editor_focused(window, cx).is_some();
-            match crate::actions::remap(keystroke, editor) {
+            match crate::actions::remap(keystroke, editor, cx.platform_info().os) {
                 Some(crate::actions::Remap::Run(action)) => {
                     window.dispatch_action(action, cx);
                     return true;
@@ -550,7 +578,10 @@ impl Shell {
             && let Some(editor) = self.editor_focused(window, cx)
             && !editor.read(cx).caret_in_view(cx)
             && let Some(typed) = keystroke.key_char.as_deref()
-            && close_pair(&editor.read(cx).typing_input(), typed, window, cx)
+            && match editor.read(cx).typing_input() {
+                TypingField::Note(input) => close_pair(&input, typed, window, cx),
+                TypingField::Block(input) => close_pair(&input, typed, window, cx),
+            }
         {
             return true;
         }
@@ -575,8 +606,15 @@ impl Shell {
             && let Some(editor) = self.editor_focused(window, cx)
             && editor.read(cx).view == crate::editor::ViewMode::Source
         {
-            let input = editor.read(cx).typing_input();
-            crate::window_keys::select_page(input, keystroke.key == "pagedown", window, cx);
+            let down = keystroke.key == "pagedown";
+            match editor.read(cx).typing_input() {
+                TypingField::Note(input) => {
+                    crate::window_keys::select_page(input, down, window, cx)
+                }
+                TypingField::Block(input) => {
+                    crate::window_keys::select_page(input, down, window, cx)
+                }
+            }
             return true;
         }
         if keystroke.key == "tab"
@@ -584,8 +622,12 @@ impl Shell {
             && let Some(editor) = self.editor_focused(window, cx)
             && editor.read(cx).view == crate::editor::ViewMode::Source
         {
-            let input = editor.read(cx).typing_input();
-            if tab_in_list(&input, keystroke.modifiers.shift, window, cx) {
+            let outdent = keystroke.modifiers.shift;
+            let shifted = match editor.read(cx).typing_input() {
+                TypingField::Note(input) => tab_in_list(&input, outdent, window, cx),
+                TypingField::Block(input) => tab_in_list(&input, outdent, window, cx),
+            };
+            if shifted {
                 return true;
             }
         }
@@ -596,7 +638,10 @@ impl Shell {
             && let Some(editor) = self.editor_focused(window, cx)
             && !editor.read(cx).caret_in_view(cx)
         {
-            return continue_list(&editor.read(cx).typing_input(), window, cx);
+            return match editor.read(cx).typing_input() {
+                TypingField::Note(input) => continue_list(&input, window, cx),
+                TypingField::Block(input) => continue_list(&input, window, cx),
+            };
         }
         false
     }
@@ -631,16 +676,15 @@ impl Shell {
             editor.update(cx, |editor, cx| editor.source_if_unseen(cx));
             cx.notify();
         };
-        let cursor = input.read(cx).cursor();
+        let cursor = input.cursor(cx);
         let range = menu.anchor..cursor.max(menu.anchor + 1);
         let query_range = menu.anchor + menu.kind.trigger().len()
             ..cursor.max(menu.anchor + menu.kind.trigger().len());
         let insertion = match &entry.insert {
             Insert::Language(id) => {
                 let after_fence = input
-                    .read(cx)
-                    .text()
-                    .slice(query_range.end..input.read(cx).text().len())
+                    .text(cx)
+                    .slice(query_range.end..input.text(cx).len())
                     .to_string();
                 let skip = if after_fence.starts_with('\n') { 1 } else { 0 };
                 replace(query_range, id, id.len() + skip, window, cx);
@@ -648,9 +692,8 @@ impl Shell {
             }
             Insert::Note { title, path } => {
                 let rest = input
-                    .read(cx)
-                    .text()
-                    .slice(query_range.end..input.read(cx).text().len())
+                    .text(cx)
+                    .slice(query_range.end..input.text(cx).len())
                     .to_string();
                 let from = menu.editor.read(cx).meta.path.to_path_buf();
                 let (style, form) = {
@@ -717,7 +760,7 @@ impl Shell {
                     }
                 };
                 let title = menu.editor.read(cx).meta.title.to_string();
-                let mut text = input.read(cx).value().to_string();
+                let mut text = input.text(cx).to_string();
                 text.replace_range(range.clone(), "");
                 let (date, time) = crate::capture::now();
                 let (text, caret) = focus_view_vault::insert_template(
@@ -728,7 +771,7 @@ impl Shell {
                     date,
                     time,
                 );
-                let whole = 0..input.read(cx).text().len();
+                let whole = 0..input.text(cx).len();
                 replace(whole, &text, caret, window, cx);
                 return seen(cx);
             }
@@ -757,14 +800,13 @@ impl Shell {
             Insert::Date => chrono::Local::now().format("%Y-%m-%d").to_string() + "$0",
             Insert::Time => chrono::Local::now().format("%H:%M").to_string() + "$0",
             Insert::DateTime => chrono::Local::now().format("%Y-%m-%d %H:%M").to_string() + "$0",
-            Insert::Toc => table_of_contents(&input.read(cx).value()),
+            Insert::Toc => table_of_contents(&input.text(cx).to_string()),
         };
-        let insertion =
-            if insertion.starts_with("---") && under_text(input.read(cx).text(), range.start) {
-                format!("\n{insertion}")
-            } else {
-                insertion
-            };
+        let insertion = if insertion.starts_with("---") && under_text(input.text(cx), range.start) {
+            format!("\n{insertion}")
+        } else {
+            insertion
+        };
         let at = insertion.find("$0").unwrap_or(insertion.len());
         let text = insertion.replacen("$0", "", 1);
         replace(range.clone(), &text, at, window, cx);
@@ -819,7 +861,12 @@ fn link_target(from: &std::path::Path, to: &std::path::Path, form: usize, unique
 
 const PAIRS: [(&str, &str); 3] = [("(", ")"), ("[", "]"), ("{", "}")];
 
-fn close_pair(input: &Entity<InputState>, typed: &str, window: &mut Window, cx: &mut App) -> bool {
+fn close_pair<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    typed: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let selected = selection(input, window, cx);
     let text = input.read(cx).text().clone();
     if let Some((open, close)) = PAIRS.iter().find(|(open, _)| *open == typed) {
@@ -953,8 +1000,8 @@ pub fn shift_item(
     Some((range, out.join("\n"), moved))
 }
 
-fn tab_in_list(
-    input: &Entity<InputState>,
+fn tab_in_list<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
     outdent: bool,
     window: &mut Window,
     cx: &mut App,
@@ -964,7 +1011,7 @@ fn tab_in_list(
         (
             state.text().to_string(),
             state.cursor(),
-            state.selection_text(),
+            state.selected_value().to_string(),
         )
     };
     if selected.contains('\n') {
@@ -980,7 +1027,11 @@ fn tab_in_list(
     true
 }
 
-fn continue_list(input: &Entity<InputState>, window: &mut Window, cx: &mut App) -> bool {
+fn continue_list<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let (line, line_start, cursor) = {
         let state = input.read(cx);
         let text = state.text();
@@ -1002,7 +1053,12 @@ fn continue_list(input: &Entity<InputState>, window: &mut Window, cx: &mut App) 
     true
 }
 
-pub fn line_prefix(input: &Entity<InputState>, prefix: &str, window: &mut Window, cx: &mut App) {
+pub fn line_prefix<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    prefix: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (text, cursor) = {
         let state = input.read(cx);
         (state.text().to_string(), state.cursor())
@@ -1104,5 +1160,377 @@ mod tests {
         );
         assert_eq!(list_marker("9. neuf").map(|m| m.2), Some("10. ".into()));
         assert_eq!(list_marker("texte"), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod right_to_left_tests {
+    use gpui::{
+        AppContext as _, Bounds, Context, Entity, EntityInputHandler as _, IntoElement, Modifiers,
+        ParentElement as _, Pixels, Render, Styled as _, TestAppContext, TestDispatcher, Window,
+        div, point, px,
+    };
+    use gpui_component::RopeExt as _;
+    use gpui_component::input::EditorState;
+
+    use super::{EditorBounds, EditorFont, note_surface};
+
+    const PARAGRAPH: &str = "كتب الباحث ملاحظات طويلة عن المدينة القديمة وأسواقها وحدائقها الواسعة ثم عاد إلى بيته في المساء";
+
+    struct Surface {
+        note: Entity<EditorState>,
+        bounds: EditorBounds,
+        line_numbers: bool,
+    }
+
+    impl Render for Surface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(240.)).h(px(400.)).child(note_surface(
+                &self.note,
+                EditorFont::from_choice(0),
+                &self.bounds,
+                self.line_numbers,
+            ))
+        }
+    }
+
+    fn second_row_is_drawn_and_hit_in_place(line_numbers: bool) {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let (surface, cx) = cx.add_window_view(|window, cx| {
+            let note = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .align_by_paragraph(true)
+                    .line_number(line_numbers)
+                    .folding(false)
+                    .soft_wrap(true)
+                    .searchable(false);
+                state.set_value(PARAGRAPH, window, cx);
+                state
+            });
+            Surface {
+                note,
+                bounds: EditorBounds::default(),
+                line_numbers,
+            }
+        });
+        cx.run_until_parked();
+        let note = surface.read_with(cx, |s, _| s.note.clone());
+        let field = surface.read_with(cx, |s, _| s.bounds.0.get());
+        let carets: Vec<(usize, Bounds<Pixels>)> = note.read_with(cx, |state, _| {
+            PARAGRAPH
+                .char_indices()
+                .map(|(ix, _)| ix)
+                .chain([PARAGRAPH.len()])
+                .map(|ix| {
+                    let bounds = state
+                        .range_to_bounds(&(ix..ix))
+                        .expect("the caret is drawn");
+                    (ix, bounds)
+                })
+                .collect()
+        });
+        let mut tops: Vec<Pixels> = carets.iter().map(|(_, b)| b.top()).collect();
+        tops.sort_by(|a, b| a.partial_cmp(b).expect("a pixel is a number"));
+        tops.dedup();
+        assert!(tops.len() >= 3, "the paragraph wraps on three rows or more");
+        let second: Vec<(usize, Bounds<Pixels>)> = carets
+            .into_iter()
+            .filter(|(_, b)| b.top() == tops[1])
+            .collect();
+        assert!(second.len() > 4, "the second row holds several characters");
+        for pair in second.windows(2) {
+            assert!(
+                pair[1].1.left() < pair[0].1.left(),
+                "byte {} is drawn left of byte {}",
+                pair[1].0,
+                pair[0].0
+            );
+        }
+        for (ix, bounds) in second {
+            assert!(
+                bounds.left() > field.left() && bounds.left() < field.right(),
+                "the caret of byte {ix} lies inside the field"
+            );
+            let at = point(bounds.left() - px(0.5), bounds.center().y);
+            let under = cx.update(|window, cx| {
+                note.update(cx, |state, cx| {
+                    let hit = state.character_index_for_point(at, window, cx)?;
+                    Some(state.text().offset_utf16_to_offset(hit))
+                })
+            });
+            assert_eq!(
+                under,
+                Some(ix),
+                "the character of byte {ix} lies left of its caret"
+            );
+            cx.simulate_click(at, Modifiers::none());
+            let clicked = note.read_with(cx, |state, _| state.cursor());
+            assert_eq!(
+                clicked, ix,
+                "a click beside the caret of byte {ix} puts it there"
+            );
+        }
+    }
+
+    #[test]
+    fn each_caret_of_the_second_row_of_a_wrapped_arabic_paragraph_is_drawn_and_hit_in_place() {
+        second_row_is_drawn_and_hit_in_place(false);
+    }
+
+    #[test]
+    fn an_arabic_paragraph_beside_line_numbers_stays_inside_the_note() {
+        second_row_is_drawn_and_hit_in_place(true);
+    }
+
+    fn selections_after_an_alt_click(
+        build: fn(&mut Window, &mut Context<EditorState>) -> EditorState,
+    ) -> usize {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let (surface, cx) = cx.add_window_view(|window, cx| {
+            let note = cx.new(|cx| {
+                let mut state = build(window, cx);
+                state.set_value("first line\nsecond line\nthird line", window, cx);
+                state
+            });
+            Surface {
+                note,
+                bounds: EditorBounds::default(),
+                line_numbers: false,
+            }
+        });
+        cx.run_until_parked();
+        let note = surface.read_with(cx, |s, _| s.note.clone());
+        let caret = |ix: usize, cx: &mut gpui::VisualTestContext| {
+            let bounds = note.read_with(cx, |state, _| {
+                state
+                    .range_to_bounds(&(ix..ix))
+                    .expect("the caret is drawn")
+            });
+            point(bounds.left() + px(0.5), bounds.center().y)
+        };
+        let first = caret(3, cx);
+        cx.simulate_click(first, Modifiers::none());
+        let third = caret(26, cx);
+        cx.simulate_click(third, Modifiers::alt());
+        note.read_with(cx, |state, _| state.selections().len())
+    }
+
+    #[test]
+    fn an_alt_click_in_the_note_moves_its_one_cursor() {
+        assert_eq!(
+            selections_after_an_alt_click(EditorState::new),
+            2,
+            "an editor left as upstream builds it adds a cursor on an alt-click"
+        );
+        assert_eq!(
+            selections_after_an_alt_click(|window, cx| crate::editor::note_state(
+                false, true, 4, window, cx
+            )),
+            1,
+            "the note keeps one cursor"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod field_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{
+        AppContext as _, Context, Entity, EntityInputHandler as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, TestDispatcher, Window, div, px,
+    };
+    use gpui_component::input::{Input, InputEvent, InputState};
+
+    struct Field {
+        input: Entity<InputState>,
+    }
+
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(240.)).child(Input::new(&self.input))
+        }
+    }
+
+    #[test]
+    fn enter_in_a_single_line_field_is_no_change() {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let changes = Rc::new(Cell::new(0));
+        let enters = Rc::new(Cell::new(0));
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx);
+                state.set_value("needle", window, cx);
+                state
+            });
+            let (changed, entered) = (changes.clone(), enters.clone());
+            cx.subscribe(&input, move |_, _, event: &InputEvent, _| match event {
+                InputEvent::Change => changed.set(changed.get() + 1),
+                InputEvent::PressEnter { .. } => entered.set(entered.get() + 1),
+                _ => {}
+            })
+            .detach();
+            Field { input }
+        });
+        cx.run_until_parked();
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(enters.get(), 1, "Enter reaches the field");
+        assert_eq!(changes.get(), 0, "Enter leaves the text as it was");
+        cx.simulate_keystrokes("s");
+        assert_eq!(changes.get(), 1, "a typed character is a change");
+        assert_eq!(
+            input.read_with(cx, |state, _| state.value().to_string()),
+            "needles"
+        );
+    }
+
+    #[test]
+    fn typing_over_a_selection_undoes_in_one_step() {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let (field, cx) = cx.add_window_view(|window, cx| Field {
+            input: cx.new(|cx| {
+                let mut state = InputState::new(window, cx);
+                state.set_value("one word here", window, cx);
+                state
+            }),
+        });
+        cx.run_until_parked();
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        input.update(cx, |state, cx| state.set_selection(4, 8, cx));
+        cx.simulate_keystrokes("t e x t");
+        let value = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |state, _| state.value().to_string())
+        };
+        assert_eq!(value(cx), "one text here");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(
+            value(cx),
+            "one word here",
+            "one Ctrl Z brings the word back"
+        );
+        cx.simulate_keystrokes("ctrl-y");
+        assert_eq!(value(cx), "one text here", "one redo types it again");
+    }
+
+    #[test]
+    fn a_value_set_by_focus_reports_one_change() {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let changes = Rc::new(Cell::new(0));
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let changed = changes.clone();
+            cx.subscribe(&input, move |_, _, event: &InputEvent, _| {
+                if let InputEvent::Change = event {
+                    changed.set(changed.get() + 1)
+                }
+            })
+            .detach();
+            Field { input }
+        });
+        cx.run_until_parked();
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                focus_kit::field::set_field_value(state, "tag:#x", window, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(changes.get(), 1);
+        assert_eq!(
+            input.read_with(cx, |state, _| state.value().to_string()),
+            "tag:#x"
+        );
+    }
+
+    #[test]
+    fn a_pause_of_a_second_starts_a_new_undo_step() {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let (field, cx) = cx.add_window_view(|window, cx| Field {
+            input: cx.new(|cx| InputState::new(window, cx)),
+        });
+        cx.run_until_parked();
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        let value = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |state, _| state.value().to_string())
+        };
+        cx.simulate_keystrokes("a");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        cx.simulate_keystrokes("b c");
+        assert_eq!(value(cx), "abc");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(value(cx), "a", "the keys typed together undo together");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(
+            value(cx),
+            "",
+            "the key typed a second before is its own step"
+        );
+    }
+
+    #[test]
+    fn a_value_quoted_while_typing_undoes_with_the_typing() {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        cx.update(gpui_component::init);
+        let (field, cx) = cx.add_window_view(|window, cx| Field {
+            input: cx.new(|cx| {
+                let mut state = InputState::new(window, cx);
+                state.set_value("One value", window, cx);
+                state
+            }),
+        });
+        cx.run_until_parked();
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        let value = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |state, _| state.value().to_string())
+        };
+        let rewrite =
+            |range: std::ops::Range<usize>, text: &str, cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    input.update(cx, |state, cx| {
+                        state.replace_text_in_range(Some(range), text, window, cx)
+                    })
+                })
+            };
+        cx.simulate_keystrokes("end");
+        cx.simulate_input(",");
+        rewrite(0..10, "\"One value, \"", cx);
+        assert_eq!(value(cx), "\"One value, \"");
+        rewrite(0..13, "One value, m", cx);
+        cx.simulate_input("ore");
+        assert_eq!(value(cx), "One value, more");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(
+            value(cx),
+            "One value",
+            "the quoting and unquoting of the value are part of what was typed"
+        );
+        cx.simulate_keystrokes("ctrl-y");
+        assert_eq!(value(cx), "One value, more");
     }
 }

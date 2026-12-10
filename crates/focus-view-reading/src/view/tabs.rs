@@ -200,7 +200,7 @@ impl ReadingView {
                         this.child(Dir::across(div().absolute()).bottom_0().h(px(1.)).bg(t.ink))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&focus);
+                        window.focus(&focus, cx);
                         this.choose_tab(item, key, i, &chosen, cx);
                     }))
             }))

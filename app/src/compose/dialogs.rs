@@ -155,7 +155,7 @@ fn path_row(t: &Tokens, label: String, path: String) -> impl IntoElement {
         )
         .child(
             div()
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_w_0()
                 .mono()
                 .text_color(t.ink)

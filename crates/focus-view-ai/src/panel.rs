@@ -1,3 +1,4 @@
+use focus_kit::field::set_field_value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
     ListState, Subscription, Task, Window, actions, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, TextareaState};
 
 const MAX_PANEL_WIDTH: f32 = 560.;
 
@@ -104,7 +105,7 @@ enum Msg {
 
 pub struct AiPanel {
     pub(crate) focus: FocusHandle,
-    pub(crate) input: Entity<InputState>,
+    pub(crate) input: Entity<TextareaState>,
     pub(crate) services: Services,
     pub(crate) backend: Option<Arc<dyn ChatBackend>>,
     pub(crate) settings: AiSettings,
@@ -192,8 +193,7 @@ impl AiPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .placeholder(t("ai-input-placeholder"))
         });
@@ -226,7 +226,7 @@ impl AiPanel {
         let last_offset = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
         list.set_scroll_handler(move |_, _, cx| {
             let offset = -tracked.scroll_px_offset_for_scrollbar().y;
-            let at_bottom = tracked.max_offset_for_scrollbar().height - offset <= px(4.);
+            let at_bottom = tracked.max_offset_for_scrollbar().y - offset <= px(4.);
             let moved_up = offset + px(1.) < last_offset.get();
             last_offset.set(offset);
             weak.update(cx, |this, _| {
@@ -434,7 +434,7 @@ impl AiPanel {
         let start = mention.start.min(end);
         let rest = format!("{}{}", &text[..start], &text[end..]);
         self.input
-            .update(cx, |input, cx| input.set_value(rest, window, cx));
+            .update(cx, |input, cx| set_field_value(input, rest, window, cx));
         if let Some(id) = hit.note {
             self.add_note_chip(id, cx);
         }
@@ -552,14 +552,14 @@ impl AiPanel {
         let chips = self.chips();
         let prompt = context::compose(&chips, &text);
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| set_field_value(input, "", window, cx));
         self.input_tokens = 0;
         self.begin_turn(text, chips, prompt, None, cx);
     }
 
     pub fn ask(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_value(text.to_string(), window, cx)
+            set_field_value(input, text.to_string(), window, cx)
         });
         self.submit(window, cx);
     }
@@ -1368,7 +1368,7 @@ impl AiPanel {
                 offset.y + height * 0.9
             };
             self.history_scroll
-                .set_offset(gpui::point(offset.x, y.clamp(-max.height, px(0.))));
+                .set_offset(gpui::point(offset.x, y.clamp(-max.y, px(0.))));
         } else {
             let height = self.list.viewport_bounds().size.height;
             self.list
@@ -1387,10 +1387,8 @@ impl AiPanel {
         if self.history_open {
             let max = self.history_scroll.max_offset();
             let offset = self.history_scroll.offset();
-            self.history_scroll.set_offset(gpui::point(
-                offset.x,
-                if end { -max.height } else { px(0.) },
-            ));
+            self.history_scroll
+                .set_offset(gpui::point(offset.x, if end { -max.y } else { px(0.) }));
         } else {
             let item_ix = if end { self.list.item_count() } else { 0 };
             self.list.scroll_to(gpui::ListOffset {

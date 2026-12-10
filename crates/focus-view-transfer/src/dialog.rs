@@ -35,10 +35,7 @@ pub(crate) fn scroll_keys(event: &KeyDownEvent, scroll: &ScrollHandle) -> bool {
     if m.alt || m.shift || m.platform {
         return false;
     }
-    let (page, longest) = (
-        scroll.bounds().size.height * 0.9,
-        scroll.max_offset().height,
-    );
+    let (page, longest) = (scroll.bounds().size.height * 0.9, scroll.max_offset().y);
     let mut offset = scroll.offset();
     match (event.keystroke.key.as_str(), m.control) {
         ("pagedown", false) => offset.y = (offset.y - page).max(-longest),
@@ -166,7 +163,7 @@ pub(crate) fn path_row(
         .child(Button::new(button_id, label).on_click(on_choose))
 }
 
-pub(crate) fn single_line(text: &str, _: &mut gpui::Context<InputState>) -> bool {
+pub(crate) fn single_line(text: &str, _: &mut gpui::App) -> bool {
     !text.contains(['\n', '\r'])
 }
 

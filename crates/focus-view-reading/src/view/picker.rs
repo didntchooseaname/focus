@@ -1,3 +1,4 @@
+use focus_kit::field::set_field_value;
 use focus_kit::{Button, ButtonKind, Field, Flow as _, Icon, Tokens, Type, ellipsis, size};
 use focus_md::highlight::{self, Language};
 use gpui::{
@@ -233,7 +234,7 @@ impl ReadingView {
                             let value = variable.value.clone();
                             field
                                 .input
-                                .update(cx, |input, cx| input.set_value(value, window, cx));
+                                .update(cx, |input, cx| set_field_value(input, value, window, cx));
                         }
                     }
                 }
@@ -366,7 +367,7 @@ impl ReadingView {
             return;
         }
         for input in [adding.name.clone(), adding.value.clone()] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
+            input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         }
         cx.emit(VariableMenu::Set { name, value });
         self.focus_filter(window, cx);
@@ -400,7 +401,7 @@ impl ReadingView {
     fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Picker> {
         let picker = self.close_picker(cx);
         if picker.is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         picker
     }
@@ -500,7 +501,7 @@ impl ReadingView {
                 let name = adding.name.clone();
                 name.update(cx, |input, cx| {
                     if let Some(typed) = typed {
-                        input.set_value(typed, window, cx);
+                        set_field_value(input, typed, window, cx);
                     }
                     input.focus(window, cx);
                 });
@@ -623,7 +624,7 @@ impl ReadingView {
             (MenuFocus::Value(i), "escape") => {
                 if let Some(field) = picker.values.get(i) {
                     let (input, given) = (field.input.clone(), field.given.clone());
-                    input.update(cx, |input, cx| input.set_value(given, window, cx));
+                    input.update(cx, |input, cx| set_field_value(input, given, window, cx));
                 }
                 self.focus_filter(window, cx);
             }
@@ -645,7 +646,7 @@ impl ReadingView {
                 if let Some(adding) = self.picker.as_mut().and_then(|p| p.adding.as_mut()) {
                     adding.invalid = false;
                     for input in [adding.name.clone(), adding.value.clone()] {
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        input.update(cx, |input, cx| set_field_value(input, "", window, cx));
                     }
                 }
                 self.focus_filter(window, cx);

@@ -94,7 +94,7 @@ fn text(editor: &Entity<NoteEditor>, cx: &mut VisualTestContext) -> String {
 }
 
 fn selected(editor: &Entity<NoteEditor>, cx: &mut VisualTestContext) -> String {
-    cx.update(|_, cx| editor.read(cx).input.read(cx).selection_text())
+    cx.update(|_, cx| editor.read(cx).input.read(cx).selected_value().to_string())
 }
 
 fn undo(editor: &Entity<NoteEditor>, cx: &mut VisualTestContext) {

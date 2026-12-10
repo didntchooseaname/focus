@@ -9,10 +9,6 @@ mod tags;
 mod tasks;
 mod tree;
 
-#[cfg(test)]
-#[path = "../../../vendor/gpui-0.2.2/src/platform/linux/wayland/drag_out.rs"]
-mod gpui_drag_out;
-
 use std::path::PathBuf;
 
 use focus_core::NoteId;

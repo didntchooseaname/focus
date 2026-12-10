@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, OperatingSystem, actions};
 
 use crate::media::{CopyImage, GoToPage, OpenSystem, RotateImage, RotateImageBack};
 
@@ -401,20 +401,10 @@ pub const FIXED_KEYS: &[FixedKey] = &[
 pub fn bind(cx: &mut App) {
     let context: Option<Rc<KeyBindingContextPredicate>> =
         KeyBindingContextPredicate::parse(CONTEXT).ok().map(Rc::new);
-    let mapper = cx.keyboard_mapper().clone();
     let mut bindings: Vec<KeyBinding> = COMMANDS
         .iter()
         .filter(|c| !c.keys.is_empty())
-        .map(|c| {
-            KeyBinding::load(
-                c.keys,
-                (c.action)(),
-                context.clone(),
-                false,
-                None,
-                mapper.as_ref(),
-            )
-        })
+        .map(|c| KeyBinding::load(c.keys, (c.action)(), context.clone(), false, None, cx))
         .filter_map(|binding| match binding {
             Ok(binding) => Some(binding),
             Err(error) => {
@@ -434,7 +424,7 @@ pub fn bind(cx: &mut App) {
             editor_context.clone(),
             false,
             None,
-            mapper.as_ref(),
+            cx,
         ) {
             Ok(binding) => bindings.push(binding),
             Err(error) => eprintln!("focus: invalid shortcut: {error}"),
@@ -458,6 +448,30 @@ pub fn bind(cx: &mut App) {
             Some("Input"),
         ),
         KeyBinding::new("ctrl-shift-z", gpui_component::input::Redo, Some("Input")),
+        #[cfg(target_os = "windows")]
+        KeyBinding::new(
+            "ctrl-alt-up",
+            gpui::Unbind("input::AddCursorAbove".into()),
+            Some("Input"),
+        ),
+        #[cfg(target_os = "windows")]
+        KeyBinding::new(
+            "ctrl-alt-down",
+            gpui::Unbind("input::AddCursorBelow".into()),
+            Some("Input"),
+        ),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        KeyBinding::new(
+            "shift-alt-up",
+            gpui::Unbind("input::AddCursorAbove".into()),
+            Some("Input"),
+        ),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        KeyBinding::new(
+            "shift-alt-down",
+            gpui::Unbind("input::AddCursorBelow".into()),
+            Some("Input"),
+        ),
         KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
         KeyBinding::new("pageup", SelectPageUp, Some(LIST_CONTEXT)),
@@ -516,14 +530,14 @@ pub enum Remap {
     Drop,
 }
 
-fn same(keys: &str, keystroke: &gpui::Keystroke) -> bool {
-    gpui::Keystroke::parse(keys)
+fn same(keys: &str, keystroke: &gpui::Keystroke, os: OperatingSystem) -> bool {
+    gpui::Keystroke::parse_with_os(keys, os)
         .is_ok_and(|k| k.key == keystroke.key && k.modifiers == keystroke.modifiers)
 }
 
 type Overrides = std::collections::BTreeMap<String, Vec<String>>;
 
-pub fn remap(keystroke: &gpui::Keystroke, editor: bool) -> Option<Remap> {
+pub fn remap(keystroke: &gpui::Keystroke, editor: bool, os: OperatingSystem) -> Option<Remap> {
     let guard = OVERRIDES
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -533,45 +547,48 @@ pub fn remap(keystroke: &gpui::Keystroke, editor: bool) -> Option<Remap> {
     } else {
         &[COMMANDS]
     };
-    remap_in(tables, overrides, keystroke)
+    remap_in(tables, overrides, keystroke, os)
 }
 
 fn remap_in(
     tables: &[&[Command]],
     overrides: &Overrides,
     keystroke: &gpui::Keystroke,
+    os: OperatingSystem,
 ) -> Option<Remap> {
     let commands = || tables.iter().flat_map(|table| table.iter());
     if let Some(command) = commands().find(|command| {
         overrides
             .get(command.label)
-            .is_some_and(|keys| keys.iter().any(|k| same(k, keystroke)))
+            .is_some_and(|keys| keys.iter().any(|k| same(k, keystroke, os)))
     }) {
         return Some(Remap::Run((command.action)()));
     }
     let owner =
-        commands().find(|command| !command.keys.is_empty() && same(command.keys, keystroke))?;
+        commands().find(|command| !command.keys.is_empty() && same(command.keys, keystroke, os))?;
     overrides.contains_key(owner.label).then_some(Remap::Drop)
 }
 
-pub fn pressed(label: &str, keystroke: &gpui::Keystroke) -> bool {
+pub fn pressed(label: &str, keystroke: &gpui::Keystroke, os: OperatingSystem) -> bool {
     keys_of(label, false)
         .iter()
-        .any(|keys| same(keys, keystroke))
+        .any(|keys| same(keys, keystroke, os))
 }
 
 #[cfg(test)]
 mod tests {
+    const OS: gpui::OperatingSystem = gpui::OperatingSystem::Linux;
+
     #[test]
     fn changed_shortcuts_run_their_command_and_free_the_old_key() {
         super::set_overrides(r#"{"ui-cmd-toggle-bottom": ["ctrl-shift-j"]}"#);
         let new = gpui::Keystroke::parse("ctrl-shift-j").expect("valid keys");
         let old = gpui::Keystroke::parse("ctrl-j").expect("valid keys");
         assert!(
-            matches!(super::remap(&new, false), Some(super::Remap::Run(action)) if action.name() == "focus::ToggleBottom")
+            matches!(super::remap(&new, false, OS), Some(super::Remap::Run(action)) if action.name() == "focus::ToggleBottom")
         );
         assert!(matches!(
-            super::remap(&old, false),
+            super::remap(&old, false, OS),
             Some(super::Remap::Drop)
         ));
         assert_eq!(
@@ -581,13 +598,13 @@ mod tests {
         super::set_overrides(r#"{"ui-cmd-find": ["ctrl-alt-f"]}"#);
         let find = gpui::Keystroke::parse("ctrl-f").expect("valid keys");
         let changed = gpui::Keystroke::parse("ctrl-alt-f").expect("valid keys");
-        assert!(!super::pressed("ui-cmd-find", &find));
-        assert!(super::pressed("ui-cmd-find", &changed));
+        assert!(!super::pressed("ui-cmd-find", &find, OS));
+        assert!(super::pressed("ui-cmd-find", &changed, OS));
         super::set_overrides("{}");
-        assert!(super::remap(&old, false).is_none());
-        assert!(super::pressed("ui-cmd-find", &find));
+        assert!(super::remap(&old, false, OS).is_none());
+        assert!(super::pressed("ui-cmd-find", &find, OS));
         let shifted = gpui::Keystroke::parse("ctrl-shift-f").expect("valid keys");
-        assert!(!super::pressed("ui-cmd-find", &shifted));
+        assert!(!super::pressed("ui-cmd-find", &shifted, OS));
     }
 
     #[test]
@@ -599,13 +616,13 @@ mod tests {
             serde_json::from_str(r#"{"ui-cmd-toggle-left": ["ctrl-alt-l"]}"#).expect("valid json");
         let old = gpui::Keystroke::parse("ctrl-b").expect("valid keys");
         let new = gpui::Keystroke::parse("ctrl-alt-l").expect("valid keys");
-        assert!(remap_in(&[editor, window], &overrides, &old).is_none());
+        assert!(remap_in(&[editor, window], &overrides, &old, OS).is_none());
         assert!(matches!(
-            remap_in(&[window], &overrides, &old),
+            remap_in(&[window], &overrides, &old, OS),
             Some(Remap::Drop)
         ));
         assert!(matches!(
-            remap_in(&[editor, window], &overrides, &new),
+            remap_in(&[editor, window], &overrides, &new, OS),
             Some(Remap::Run(action)) if action.name() == "focus::ToggleLeft"
         ));
     }

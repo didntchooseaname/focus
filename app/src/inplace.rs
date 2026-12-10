@@ -1,10 +1,10 @@
 use std::ops::Range;
 
-use gpui::{Bounds, Context, EntityInputHandler, Focusable, Pixels, Subscription, Window};
-use gpui_component::RopeExt as _;
+use gpui::{Bounds, Context, Focusable, Pixels, Subscription, Window};
 use gpui_component::input::Position;
 
 use crate::editor::{NoteEditor, ViewMode};
+use crate::live::TypingField;
 
 impl NoteEditor {
     pub fn set_edit_in_place(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -64,7 +64,7 @@ impl NoteEditor {
             if (this.edit_in_place && this.view == ViewMode::Live && this.live.is_none())
                 || read_caret
             {
-                window.focus(&this.reading.read(cx).focus_handle(cx));
+                window.focus(&this.reading.read(cx).focus_handle(cx), cx);
             }
         })
     }
@@ -85,7 +85,14 @@ impl NoteEditor {
             });
             return;
         }
-        crate::editing::replace(&self.typing_input(), range, text, caret, window, cx);
+        match self.typing_input() {
+            TypingField::Note(input) => {
+                crate::editing::replace(&input, range, text, caret, window, cx)
+            }
+            TypingField::Block(input) => {
+                crate::editing::replace(&input, range, text, caret, window, cx)
+            }
+        }
     }
 
     pub fn source_if_unseen(&mut self, cx: &mut Context<Self>) {
@@ -118,24 +125,14 @@ impl NoteEditor {
         true
     }
 
-    pub fn anchor_bounds(
-        &self,
-        byte: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
+    pub fn anchor_bounds(&self, byte: usize, cx: &gpui::App) -> Option<Bounds<Pixels>> {
         if self.caret_in_view(cx) {
             return self.reading.read(cx).bounds_for_byte(byte);
         }
-        let element = self.bounds.0.get();
-        self.typing_input().update(cx, |input, cx| {
-            let text = input.text();
-            let range = text.offset_to_offset_utf16(byte)..text.offset_to_offset_utf16(byte + 1);
-            let content = input.bounds_for_range(range, element, window, cx)?;
-            Some(Bounds {
-                origin: content.origin + input.scroll_offset(),
-                size: content.size,
-            })
-        })
+        let input = self.typing_input();
+        let text = input.text(cx);
+        let byte = byte.min(text.len());
+        let end = text.ceil_char_boundary((byte + 1).min(text.len()));
+        input.range_bounds(byte..end, cx)
     }
 }

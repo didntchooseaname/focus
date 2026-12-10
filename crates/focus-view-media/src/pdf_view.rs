@@ -8,8 +8,8 @@ use focus_kit::{ActiveTokens, Icon, IconButton, Mode, Tokens, Type, ZoomControls
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, Rgba, ScrollWheelEvent,
-    Styled, Subscription, Window, canvas, div, point, prelude::FluentBuilder, px,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, Rgba, ScrollEvent, Styled,
+    Subscription, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use image::{Frame, RgbaImage};
 
@@ -578,7 +578,7 @@ impl PdfView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let hit = self.hit(event.position);
         self.press = Some(Press {
             at: event.position,
@@ -737,7 +737,7 @@ impl PdfView {
         cx.notify();
     }
 
-    fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         if event.modifiers.control {
             let (origin, _) = self.area.get();
@@ -899,7 +899,7 @@ impl Render for PdfView {
             .overflow_hidden()
             .bg(t.bg)
             .cursor(CursorStyle::IBeam)
-            .on_scroll_wheel(cx.listener(|this, event, window, cx| this.wheel(event, window, cx)))
+            .on_scroll(cx.listener(|this, event, window, cx| this.wheel(event, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)),
@@ -934,6 +934,7 @@ impl Render for PdfView {
                                 )),
                                 Draw::Image(b, image) => {
                                     if let Err(error) = window.paint_image(
+                                        shift(b),
                                         shift(b),
                                         gpui::Corners::default(),
                                         image,

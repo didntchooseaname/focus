@@ -271,7 +271,7 @@ impl Shell {
             }),
         ];
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let weak = cx.entity().downgrade();
         let interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let consumed = weak
@@ -1050,7 +1050,7 @@ impl Shell {
         };
         self.active_pane = Some(index);
         self.slash = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.focus_file(pane, window, cx);
         let shown = match pane {
             Pane::File(id) => self.files.get(id).and_then(|page| {
@@ -1413,14 +1413,13 @@ impl Shell {
             Some(editor)
                 if editor.read(cx).view == ViewMode::Source || editor.read(cx).live.is_some() =>
             {
-                let input = editor.read(cx).typing_input();
-                input.update(cx, |input, cx| input.focus(window, cx));
+                editor.read(cx).typing_input().focus(window, cx);
             }
             Some(editor) => {
                 let handle = gpui::Focusable::focus_handle(editor.read(cx).reading.read(cx), cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
-            _ => window.focus(&self.focus),
+            _ => window.focus(&self.focus, cx),
         }
     }
 
@@ -1467,7 +1466,7 @@ impl Shell {
             Some(active) => self.activate(active, window, cx),
             None => {
                 self.reveal_in_tree(None, cx);
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
         }
         self.drop_empty_group(window, cx);
@@ -2220,9 +2219,7 @@ impl Shell {
     ) -> Option<gpui::AnyElement> {
         let menu = self.slash.as_mut()?;
         let anchor = menu.anchor;
-        let drawn = menu
-            .editor
-            .update(cx, |editor, cx| editor.anchor_bounds(anchor, window, cx));
+        let drawn = menu.editor.read(cx).anchor_bounds(anchor, cx);
         menu.drawn_at = drawn.or(menu.drawn_at);
         let at = menu.drawn_at?;
         let t = *cx.tokens();

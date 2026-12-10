@@ -288,14 +288,14 @@ impl Shell {
                                 let tree = views.tree.clone();
                                 tree.update(cx, |tree, cx| tree.focus_on_active(window, cx));
                             }
-                            LeftTab::Tags => window.focus(&views.tags.focus_handle(cx)),
-                            _ => window.focus(&views.bookmarks.focus_handle(cx)),
+                            LeftTab::Tags => window.focus(&views.tags.focus_handle(cx), cx),
+                            _ => window.focus(&views.bookmarks.focus_handle(cx), cx),
                         }
                     }
                 }
             },
-            Region::Right => window.focus(&self.right_strip),
-            Region::Bottom => window.focus(&self.bottom_strip),
+            Region::Right => window.focus(&self.right_strip, cx),
+            Region::Bottom => window.focus(&self.bottom_strip, cx),
         }
         cx.notify();
     }
@@ -312,8 +312,8 @@ impl Shell {
                 return;
             };
             match self.layout.bottom_tab {
-                BottomTab::Tasks => window.focus(&views.tasks.focus_handle(cx)),
-                BottomTab::Broken => window.focus(&views.broken.focus_handle(cx)),
+                BottomTab::Tasks => window.focus(&views.tasks.focus_handle(cx), cx),
+                BottomTab::Broken => window.focus(&views.broken.focus_handle(cx), cx),
                 BottomTab::Journal => {}
             }
         } else if self.layout.right_tab == RightTab::Ai
@@ -367,14 +367,13 @@ impl Shell {
         let fallback = reading.read(cx).viewport().origin
             + gpui::point(focus_kit::size::S12, focus_kit::size::S12);
         let field = match (view, block) {
-            (ViewMode::Source, _) => Some(note.clone()),
-            (ViewMode::Live, Some(block)) => Some(block),
+            (ViewMode::Source, _) => Some(crate::live::TypingField::Note(note.clone())),
+            (ViewMode::Live, Some(block)) => Some(crate::live::TypingField::Block(block)),
             _ => None,
         };
         let at = match &field {
             Some(field) => field
-                .read(cx)
-                .cursor_bounds()
+                .cursor_bounds(cx)
                 .map(|b| b.bottom_left())
                 .unwrap_or(fallback),
             None => {
@@ -430,7 +429,7 @@ pub fn zoom_wheel(acc: std::rc::Rc<std::cell::Cell<f32>>) -> impl gpui::IntoElem
     gpui::canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
                 if phase != gpui::DispatchPhase::Capture
                     || !event.modifiers.control
                     || !bounds.contains(&event.position)
@@ -460,8 +459,8 @@ pub fn zoom_wheel(acc: std::rc::Rc<std::cell::Cell<f32>>) -> impl gpui::IntoElem
     .inset_0()
 }
 
-pub fn select_page(
-    input: Entity<gpui_component::input::InputState>,
+pub fn select_page<M: gpui_base::input::InputModeKind>(
+    input: Entity<gpui_base::input::InputBaseState<M>>,
     down: bool,
     window: &mut Window,
     cx: &mut gpui::App,

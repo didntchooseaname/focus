@@ -7,8 +7,8 @@ use focus_kit::{ActiveTokens as _, Tokens};
 use focus_md::highlight::Token;
 use gpui::{
     App, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Point, SharedString, StrikethroughStyle,
-    StyledText, TextLayout, TextRun, UnderlineStyle, Window, point, px,
+    InspectorElementId, LayoutId, Pixels, Point, SharedString, StrikethroughStyle, StyledText,
+    TextAlign, TextLayout, TextRun, UnderlineStyle, Window, point, px,
 };
 
 use super::model::{LinkGoal, Marks, Rich};
@@ -687,6 +687,8 @@ impl RichText {
             let _ = glyph.paint(
                 point(origin.x + room / 2., origin.y + (line - icon_size) / 2.),
                 icon_size,
+                TextAlign::Left,
+                None,
                 window,
                 cx,
             );
@@ -715,18 +717,12 @@ impl RichText {
             let _ = shaped.paint(
                 point(origin.x, origin.y - self.paints.size * 0.3),
                 line,
+                TextAlign::Left,
+                None,
                 window,
                 cx,
             );
         }
-    }
-}
-
-impl IntoElement for RichText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

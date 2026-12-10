@@ -113,7 +113,7 @@ impl Shell {
                 self.show_pane(pane, window, cx);
             }
             (None, Some(active)) => self.activate(active, window, cx),
-            (None, None) => window.focus(&self.focus),
+            (None, None) => window.focus(&self.focus, cx),
         }
         cx.notify();
     }
@@ -179,7 +179,7 @@ impl Shell {
                     self.show_pane(pane, window, cx);
                 }
                 (None, Some(active)) => self.activate(active, window, cx),
-                (None, None) => window.focus(&self.focus),
+                (None, None) => window.focus(&self.focus, cx),
             }
         } else if split.other.is_empty() {
             self.split = None;

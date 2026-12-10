@@ -140,7 +140,7 @@ impl Shell {
                 });
                 self.open_note(*note, *new_tab, window, cx);
                 if let Some(focused) = focused {
-                    window.focus(&focused);
+                    window.focus(&focused, cx);
                 }
                 if let Some(line) = line {
                     self.pending_line = Some((*note, *line));

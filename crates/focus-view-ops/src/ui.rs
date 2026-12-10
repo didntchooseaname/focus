@@ -180,10 +180,7 @@ pub(crate) fn table_filler() -> Div {
     div().flex_1().min_h(px(0.)).child(hatch())
 }
 
-pub(crate) fn single_line(
-    text: &str,
-    _: &mut gpui::Context<gpui_component::input::InputState>,
-) -> bool {
+pub(crate) fn single_line(text: &str, _: &mut gpui::App) -> bool {
     !text.contains(['\n', '\r'])
 }
 
@@ -327,9 +324,9 @@ pub(crate) fn scroll_jump(scroll: &ScrollHandle, jump: Jump) {
         Jump::PageUp => offset.y + page,
         Jump::PageDown => offset.y - page,
         Jump::First => px(0.),
-        Jump::Last => -max.height,
+        Jump::Last => -max.y,
     };
-    scroll.set_offset(gpui::point(offset.x, y.clamp(-max.height, px(0.))));
+    scroll.set_offset(gpui::point(offset.x, y.clamp(-max.y, px(0.))));
 }
 
 struct MenuKeysBound;
@@ -403,7 +400,7 @@ impl MenuFocus {
     pub(crate) fn sync(&mut self, open: bool, window: &mut Window, cx: &mut App) {
         if open && !self.active {
             self.previous = window.focused(cx).map(|focused| focused.downgrade());
-            window.focus(&self.handle);
+            window.focus(&self.handle, cx);
             self.active = true;
         } else if !open && self.active {
             self.active = false;
@@ -413,7 +410,7 @@ impl MenuFocus {
                 .and_then(|weak| weak.upgrade())
                 .filter(|_| self.handle.is_focused(window))
             {
-                window.focus(&previous);
+                window.focus(&previous, cx);
             }
         }
     }

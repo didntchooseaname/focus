@@ -3,6 +3,7 @@ mod proofs;
 #[path = "hosts_targets.rs"]
 mod targets;
 
+use focus_kit::field::set_field_value;
 use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use gpui::{
     IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Textarea, TextareaState};
 
 use crate::event::{NoticeTone, OpsEvent};
 use crate::state::{OpsState, error_text};
@@ -92,7 +93,7 @@ pub struct HostsTable {
     target_inputs: targets::Inputs,
     target_preview: Option<focus_ops::targets::Preview>,
     target_message: Option<targets::Message>,
-    paste: Entity<InputState>,
+    paste: Entity<TextareaState>,
     status_menu: bool,
     menus: crate::ui::MenuFocus,
     focus: FocusHandle,
@@ -114,8 +115,7 @@ impl EventEmitter<OpsEvent> for HostsTable {}
 impl HostsTable {
     pub fn new(state: Entity<OpsState>, window: &mut Window, cx: &mut Context<Self>) -> HostsTable {
         let paste = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(6, 12)
                 .placeholder(t_("ops-hosts-paste-placeholder"))
         });
@@ -148,10 +148,9 @@ impl HostsTable {
             .and_then(|path| std::fs::read_to_string(path).ok())
         {
             table.adding = true;
-            table
-                .target_inputs
-                .paste
-                .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+            table.target_inputs.paste.update(cx, |input, cx| {
+                set_field_value(input, text.clone(), window, cx)
+            });
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(900))
@@ -173,7 +172,7 @@ impl HostsTable {
         self.outcome = None;
         if let Some(text) = text {
             self.paste
-                .update(cx, |input, cx| input.set_value(text, window, cx));
+                .update(cx, |input, cx| set_field_value(input, text, window, cx));
         }
         cx.notify();
     }
@@ -663,6 +662,9 @@ impl Render for HostsTable {
             for (input, key) in self.target_inputs.placeholders() {
                 input.update(cx, |input, cx| input.set_placeholder(t_(key), window, cx));
             }
+            self.target_inputs.paste.update(cx, |input, cx| {
+                input.set_placeholder(t_("ops-targets-paste-placeholder"), window, cx)
+            });
         }
 
         let Some(active) = self.state.read(cx).active.clone() else {
@@ -765,7 +767,7 @@ impl Render for HostsTable {
                         .border_color(t.line_2)
                         .bg(t.bg_2)
                         .child(
-                            Input::new(&self.paste)
+                            Textarea::new(&self.paste)
                                 .appearance(false)
                                 .px_0()
                                 .py_0()
@@ -847,7 +849,7 @@ impl Render for HostsTable {
         } else {
             div()
                 .id("ops-hosts-rows")
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.rows_scroll)

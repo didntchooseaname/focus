@@ -7,8 +7,9 @@ use focus_graph::{Graph, NodeKind, SpatialIndex};
 use focus_kit::Tokens;
 use focus_kit::typography::{MONO, SANS};
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Hsla, IntoElement, Path, Pixels, Rgba, SharedString,
-    Styled, TextRun, Window, canvas, font, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, ContentMask, FillOptions, FillRule, Hsla, IntoElement, PathBuilder,
+    PathStyle, Pixels, Rgba, SharedString, Styled, TextAlign, TextRun, Window, canvas, font, point,
+    px, quad, size, transparent_black,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,6 +21,7 @@ const LABEL_CHARS: usize = 48;
 const DIM: f32 = 0.25;
 const ARROW: f32 = 5.0;
 const GLOW_STEPS: usize = 16;
+const CLIP_MARGIN: f32 = 4.0;
 
 pub(crate) struct Snapshot {
     pub graph: Arc<Graph>,
@@ -83,22 +85,64 @@ fn pt(p: [f32; 2], origin: [f32; 2]) -> gpui::Point<Pixels> {
     point(px(p[0] + origin[0]), px(p[1] + origin[1]))
 }
 
-fn triangle(
-    path: &mut Option<Path<Pixels>>,
-    a: gpui::Point<Pixels>,
-    b: gpui::Point<Pixels>,
-    c: gpui::Point<Pixels>,
-) {
-    let st = point(0., 1.);
-    path.get_or_insert_with(|| Path::new(a))
-        .push_triangle((a, b, c), (st, st, st));
+fn polygons() -> PathBuilder {
+    PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }))
+}
+
+fn polygon(path: &mut Option<PathBuilder>, corners: &[[f32; 2]], origin: [f32; 2]) {
+    let path = path.get_or_insert_with(polygons);
+    let mut corners = corners.iter();
+    if let Some(first) = corners.next() {
+        path.move_to(pt(*first, origin));
+    }
+    for corner in corners {
+        path.line_to(pt(*corner, origin));
+    }
+    path.close();
+}
+
+fn within(p: [f32; 2], size: [f32; 2], margin: f32) -> bool {
+    p[0] >= -margin && p[1] >= -margin && p[0] <= size[0] + margin && p[1] <= size[1] + margin
+}
+
+fn clip(a: [f32; 2], b: [f32; 2], size: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+    if !a.iter().chain(&b).all(|v| v.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    for (toward, room) in [
+        (-dx, a[0] + CLIP_MARGIN),
+        (dx, size[0] + CLIP_MARGIN - a[0]),
+        (-dy, a[1] + CLIP_MARGIN),
+        (dy, size[1] + CLIP_MARGIN - a[1]),
+    ] {
+        if toward == 0.0 {
+            if room < 0.0 {
+                return None;
+            }
+        } else if toward < 0.0 {
+            enter = enter.max(room / toward);
+        } else {
+            leave = leave.min(room / toward);
+        }
+    }
+    (enter <= leave).then(|| {
+        (
+            [a[0] + dx * enter, a[1] + dy * enter],
+            [a[0] + dx * leave, a[1] + dy * leave],
+        )
+    })
 }
 
 fn segment(
-    path: &mut Option<Path<Pixels>>,
+    path: &mut Option<PathBuilder>,
     a: [f32; 2],
     b: [f32; 2],
     width: f32,
+    size: [f32; 2],
     origin: [f32; 2],
 ) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -106,20 +150,28 @@ fn segment(
     if len < 0.5 {
         return;
     }
+    let Some((a, b)) = clip(a, b, size) else {
+        return;
+    };
     let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
-    let p0 = pt([a[0] + nx, a[1] + ny], origin);
-    let p1 = pt([b[0] + nx, b[1] + ny], origin);
-    let p2 = pt([b[0] - nx, b[1] - ny], origin);
-    let p3 = pt([a[0] - nx, a[1] - ny], origin);
-    triangle(path, p0, p1, p2);
-    triangle(path, p0, p2, p3);
+    polygon(
+        path,
+        &[
+            [a[0] + nx, a[1] + ny],
+            [b[0] + nx, b[1] + ny],
+            [b[0] - nx, b[1] - ny],
+            [a[0] - nx, a[1] - ny],
+        ],
+        origin,
+    );
 }
 
 fn arrow(
-    path: &mut Option<Path<Pixels>>,
+    path: &mut Option<PathBuilder>,
     from: [f32; 2],
     to: [f32; 2],
     gap: f32,
+    size: [f32; 2],
     origin: [f32; 2],
 ) {
     let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
@@ -129,14 +181,30 @@ fn arrow(
     }
     let (ux, uy) = (dx / len, dy / len);
     let tip = [to[0] - ux * gap, to[1] - uy * gap];
+    if !within(tip, size, ARROW * 2.0) {
+        return;
+    }
     let base = [tip[0] - ux * ARROW, tip[1] - uy * ARROW];
     let half = ARROW / 2.0;
-    triangle(
+    polygon(
         path,
-        pt(tip, origin),
-        pt([base[0] - uy * half, base[1] + ux * half], origin),
-        pt([base[0] + uy * half, base[1] - ux * half], origin),
+        &[
+            tip,
+            [base[0] - uy * half, base[1] + ux * half],
+            [base[0] + uy * half, base[1] - ux * half],
+        ],
+        origin,
     );
+}
+
+fn paint_polygons(path: Option<PathBuilder>, color: Hsla, window: &mut Window) {
+    let Some(path) = path else {
+        return;
+    };
+    match path.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(error) => eprintln!("focus: graph edges not painted: {error:#}"),
+    }
 }
 
 fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
@@ -162,16 +230,22 @@ fn edge_color(t: &Tokens, style: EdgeStyle) -> Hsla {
     }
 }
 
-fn paint_edges(edges: &[EdgeDraw], t: &Tokens, origin: [f32; 2], window: &mut Window) {
+fn paint_edges(
+    edges: &[EdgeDraw],
+    t: &Tokens,
+    size: [f32; 2],
+    origin: [f32; 2],
+    window: &mut Window,
+) {
     const STYLES: [EdgeStyle; 4] = [
         EdgeStyle::Dim,
         EdgeStyle::Plain,
         EdgeStyle::Mutual,
         EdgeStyle::Hot,
     ];
-    let mut paths: [Option<Path<Pixels>>; 4] = Default::default();
-    let mut fresh: [[Option<Path<Pixels>>; GLOW_STEPS]; 4] = Default::default();
-    let mut heads: [Option<Path<Pixels>>; 4] = Default::default();
+    let mut paths: [Option<PathBuilder>; 4] = Default::default();
+    let mut fresh: [[Option<PathBuilder>; GLOW_STEPS]; 4] = Default::default();
+    let mut heads: [Option<PathBuilder>; 4] = Default::default();
     for e in edges {
         let style = match e.style {
             EdgeStyle::Dim => 0,
@@ -189,31 +263,26 @@ fn paint_edges(edges: &[EdgeDraw], t: &Tokens, origin: [f32; 2], window: &mut Wi
             e.a[0] + (e.b[0] - e.a[0]) * reach,
             e.a[1] + (e.b[1] - e.a[1]) * reach,
         ];
-        segment(path, e.a, end, 1.0, origin);
+        segment(path, e.a, end, 1.0, size, origin);
         if e.arrow_b {
-            arrow(&mut heads[style], e.a, e.b, 12.0, origin);
+            arrow(&mut heads[style], e.a, e.b, 12.0, size, origin);
         }
         if e.arrow_a {
-            arrow(&mut heads[style], e.b, e.a, 12.0, origin);
+            arrow(&mut heads[style], e.b, e.a, 12.0, size, origin);
         }
     }
     for (style, (path, heads)) in STYLES.iter().zip(paths.into_iter().zip(heads)) {
-        if let Some(path) = path {
-            window.paint_path(path, edge_color(t, *style));
-        }
-        if let Some(heads) = heads {
-            window.paint_path(heads, t.ink_3);
-        }
+        paint_polygons(path, edge_color(t, *style), window);
+        paint_polygons(heads, t.ink_3, window);
     }
     for (style, steps) in STYLES.iter().zip(fresh) {
         let rest = edge_color(t, *style);
         for (step, path) in steps.into_iter().enumerate() {
-            if let Some(path) = path {
-                window.paint_path(
-                    path,
-                    mix(rest, t.ink_2, (step + 1) as f32 / GLOW_STEPS as f32),
-                );
-            }
+            paint_polygons(
+                path,
+                mix(rest, t.ink_2, (step + 1) as f32 / GLOW_STEPS as f32),
+                window,
+            );
         }
     }
 }
@@ -227,11 +296,10 @@ fn paint_frame(
 ) {
     let t = &s.tokens;
     let origin = [f32::from(bounds.origin.x), f32::from(bounds.origin.y)];
-    window.paint_layer(bounds, |window| paint_edges(&plan.edges, t, origin, window));
-    window.paint_layer(bounds, |window| paint_nodes(plan, t, origin, window));
-    window.paint_layer(bounds, |window| {
-        paint_labels(s, plan, t, origin, window, cx)
-    });
+    let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+    window.paint_layer(|window| paint_edges(&plan.edges, t, size, origin, window));
+    window.paint_layer(|window| paint_nodes(plan, t, origin, window));
+    window.paint_layer(|window| paint_labels(s, plan, t, origin, window, cx));
 }
 
 fn paint_nodes(plan: &Plan, t: &Tokens, origin: [f32; 2], window: &mut Window) {
@@ -342,7 +410,14 @@ fn paint_labels(
             transparent_black(),
             BorderStyle::Solid,
         ));
-        let _ = line.paint(pt([x, l.at[1]], origin), px(LABEL_HEIGHT), window, cx);
+        let _ = line.paint(
+            pt([x, l.at[1]], origin),
+            px(LABEL_HEIGHT),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
 }
 

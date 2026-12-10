@@ -120,7 +120,7 @@ impl RenderOnce for NoteTab {
         dir.flow(div().id(self.id))
             .group(GROUP)
             .relative()
-            .flex_shrink()
+            .flex_shrink_1()
             .items_center()
             .gap(size::S2)
             .min_w(size::TAB_MIN)

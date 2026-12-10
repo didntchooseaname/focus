@@ -7,6 +7,7 @@ pub mod schema;
 pub mod shortcuts;
 mod transfer;
 
+use focus_kit::field::set_field_value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -18,12 +19,12 @@ use focus_kit::{
     TextArea, TreeRow, Type, size,
 };
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Corner, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
-    deferred, div, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored,
+    canvas, deferred, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 
 use schema::{Control, Prefs, SETTINGS, Section, Setting, Value, ascii_fold};
 
@@ -76,6 +77,7 @@ pub struct SettingsView {
     prefs: Entity<Prefs>,
     search: Entity<InputState>,
     inputs: HashMap<&'static str, Entity<InputState>>,
+    areas: HashMap<&'static str, Entity<TextareaState>>,
     errors: HashMap<&'static str, SharedString>,
     open_menu: Option<&'static str>,
     select_focus: HashMap<&'static str, FocusHandle>,
@@ -122,7 +124,7 @@ fn format_number(value: f64) -> String {
     }
 }
 
-pub(super) fn single_line(text: &str, _: &mut Context<InputState>) -> bool {
+pub(super) fn single_line(text: &str, _: &mut gpui::App) -> bool {
     !text.contains(['\n', '\r'])
 }
 
@@ -166,6 +168,7 @@ impl SettingsView {
                 }),
             ];
         let mut inputs = HashMap::new();
+        let mut areas = HashMap::new();
         for setting in SETTINGS {
             let (initial, secret, placeholder) =
                 match (&setting.control, prefs.read(cx).get(setting.key)) {
@@ -177,19 +180,33 @@ impl SettingsView {
                     }
                     _ => continue,
                 };
-            let multiline = MULTILINE.contains(&setting.key);
+            let key = setting.key;
+            if MULTILINE.contains(&key) {
+                let area = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder(placeholder)
+                        .auto_grow(2, 6)
+                        .default_value(initial)
+                });
+                subscriptions.push(cx.subscribe(
+                    &area,
+                    move |this: &mut Self, area, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let text = area.read(cx).value().to_string();
+                            this.commit(key, &text, cx);
+                        }
+                    },
+                ));
+                areas.insert(key, area);
+                continue;
+            }
             let input = cx.new(|cx| {
-                let state = InputState::new(window, cx)
+                InputState::new(window, cx)
                     .placeholder(placeholder)
                     .masked(secret)
-                    .default_value(initial);
-                if multiline {
-                    state.multi_line(true).auto_grow(2, 6)
-                } else {
-                    state.validate(single_line)
-                }
+                    .default_value(initial)
+                    .validate(single_line)
             });
-            let key = setting.key;
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -228,6 +245,7 @@ impl SettingsView {
             prefs,
             search,
             inputs,
+            areas,
             errors: HashMap::new(),
             open_menu: None,
             select_focus: SETTINGS
@@ -294,15 +312,16 @@ impl SettingsView {
                 }
             }
             ("focus", key) => {
-                let Some(input) = self.inputs.get(key).cloned() else {
-                    return;
+                let handle = match (self.inputs.get(key), self.areas.get(key)) {
+                    (Some(input), _) => input.read(cx).focus_handle(cx),
+                    (None, Some(area)) => area.read(cx).focus_handle(cx),
+                    (None, None) => return,
                 };
                 cx.spawn_in(window, async move |_, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(200))
                         .await;
-                    let _ = cx
-                        .update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+                    let _ = cx.update(|window, cx| window.focus(&handle, cx));
                 })
                 .detach();
             }
@@ -324,7 +343,7 @@ impl SettingsView {
         self.section = section;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| set_field_value(input, "", window, cx));
         cx.notify();
     }
 
@@ -370,7 +389,7 @@ impl SettingsView {
             return;
         };
         self.scroll
-            .set_offset(gpui::point(offset.x, y.clamp(-max.height, px(0.))));
+            .set_offset(gpui::point(offset.x, y.clamp(-max.y, px(0.))));
     }
 
     fn select_keys(
@@ -393,10 +412,10 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn focus_select(&self, key: Option<&'static str>, window: &mut Window) {
+    fn focus_select(&self, key: Option<&'static str>, window: &mut Window, cx: &mut App) {
         match key.and_then(|key| self.select_focus.get(key)) {
-            Some(select) => window.focus(select),
-            None => window.focus(&self.focus),
+            Some(select) => window.focus(select, cx),
+            None => window.focus(&self.focus, cx),
         }
     }
 
@@ -410,10 +429,10 @@ impl SettingsView {
             Scroll::PageUp => offset.y + height * 0.9,
             Scroll::PageDown => offset.y - height * 0.9,
             Scroll::Top => px(0.),
-            Scroll::Bottom => -max.height,
+            Scroll::Bottom => -max.y,
         };
         self.scroll
-            .set_offset(gpui::point(offset.x, y.clamp(-max.height, px(0.))));
+            .set_offset(gpui::point(offset.x, y.clamp(-max.y, px(0.))));
         cx.notify();
     }
 
@@ -483,15 +502,16 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.inputs.get(key) else {
-            return;
-        };
         let text = match value {
             Value::Number(n) => format_number(*n),
             Value::Text(t) => t.to_string(),
             _ => return,
         };
-        input.update(cx, |input, cx| input.set_value(text, window, cx));
+        if let Some(input) = self.inputs.get(key) {
+            input.update(cx, |input, cx| set_field_value(input, text, window, cx));
+        } else if let Some(area) = self.areas.get(key) {
+            area.update(cx, |area, cx| set_field_value(area, text, window, cx));
+        }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -571,7 +591,7 @@ impl SettingsView {
                     )
                     .when(open, |this| {
                         this.child(deferred(
-                            anchored().anchor(Corner::TopRight).snap_to_window().child(
+                            anchored().anchor(Anchor::TopRight).snap_to_window().child(
                                 focus_kit::fade_in(
                                     "fade-settings-menu",
                                     focus_kit::keyboard_menu(self, &self.menu_focus.clone(), cx)
@@ -583,21 +603,19 @@ impl SettingsView {
                     })
                     .into_any_element()
             }
+            Control::Text { .. } if self.areas.contains_key(key) => div()
+                .w(px(320.))
+                .child(TextArea::new(&self.areas[key]).disabled(off))
+                .when_some(self.errors.get(key).cloned(), |this, message| {
+                    this.child(div().ui_sm().text_color(t.danger).child(message))
+                })
+                .into_any_element(),
             Control::Number { .. } | Control::Text { .. } if self.inputs.contains_key(key) => {
                 let input = &self.inputs[key];
                 let unit = match &setting.control {
                     Control::Number { unit, .. } if !unit.is_empty() => Some(unit_label(unit)),
                     _ => None,
                 };
-                if MULTILINE.contains(&key) {
-                    return div()
-                        .w(px(320.))
-                        .child(TextArea::new(input).disabled(off))
-                        .when_some(self.errors.get(key).cloned(), |this, message| {
-                            this.child(div().ui_sm().text_color(t.danger).child(message))
-                        })
-                        .into_any_element();
-                }
                 div()
                     .w(if matches!(setting.control, Control::Number { .. }) {
                         px(160.)
@@ -1202,14 +1220,14 @@ impl focus_kit::KeyboardMenu for SettingsView {
             self.prefs
                 .update(cx, |prefs, cx| prefs.set(key, Value::Choice(row), cx));
         }
-        self.focus_select(key, window);
+        self.focus_select(key, window, cx);
         cx.notify();
     }
 
     fn menu_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_closed = Some(Instant::now());
         let key = self.open_menu.take();
-        self.focus_select(key, window);
+        self.focus_select(key, window, cx);
         cx.notify();
     }
 }

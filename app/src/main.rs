@@ -56,9 +56,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use focus_kit::Mode;
-use gpui::{
-    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 
 use shell::Shell;
@@ -171,7 +169,7 @@ fn main() -> anyhow::Result<()> {
     let (vault, open) = loose::route(args.vault, args.paths, &store.settings.recent_vaults);
     let addresses = args.addresses;
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         gpui_component::set_locale(&focus_i18n::language());
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
@@ -188,7 +186,7 @@ fn main() -> anyhow::Result<()> {
         focus_view_reading::bind(cx);
         focus_view_ai::bind(cx);
         focus_view_vault::bind(cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -197,6 +195,9 @@ fn main() -> anyhow::Result<()> {
 
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             titlebar: Some(TitlebarOptions {
                 title: Some(focus_i18n::t("ui-app-name").into()),
@@ -211,7 +212,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             window.set_window_title(&focus_i18n::t("ui-app-name"));
             let shell = cx.new(|cx| Shell::new(vault, open, scripted, store, window, cx));
             shell.update(cx, |shell, cx| {
@@ -242,14 +243,15 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(shell, window, cx))
         });
-        match opened {
-            Ok(_) if !scripted => cx.activate(true),
+        cx.spawn(async move |cx| match opened.await {
+            Ok(_) if !scripted => cx.update(|cx| cx.activate(true)),
             Ok(_) => {}
             Err(error) => {
                 eprintln!("focus: opening the window: {error:#}");
-                cx.quit();
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
     });
     update::relaunch();
     Ok(())

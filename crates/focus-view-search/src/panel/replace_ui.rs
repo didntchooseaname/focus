@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use focus_core::VaultEvent;
+use focus_kit::field::set_field_value;
 use focus_kit::{Button, ButtonKind, Flow as _, Tokens, Type, ellipsis, size};
 use focus_search::{CancelToken, SearchOptions};
 use gpui::{AppContext as _, Context, Div, ParentElement, Styled, Window, div, px};
@@ -45,7 +46,7 @@ impl SearchPanel {
 
     pub fn set_replacement(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replacement.update(cx, |input, cx| {
-            input.set_value(text.to_string(), window, cx)
+            set_field_value(input, text.to_string(), window, cx)
         });
     }
 

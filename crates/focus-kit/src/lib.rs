@@ -38,7 +38,7 @@ pub use dir::{Dir, Flow};
 pub use disclosure::Disclosure;
 pub use ellipsis::ellipsis;
 pub use fade::fade_in;
-pub use field::{Field, TextArea};
+pub use field::{Field, TextArea, search_matches};
 pub use hatch::hatch;
 pub use icons::{Icon, icon};
 pub use interaction::Forced;

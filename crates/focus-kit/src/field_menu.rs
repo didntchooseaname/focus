@@ -4,7 +4,7 @@ use gpui::{
     Action, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Global, IntoElement,
     ParentElement, Pixels, Point, Render, SharedString, Window, anchored, deferred,
 };
-use gpui_component::input::{Copy, Cut, InputState, Paste, RightClickMenu, SelectAll};
+use gpui_component::input::{AnyInputState, Copy, Cut, Paste, RightClickMenu, SelectAll};
 
 use crate::menu::{KeyboardMenu, MenuCursor, MenuEntry, MenuItem, keyboard_menu};
 
@@ -45,7 +45,7 @@ pub(crate) fn install(cx: &mut App) {
 }
 
 fn open(
-    input: Entity<InputState>,
+    input: AnyInputState,
     at: Point<Pixels>,
     editable: bool,
     window: &mut Window,
@@ -54,7 +54,7 @@ fn open(
     let Some(text) = cx.try_global::<FieldMenuText>().cloned() else {
         return;
     };
-    let selected = !input.read(cx).selection_text().is_empty();
+    let selected = !input.selected_value(cx).is_empty();
     let paste = cx
         .read_from_clipboard()
         .is_some_and(|item| item.text().is_some_and(|text| !text.is_empty()));
@@ -69,18 +69,18 @@ fn open(
         focus: cx.focus_handle(),
     });
     let focus = menu.read(cx).focus.clone();
-    input_of(&menu, cx).update(cx, |input, _| input.hold_for_menu(true));
+    input_of(&menu, cx).hold_for_menu(true, cx);
     cx.set_global(FieldMenuHost(Some(menu)));
-    window.focus(&focus);
+    window.focus(&focus, cx);
     window.refresh();
 }
 
-fn input_of(menu: &Entity<FieldMenu>, cx: &App) -> Entity<InputState> {
+fn input_of(menu: &Entity<FieldMenu>, cx: &App) -> AnyInputState {
     menu.read(cx).input.clone()
 }
 
 pub struct FieldMenu {
-    input: Entity<InputState>,
+    input: AnyInputState,
     at: Point<Pixels>,
     text: FieldMenuText,
     cut: bool,
@@ -93,10 +93,8 @@ pub struct FieldMenu {
 impl FieldMenu {
     fn close(&mut self, action: Option<Box<dyn Action>>, window: &mut Window, cx: &mut App) {
         cx.set_global(FieldMenuHost(None));
-        self.input.update(cx, |input, cx| {
-            input.hold_for_menu(false);
-            input.focus(window, cx)
-        });
+        self.input.hold_for_menu(false, cx);
+        self.input.focus_handle(cx).focus(window, cx);
         if let Some(action) = action {
             window.dispatch_action(action, cx);
         }

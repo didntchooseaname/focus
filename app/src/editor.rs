@@ -1,3 +1,4 @@
+use focus_kit::field::set_field_value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -5,10 +6,12 @@ use focus_core::{NoteId, NoteMeta, VaultError};
 use gpui::{
     App, AppContext, Context, Entity, EntityInputHandler, EventEmitter, Subscription, Task, Window,
 };
+use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::RopeExt as _;
-use gpui_component::input::{InputEvent, InputState, Position};
+use gpui_component::input::{EditorState, InputEvent, Position};
 
 use crate::library::Library;
+use crate::live::TypingField;
 use focus_view_reading::model::{self, LinkGoal};
 use focus_view_reading::view::{ReadingEvent, ReadingView, Typesetting};
 
@@ -109,7 +112,7 @@ pub struct EditorOptions {
 pub struct NoteEditor {
     pub id: NoteId,
     pub meta: Arc<NoteMeta>,
-    pub input: Entity<InputState>,
+    pub input: Entity<EditorState>,
     pub reading: Entity<ReadingView>,
     pub load: Load,
     pub dirty: bool,
@@ -126,6 +129,7 @@ pub struct NoteEditor {
     pub live: Option<crate::live::LiveBlock>,
     pub(crate) edit_in_place: bool,
     pub(crate) block_handles: bool,
+    pub(crate) line_numbers: bool,
     pub block_font: crate::editing::EditorFont,
     pub(crate) bounds: crate::editing::EditorBounds,
     sheet_width: Option<f32>,
@@ -152,6 +156,30 @@ pub struct NoteEditor {
 
 impl EventEmitter<EditorEvent> for NoteEditor {}
 
+pub(crate) fn note_state(
+    line_numbers: bool,
+    wrap: bool,
+    tab_width: usize,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> EditorState {
+    EditorState::new(window, cx)
+        .language(focus_kit::theme::MARKDOWN)
+        .tab_size(gpui_component::input::TabSize {
+            tab_size: tab_width,
+            hard_tabs: false,
+        })
+        .align_by_paragraph(true)
+        .line_number(line_numbers)
+        .indent_guides(true)
+        .folding(false)
+        .auto_close(false)
+        .smart_indent(false)
+        .soft_wrap(wrap)
+        .searchable(false)
+        .multi_cursor(false)
+}
+
 fn differs(rope: &gpui_component::Rope, text: &str) -> bool {
     rope.len() != text.len() || *rope != *text
 }
@@ -175,18 +203,7 @@ impl NoteEditor {
             bounds,
             edit_in_place,
         } = options;
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor(focus_kit::theme::MARKDOWN)
-                .tab_size(gpui_component::input::TabSize {
-                    tab_size: tab_width,
-                    hard_tabs: false,
-                })
-                .alignment(gpui_component::input::TextAlignment::ByParagraph)
-                .line_number(line_numbers)
-                .soft_wrap(wrap)
-                .searchable(true)
-        });
+        let input = cx.new(|cx| note_state(line_numbers, wrap, tab_width, window, cx));
         let reading = cx.new(|cx| {
             let mut reading = ReadingView::new(typesetting, cx);
             reading.set_live(view == ViewMode::Live, cx);
@@ -261,6 +278,7 @@ impl NoteEditor {
             live: None,
             edit_in_place,
             block_handles: true,
+            line_numbers,
             block_font: font,
             bounds,
             sheet_width: None,
@@ -489,7 +507,7 @@ impl NoteEditor {
         self.parked_top = self.reading.read(cx).top_item().filter(|item| *item > 0);
         self.parse_task = None;
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| set_field_value(input, "", window, cx));
         let typesetting = self.reading.read(cx).typesetting.clone();
         let sheet_width = self.sheet_width;
         let live = self.view == ViewMode::Live;
@@ -523,7 +541,7 @@ impl NoteEditor {
             Some(text) => {
                 self.dirty = text != self.loaded;
                 self.input
-                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                    .update(cx, |input, cx| set_field_value(input, text, window, cx));
                 self.schedule_parse(Duration::ZERO, cx);
                 cx.emit(EditorEvent::Changed);
                 None
@@ -564,8 +582,9 @@ impl NoteEditor {
             Ok(text) => {
                 self.close_block(false, window, cx);
                 self.read_ms = self.opened.elapsed().as_secs_f32() * 1000.;
-                self.input
-                    .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                self.input.update(cx, |input, cx| {
+                    set_field_value(input, text.clone(), window, cx)
+                });
                 self.filled_ms = self.opened.elapsed().as_secs_f32() * 1000.;
                 self.crlf = text.contains("\r\n");
                 self.loaded = text;
@@ -606,7 +625,7 @@ impl NoteEditor {
                     ))
                 })
                 .await;
-            let _ = reading.update(cx, |reading, cx| reading.set_built(built, cx));
+            reading.update(cx, |reading, cx| reading.set_built(built, cx));
             let _ = this.update(cx, |this, cx| {
                 if let Some(item) = this.parked_top.take() {
                     this.reading
@@ -794,8 +813,10 @@ impl NoteEditor {
     }
 
     pub fn set_line_numbers(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_numbers = on;
         self.input
             .update(cx, |input, cx| input.set_line_number(on, window, cx));
+        cx.notify();
     }
 
     pub fn cursor(&self, cx: &App) -> Position {
@@ -813,9 +834,9 @@ impl NoteEditor {
 
     pub fn scroll_by(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
         match self.view {
-            ViewMode::Source => self
-                .input
-                .update(cx, |input, cx| input.scroll_by(delta, cx)),
+            ViewMode::Source => self.input.update(cx, |input, cx| {
+                input.scroll_by_y_f64(-f64::from(f32::from(delta)), cx)
+            }),
             ViewMode::Live | ViewMode::Reading => self.reading.update(cx, |reading, cx| {
                 reading.scroll_by(delta);
                 cx.notify();
@@ -827,18 +848,8 @@ impl NoteEditor {
         self.input.read(cx).text().lines_len()
     }
 
-    pub fn selection(&self, window: &mut Window, cx: &mut Context<Self>) -> String {
-        self.typing_input().update(cx, |input, cx| {
-            let Some(selection) = input.selected_text_range(true, window, cx) else {
-                return String::new();
-            };
-            if selection.range.is_empty() {
-                return String::new();
-            }
-            input
-                .text_for_range(selection.range, &mut None, window, cx)
-                .unwrap_or_default()
-        })
+    pub fn selection(&self, cx: &App) -> String {
+        self.typing_input().selected_text(cx)
     }
 
     pub fn insert_at_cursor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -854,41 +865,21 @@ impl NoteEditor {
                 .update(cx, |reading, cx| reading.insert_in_place(text, window, cx));
             return;
         }
-        self.typing_input().update(cx, |input, cx| {
-            input.replace_text_in_range(None, text, window, cx)
-        });
+        match self.typing_input() {
+            TypingField::Note(input) => input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, text, window, cx)
+            }),
+            TypingField::Block(input) => input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, text, window, cx)
+            }),
+        }
     }
 
     pub fn insert_block(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.typing_input().update(cx, |input, cx| {
-            let text = input.text().to_string();
-            let frontmatter_end = text
-                .strip_prefix("---\n")
-                .and_then(|rest| rest.find("\n---").map(|i| 4 + i + 4))
-                .map(|end| text[end..].find('\n').map_or(text.len(), |n| end + n + 1));
-            let cursor = input.cursor();
-            let at = match frontmatter_end {
-                Some(end) if cursor < end => end.min(text.len()),
-                _ => cursor,
-            };
-            let before = if at == 0 || text[..at].ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            let after = if text[at..].starts_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            let range = input.text().offset_to_offset_utf16(at);
-            input.replace_text_in_range(
-                Some(range..range),
-                &format!("{before}{block}{after}"),
-                window,
-                cx,
-            );
-        });
+        match self.typing_input() {
+            TypingField::Note(input) => insert_block(&input, block, window, cx),
+            TypingField::Block(input) => insert_block(&input, block, window, cx),
+        }
     }
 
     pub fn append(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -906,12 +897,10 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.typing_input().update(cx, |input, cx| {
-            let end = input
-                .selected_text_range(true, window, cx)
-                .map_or(0, |s| s.range.end);
-            input.replace_text_in_range(Some(end..end), text, window, cx);
-        });
+        match self.typing_input() {
+            TypingField::Note(input) => insert_after_selection(&input, text, window, cx),
+            TypingField::Block(input) => insert_after_selection(&input, text, window, cx),
+        }
     }
 
     pub fn replace_once(
@@ -957,7 +946,7 @@ impl NoteEditor {
             Some(text) if !text.is_empty() => {
                 self.input.update(cx, |input, cx| {
                     let from = input.text().line_start_offset(line as usize);
-                    input.find_at(&text, false, from, window, cx)
+                    input.find_at(&text, false, from, window, cx);
                 });
                 self.spotted = true;
                 self.reading.update(cx, |_, cx| cx.notify());
@@ -972,7 +961,7 @@ impl NoteEditor {
             return;
         }
         self.spotted = false;
-        self.input.update(cx, |input, cx| input.find_close(cx));
+        self.input.update(cx, |input, cx| input.close_search(cx));
         self.reading.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -1032,7 +1021,7 @@ impl NoteEditor {
             self.unsaved = shared.dirty.then(|| shared.text.clone());
         } else if !matches!(self.load, Load::Ready) {
             self.input.update(cx, |input, cx| {
-                input.set_value(shared.text.clone(), window, cx)
+                set_field_value(input, shared.text.clone(), window, cx)
             });
             self.load = Load::Ready;
             self.schedule_parse(Duration::ZERO, cx);
@@ -1072,11 +1061,62 @@ fn same_theirs(a: &Option<Arc<conflict::Theirs>>, b: &Option<Arc<conflict::Their
     }
 }
 
+fn insert_block<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    block: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    input.update(cx, |input, cx| {
+        let text = input.text().to_string();
+        let frontmatter_end = text
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.find("\n---").map(|i| 4 + i + 4))
+            .map(|end| text[end..].find('\n').map_or(text.len(), |n| end + n + 1));
+        let cursor = input.cursor();
+        let at = match frontmatter_end {
+            Some(end) if cursor < end => end.min(text.len()),
+            _ => cursor,
+        };
+        let before = if at == 0 || text[..at].ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let after = if text[at..].starts_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let range = input.text().offset_to_offset_utf16(at);
+        input.replace_text_in_range(
+            Some(range..range),
+            &format!("{before}{block}{after}"),
+            window,
+            cx,
+        );
+    });
+}
+
+fn insert_after_selection<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    input.update(cx, |input, cx| {
+        let end = input
+            .selected_text_range(true, window, cx)
+            .map_or(0, |s| s.range.end);
+        input.replace_text_in_range(Some(end..end), text, window, cx);
+    });
+}
+
 fn replace_changed_span(
-    input: &mut InputState,
+    input: &mut EditorState,
     new: &str,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<EditorState>,
 ) {
     let old = input.value().to_string();
     let mut start = old
@@ -1131,8 +1171,9 @@ mod syntax_tests {
     use std::time::Duration;
 
     use gpui::HighlightStyle;
-    use gpui_component::Rope;
     use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
+    use gpui_component::{Rope, RopeExt as _};
+    use tree_sitter::{InputEdit, Point};
 
     const LANGUAGE: &str = "json";
 
@@ -1144,55 +1185,52 @@ mod syntax_tests {
     }
 
     fn styles(highlighter: &SyntaxHighlighter, text: &Rope) -> Vec<(Range<usize>, HighlightStyle)> {
-        highlighter.styles(&(0..text.len()), &HighlightTheme::default_dark())
+        highlighter.styles(&(0..text.len()), &*HighlightTheme::default_dark())
     }
 
     fn parsed_at_once(text: &Rope) -> Vec<(Range<usize>, HighlightStyle)> {
         let mut highlighter = SyntaxHighlighter::new(LANGUAGE);
-        highlighter.update(None, text);
+        assert!(highlighter.update(None, text, None));
         styles(&highlighter, text)
     }
 
-    fn settle(highlighter: &mut SyntaxHighlighter) {
-        while let Some(job) = highlighter.parse_within(Duration::ZERO) {
-            highlighter.finish(job.run());
-        }
+    fn point(text: &Rope, offset: usize) -> Point {
+        let at = text.offset_to_point(offset);
+        Point::new(at.row, at.column)
     }
 
-    fn replace(
-        highlighter: &mut SyntaxHighlighter,
-        text: &Rope,
-        range: Range<usize>,
-        inserted: &str,
-    ) -> Rope {
+    fn replace(text: &Rope, range: Range<usize>, inserted: &str) -> (Rope, InputEdit) {
         let mut edited = text.clone();
         edited.remove(range.clone());
         edited.insert(range.start, inserted);
-        highlighter.edit(range, inserted.len(), &edited);
-        edited
+        let new_end = range.start + inserted.len();
+        let edit = InputEdit {
+            start_byte: range.start,
+            old_end_byte: range.end,
+            new_end_byte: new_end,
+            start_position: point(text, range.start),
+            old_end_position: point(text, range.end),
+            new_end_position: point(&edited, new_end),
+        };
+        (edited, edit)
+    }
+
+    fn line_of(text: &Rope, prefix: &str) -> Range<usize> {
+        let whole = text.to_string();
+        let start = whole.find(prefix).expect("the line is in the text");
+        let end = start + whole[start..].find('\n').expect("its line end") + 1;
+        start..end
     }
 
     #[test]
-    fn edits_made_while_a_parse_runs_elsewhere_are_not_lost() {
-        let text = Rope::from(json_text(4000).as_str());
+    fn an_incremental_edit_matches_a_fresh_parse() {
+        let text = Rope::from(json_text(40).as_str());
         let mut highlighter = SyntaxHighlighter::new(LANGUAGE);
-        highlighter.set_text(&text);
-        let job = highlighter
-            .parse_within(Duration::ZERO)
-            .expect("no time to parse here: a job");
-        assert!(
-            highlighter.parse_within(Duration::ZERO).is_none(),
-            "one job at a time"
-        );
-        let text = replace(&mut highlighter, &text, 2..2, "  {\"id\": -1},\n");
-        let line = text.to_string().find("  {\"id\": 7,").expect("item 7");
-        let end = line + text.to_string()[line..].find('\n').expect("its line end") + 1;
-        let text = replace(&mut highlighter, &text, line..end, "");
-        assert!(
-            highlighter.finish(job.run()),
-            "the edits ask for another parse"
-        );
-        settle(&mut highlighter);
+        assert!(highlighter.update(None, &text, None));
+        let (text, edit) = replace(&text, 2..2, "  {\"id\": -1},\n");
+        assert!(highlighter.update(Some(edit), &text, None));
+        let (text, edit) = replace(&text, line_of(&text, "  {\"id\": 7,"), "");
+        assert!(highlighter.update(Some(edit), &text, None));
         assert_eq!(styles(&highlighter, &text), parsed_at_once(&text));
     }
 
@@ -1200,13 +1238,9 @@ mod syntax_tests {
     fn an_edit_moves_the_colors_before_the_parse() {
         let text = Rope::from(json_text(40).as_str());
         let mut highlighter = SyntaxHighlighter::new(LANGUAGE);
-        highlighter.update(None, &text);
-        let before = highlighter.version();
-        let text = replace(&mut highlighter, &text, 0..0, "    ");
-        assert!(
-            highlighter.version() > before,
-            "styles kept for drawn lines are stale"
-        );
+        assert!(highlighter.update(None, &text, None));
+        let (text, edit) = replace(&text, 0..0, "    ");
+        highlighter.edit_tree(Some(edit), &text);
         assert_eq!(
             styles(&highlighter, &text),
             parsed_at_once(&text),
@@ -1215,32 +1249,41 @@ mod syntax_tests {
     }
 
     #[test]
-    fn a_new_highlighter_never_takes_the_version_of_another() {
-        let first = Rope::from("# Heading of the note\n\nPlain words.\n");
-        let second = Rope::from("Plain first line now.\n# Heading of the note\n");
-        let mut shown = SyntaxHighlighter::new(LANGUAGE);
-        shown.set_text(&first);
-        settle(&mut shown);
-        let mut reloaded = SyntaxHighlighter::new(LANGUAGE);
-        reloaded.set_text(&second);
-        assert_ne!(reloaded.version(), shown.version(), "text set");
-        settle(&mut reloaded);
-        assert_ne!(reloaded.version(), shown.version(), "text parsed");
-        let mut updated = SyntaxHighlighter::new(LANGUAGE);
-        updated.update(None, &second);
-        assert_ne!(updated.version(), shown.version(), "text parsed at once");
+    fn edits_after_a_parse_past_its_budget_are_not_lost() {
+        let text = Rope::from(json_text(4000).as_str());
+        let mut highlighter = SyntaxHighlighter::new(LANGUAGE);
+        assert!(
+            !highlighter.update(None, &text, Some(Duration::ZERO)),
+            "no time to parse here"
+        );
+        let (text, edit) = replace(&text, 2..2, "  {\"id\": -1},\n");
+        assert!(highlighter.update(Some(edit), &text, None));
+        assert_eq!(styles(&highlighter, &text), parsed_at_once(&text));
     }
 
     #[test]
-    fn the_parse_of_a_replaced_text_is_dropped() {
-        let text = Rope::from(json_text(4000).as_str());
+    fn a_large_note_finishes_highlighting() {
+        let items = 4000;
+        let text = Rope::from(json_text(items).as_str());
         let mut highlighter = SyntaxHighlighter::new(LANGUAGE);
-        highlighter.set_text(&text);
-        let job = highlighter.parse_within(Duration::ZERO).expect("a job");
-        let other = Rope::from("{\"other\": true}\n");
-        highlighter.set_text(&other);
-        assert!(!highlighter.finish(job.run()));
-        settle(&mut highlighter);
-        assert_eq!(styles(&highlighter, &other), parsed_at_once(&other));
+        assert!(highlighter.update(None, &text, None));
+        let style_of = |needle: &str| {
+            let at = text
+                .to_string()
+                .find(needle)
+                .expect("the value is in the text");
+            highlighter
+                .styles(&(at..at + needle.len()), &*HighlightTheme::default_dark())
+                .into_iter()
+                .map(|(_, style)| style)
+                .collect::<Vec<_>>()
+        };
+        let first = style_of("\"item 0\"");
+        assert_ne!(
+            first,
+            vec![HighlightStyle::default()],
+            "strings are colored"
+        );
+        assert_eq!(style_of(&format!("\"item {}\"", items - 1)), first);
     }
 }

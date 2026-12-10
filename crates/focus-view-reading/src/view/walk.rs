@@ -233,7 +233,7 @@ impl ReadingView {
         };
         let Some(next) = next else {
             self.focus_target = None;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
             return cx.propagate();
         };
@@ -245,10 +245,10 @@ impl ReadingView {
         match target {
             Target::Tabs { item, key } => {
                 if let Some(handle) = self.tab_focus.borrow().get(&(item, key)) {
-                    window.focus(handle);
+                    window.focus(handle, cx);
                 }
             }
-            _ => window.focus(&self.focus),
+            _ => window.focus(&self.focus, cx),
         }
         cx.notify();
     }
@@ -257,7 +257,7 @@ impl ReadingView {
         if self.focus_target.take().is_none() {
             return false;
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
         true
     }

@@ -10,7 +10,7 @@ use gpui::{
     MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     div, list, prelude::FluentBuilder, px,
 };
-use gpui_component::input::Input;
+use gpui_component::input::Textarea;
 
 use crate::context::{Chip, ChipKind, format_tokens};
 use crate::diff::{self, Mark};
@@ -85,7 +85,7 @@ impl Render for AiPanel {
             self.list.reset(count);
         }
         self.listed = count;
-        let extent = self.list.max_offset_for_scrollbar().height;
+        let extent = self.list.max_offset_for_scrollbar().y;
         if !self.follow && extent > self.last_extent + px(1.) {
             self.new_below = true;
         }
@@ -1072,7 +1072,7 @@ impl AiPanel {
                 }
             }))
             .child(
-                Input::new(&self.input)
+                Textarea::new(&self.input)
                     .appearance(false)
                     .disabled(no_backend)
                     .px_0()

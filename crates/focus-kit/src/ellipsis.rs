@@ -1,8 +1,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId,
-    IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun, Window, px, relative,
+    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId, LayoutId,
+    Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, TruncateFrom, Window, px,
+    relative,
 };
 
 const SUFFIX: &str = "…";
@@ -146,14 +147,18 @@ impl Element for Ellipsis {
                 .first()
                 .map(|run| run.font.clone())
                 .unwrap_or_else(|| window.text_style().font());
-            let mut runs = layout.runs.clone();
             let mut wrapper = window.text_system().line_wrapper_spaced(
                 font,
                 layout.font_size,
                 layout.letter_spacing,
             );
-            let cut =
-                wrapper.truncate_line(self.text.clone(), bounds.size.width, SUFFIX, &mut runs);
+            let (cut, runs) = wrapper.truncate_line(
+                self.text.clone(),
+                bounds.size.width,
+                SUFFIX,
+                &layout.runs,
+                TruncateFrom::End,
+            );
             window.text_system().shape_line_spaced(
                 cut,
                 layout.font_size,
@@ -162,19 +167,25 @@ impl Element for Ellipsis {
                 None,
             )
         };
-        if let Err(error) = line.paint_background(bounds.origin, layout.line_height, window, cx) {
+        if let Err(error) = line.paint_background(
+            bounds.origin,
+            layout.line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
             eprintln!("focus-kit: text background not painted: {error:#}");
         }
-        if let Err(error) = line.paint(bounds.origin, layout.line_height, window, cx) {
+        if let Err(error) = line.paint(
+            bounds.origin,
+            layout.line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
             eprintln!("focus-kit: text not painted: {error:#}");
         }
-    }
-}
-
-impl IntoElement for Ellipsis {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }

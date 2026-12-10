@@ -388,8 +388,27 @@ fn gpui_image(cx: &App) -> Option<ClipboardImage> {
                 bytes: image.bytes.clone(),
                 extension: extension(image.format),
             }),
-            ClipboardEntry::String(_) => None,
+            ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
         })
+}
+
+fn gpui_files(cx: &App) -> Option<ClipboardFiles> {
+    let item = cx.read_from_clipboard()?;
+    let paths: Vec<PathBuf> = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+            ClipboardEntry::String(_) | ClipboardEntry::Image(_) => None,
+        })
+        .flatten()
+        .cloned()
+        .collect();
+    (!paths.is_empty()).then_some(ClipboardFiles {
+        paths,
+        cut: false,
+        refused: 0,
+    })
 }
 
 fn extension(format: ImageFormat) -> &'static str {
@@ -401,6 +420,8 @@ fn extension(format: ImageFormat) -> &'static str {
         ImageFormat::Svg => "svg",
         ImageFormat::Bmp => "bmp",
         ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
     }
 }
 
@@ -436,7 +457,7 @@ pub fn copy_files(cx: &mut App, paths: Vec<PathBuf>, cut: bool) {
 pub async fn read_files(cx: &AsyncApp) -> Result<Option<ClipboardFiles>, Error> {
     let tools = Tools::detect();
     if !tools.is_available() {
-        return Ok(None);
+        return Ok(cx.update(|cx| gpui_files(cx)));
     }
     cx.background_executor()
         .spawn(async move { tools.read_files() })
@@ -446,7 +467,7 @@ pub async fn read_files(cx: &AsyncApp) -> Result<Option<ClipboardFiles>, Error> 
 pub async fn offers_files(cx: &AsyncApp) -> Result<Option<bool>, Error> {
     let tools = Tools::detect();
     if !tools.is_available() {
-        return Ok(None);
+        return Ok(cx.update(|cx| gpui_files(cx)).map(|_| true));
     }
     cx.background_executor()
         .spawn(async move { tools.offers_files().map(Some) })
@@ -480,7 +501,7 @@ pub async fn read_image(cx: &AsyncApp) -> Result<Option<ClipboardImage>, Error> 
     } else {
         None
     };
-    match cx.update(|cx| gpui_image(cx)).ok().flatten() {
+    match cx.update(|cx| gpui_image(cx)) {
         Some(image) => Ok(Some(image)),
         None => failure.map_or(Ok(None), Err),
     }
@@ -500,11 +521,7 @@ pub async fn read_text(cx: &AsyncApp) -> Result<Option<String>, Error> {
     } else {
         None
     };
-    match cx
-        .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
-        .ok()
-        .flatten()
-    {
+    match cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())) {
         Some(text) => Ok(Some(text)),
         None => failure.map_or(Ok(None), Err),
     }

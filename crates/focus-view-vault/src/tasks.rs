@@ -311,7 +311,7 @@ impl Render for TaskList {
                             }),
                         )
                         .size_full()
-                        .track_scroll(self.scroll.clone()),
+                        .track_scroll(&self.scroll),
                     )
                     .child(focus_kit::scrollbar(
                         "task-list-scrollbar",

@@ -106,14 +106,14 @@ pub(crate) fn step_toward_end(left: bool) -> bool {
     left == crate::Dir::current().rtl
 }
 
-pub fn cycle_focus(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &App) {
+pub fn cycle_focus(scope: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
     let start = window.focused(cx);
     let mut first: Option<FocusHandle> = None;
     for _ in 0..WALK_LIMIT {
         if forward {
-            window.focus_next();
+            window.focus_next(cx);
         } else {
-            window.focus_prev();
+            window.focus_prev(cx);
         }
         let Some(now) = window.focused(cx) else {
             break;
@@ -127,8 +127,8 @@ pub fn cycle_focus(scope: &FocusHandle, forward: bool, window: &mut Window, cx: 
         first.get_or_insert(now);
     }
     match start {
-        Some(handle) => window.focus(&handle),
-        None => window.blur(),
+        Some(handle) => window.focus(&handle, cx),
+        None => window.blur(cx),
     }
 }
 

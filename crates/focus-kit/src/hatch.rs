@@ -71,7 +71,14 @@ fn paint(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
                     size: size(side, side),
                 };
                 if window
-                    .paint_image(tile_bounds, Corners::default(), image.clone(), 0, false)
+                    .paint_image(
+                        tile_bounds,
+                        tile_bounds,
+                        Corners::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    )
                     .is_err()
                 {
                     return;

@@ -9,9 +9,9 @@ use focus_search::SearchIndex;
 use focus_view_search::assist::{AssistBackend, ScriptedBackend};
 use focus_view_search::{SearchEvent, SearchPanel, SearchServices};
 use gpui::{
-    AppContext, Application, AsyncWindowContext, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    AppContext, AsyncWindowContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
+    Keystroke, ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, px, size,
 };
 use gpui_component::Root;
 
@@ -201,12 +201,12 @@ async fn run(
             Step::Type(text) => cx
                 .update(|window, cx| type_text(text, window, cx))
                 .map_err(|e| e.to_string()),
-            Step::Key(keys) => match Keystroke::parse(keys) {
-                Ok(keystroke) => cx
-                    .update(|window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    })
-                    .map_err(|e| e.to_string()),
+            Step::Key(keys) => match cx.update(|window, cx| {
+                Keystroke::parse_with_os(keys, cx.platform_info().os)
+                    .map(|keystroke| window.dispatch_keystroke(keystroke, cx))
+            }) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             },
             Step::Theme(dark) => cx
@@ -384,7 +384,7 @@ async fn stress(panel: &WeakEntity<SearchPanel>, query: &str, cx: &mut AsyncWind
         let _ = cx.update(|window, cx| {
             window.refresh();
             let started = Instant::now();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             samples.push(started.elapsed().as_secs_f32() * 1000.0);
         });
         cx.background_executor().timer(FRAME).await;
@@ -449,7 +449,7 @@ fn main() -> anyhow::Result<()> {
     };
     focus_i18n::init(None);
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         focus_view_reading::bind(cx);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
@@ -457,7 +457,7 @@ fn main() -> anyhow::Result<()> {
             cx.quit();
             return;
         }
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -465,6 +465,9 @@ fn main() -> anyhow::Result<()> {
         .detach();
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -474,7 +477,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             let panel = cx.new(|cx| SearchPanel::new(window, cx));
             let demo = cx.new(|cx| {
                 let subscription =
@@ -510,10 +513,13 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        if let Err(error) = opened {
-            eprintln!("demo: opening the window: {error:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = opened.await {
+                eprintln!("demo: opening the window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     Ok(())
 }

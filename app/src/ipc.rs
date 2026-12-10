@@ -153,7 +153,7 @@ impl Shell {
                         editor.cursor(cx),
                     )
                 };
-                let selection = editor.update(cx, |editor, cx| editor.selection(window, cx));
+                let selection = editor.read(cx).selection(cx);
                 Response::CurrentNote(focus_mcp::ipc::CurrentNote {
                     path: Some(path),
                     selection,

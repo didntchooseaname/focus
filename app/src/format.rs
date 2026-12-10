@@ -790,8 +790,8 @@ pub fn set_block(text: &str, selection: Range<usize>, kind: Block) -> Option<Cha
     })
 }
 
-fn read_field(
-    field: &gpui::Entity<gpui_component::input::InputState>,
+fn read_field<M: gpui_base::input::InputModeKind>(
+    field: &gpui::Entity<gpui_base::input::InputBaseState<M>>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> (String, Range<usize>) {
@@ -809,8 +809,8 @@ fn read_field(
     })
 }
 
-fn write_field(
-    field: &gpui::Entity<gpui_component::input::InputState>,
+fn write_field<M: gpui_base::input::InputModeKind>(
+    field: &gpui::Entity<gpui_base::input::InputBaseState<M>>,
     change: Change,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
@@ -826,8 +826,8 @@ fn write_field(
     });
 }
 
-pub fn apply_field(
-    field: &gpui::Entity<gpui_component::input::InputState>,
+pub fn apply_field<M: gpui_base::input::InputModeKind>(
+    field: &gpui::Entity<gpui_base::input::InputBaseState<M>>,
     kind: Option<Inline>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,

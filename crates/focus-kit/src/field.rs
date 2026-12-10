@@ -1,8 +1,12 @@
+use std::ops::Range;
+use std::rc::Rc;
+
 use gpui::{
-    App, Entity, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    App, Context, Entity, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
     RenderOnce, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_base::input::{InputBaseState, InputContent, InputModeKind, SearchSession};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 
 use crate::dir::Flow as _;
 use crate::icons::{Icon, icon};
@@ -136,13 +140,13 @@ impl RenderOnce for Field {
 
 #[derive(IntoElement)]
 pub struct TextArea {
-    state: Entity<InputState>,
+    state: Entity<TextareaState>,
     disabled: bool,
     forced: Forced,
 }
 
 impl TextArea {
-    pub fn new(state: &Entity<InputState>) -> Self {
+    pub fn new(state: &Entity<TextareaState>) -> Self {
         TextArea {
             state: state.clone(),
             disabled: false,
@@ -189,7 +193,7 @@ impl RenderOnce for TextArea {
             .text_color(if self.disabled { t.ink_4 } else { t.ink })
             .when(live, |this| this.hover(move |s| s.border_color(t.ink_3)))
             .child(
-                Input::new(&self.state)
+                Textarea::new(&self.state)
                     .appearance(false)
                     .disabled(self.disabled)
                     .ui()
@@ -197,4 +201,23 @@ impl RenderOnce for TextArea {
                     .py_0(),
             )
     }
+}
+
+pub fn search_matches(session: &SearchSession) -> Option<(Rc<Vec<Range<usize>>>, usize)> {
+    (session.is_active() && session.matcher.query.is_some()).then(|| {
+        (
+            session.matcher.matched_ranges(),
+            session.matcher.current_match_index(),
+        )
+    })
+}
+
+pub fn set_field_value<M: InputModeKind>(
+    field: &mut InputBaseState<M>,
+    value: impl Into<InputContent>,
+    window: &mut Window,
+    cx: &mut Context<InputBaseState<M>>,
+) {
+    field.set_value(value, window, cx);
+    cx.emit(InputEvent::Change);
 }

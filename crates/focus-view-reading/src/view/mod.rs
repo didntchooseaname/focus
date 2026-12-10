@@ -316,8 +316,8 @@ pub struct ReadingView {
     picker_dismissed: Option<u32>,
     press_alt: bool,
     reveal_inner: Option<(usize, u32, u8)>,
-    in_place: Option<Entity<gpui_component::input::InputState>>,
-    note_field: Option<Entity<gpui_component::input::InputState>>,
+    in_place: Option<Entity<gpui_component::input::EditorState>>,
+    note_field: Option<Entity<gpui_component::input::EditorState>>,
     editing: Option<inplace::Editing>,
     in_place_frame: Option<inplace::Frame>,
     spot: Option<inplace::Spot>,
@@ -1279,7 +1279,7 @@ impl ReadingView {
         }
         self.down_here = true;
         self.press_alt = event.modifiers.alt;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.dragging = true;
         self.moved = false;
         self.pointer = event.position;
@@ -1579,7 +1579,7 @@ impl ReadingView {
                 cx.emit(query::QueryHitClicked {
                     note,
                     line,
-                    new_tab: event.modifiers.secondary(),
+                    new_tab: event.modifiers.secondary(cx),
                 });
                 return true;
             }
@@ -2088,7 +2088,7 @@ impl ReadingView {
         }
         let picker = self.picker.take().is_some();
         if picker {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let left = !picker && self.leave_focus(window, cx);
         if self.viewer.take().is_some() || picker || left || self.footnote_tip.take().is_some() {

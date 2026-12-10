@@ -1,13 +1,18 @@
+use focus_kit::field::set_field_value;
+use std::ops::Range;
+use std::rc::Rc;
+
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, Checkbox, Field, Flow as _, Icon, IconButton, Type, size,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     KeystrokeEvent, ParentElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::RopeExt as _;
 use gpui_component::input::{InputEvent, InputState};
 
+use crate::live::TypingField;
 use crate::shell::Shell;
 
 pub struct FindBar {
@@ -31,22 +36,21 @@ impl Shell {
                     restore = Some(editor.entity_id());
                     self.set_view(crate::editor::ViewMode::Source, window, cx);
                 }
-                editor.read(cx).typing_input().read(cx).selection_text()
+                editor.read(cx).typing_input().selected_text(cx)
             }
             (None, None) => return,
         };
         if self.find.is_none() {
             let query = cx.new(|cx| InputState::new(window, cx));
             let replacement = cx.new(|cx| InputState::new(window, cx));
-            let subscriptions = vec![cx.subscribe_in(
-                &query,
-                window,
-                |this: &mut Shell, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.refind(window, cx);
-                    }
-                },
-            )];
+            let subscriptions =
+                vec![
+                    cx.subscribe(&query, |this: &mut Shell, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.refind(cx);
+                        }
+                    }),
+                ];
             self.find = Some(FindBar {
                 query,
                 replacement,
@@ -66,7 +70,7 @@ impl Shell {
         }
         let (query, replacement) = (bar.query.clone(), bar.replacement.clone());
         if !selected.is_empty() && !selected.contains('\n') {
-            query.update(cx, |input, cx| input.set_value(selected, window, cx));
+            query.update(cx, |input, cx| set_field_value(input, selected, window, cx));
         }
         let focus_replacement = replacing && !query.read(cx).value().is_empty();
         if focus_replacement {
@@ -89,21 +93,15 @@ impl Shell {
         }
         if let Some(editor) = self.active_editor().cloned() {
             let input = editor.read(cx).typing_input();
-            let found = input
-                .read(cx)
-                .find_ranges(cx)
-                .and_then(|(ranges, current)| ranges.get(current).cloned());
-            input.update(cx, |input, cx| {
-                if let Some(found) = &found {
-                    input.set_selection(found.start, found.end, cx);
-                }
-                input.find_close(cx)
-            });
+            let found = input.current_match(cx);
+            if let Some(found) = &found {
+                input.set_selection(found.start, found.end, cx);
+            }
+            input.close_search(cx);
             let back_to_reading = restore == Some(editor.entity_id())
                 && editor.read(cx).view == crate::editor::ViewMode::Source;
             if back_to_reading {
-                let line =
-                    found.map(|found| input.read(cx).text().offset_to_position(found.start).line);
+                let line = found.map(|found| input.text(cx).offset_to_position(found.start).line);
                 self.set_view(crate::editor::ViewMode::Reading, window, cx);
                 if let Some(line) = line {
                     editor.update(cx, |editor, cx| {
@@ -136,7 +134,7 @@ impl Shell {
         }
         self.active_editor().is_some_and(|editor| {
             let editor = editor.read(cx);
-            editor.typing_input().read(cx).focus_handle(cx) == focused
+            editor.typing_input().focus_handle(cx) == focused
                 || editor.input.read(cx).focus_handle(cx) == focused
                 || editor
                     .reading
@@ -146,7 +144,7 @@ impl Shell {
         })
     }
 
-    fn refind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refind(&mut self, cx: &mut Context<Self>) {
         if let (Some(bar), Some(pdf)) = (&self.find, self.front_pdf()) {
             let query = bar.query.read(cx).value().to_string();
             pdf.update(cx, |pdf, cx| pdf.find(&query, cx));
@@ -158,10 +156,10 @@ impl Shell {
         };
         let query = bar.query.read(cx).value().to_string();
         let case_sensitive = bar.case_sensitive;
-        let input = editor.read(cx).typing_input();
-        input.update(cx, |input, cx| {
-            input.find(&query, case_sensitive, window, cx)
-        });
+        editor
+            .read(cx)
+            .typing_input()
+            .search(&query, case_sensitive, cx);
         cx.notify();
     }
 
@@ -173,8 +171,9 @@ impl Shell {
     ) -> bool {
         let keystroke = &event.keystroke;
         let control = keystroke.modifiers.control;
-        let find = crate::actions::pressed("ui-cmd-find", keystroke);
-        let replace = crate::actions::pressed("ui-cmd-find-replace", keystroke);
+        let os = cx.platform_info().os;
+        let find = crate::actions::pressed("ui-cmd-find", keystroke, os);
+        let replace = crate::actions::pressed("ui-cmd-find-replace", keystroke, os);
         if find || replace {
             if self.find_target() && self.note_focused(window, cx) {
                 self.open_find(replace, window, cx);
@@ -195,15 +194,10 @@ impl Shell {
                 let input = editor.read(cx).typing_input();
                 let in_text = !bar.query.read(cx).focus_handle(cx).is_focused(window)
                     && !bar.replacement.read(cx).focus_handle(cx).is_focused(window);
-                input.update(cx, |input, cx| {
-                    input.find_next(forward, window, cx);
-                    let found = input
-                        .find_ranges(cx)
-                        .and_then(|(ranges, current)| ranges.get(current).cloned());
-                    if in_text && let Some(found) = found {
-                        input.set_selection(found.start, found.end, cx);
-                    }
-                });
+                input.step_search(forward, cx);
+                if in_text && let Some(found) = input.current_match(cx) {
+                    input.set_selection(found.start, found.end, cx);
+                }
             }
             cx.notify();
             return true;
@@ -254,17 +248,17 @@ impl Shell {
             }
             "enter" if in_replacement && control => {
                 let text = bar.replacement.read(cx).value().to_string();
-                input.update(cx, |input, cx| input.replace_every(&text, window, cx));
-                self.refind(window, cx);
+                input.replace_all_matches(&text, window, cx);
+                self.refind(cx);
             }
             "enter" if in_replacement => {
                 let text = bar.replacement.read(cx).value().to_string();
-                input.update(cx, |input, cx| input.replace_current(&text, window, cx));
-                self.refind(window, cx);
+                input.replace_current_match(&text, window, cx);
+                self.refind(cx);
             }
             "enter" => {
                 let forward = !keystroke.modifiers.shift;
-                input.update(cx, |input, cx| input.find_next(forward, window, cx));
+                input.step_search(forward, cx);
             }
             _ => return false,
         }
@@ -284,7 +278,14 @@ impl Shell {
         let bar = self.find.as_ref()?;
         let editor = self.active_editor().cloned()?;
         let t = *cx.tokens();
-        let status = editor.read(cx).typing_input().read(cx).find_status(cx);
+        let status = editor
+            .read(cx)
+            .typing_input()
+            .search_matches(cx)
+            .map(|(ranges, current)| {
+                let shown = if ranges.is_empty() { 0 } else { current + 1 };
+                (shown, ranges.len())
+            });
         let count = match status {
             Some((_, 0)) => focus_i18n::t("ui-find-none"),
             Some((current, total)) => focus_i18n::t_args(
@@ -335,8 +336,8 @@ impl Shell {
                             focus_i18n::t("ui-find-previous"),
                         )
                         .shortcut(focus_i18n::keys_text("shift-enter"))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            previous.update(cx, |input, cx| input.find_next(false, window, cx))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            previous.step_search(false, cx);
                         })),
                     )
                     .child(
@@ -346,18 +347,18 @@ impl Shell {
                             focus_i18n::t("ui-find-next"),
                         )
                         .shortcut(focus_i18n::keys_text("enter"))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            next.update(cx, |input, cx| input.find_next(true, window, cx))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            next.step_search(true, cx);
                         })),
                     )
                     .child(
                         Checkbox::new("find-case", case_sensitive)
                             .label(focus_i18n::t("ui-find-case"))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(bar) = &mut this.find {
                                     bar.case_sensitive = !bar.case_sensitive;
                                 }
-                                this.refind(window, cx);
+                                this.refind(cx);
                             })),
                     )
                     .child(div().flex_1())
@@ -388,20 +389,16 @@ impl Shell {
                             Button::new("find-replace-one", focus_i18n::t("ui-find-replace"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let text = replacement_text.read(cx).value().to_string();
-                                    one.update(cx, |input, cx| {
-                                        input.replace_current(&text, window, cx)
-                                    });
-                                    this.refind(window, cx);
+                                    one.replace_current_match(&text, window, cx);
+                                    this.refind(cx);
                                 })),
                         )
                         .child(
                             Button::new("find-replace-all", focus_i18n::t("ui-find-replace-all"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let text = replacement_all.read(cx).value().to_string();
-                                    every.update(cx, |input, cx| {
-                                        input.replace_every(&text, window, cx)
-                                    });
-                                    this.refind(window, cx);
+                                    every.replace_all_matches(&text, window, cx);
+                                    this.refind(cx);
                                 })),
                         )
                         .child(
@@ -481,5 +478,89 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl TypingField {
+    pub fn search_matches(&self, cx: &App) -> Option<(Rc<Vec<Range<usize>>>, usize)> {
+        match self {
+            TypingField::Note(field) => focus_kit::search_matches(field.read(cx).search_session()),
+            TypingField::Block(field) => focus_kit::search_matches(field.read(cx).search_session()),
+        }
+    }
+
+    fn current_match(&self, cx: &App) -> Option<Range<usize>> {
+        self.search_matches(cx)
+            .and_then(|(ranges, current)| ranges.get(current).cloned())
+    }
+
+    fn search(&self, query: &str, case_sensitive: bool, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| {
+                field.set_search_query(query, !case_sensitive, cx)
+            }),
+            TypingField::Block(field) => field.update(cx, |field, cx| {
+                field.set_search_query(query, !case_sensitive, cx)
+            }),
+        }
+    }
+
+    fn step_search(&self, forward: bool, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| {
+                if forward {
+                    field.next_search_match(cx)
+                } else {
+                    field.previous_search_match(cx)
+                }
+            }),
+            TypingField::Block(field) => field.update(cx, |field, cx| {
+                if forward {
+                    field.next_search_match(cx)
+                } else {
+                    field.previous_search_match(cx)
+                }
+            }),
+        };
+    }
+
+    fn replace_current_match(&self, replacement: &str, window: &mut Window, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| {
+                field.replace_current_search_match(replacement, window, cx)
+            }),
+            TypingField::Block(field) => field.update(cx, |field, cx| {
+                field.replace_current_search_match(replacement, window, cx)
+            }),
+        };
+    }
+
+    fn replace_all_matches(&self, replacement: &str, window: &mut Window, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| {
+                field.replace_all_search_matches(replacement, window, cx)
+            }),
+            TypingField::Block(field) => field.update(cx, |field, cx| {
+                field.replace_all_search_matches(replacement, window, cx)
+            }),
+        };
+    }
+
+    pub fn close_search(&self, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| field.close_search(cx)),
+            TypingField::Block(field) => field.update(cx, |field, cx| field.close_search(cx)),
+        }
+    }
+
+    pub fn set_selection(&self, anchor: usize, head: usize, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => {
+                field.update(cx, |field, cx| field.set_selection(anchor, head, cx))
+            }
+            TypingField::Block(field) => {
+                field.update(cx, |field, cx| field.set_selection(anchor, head, cx))
+            }
+        }
     }
 }

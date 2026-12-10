@@ -93,7 +93,7 @@ impl Shell {
             Address::Direct => self.hand_over(target, cx),
             Address::Ask => {
                 self.overlay = Overlay::OpenAddress(target.to_string());
-                window.focus(&self.modal.primary);
+                window.focus(&self.modal.primary, cx);
                 cx.notify();
             }
             Address::Refused => self.notify_user(

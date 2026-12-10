@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use focus_i18n::{Arg, t as tr, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{ActiveTokens as _, Button, ButtonKind, Chip, Flow as _, Type, size};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -124,7 +125,7 @@ impl ImportDialog {
 
     pub fn set_source(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.source.update(cx, |input, cx| {
-            input.set_value(path.to_string(), window, cx)
+            set_field_value(input, path.to_string(), window, cx)
         });
     }
 

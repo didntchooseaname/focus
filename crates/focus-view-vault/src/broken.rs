@@ -330,7 +330,7 @@ impl Render for BrokenLinks {
                             }),
                         )
                         .size_full()
-                        .track_scroll(self.scroll.clone()),
+                        .track_scroll(&self.scroll),
                     )
                     .child(focus_kit::scrollbar(
                         "broken-scrollbar",

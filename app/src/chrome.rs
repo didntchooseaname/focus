@@ -137,7 +137,7 @@ impl Shell {
                         div()
                             .flow_row()
                             .when(whole, |this| this.flex_shrink_0())
-                            .when(!whole, |this| this.flex_shrink())
+                            .when(!whole, |this| this.flex_shrink_1())
                             .min_w_0()
                             .items_center()
                             .gap(size::S2)
@@ -215,7 +215,7 @@ impl Shell {
                 div()
                     .id("titlebar-search")
                     .flow_row()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .min_w(px(160.))
                     .items_center()
                     .gap(size::S2)
@@ -411,7 +411,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .min_w_0()
                         .mono_sm_in_row()
                         .child(ellipsis(
@@ -460,7 +460,7 @@ impl Shell {
                 this.child(
                     item()
                         .id("status-history")
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .min_w_0()
                         .max_w(px(480.))
                         .px(size::S1)

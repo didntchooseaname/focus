@@ -113,7 +113,7 @@ fn text_tab(
         .flow_row()
         .items_center()
         .h_full()
-        .flex_shrink()
+        .flex_shrink_1()
         .min_w_0()
         .px(size::S2)
         .ui()
@@ -657,7 +657,7 @@ impl Shell {
         })
         .size_full()
         .py(size::S1)
-        .track_scroll(self.outline_scroll.clone());
+        .track_scroll(&self.outline_scroll);
         div()
             .relative()
             .size_full()

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use focus_core::{NoteId, Vault};
 use focus_i18n::{Arg, t as tr, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{
     ActiveTokens as _, Button, ButtonKind, Checkbox, Chip, Flow as _, Segment, Segments, Type, size,
 };
@@ -153,7 +154,7 @@ impl ExportDialog {
 
     pub fn set_destination(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.destination.update(cx, |input, cx| {
-            input.set_value(path.to_string(), window, cx)
+            set_field_value(input, path.to_string(), window, cx)
         });
     }
 

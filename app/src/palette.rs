@@ -176,7 +176,7 @@ impl Palette {
                     this.refilter(cx);
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary } => this.confirm(*secondary, cx),
+                InputEvent::PressEnter { secondary, .. } => this.confirm(*secondary, cx),
                 _ => {}
             },
         )];
@@ -667,7 +667,7 @@ impl Render for Palette {
                                                         )
                                                         .child(
                                                             div()
-                                                                .flex_shrink()
+                                                                .flex_shrink_1()
                                                                 .min_w_0()
                                                                 .max_w(px(360.))
                                                                 .child(highlighted(
@@ -695,7 +695,7 @@ impl Render for Palette {
                                                         )
                                                         .child(
                                                             div()
-                                                                .flex_shrink()
+                                                                .flex_shrink_1()
                                                                 .min_w_0()
                                                                 .max_w(px(360.))
                                                                 .child(highlighted(
@@ -785,7 +785,7 @@ impl Render for Palette {
                                                         )
                                                         .child(
                                                             div()
-                                                                .flex_shrink()
+                                                                .flex_shrink_1()
                                                                 .min_w_0()
                                                                 .max_w(px(360.))
                                                                 .child(highlighted(
@@ -859,7 +859,7 @@ impl Render for Palette {
                                     }),
                                 )
                                 .h(list_height)
-                                .track_scroll(self.scroll.clone()),
+                                .track_scroll(&self.scroll),
                             )
                             .child(focus_kit::scrollbar(
                                 "palette-scrollbar",

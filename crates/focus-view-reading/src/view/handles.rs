@@ -299,7 +299,7 @@ impl ReadingView {
         let Some((group, from)) = found else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.handle_hover = Some(at);
         self.handle_drag = Some(HandleDrag {
             at,

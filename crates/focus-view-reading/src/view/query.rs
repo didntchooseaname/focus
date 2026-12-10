@@ -155,7 +155,7 @@ impl ReadingView {
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_shrink()
+                                            .flex_shrink_1()
                                             .min_w_0()
                                             .ui_strong()
                                             .text_color(t.ink)

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use focus_kit::Flow as _;
 use focus_kit::{ActiveTokens, Button, ButtonKind, Icon, IconButton, Kbd, Type, size};
 use gpui::{
-    AnyElement, App, Context, IntoElement, Keystroke, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, IntoElement, Keystroke, OperatingSystem, ParentElement, SharedString,
+    Styled, div, prelude::FluentBuilder, px,
 };
 
 use super::SettingsView;
@@ -83,7 +83,7 @@ pub fn effective_keys(group: &Group, overrides: &Overrides) -> Vec<String> {
         .unwrap_or_else(|| group.defaults.iter().map(|k| k.to_string()).collect())
 }
 
-pub fn keys_of(keystroke: &Keystroke) -> Option<String> {
+pub fn keys_of(keystroke: &Keystroke, os: OperatingSystem) -> Option<String> {
     let modifiers = &keystroke.modifiers;
     let function_key = keystroke.key.len() > 1
         && keystroke.key.starts_with('f')
@@ -95,7 +95,7 @@ pub fn keys_of(keystroke: &Keystroke) -> Option<String> {
         return None;
     }
     (modifiers.control || modifiers.alt || modifiers.platform || function_key)
-        .then(|| keystroke.unparse())
+        .then(|| keystroke.unparse(os))
 }
 
 fn conflict_of(groups: &[Group], overrides: &Overrides, label: &str, keys: &str) -> Option<Taken> {
@@ -159,7 +159,7 @@ impl SettingsView {
             self.stop_recording(cx);
             return;
         }
-        let Some(keys) = keys_of(keystroke) else {
+        let Some(keys) = keys_of(keystroke, cx.platform_info().os) else {
             if !matches!(
                 keystroke.key.as_str(),
                 "control" | "shift" | "alt" | "platform" | "function"
@@ -470,13 +470,28 @@ mod tests {
     #[test]
     fn a_key_without_modifier_is_refused_except_function_keys() {
         assert_eq!(
-            keys_of(&stroke("p", Modifiers::control())),
+            keys_of(&stroke("p", Modifiers::control()), OperatingSystem::Linux),
             Some("ctrl-p".into())
         );
-        assert_eq!(keys_of(&stroke("p", Modifiers::none())), None);
-        assert_eq!(keys_of(&stroke("f5", Modifiers::none())), Some("f5".into()));
-        assert_eq!(keys_of(&stroke("control", Modifiers::control())), None);
-        assert_eq!(keys_of(&stroke("p", Modifiers::shift())), None);
+        assert_eq!(
+            keys_of(&stroke("p", Modifiers::none()), OperatingSystem::Linux),
+            None
+        );
+        assert_eq!(
+            keys_of(&stroke("f5", Modifiers::none()), OperatingSystem::Linux),
+            Some("f5".into())
+        );
+        assert_eq!(
+            keys_of(
+                &stroke("control", Modifiers::control()),
+                OperatingSystem::Linux
+            ),
+            None
+        );
+        assert_eq!(
+            keys_of(&stroke("p", Modifiers::shift()), OperatingSystem::Linux),
+            None
+        );
     }
 
     #[test]

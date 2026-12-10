@@ -413,7 +413,7 @@ impl Render for TagTree {
                 )
                 .size_full()
                 .py(size::S1)
-                .track_scroll(self.scroll.clone()),
+                .track_scroll(&self.scroll),
             )
             .child(focus_kit::scrollbar(
                 "tag-tree-scrollbar",
@@ -462,14 +462,14 @@ impl KeyboardMenu for TagTree {
 
     fn menu_run(&mut self, _: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((tag, _)) = self.menu.clone() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.rename(tag, cx);
         }
     }
 
     fn menu_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 }

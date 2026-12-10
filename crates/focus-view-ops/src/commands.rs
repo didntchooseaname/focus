@@ -508,7 +508,7 @@ impl Render for CommandLibrary {
                         .collect()
                 },
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .flex_1()
             .into_any_element()
         };

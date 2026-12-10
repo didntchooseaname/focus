@@ -197,8 +197,8 @@ impl Global for DrawnMenu {}
 
 pub fn focus_menu(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
     let focus = focus.clone();
-    window.focus(&focus);
-    window.defer(cx, move |window, _| window.focus(&focus));
+    window.focus(&focus, cx);
+    window.defer(cx, move |window, cx| window.focus(&focus, cx));
 }
 
 pub fn drawn_menu(window: &Window, cx: &App) -> Option<String> {
@@ -296,7 +296,7 @@ pub fn keyboard_menu<V: KeyboardMenu>(
             .id("menu-body")
             .flex()
             .flex_col()
-            .flex_shrink()
+            .flex_shrink_1()
             .max_h(size::ROW * scroll.rows as f32)
             .overflow_y_scroll()
             .track_scroll(&scroll.handle)

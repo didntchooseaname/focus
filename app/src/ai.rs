@@ -26,7 +26,7 @@ impl EditorContext for ActiveNote {
             || (editor.view == ViewMode::Live && editor.live.is_some())
             || editor.caret_in_place(cx);
         let selection = if field {
-            Some(editor.typing_input().read(cx).selection_text())
+            Some(editor.typing_input().selected_text(cx))
         } else {
             editor.reading.read(cx).selected_text()
         }
@@ -103,7 +103,7 @@ impl Shell {
         let task = cx.background_spawn(async move { engagement_secrets(&dir) });
         cx.spawn(async move |_, cx| {
             let secrets = task.await;
-            let _ = panel.update(cx, |panel, _| panel.set_known_secrets(secrets));
+            panel.update(cx, |panel, _| panel.set_known_secrets(secrets));
         })
         .detach();
     }

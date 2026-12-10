@@ -12,9 +12,9 @@ use focus_view_ops::{
     OpsDashboard, OpsEvent, OpsIndicator, OpsSidebar, OpsState, ReportView,
 };
 use gpui::{
-    App, AppContext, Application, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::FluentBuilder, px, size,
+    App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_component::Root;
 
@@ -277,7 +277,7 @@ fn main() -> anyhow::Result<()> {
     };
     focus_i18n::init(None);
 
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         if let Err(error) = focus_kit::init(Mode::Dark, cx) {
             eprintln!("demo: interface initialisation: {error:#}");
@@ -285,7 +285,7 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         focus_view_reading::bind(cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -293,6 +293,9 @@ fn main() -> anyhow::Result<()> {
         .detach();
         let options = WindowOptions {
             focus: !scripted,
+            inactive_frame_interval: WindowOptions::default()
+                .inactive_frame_interval
+                .filter(|_| !scripted),
             show: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("Focus Ops".into()),
@@ -306,7 +309,7 @@ fn main() -> anyhow::Result<()> {
             app_id: Some(app_id),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             window.set_window_title("Focus Ops");
             let demo = cx.new(|cx| {
                 Demo::new(&args, ops_dir, window, cx).unwrap_or_else(|error| {
@@ -322,14 +325,15 @@ fn main() -> anyhow::Result<()> {
             }
             cx.new(|cx| Root::new(demo, window, cx))
         });
-        match opened {
-            Ok(_) if !scripted => cx.activate(true),
+        cx.spawn(async move |cx| match opened.await {
+            Ok(_) if !scripted => cx.update(|cx| cx.activate(true)),
             Ok(_) => {}
             Err(error) => {
                 eprintln!("demo: opening the window: {error:#}");
-                cx.quit();
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
     });
     Ok(())
 }

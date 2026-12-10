@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use focus_ai::mcp::{McpError, Server, ServerConfig};
 use focus_kit::Flow as _;
+use focus_kit::field::set_field_value;
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, Checkbox, Field, Icon, IconButton, TextArea, Type, ellipsis,
     size,
@@ -10,7 +11,7 @@ use gpui::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 
 use super::SettingsView;
 use super::schema::Value;
@@ -30,7 +31,7 @@ pub struct ServerDraft {
     name: Entity<InputState>,
     command: Entity<InputState>,
     args: Entity<InputState>,
-    env: Entity<InputState>,
+    env: Entity<TextareaState>,
     allowed: Entity<InputState>,
     error: Option<SharedString>,
 }
@@ -291,8 +292,7 @@ impl SettingsView {
             })
             .unwrap_or_default();
         let env = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .default_value(env_text)
         });
@@ -474,7 +474,7 @@ impl SettingsView {
         }
         let input = draft.allowed.clone();
         input.update(cx, |input, cx| {
-            input.set_value(allowed.join(", "), window, cx)
+            set_field_value(input, allowed.join(", "), window, cx)
         });
         cx.notify();
     }

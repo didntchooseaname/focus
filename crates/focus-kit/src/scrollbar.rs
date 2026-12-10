@@ -3,9 +3,9 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Position, ScrollHandle, Style,
-    UniformListScrollHandle, Window, fill, point, px, relative, size,
+    HitboxBehavior, InspectorElementId, LayoutId, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Position, ScrollHandle, Style, UniformListScrollHandle,
+    Window, fill, point, px, relative, size,
 };
 
 use crate::tokens::ActiveTokens;
@@ -26,7 +26,7 @@ impl ScrollSource for ScrollHandle {
         -self.offset().y
     }
     fn max(&self) -> Pixels {
-        self.max_offset().height
+        self.max_offset().y
     }
     fn set_top(&self, top: Pixels) {
         self.set_offset(point(self.offset().x, -top));
@@ -50,7 +50,7 @@ impl ScrollSource for ListState {
         -self.scroll_px_offset_for_scrollbar().y
     }
     fn max(&self) -> Pixels {
-        self.max_offset_for_scrollbar().height
+        self.max_offset_for_scrollbar().y
     }
     fn set_top(&self, top: Pixels) {
         self.set_offset_from_scrollbar(point(px(0.), top));
@@ -70,7 +70,7 @@ impl ScrollSource for Sideways {
         -self.0.offset().x
     }
     fn max(&self) -> Pixels {
-        self.0.max_offset().width
+        self.0.max_offset().x
     }
     fn set_top(&self, top: Pixels) {
         self.0.set_offset(point(-top, self.0.offset().y));
@@ -279,13 +279,5 @@ impl Element for Scrollbar {
                 window.refresh();
             }
         });
-    }
-}
-
-impl IntoElement for Scrollbar {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }

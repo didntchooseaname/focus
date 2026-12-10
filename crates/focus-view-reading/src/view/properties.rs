@@ -374,7 +374,7 @@ impl ReadingView {
             .position(|row| *row == Some(prop.kind.kind))
             .unwrap_or(0);
         self.prop_menu = Some(PropMenu { selected, ..menu });
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -383,7 +383,7 @@ impl ReadingView {
             if self.caret_shown() {
                 self.start_editing(window, cx);
             } else {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             cx.notify();
         }

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use focus_i18n::{Arg, t_args};
+use focus_kit::field::set_field_value;
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, Field, Flow as _, Icon, IconButton, MenuRow, Type, icon,
     menu, size,
@@ -184,7 +185,7 @@ impl CredentialsTable {
             return;
         };
         for input in [&self.user, &self.domain, &self.secret] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
+            input.update(cx, |input, cx| set_field_value(input, "", window, cx));
         }
         self.save(dir, credential, cx);
     }
@@ -384,7 +385,7 @@ impl Render for CredentialsTable {
         } else {
             div()
                 .id("ops-credential-rows")
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.rows_scroll)

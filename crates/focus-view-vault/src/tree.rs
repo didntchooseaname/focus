@@ -10,11 +10,11 @@ use focus_kit::{
     Type, keyboard_menu, menu, menu_separator, size,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    actions, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalDragPayload,
+    ExternalPaths, FileDragPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -428,7 +428,7 @@ impl FileTree {
         if self.active.is_some() {
             self.selected = self.active.clone();
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -473,7 +473,7 @@ impl FileTree {
         let Some(at) = self.row_point(row.unwrap_or(self.rows.len())) else {
             return false;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         match (row.map(|r| self.rows[r]), right) {
             (Some(index), false) => self.click_row(index, false, window, cx),
             (Some(index), true) => {
@@ -764,7 +764,7 @@ impl FileTree {
 
     fn rename_to(&mut self, renaming: Renaming, window: &mut Window, cx: &mut Context<Self>) {
         let typed = renaming.input.read(cx).value().trim().to_string();
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let Some(node) = self.node(&renaming.path) else {
             return;
         };
@@ -830,7 +830,7 @@ impl FileTree {
         if self.settings.confirm_delete {
             self.selected = Some(path.clone());
             self.confirm = Some(path);
-            window.focus(&self.confirm_primary);
+            window.focus(&self.confirm_primary, cx);
             cx.notify();
         } else {
             self.trash(path, cx);
@@ -1087,19 +1087,6 @@ impl FileTree {
         });
     }
 
-    fn drag_out(&self, path: &Path, window: &mut Window) {
-        let absolute = self.vault.root().join(path);
-        if let Some(offer) = focus_kit::file_list::Offer::new(&[absolute], false) {
-            window.start_data_drag(
-                offer
-                    .types
-                    .into_iter()
-                    .map(|(mime, body)| (mime.to_string(), body))
-                    .collect(),
-            );
-        }
-    }
-
     fn copy_file(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
         self.menu = None;
         let absolute = self.vault.root().join(&*path);
@@ -1225,7 +1212,7 @@ impl FileTree {
         };
         let query = moving.input.read(cx).value().to_string();
         let chosen = self.folders(&query).get(moving.selected).cloned();
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         match chosen {
             Some(folder) => self.move_into(folder, cx),
             None => self.moving = None,
@@ -1328,6 +1315,15 @@ impl FileTree {
             .on_drag(DraggedPath(path.clone()), move |_, _, _, cx| {
                 cx.new(|_| DragGhost(ghost.clone()))
             })
+            .external_drag_payload::<DraggedPath>({
+                let root = self.vault.root().to_path_buf();
+                move |dragged, _, _| {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                        root.join(&dragged.0),
+                        folder,
+                    )])))
+                }
+            })
             .drag_over::<DraggedPath>({
                 let hover = t.card_2;
                 move |style, _, _, _| style.bg(hover)
@@ -1408,7 +1404,7 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.open(index, new_tab, cx);
     }
 
@@ -1592,7 +1588,7 @@ impl FileTree {
             TreeCommand::Trash(path) => self.request_trash(path, window, cx),
         }
         if self.menu_focus.is_focused(window) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -1668,7 +1664,7 @@ impl FileTree {
                                             .on_click(
                                                 cx.listener(|this, _, window, cx| {
                                                     this.confirm = None;
-                                                    window.focus(&this.focus);
+                                                    window.focus(&this.focus, cx);
                                                     cx.notify();
                                                 }),
                                             ),
@@ -1682,7 +1678,7 @@ impl FileTree {
                                             .track_focus(&self.confirm_primary)
                                             .on_click(
                                                 cx.listener(move |this, _, window, cx| {
-                                                    window.focus(&this.focus);
+                                                    window.focus(&this.focus, cx);
                                                     this.trash(target.clone(), cx);
                                                 }),
                                             ),
@@ -1752,7 +1748,7 @@ impl FileTree {
                 )
                 .on_action(cx.listener(|this, _: &MenuDismiss, window, cx| {
                     this.moving = None;
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }))
                 .child(
@@ -1851,7 +1847,7 @@ impl Render for FileTree {
                     return;
                 }
                 if let Some(path) = this.confirm.clone() {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     this.trash(path, cx);
                     return;
                 }
@@ -1920,12 +1916,12 @@ impl Render for FileTree {
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if let Some(renaming) = this.renaming.take() {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     if renaming.then_write {
                         cx.emit(VaultViewEvent::WriteNote);
                     }
                 } else if this.moving.take().is_some() || this.confirm.is_some() {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                 }
                 this.menu = None;
                 this.confirm = None;
@@ -1946,14 +1942,6 @@ impl Render for FileTree {
                     .on_drop(cx.listener(|this, dragged: &DraggedPath, _, cx| {
                         this.drop_into(dragged.0.clone(), Arc::from(Path::new("")), cx)
                     }))
-                    .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<DraggedPath>, window, cx| {
-                            if outside(event.event.position, window.viewport_size()) {
-                                let path = event.drag(cx).0.clone();
-                                this.drag_out(&path, window);
-                            }
-                        },
-                    ))
                     .drag_over::<ExternalPaths>({
                         let hover = t.bg_2;
                         move |style, _, _, _| style.bg(hover)
@@ -1986,7 +1974,7 @@ impl Render for FileTree {
                         )
                         .size_full()
                         .py(size::S1)
-                        .track_scroll(self.scroll.clone()),
+                        .track_scroll(&self.scroll),
                     )
                     .child(focus_kit::scrollbar(
                         "file-tree-scrollbar",
@@ -1997,13 +1985,6 @@ impl Render for FileTree {
             .children(self.render_menu(cx))
             .children(self.render_confirm(&t, cx))
     }
-}
-
-fn outside(position: Point<Pixels>, size: gpui::Size<Pixels>) -> bool {
-    position.x < px(0.)
-        || position.y < px(0.)
-        || position.x >= size.width
-        || position.y >= size.height
 }
 
 #[derive(Clone)]
@@ -2062,16 +2043,15 @@ impl KeyboardMenu for FileTree {
 
     fn menu_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_folded, outside, stem_len, typed_name};
+    use super::{contains_folded, stem_len, typed_name};
     use focus_core::NodeKind;
-    use gpui::{point, px, size};
 
     #[test]
     fn a_rename_selects_the_name_without_its_extension() {
@@ -2096,21 +2076,6 @@ mod tests {
             typed_name(NodeKind::Note, "Evidence", "Evidence.md.md"),
             "Evidence.md.md"
         );
-    }
-
-    #[test]
-    fn a_drag_leaves_the_window_past_any_edge() {
-        let window = size(px(800.), px(600.));
-        assert!(!outside(point(px(0.), px(0.)), window));
-        assert!(!outside(point(px(799.), px(599.)), window));
-        for position in [
-            point(px(-1.), px(10.)),
-            point(px(10.), px(-1.)),
-            point(px(800.), px(10.)),
-            point(px(10.), px(600.)),
-        ] {
-            assert!(outside(position, window), "{position:?}");
-        }
     }
 
     #[test]

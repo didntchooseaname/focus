@@ -2,33 +2,34 @@ use std::ops::Range;
 
 use focus_view_reading::{LiveKind, LiveOpen};
 use gpui::{
-    AppContext, Context, Entity, EntityInputHandler, IntoElement, Render, Subscription, Window,
+    App, AppContext, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
+    IntoElement, Pixels, Render, Subscription, Window,
 };
-use gpui_component::input::{InputEvent, InputState, Position};
+use gpui_component::input::{EditorState, InputEvent, Position, TextareaState};
 use gpui_component::{Rope, RopeExt as _};
 
-use crate::editing::{EditorBounds, EditorFont, editor_surface};
+use crate::editing::{EditorBounds, EditorFont, block_surface};
 use crate::editor::{EditorEvent, NoteEditor, ViewMode};
 use crate::shell::Shell;
 
 const MAX_ROWS: usize = 400;
 
 pub struct LiveBlock {
-    pub input: Entity<InputState>,
+    pub input: Entity<TextareaState>,
     pub lines: Range<u32>,
     appended: Option<usize>,
     _changes: Subscription,
 }
 
 pub struct BlockEditor {
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     font: EditorFont,
     bounds: EditorBounds,
 }
 
 impl Render for BlockEditor {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        editor_surface(&self.input, self.font, &self.bounds, false)
+        block_surface(&self.input, self.font, &self.bounds)
     }
 }
 
@@ -98,11 +99,67 @@ fn end_paragraph(text: &str) -> (String, u32) {
     (added, lines - 1)
 }
 
+#[derive(Clone)]
+pub enum TypingField {
+    Note(Entity<EditorState>),
+    Block(Entity<TextareaState>),
+}
+
+impl TypingField {
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            TypingField::Note(field) => field.read(cx).focus_handle(cx),
+            TypingField::Block(field) => field.read(cx).focus_handle(cx),
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            TypingField::Note(field) => field.update(cx, |field, cx| field.focus(window, cx)),
+            TypingField::Block(field) => field.update(cx, |field, cx| field.focus(window, cx)),
+        }
+    }
+
+    pub fn text<'a>(&self, cx: &'a App) -> &'a Rope {
+        match self {
+            TypingField::Note(field) => field.read(cx).text(),
+            TypingField::Block(field) => field.read(cx).text(),
+        }
+    }
+
+    pub fn cursor(&self, cx: &App) -> usize {
+        match self {
+            TypingField::Note(field) => field.read(cx).cursor(),
+            TypingField::Block(field) => field.read(cx).cursor(),
+        }
+    }
+
+    pub fn selected_text(&self, cx: &App) -> String {
+        match self {
+            TypingField::Note(field) => field.read(cx).selected_value().to_string(),
+            TypingField::Block(field) => field.read(cx).selected_value().to_string(),
+        }
+    }
+
+    pub fn range_bounds(&self, range: Range<usize>, cx: &App) -> Option<Bounds<Pixels>> {
+        match self {
+            TypingField::Note(field) => field.read(cx).range_to_bounds(&range),
+            TypingField::Block(field) => field.read(cx).range_to_bounds(&range),
+        }
+    }
+
+    pub fn cursor_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let cursor = self.cursor(cx);
+        self.range_bounds(cursor..cursor, cx)
+    }
+}
+
 impl NoteEditor {
-    pub fn typing_input(&self) -> Entity<InputState> {
-        self.live
-            .as_ref()
-            .map_or_else(|| self.input.clone(), |block| block.input.clone())
+    pub fn typing_input(&self) -> TypingField {
+        self.live.as_ref().map_or_else(
+            || TypingField::Note(self.input.clone()),
+            |block| TypingField::Block(block.input.clone()),
+        )
     }
 
     pub fn set_view(&mut self, view: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,12 +247,11 @@ impl NoteEditor {
             .saturating_sub(lines.start)
             .min(lines.end.saturating_sub(lines.start + 1));
         let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .multi_line(true)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, MAX_ROWS)
                 .soft_wrap(true)
-                .searchable(true)
-                .alignment(gpui_component::input::TextAlignment::ByParagraph);
+                .searchable(false)
+                .multi_cursor(false);
             state.set_value(source, window, cx);
             state.set_cursor_position(
                 Position {

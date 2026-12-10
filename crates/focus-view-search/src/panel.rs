@@ -1,3 +1,4 @@
+use focus_kit::field::set_field_value;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -169,7 +170,7 @@ impl Focusable for SearchPanel {
     }
 }
 
-fn single_line(text: &str, _: &mut Context<InputState>) -> bool {
+fn single_line(text: &str, _: &mut gpui::App) -> bool {
     !text.contains(['\n', '\r'])
 }
 
@@ -307,55 +308,56 @@ impl SearchPanel {
         });
         let answer_view = cx.new(|cx| ReadingView::compact(Typesetting::compact(480.), cx));
         let weak = cx.weak_entity();
-        let subscriptions = vec![
-            cx.subscribe(&answer_view, |this, _, event: &ReadingEvent, cx| {
-                if let ReadingEvent::OpenLink {
-                    goal: LinkGoal::Note { id, .. },
-                    new_tab,
-                } = event
-                {
-                    this.open_cited(*id, *new_tab, cx);
-                }
-            }),
-            cx.subscribe_in(
-                &replacement,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.replace.report = None;
-                        this.run_plan(window, cx);
+        let subscriptions =
+            vec![
+                cx.subscribe(&answer_view, |this, _, event: &ReadingEvent, cx| {
+                    if let ReadingEvent::OpenLink {
+                        goal: LinkGoal::Note { id, .. },
+                        new_tab,
+                    } = event
+                    {
+                        this.open_cited(*id, *new_tab, cx);
                     }
-                },
-            ),
-            cx.subscribe_in(
-                &input,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.on_change(window, cx),
-                    InputEvent::PressEnter { secondary } => this.confirm(*secondary, window, cx),
-                    _ => {}
-                },
-            ),
-            cx.subscribe_in(
-                &editor,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.commit_query(window, cx),
-                    InputEvent::Blur if this.assist.editing.take().is_some() => cx.notify(),
-                    _ => {}
-                },
-            ),
-            cx.intercept_keystrokes(move |event, window, cx| {
-                let handled = weak
-                    .update(cx, |this, cx| {
-                        this.on_keystroke(&event.keystroke, window, cx)
-                    })
-                    .unwrap_or(false);
-                if handled {
-                    cx.stop_propagation();
-                }
-            }),
-        ];
+                }),
+                cx.subscribe_in(
+                    &replacement,
+                    window,
+                    |this, _, event: &InputEvent, window, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.replace.report = None;
+                            this.run_plan(window, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Change => this.on_change(window, cx),
+                        InputEvent::PressEnter { secondary, .. } => {
+                            this.confirm(*secondary, window, cx)
+                        }
+                        _ => {}
+                    }
+                }),
+                cx.subscribe_in(
+                    &editor,
+                    window,
+                    |this, _, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } => this.commit_query(window, cx),
+                        InputEvent::Blur if this.assist.editing.take().is_some() => cx.notify(),
+                        _ => {}
+                    },
+                ),
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    let handled = weak
+                        .update(cx, |this, cx| {
+                            this.on_keystroke(&event.keystroke, window, cx)
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }),
+            ];
         let panel = SearchPanel {
             services: None,
             indexing: None,
@@ -461,7 +463,7 @@ impl SearchPanel {
 
     pub fn set_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_value(text.to_string(), window, cx)
+            set_field_value(input, text.to_string(), window, cx)
         });
     }
 
@@ -1002,7 +1004,7 @@ impl SearchPanel {
         let text = self.assist.queries.get(at).cloned().unwrap_or_default();
         self.assist.editing = Some(at);
         self.editor.update(cx, |editor, cx| {
-            editor.set_value(text, window, cx);
+            set_field_value(editor, text, window, cx);
             editor.focus(window, cx);
         });
         cx.notify();
@@ -1234,7 +1236,7 @@ impl SearchPanel {
                     div()
                         .flow_row()
                         .id("ai-toggle")
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .min_w(px(24.))
                         .items_center()
                         .gap(size::S1)
@@ -1364,7 +1366,7 @@ impl SearchPanel {
         let click = |new_tab_default: bool| {
             cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.selected = Some(i);
-                let new_tab = new_tab_default || event.modifiers().secondary();
+                let new_tab = new_tab_default || event.modifiers().secondary(cx);
                 this.open(i, new_tab, cx);
             })
         };
@@ -1446,7 +1448,7 @@ impl SearchPanel {
                     .child(
                         div()
                             .flex()
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .min_w_0()
                             .ui_strong()
                             .text_color(t.ink)
@@ -1960,7 +1962,7 @@ impl SearchPanel {
                     }),
                 )
                 .flex_1()
-                .track_scroll(self.scroll.clone()),
+                .track_scroll(&self.scroll),
             )
             .when_some(truncated, |d, text| {
                 d.child(
