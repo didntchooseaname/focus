@@ -36,7 +36,7 @@ flock -w 600 9
 "$root/tools/capture-env.sh" ensure
 
 FOCUS_CAPTURE=$mode FOCUS_CAPTURE_CLASS=$class FOCUS_SHOT_DIR=$out FOCUS_SHOT_CMD="$root/tools/grab.sh" \
-    timeout "${FOCUS_SHOT_TIMEOUT:-120}" "$bin" "${vault_args[@]}" --script "$script" &
+    timeout "${FOCUS_SHOT_TIMEOUT:-120}" "$bin" "${vault_args[@]}" --script "$script" 9>&- &
 pid=$!
 
 placement=none
