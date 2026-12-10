@@ -1,5 +1,5 @@
 {
-  description = "Native Markdown notes application that opens an Obsidian vault as it is";
+  description = "Opens your Markdown notes and Obsidian vaults in a native application, drawn without a web view";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
