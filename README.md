@@ -5,7 +5,9 @@
   <img src="media/banner-dark.svg" alt="Focus" width="100%">
 </picture>
 
-**Your Obsidian vault in a native application: the same Markdown files, drawn without a web view.**
+**Focus opens your Markdown notes and Obsidian vaults.**
+
+Your Obsidian vault in a native application: the same Markdown files, drawn without a web view.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/didntchooseaname/focus/ci.yml?branch=main&style=flat-square&label=ci&labelColor=303033)](https://github.com/didntchooseaname/focus/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/didntchooseaname/focus?style=flat-square&label=release&color=0b0b0c&labelColor=303033)](https://github.com/didntchooseaname/focus/releases/latest)
