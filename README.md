@@ -309,7 +309,7 @@ The help notes of the application are in `locales/<language>/templates/help/`; t
 
 ## Third party components
 
-Fonts, icons and the vendored crates (GPUI 0.2.2, gpui-component 0.5.1, mermaid-rs-renderer 0.3.1, proc-macro-error2 2.0.1, xattr 0.2.3, each with its patches in `FOCUS-PATCHES.md`) are listed with their licenses in [NOTICE](NOTICE).
+Fonts, icons and the vendored crates (gpui-pre 0.3.16 with its Linux, wgpu and Direct3D 11 crates, gpui-component and gpui-base 0.13.0, mermaid-rs-renderer 0.3.1, each with its patches in `FOCUS-PATCHES.md`) are listed with their licenses in [NOTICE](NOTICE).
 
 ## License
 
