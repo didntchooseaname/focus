@@ -1534,3 +1534,229 @@ mod field_tests {
         assert_eq!(value(cx), "One value, more");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod field_fuzz_tests {
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, TestDispatcher, VisualTestContext, Window, div, px,
+    };
+    use gpui_component::input::{Editor, EditorState, Input, InputState, Textarea, TextareaState};
+
+    const PIECES: &[&str] = &[
+        "a",
+        "bc",
+        "word",
+        "é",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "مر",
+        "حبا",
+        "中文",
+        " ",
+        "x y",
+        "\t",
+    ];
+    const MOVES: &[&str] = &[
+        "left",
+        "right",
+        "shift-left",
+        "shift-right",
+        "ctrl-left",
+        "ctrl-right",
+        "ctrl-shift-left",
+        "ctrl-shift-right",
+        "home",
+        "end",
+        "shift-home",
+        "shift-end",
+        "backspace",
+        "delete",
+        "ctrl-backspace",
+        "ctrl-delete",
+        "ctrl-a",
+    ];
+    const LINE_MOVES: &[&str] = &[
+        "enter",
+        "up",
+        "down",
+        "shift-up",
+        "shift-down",
+        "ctrl-home",
+        "ctrl-end",
+        "ctrl-shift-end",
+        "pageup",
+        "pagedown",
+    ];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    enum Kind {
+        Line(Entity<InputState>),
+        Block(Entity<TextareaState>),
+        Note(Entity<EditorState>),
+    }
+
+    struct Host {
+        kind: Kind,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let field = div().w(px(260.)).h(px(300.));
+            match &self.kind {
+                Kind::Line(state) => field.child(Input::new(state)),
+                Kind::Block(state) => field.child(Textarea::new(state)),
+                Kind::Note(state) => field.child(Editor::new(state)),
+            }
+        }
+    }
+
+    fn read(host: &Entity<Host>, cx: &mut VisualTestContext) -> (String, usize) {
+        host.read_with(cx, |host, cx| match &host.kind {
+            Kind::Line(s) => (s.read(cx).value().to_string(), s.read(cx).cursor()),
+            Kind::Block(s) => (s.read(cx).value().to_string(), s.read(cx).cursor()),
+            Kind::Note(s) => (s.read(cx).value().to_string(), s.read(cx).cursor()),
+        })
+    }
+
+    fn initial(rng: &mut Rng, lines: bool) -> String {
+        let mut text = String::new();
+        for _ in 0..rng.below(6) {
+            text.push_str(PIECES[rng.below(PIECES.len())]);
+            if lines && rng.below(3) == 0 {
+                text.push('\n');
+            }
+        }
+        text.replace('\t', if lines { "\t" } else { " " })
+    }
+
+    fn run(kind: usize, seed: u64, steps: usize) -> bool {
+        let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let lines = kind != 0;
+        let start = initial(&mut rng, lines);
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(seed), None, text_system);
+        cx.update(gpui_component::init);
+        let begin = start.clone();
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let kind = match kind {
+                0 => Kind::Line(cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value(begin.clone(), window, cx);
+                    s
+                })),
+                1 => Kind::Block(cx.new(|cx| {
+                    let mut s = TextareaState::new(window, cx)
+                        .auto_grow(1, 40)
+                        .soft_wrap(true)
+                        .searchable(false)
+                        .multi_cursor(false);
+                    s.set_value(begin.clone(), window, cx);
+                    s
+                })),
+                _ => Kind::Note(cx.new(|cx| {
+                    let mut s = crate::editor::note_state(false, true, 4, window, cx);
+                    s.set_value(begin.clone(), window, cx);
+                    s
+                })),
+            };
+            Host { kind }
+        });
+        cx.run_until_parked();
+        host.update_in(cx, |host, window, cx| match &host.kind {
+            Kind::Line(s) => s.update(cx, |s, cx| s.focus(window, cx)),
+            Kind::Block(s) => s.update(cx, |s, cx| s.focus(window, cx)),
+            Kind::Note(s) => s.update(cx, |s, cx| s.focus(window, cx)),
+        });
+        let mut done = Vec::new();
+        for _ in 0..steps {
+            let roll = rng.below(10);
+            if roll < 4 {
+                let piece = PIECES[rng.below(PIECES.len())];
+                let piece = if lines {
+                    piece
+                } else {
+                    &piece.replace('\t', " ")
+                };
+                cx.simulate_input(piece);
+                done.push(format!("input {piece:?}"));
+            } else if lines && roll < 6 {
+                let key = LINE_MOVES[rng.below(LINE_MOVES.len())];
+                cx.simulate_keystrokes(key);
+                done.push(key.to_string());
+            } else {
+                let key = MOVES[rng.below(MOVES.len())];
+                cx.simulate_keystrokes(key);
+                done.push(key.to_string());
+            }
+            let (text, cursor) = read(&host, cx);
+            assert!(
+                cursor <= text.len() && text.is_char_boundary(cursor),
+                "kind {kind} seed {seed}: caret {cursor} off a character in {text:?} after {done:?}"
+            );
+            assert!(
+                lines || !text.contains('\n'),
+                "kind {kind} seed {seed}: a line break in a single-line field after {done:?}"
+            );
+        }
+        let (end, _) = read(&host, cx);
+        let mut previous = end.clone();
+        let mut still = 0;
+        while still < 3 {
+            cx.simulate_keystrokes("ctrl-z");
+            let (text, _) = read(&host, cx);
+            still = if text == previous { still + 1 } else { 0 };
+            previous = text;
+        }
+        assert_eq!(
+            previous, start,
+            "kind {kind} seed {seed}: undoing everything does not give back the start after {done:?}"
+        );
+        let mut still = 0;
+        while still < 3 {
+            cx.simulate_keystrokes("ctrl-y");
+            let (text, _) = read(&host, cx);
+            still = if text == previous { still + 1 } else { 0 };
+            previous = text;
+        }
+        assert_eq!(
+            previous, end,
+            "kind {kind} seed {seed}: redoing everything does not give back the end after {done:?}"
+        );
+        end != start
+    }
+
+    fn run_seeds(kind: usize) {
+        let changed = (0..40).filter(|&seed| run(kind, seed, 40)).count();
+        assert!(
+            changed >= 30,
+            "kind {kind}: only {changed} of 40 sequences changed the text"
+        );
+    }
+
+    #[test]
+    fn random_editing_of_a_single_line_field() {
+        run_seeds(0);
+    }
+
+    #[test]
+    fn random_editing_of_a_live_block() {
+        run_seeds(1);
+    }
+
+    #[test]
+    fn random_editing_of_a_note() {
+        run_seeds(2);
+    }
+}
