@@ -2,13 +2,31 @@
   description = "Opens your Markdown notes and Obsidian vaults in a native application, drawn without a web view";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.rust-overlay.url = "github:oxalica/rust-overlay";
+  inputs.rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      focus = pkgs.callPackage ./nix/package.nix { src = self; };
+      rustPlatformOf =
+        packages:
+        let
+          toolchain = (rust-overlay.lib.mkRustBin { } packages).stable.latest.minimal;
+        in
+        packages.makeRustPlatform {
+          cargo = toolchain;
+          rustc = toolchain;
+        };
+      focus = pkgs.callPackage ./nix/package.nix {
+        src = self;
+        rustPlatform = rustPlatformOf pkgs;
+      };
     in
     {
       packages.${system} = {
@@ -30,7 +48,10 @@
       };
 
       overlays.default = final: prev: {
-        focus-notes = final.callPackage ./nix/package.nix { src = self; };
+        focus-notes = final.callPackage ./nix/package.nix {
+          src = self;
+          rustPlatform = rustPlatformOf final;
+        };
       };
     };
 }
