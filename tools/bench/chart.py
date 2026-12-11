@@ -205,7 +205,8 @@ def startup_chart(theme, meta, items):
     return svg.finish()
 
 
-CASES = [("edit_200_lines", "Edit|200 lines"), ("live_200_lines", "Live|200 lines"), ("edit_10000_lines", "Edit|10,000 lines"), ("live_10000_lines", "Live|10,000 lines")]
+CASES = [("inplace_200_lines", "Live|200 lines"), ("live_200_lines", "Block source|200 lines"), ("edit_200_lines", "Edit|200 lines"),
+         ("inplace_10000_lines", "Live|10,000 lines"), ("live_10000_lines", "Block source|10,000 lines"), ("edit_10000_lines", "Edit|10,000 lines")]
 
 
 def latency_chart(theme, meta, items):
@@ -214,22 +215,20 @@ def latency_chart(theme, meta, items):
         return None
     rates = sorted({m["output_hz"] for m in rows})
     runs = min(m["runs"] for m in rows)
-    top = max(m["p95"] for m in rows)
-
-    def builder(index):
-        field = ("median", "p95")[index]
-        groups = []
-        for case, label in CASES:
-            values = []
-            for hz in rates:
-                match = [m for m in rows if m["id"] == f"latency.key_to_frame.{case}" and m["output_hz"] == hz]
-                values.append(match[0][field] if match else None)
-            groups.append((label, values))
-        return groups, [f"{hz} Hz" for hz in rates]
-
-    svg = Svg(theme, "Key press to presented frame, by case and output rate", frame_footer(meta, f"{runs} key presses per case and rate, Wayland commit that carries a buffer, Hyprland"))
-    svg.legend(SHEET_X0 + 24, 66, [f"output {hz} Hz" for hz in rates])
-    panels(svg, ["Median", "95th percentile"], builder, top, "ms")
+    fields = (("median", "median"), ("p95", "95th percentile"))
+    series = [f"{name}, {hz} Hz" if len(rates) > 1 else name for hz in rates for _, name in fields]
+    groups = []
+    for case, label in CASES:
+        values = []
+        for hz in rates:
+            match = [m for m in rows if m["id"] == f"latency.key_to_frame.{case}" and m["output_hz"] == hz]
+            values += [match[0][field] if match else None for field, _ in fields]
+        groups.append((label, values))
+    top = max(v for _, values in groups for v in values if v is not None)
+    rate_text = ", ".join(f"{hz} Hz" for hz in rates)
+    svg = Svg(theme, "Key press to presented frame, by view and note size", frame_footer(meta, f"{runs} key presses per case, output at {rate_text}, Wayland commit that carries a buffer, Hyprland"))
+    svg.legend(SHEET_X0 + 24, 66, series)
+    grouped_bars(svg, (SHEET_X0 + 84, 96, SHEET_X1 - 24, 350), groups, series, top, "ms")
     return svg.finish()
 
 
