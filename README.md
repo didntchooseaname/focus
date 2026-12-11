@@ -167,7 +167,7 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ### Nix
 
-The repository is a flake for x86_64-linux. It builds `focus` and `focus-mcp` from source with the Rust toolchain of nixpkgs:
+The repository is a flake for x86_64-linux. It builds `focus` and `focus-mcp` from source with the latest stable Rust of [rust-overlay](https://github.com/oxalica/rust-overlay), since GPUI needs Rust 1.100 and nixpkgs has 1.99:
 
 ```
 nix run github:didntchooseaname/focus
@@ -183,7 +183,7 @@ Focus can offer its own updates. The first launch asks, the answer is off until 
 
 ## Build and run
 
-Focus needs a Rust toolchain that supports edition 2024 (rustc 1.99.1 was used) and the development files of fontconfig, libxcb, libxkbcommon and libxkbcommon-x11 with `pkg-config`. At run time it needs a Wayland compositor or an X server and a Vulkan capable driver. The package names depend on the distribution; the list comes from the dependency tree in `Cargo.lock` and from `ldd` on the binary.
+Focus needs Rust 1.100 or later (rustc 1.100.1 was used) and the development files of fontconfig, libxcb, libxkbcommon and libxkbcommon-x11 with `pkg-config`. At run time it needs a Wayland compositor or an X server and a Vulkan capable driver. The package names depend on the distribution; the list comes from the dependency tree in `Cargo.lock` and from `ldd` on the binary.
 
 ```
 cargo build --release -p focus -p focus-mcp
