@@ -7,14 +7,20 @@ COMMIT = re.compile(r"-> wl_surface[@#]\d+\.commit\(")
 FRAME = re.compile(r"-> wl_surface[@#]\d+\.frame\(")
 MODE = re.compile(r"wl_output[@#]\d+\.mode\((\d+), (\d+), (\d+), (\d+)\)")
 HOUR = 3_600_000.0
+DAY = 24 * HOUR
 
 
 def events(text):
-    out = []
+    out, last, days = [], {}, {}
     for line in text.splitlines():
         m = LINE.match(line)
         if m:
-            out.append(((int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1000, m.group(4)))
+            t = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1000
+            clock = m.group(4).startswith("stamp")
+            if clock in last and t < last[clock] - 12 * HOUR:
+                days[clock] = days.get(clock, 0) + 1
+            last[clock] = t
+            out.append((t + days.get(clock, 0) * DAY, m.group(4)))
     offsets = []
     for i, (t, rest) in enumerate(out):
         if rest.startswith("stamp") and i > 0:
@@ -158,6 +164,10 @@ def selftest():
     assert output_refresh_hz(stream_out) == 143.981 and output_refresh_hz("wl_output#5.mode(3, 1, 1, 60000)") is None
     tz = stream([(10.0, "-> wl_surface#22.attach(wl_buffer#9, 0, 0)")]) + "\n[01:00:20.000] stamp key\n[00:00:20.003] -> wl_surface#22.attach(wl_buffer#9, 0, 0)\n[00:00:20.0035] -> wl_surface#22.commit()"
     assert abs(key_latencies(events(tz))[0] - 3.5) < 0.01, key_latencies(events(tz))
+    midnight = "\n".join(["[00:59:58.000] stamp key", "[23:59:58.002] -> wl_surface#22.attach(wl_buffer#9, 0, 0)", "[23:59:58.0025] -> wl_surface#22.commit()",
+                          "[01:00:01.000] stamp key", "[00:00:01.004] -> wl_surface#22.attach(wl_buffer#9, 0, 0)", "[00:00:01.0045] -> wl_surface#22.commit()"])
+    got = key_latencies(events(midnight))
+    assert len(got) == 2 and abs(got[0] - 2.5) < 0.01 and abs(got[1] - 4.5) < 0.01, got
     text = "\n".join(["-> wl_surface#22.frame(new id wl_callback#68)", "-> wl_surface#22.commit()", "x", "-> wl_surface#22.commit()"])
     assert count_between(text, 0, 4) == {"commits": 2, "frame_requests": 1}
     note = note_text(10000)
