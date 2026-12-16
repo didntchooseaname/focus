@@ -901,7 +901,7 @@ impl ReadingView {
                                 if previous.is_some_and(|p| (p - width).abs() >= 1.)
                                     || (previous.is_none() && (width - room).abs() >= 1.)
                                 {
-                                    window.refresh();
+                                    window.request_animation_frame();
                                 }
                             },
                             |_, _, _, _| {},

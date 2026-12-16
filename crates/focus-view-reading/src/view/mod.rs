@@ -232,6 +232,47 @@ pub struct Typesetting {
     pub code_font: gpui::SharedString,
 }
 
+fn prewarm_fonts(typesetting: &Typesetting, cx: &gpui::App) {
+    static WARMED: std::sync::Mutex<Vec<(gpui::SharedString, gpui::SharedString)>> =
+        std::sync::Mutex::new(Vec::new());
+    let key = (typesetting.text_font.clone(), typesetting.code_font.clone());
+    {
+        let Ok(mut warmed) = WARMED.lock() else {
+            return;
+        };
+        if warmed.contains(&key) {
+            return;
+        }
+        warmed.push(key.clone());
+    }
+    let fonts: Vec<gpui::Font> = [key.0, key.1]
+        .into_iter()
+        .flat_map(|family| {
+            [
+                gpui::FontWeight::NORMAL,
+                gpui::FontWeight::MEDIUM,
+                gpui::FontWeight::SEMIBOLD,
+                gpui::FontWeight::BOLD,
+            ]
+            .into_iter()
+            .flat_map(move |weight| {
+                let family = family.clone();
+                [gpui::FontStyle::Normal, gpui::FontStyle::Italic]
+                    .into_iter()
+                    .map(move |style| gpui::Font {
+                        family: family.clone(),
+                        weight,
+                        style,
+                        ..gpui::font(family.clone())
+                    })
+            })
+        })
+        .collect();
+    let system = cx.text_system().clone();
+    cx.background_spawn(async move { system.prewarm_fonts(&fonts) })
+        .detach();
+}
+
 impl Typesetting {
     pub fn compact(measure: f32) -> Typesetting {
         Typesetting {
@@ -355,6 +396,7 @@ impl gpui::Focusable for ReadingView {
 
 impl ReadingView {
     pub fn new(typesetting: Typesetting, cx: &mut Context<Self>) -> Self {
+        prewarm_fonts(&typesetting, cx);
         let media = media(cx);
         cx.observe(&media, |_, _, cx| cx.notify()).detach();
         ReadingView {
@@ -1080,6 +1122,7 @@ impl ReadingView {
 
     pub fn set_typesetting(&mut self, typesetting: Typesetting, cx: &mut Context<Self>) {
         if self.typesetting != typesetting {
+            prewarm_fonts(&typesetting, cx);
             self.typesetting = typesetting;
             self.tables.borrow_mut().clear();
             self.list.reset(self.rows.len() + 1);
@@ -1991,6 +2034,24 @@ impl Render for ReadingView {
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .when(self.compact, |this| this.h_auto().w_full())
+            .when(!self.compact, |this| {
+                let sizer = cx.entity().downgrade();
+                this.child(
+                    gpui::canvas(
+                        move |bounds, _, cx| {
+                            let width = f32::from(bounds.size.width);
+                            if width != drawn_width {
+                                let _ = sizer.update(cx, |this, _| this.follow_width(width));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
             .child(if let Some(rows) = compact_rows {
                 div()
                     .flex()
@@ -2017,7 +2078,7 @@ impl Render for ReadingView {
                         gpui::canvas(
                             move |bounds, window, _| {
                                 if f32::from(bounds.size.width) != drawn_width {
-                                    window.refresh();
+                                    window.request_animation_frame();
                                 }
                             },
                             |_, _, _, _| {},

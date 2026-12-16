@@ -18,6 +18,7 @@ use focus_view_reading::view::{ReadingEvent, ReadingView, Typesetting};
 mod conflict;
 
 const REPARSE: Duration = Duration::from_millis(150);
+const SLOW_LOAD: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -34,6 +35,7 @@ pub enum Load {
 
 pub enum EditorEvent {
     Changed,
+    SlowLoad,
     Edited,
     OpenLink {
         goal: LinkGoal,
@@ -139,6 +141,7 @@ pub struct NoteEditor {
     save_task: Option<Task<()>>,
     parse_task: Option<Task<()>>,
     opened: std::time::Instant,
+    load_started: std::time::Instant,
     first_build: bool,
     pub open_phases: Option<[f32; 3]>,
     decoration: Option<Arc<dyn focus_view_reading::CodeDecoration>>,
@@ -289,6 +292,7 @@ impl NoteEditor {
             save_task: None,
             parse_task: None,
             opened: std::time::Instant::now(),
+            load_started: std::time::Instant::now(),
             first_build: true,
             open_phases: None,
             decoration: None,
@@ -551,6 +555,16 @@ impl NoteEditor {
     }
 
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        self.load_started = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW_LOAD).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.load, Load::Loading) {
+                    cx.emit(EditorEvent::SlowLoad);
+                }
+            });
+        })
+        .detach();
         let library = self.library.clone();
         let id = self.id;
         let loose = self.loose.clone();
@@ -649,6 +663,10 @@ impl NoteEditor {
 
     pub fn opened(&self) -> std::time::Instant {
         self.opened
+    }
+
+    pub fn slow_to_load(&self) -> bool {
+        matches!(self.load, Load::Loading) && self.load_started.elapsed() >= SLOW_LOAD
     }
 
     pub fn busy(&self) -> bool {

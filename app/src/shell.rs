@@ -1251,6 +1251,7 @@ impl Shell {
             &editor,
             window,
             |this, editor, event: &EditorEvent, window, cx| match event {
+                EditorEvent::SlowLoad => cx.notify(),
                 EditorEvent::Changed => {
                     this.arrive(editor, window, cx);
                     this.sync_twin(editor, window, cx);

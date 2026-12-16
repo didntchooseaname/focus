@@ -706,6 +706,7 @@ impl Shell {
         let t = *cx.tokens();
         let note = editor.read(cx);
         match (&note.load, note.view) {
+            (Load::Loading, _) if !note.slow_to_load() => div().into_any_element(),
             (Load::Loading, _) => sheet_message(&t, focus_i18n::t("ui-note-loading"), false),
             (Load::Failed(error), _) => sheet_message(&t, error.clone(), true),
             (Load::Ready, ViewMode::Reading | ViewMode::Live) => div().into_any_element(),

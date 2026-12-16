@@ -24,6 +24,8 @@ mod ipc;
 mod kit;
 mod library;
 mod live;
+#[cfg(test)]
+mod live_view_tests;
 mod loading;
 mod loose;
 mod media;

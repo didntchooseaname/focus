@@ -1426,6 +1426,15 @@ fn json_string(text: &str) -> String {
 }
 
 impl ReadingView {
+    pub fn script_text_bounds(&self, needle: &str) -> Option<Bounds<Pixels>> {
+        self.registry
+            .0
+            .borrow()
+            .iter()
+            .find(|hit| hit.rich.text.contains(needle))
+            .map(|hit| hit.bounds)
+    }
+
     pub fn script_dump(&self) -> String {
         let hits = self.registry.0.borrow();
         let texts: Vec<String> = hits
