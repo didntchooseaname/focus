@@ -190,6 +190,7 @@ ui-left-search-empty = Type a query. Operators: tag:, path:, file:, title:, head
 ui-left-search-unavailable = Full-text search starts once the vault index is built.
 ui-left-tags-unavailable = Tags appear once the vault index is built.
 ui-vault-loading = Reading the vault…
+ui-crash-notice = Focus closed on an error last time. The report is in { $path }.
 ui-vault-none = No vault open. Choose a notes folder.
 ui-vault-open-folder = Open a folder
 ui-vault-picker-title = Open a vault

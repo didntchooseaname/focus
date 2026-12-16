@@ -8,6 +8,7 @@ mod capture;
 mod center;
 mod chrome;
 mod compose;
+mod crash;
 mod crumbs;
 mod editing;
 mod editor;
@@ -117,6 +118,7 @@ fn main() -> anyhow::Result<()> {
         println!("focus {}", env!("FOCUS_VERSION"));
         return Ok(());
     }
+    crash::install();
     profile::start();
     for diagnostic in focus_i18n::init(None) {
         eprintln!("focus: translation file: {diagnostic:?}");

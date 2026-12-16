@@ -190,6 +190,7 @@ ui-left-search-empty = اكتب عبارة البحث. العوامل: tag:, pat
 ui-left-search-unavailable = يبدأ البحث في النص الكامل بعد بناء فهرس الخزنة.
 ui-left-tags-unavailable = تظهر الوسوم بعد بناء فهرس الخزنة.
 ui-vault-loading = جارٍ قراءة الخزنة…
+ui-crash-notice = أُغلق Focus بسبب خطأ في المرة الماضية. التقرير موجود في { $path }.
 ui-vault-none = لا توجد خزنة مفتوحة. اختر مجلد الملاحظات.
 ui-vault-open-folder = فتح مجلد
 ui-vault-picker-title = افتح خزنة

@@ -281,6 +281,8 @@ The help note "Connect an agent to Focus" (Help menu) gives the command for each
 
 Focus has no telemetry and makes no network call at start unless you turned update offers on: it then requests the list of the latest release from GitHub, with no identifier. Provider keys stay in the environment or the system keyring (the DeepSeek key may also be in a file of mode 0600), never in the settings. Writes proposed by the assistant wait for confirmation.
 
+If Focus stops on an error, it writes the message, the place in the code and the thread to `crash.log` in its data folder (`~/.local/share/focus` on Linux, `%LOCALAPPDATA%\focus\data` on Windows), keeps the last 256 KiB, and says so at the next launch. Nothing is sent.
+
 ## Architecture
 
 Service crates have no dependency on GPUI.

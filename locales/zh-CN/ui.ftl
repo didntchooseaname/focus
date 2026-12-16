@@ -190,6 +190,7 @@ ui-left-search-empty = 输入查询内容。运算符：tag:、path:、file:、t
 ui-left-search-unavailable = 库索引建立完成后即可使用全文搜索。
 ui-left-tags-unavailable = 库索引建立完成后将显示标签。
 ui-vault-loading = 正在读取库…
+ui-crash-notice = Focus 上次因错误而关闭。报告位于 { $path }。
 ui-vault-none = 没有打开的库。请选择笔记文件夹。
 ui-vault-open-folder = 打开文件夹
 ui-vault-picker-title = 打开库
