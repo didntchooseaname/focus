@@ -1058,6 +1058,8 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) smooth_wheel_scrolling: bool,
+    pub(crate) kinetic_scrolling: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1177,6 +1179,8 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                smooth_wheel_scrolling: false,
+                kinetic_scrolling: false,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1526,6 +1530,16 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_smooth_wheel_scrolling(&mut self, smooth: bool) {
+        self.smooth_wheel_scrolling = smooth;
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_kinetic_scrolling(&mut self, kinetic: bool) {
+        self.kinetic_scrolling = kinetic;
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called

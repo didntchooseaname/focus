@@ -1179,6 +1179,10 @@ impl ReadingView {
         self.list.scroll_by(delta);
     }
 
+    pub fn scrolled(&self) -> f32 {
+        -f32::from(self.list.scroll_px_offset_for_scrollbar().y)
+    }
+
     pub fn scroll_to_fraction(&mut self, fraction: f32) {
         let row = (self.rows.len() as f32 * fraction).round() as usize;
         self.list.scroll_to(ListOffset {

@@ -231,6 +231,9 @@ impl Shell {
             !scripted && !prefs.read(cx).bool("appearance.reduce_motion"),
             cx,
         );
+        let smooth = !prefs.read(cx).bool("appearance.reduce_motion");
+        cx.set_smooth_wheel_scrolling(smooth);
+        cx.set_kinetic_scrolling(true);
         focus_kit::size::set_compact(prefs.read(cx).choice("appearance.density") == 1);
         let first_launch = store.first_launch();
         let reopen = !first_launch && vault.is_none();
@@ -1804,6 +1807,7 @@ impl Shell {
         if key == "appearance.reduce_motion" {
             let reduce = self.prefs.read(cx).bool(key);
             focus_kit::fade::set_animate(!self.scripted && !reduce, cx);
+            cx.set_smooth_wheel_scrolling(!reduce);
         }
         if key == "appearance.density" {
             focus_kit::size::set_compact(self.prefs.read(cx).choice(key) == 1);

@@ -1521,6 +1521,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    scroll_motion: crate::scroll_motion::ScrollMotion,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -2722,6 +2723,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            scroll_motion: Default::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -6609,6 +6611,7 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let mut held = false;
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -6620,6 +6623,7 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                self.scroll_motion.halt();
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
@@ -6642,7 +6646,24 @@ impl Window {
             PlatformInput::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
-                PlatformInput::Scroll(scroll_wheel)
+                let smooth = cx.smooth_wheel_scrolling && !cx.reduce_motion;
+                let kept = scroll_wheel.clone();
+                let received = self.scroll_motion.receive(
+                    scroll_wheel,
+                    smooth,
+                    cx.kinetic_scrolling,
+                    Instant::now(),
+                );
+                if self.scroll_motion.moving() {
+                    self.schedule_scroll_motion_tick();
+                }
+                match received {
+                    crate::scroll_motion::Received::Dispatch(event) => PlatformInput::Scroll(event),
+                    crate::scroll_motion::Received::Hold => {
+                        held = true;
+                        PlatformInput::Scroll(kept)
+                    }
+                }
             }
             PlatformInput::Pinch(pinch) => {
                 self.mouse_position = pinch.position;
@@ -6721,15 +6742,21 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
+            PlatformInput::KeyDown(_) => {
+                self.scroll_motion.halt();
+                event
+            }
+            PlatformInput::KeyUp(_) => event,
         };
 
-        if let Some(any_mouse_event) = event.mouse_event() {
-            self.dispatch_mouse_event(any_mouse_event, cx);
-        } else if let Some(any_key_event) = event.keyboard_event() {
-            self.dispatch_key_event(any_key_event, cx);
-        } else if let Some(touch_event) = event.touch_event() {
-            self.dispatch_touch_event(touch_event, cx);
+        if !held {
+            if let Some(any_mouse_event) = event.mouse_event() {
+                self.dispatch_mouse_event(any_mouse_event, cx);
+            } else if let Some(any_key_event) = event.keyboard_event() {
+                self.dispatch_key_event(any_key_event, cx);
+            } else if let Some(touch_event) = event.touch_event() {
+                self.dispatch_touch_event(touch_event, cx);
+            }
         }
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
@@ -6920,6 +6947,33 @@ impl Window {
             })
             .log_err();
         }));
+    }
+
+    fn schedule_scroll_motion_tick(&mut self) {
+        if self.scroll_motion.ticking {
+            return;
+        }
+        self.scroll_motion.ticking = true;
+        self.on_next_frame(|window, cx| {
+            window.scroll_motion.ticking = false;
+            let Some((delta, modifiers)) = window.scroll_motion.tick(Instant::now()) else {
+                return;
+            };
+            let event = crate::ScrollEvent {
+                position: window.mouse_position,
+                delta,
+                modifiers,
+                touch_phase: crate::TouchPhase::Moved,
+                source: crate::ScrollSource::Pointer,
+            };
+            cx.propagate_event = true;
+            window.default_prevented = false;
+            window.dispatch_mouse_event(&event, cx);
+            window.input_rate_tracker.borrow_mut().record_input();
+            if window.scroll_motion.moving() {
+                window.schedule_scroll_motion_tick();
+            }
+        });
     }
 
     fn schedule_touch_momentum_tick(&mut self) {

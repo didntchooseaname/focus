@@ -37,6 +37,7 @@ mod elements;
 mod executor;
 mod geometry;
 mod gestures;
+mod scroll_motion;
 mod global;
 mod input;
 mod inspector;
