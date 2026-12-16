@@ -180,6 +180,7 @@ pub struct Shell {
     pub ai_guard: Option<PathBuf>,
     pub ai_note: crate::ai::ActiveCell,
     rebuilding: bool,
+    pub(crate) loading: Option<crate::loading::Loading>,
     pub search_assist: Option<std::sync::Arc<dyn focus_view_search::assist::AssistBackend>>,
     pub find: Option<crate::find::FindBar>,
     pub code_decoration: Option<std::sync::Arc<crate::ops::OpsVariables>>,
@@ -331,6 +332,7 @@ impl Shell {
             ai_note: Default::default(),
             search_assist: None,
             rebuilding: false,
+            loading: None,
             find: None,
             code_decoration: None,
             link_preview: None,
@@ -636,12 +638,16 @@ impl Shell {
         };
         let history = self.history_config();
         self.applied_history = history;
-        let task =
-            cx.background_spawn(async move { Library::open(&root, ignore, external, history) });
+        let progress = self.start_loading(cx);
+        let reported = progress.clone();
+        let task = cx.background_spawn(async move {
+            Library::open(&root, ignore, external, history, &reported)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pending -= 1;
+                this.finish_loading(&progress, cx);
                 match result {
                     Ok(library) => this.vault_loaded(library, window, cx),
                     Err(error) => {
@@ -2436,6 +2442,7 @@ impl Render for Shell {
             .children(self.render_update(cx))
             .child(body)
             .child(self.render_statusbar(cx))
+            .children(self.render_loading(cx))
             .children(overlay)
             .children(self.render_preview(cx))
             .children(self.render_slash(window, cx))

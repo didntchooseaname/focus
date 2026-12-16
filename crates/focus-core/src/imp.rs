@@ -541,6 +541,7 @@ pub(crate) fn open(
     root: &Path,
     options: OpenOptions,
     external: ExternalLinks,
+    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Arc<Vault>> {
     let start = Instant::now();
     let root = dunce::canonicalize(root).map_err(|e| io_err(root, e))?;
@@ -646,6 +647,11 @@ pub(crate) fn open(
     drop(cache_by_path);
 
     let reparsed = std::sync::atomic::AtomicUsize::new(0);
+    let to_parse = slots.iter().filter(|slot| slot.cached.is_none()).count();
+    let parsed = std::sync::atomic::AtomicUsize::new(0);
+    if to_parse > 0 {
+        progress(0, to_parse);
+    }
     let entries: Vec<(bool, NoteEntry)> = slots
         .into_par_iter()
         .filter_map(|slot| {
@@ -664,12 +670,17 @@ pub(crate) fn open(
                     if !canvas {
                         reparsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    match read_lossy(&root.join(&slot.rec.rel)) {
-                        Ok(text) if canvas => canvas::parse(&text),
-                        Ok(text) => parse::parse(&text),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                        Err(_) => parse::Parsed::default(),
+                    let parsed_now = match read_lossy(&root.join(&slot.rec.rel)) {
+                        Ok(text) if canvas => Some(canvas::parse(&text)),
+                        Ok(text) => Some(parse::parse(&text)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => Some(parse::Parsed::default()),
+                    };
+                    let done = parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(32) || done == to_parse {
+                        progress(done, to_parse);
                     }
+                    parsed_now?
                 }
             };
             let entry = entry_from_parsed(slot.id, path, parsed, slot.rec.size, slot.rec.modified);

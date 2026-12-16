@@ -419,7 +419,7 @@ pub struct Vault {
 
 impl Vault {
     pub fn open(root: &Path, options: OpenOptions) -> Result<Arc<Vault>> {
-        imp::open(root, options, ExternalLinks::Skip)
+        imp::open(root, options, ExternalLinks::Skip, &|_, _| {})
     }
 
     pub fn open_with(
@@ -427,7 +427,16 @@ impl Vault {
         options: OpenOptions,
         external: ExternalLinks,
     ) -> Result<Arc<Vault>> {
-        imp::open(root, options, external)
+        imp::open(root, options, external, &|_, _| {})
+    }
+
+    pub fn open_reporting(
+        root: &Path,
+        options: OpenOptions,
+        external: ExternalLinks,
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<Arc<Vault>> {
+        imp::open(root, options, external, progress)
     }
 
     pub fn root(&self) -> &Path {

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 use focus_core::{NoteId, NoteMeta, OpenOptions, Vault, VaultError, VaultEvent};
@@ -10,6 +11,39 @@ pub struct Library {
     index: Arc<SearchIndex>,
     pub open_ms: f32,
     pub history_error: Option<VaultError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadStage {
+    Reading,
+    Indexing,
+}
+
+#[derive(Default)]
+pub struct LoadProgress {
+    stage: AtomicU8,
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl LoadProgress {
+    fn report(&self, stage: LoadStage, done: usize, total: usize) {
+        self.total.store(total, Ordering::Relaxed);
+        self.done.store(done.min(total), Ordering::Relaxed);
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    pub fn now(&self) -> (LoadStage, usize, usize) {
+        let stage = match self.stage.load(Ordering::Relaxed) {
+            0 => LoadStage::Reading,
+            _ => LoadStage::Indexing,
+        };
+        (
+            stage,
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
 }
 
 pub fn attach_ops_history(vault: &Vault) {
@@ -25,11 +59,13 @@ impl Library {
         ignore: Vec<String>,
         external: focus_core::ExternalLinks,
         history: Option<focus_core::HistoryConfig>,
+        progress: &LoadProgress,
     ) -> anyhow::Result<Library> {
         let cache_dir = focus_core::settings::cache_dir_for(root);
-        Library::open_in(root, cache_dir, ignore, external, history)
+        Library::open_reporting(root, cache_dir, ignore, external, history, progress)
     }
 
+    #[cfg(test)]
     pub fn open_in(
         root: &Path,
         cache_dir: PathBuf,
@@ -37,12 +73,30 @@ impl Library {
         external: focus_core::ExternalLinks,
         history: Option<focus_core::HistoryConfig>,
     ) -> anyhow::Result<Library> {
+        Library::open_reporting(
+            root,
+            cache_dir,
+            ignore,
+            external,
+            history,
+            &LoadProgress::default(),
+        )
+    }
+
+    fn open_reporting(
+        root: &Path,
+        cache_dir: PathBuf,
+        ignore: Vec<String>,
+        external: focus_core::ExternalLinks,
+        history: Option<focus_core::HistoryConfig>,
+        progress: &LoadProgress,
+    ) -> anyhow::Result<Library> {
         let started = Instant::now();
         if let Some(base) = cache_dir.parent() {
             crate::private::log_failure(base, crate::private::private_dir(base));
         }
         crate::private::log_failure(&cache_dir, crate::private::private_dir(&cache_dir));
-        let vault = Vault::open_with(
+        let vault = Vault::open_reporting(
             root,
             OpenOptions {
                 cache_dir: cache_dir.clone(),
@@ -50,6 +104,7 @@ impl Library {
                 watch: true,
             },
             external,
+            &|done, total| progress.report(LoadStage::Reading, done, total),
         )?;
         let history_error = history.and_then(|config| {
             vault
@@ -57,7 +112,9 @@ impl Library {
                 .err()
         });
         attach_ops_history(&vault);
-        let index = SearchIndex::open(vault.clone(), &cache_dir, &|_| {})?;
+        let index = SearchIndex::open(vault.clone(), &cache_dir, &|step| {
+            progress.report(LoadStage::Indexing, step.done, step.total)
+        })?;
         Ok(Library {
             vault,
             index,

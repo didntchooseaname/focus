@@ -24,6 +24,7 @@ mod ipc;
 mod kit;
 mod library;
 mod live;
+mod loading;
 mod loose;
 mod media;
 mod modal;

@@ -241,13 +241,20 @@ impl Postings {
         let mut docs = docs;
         docs.sort_unstable_by_key(|(id, _)| *id);
         const BATCH: usize = 8192;
+        const STEP: usize = 32;
         let mut done = 0;
+        progress(IndexProgress { done, total });
         for batch in docs.chunks(BATCH) {
+            let read = std::sync::atomic::AtomicUsize::new(done);
             let lists: Vec<Option<(Vec<u32>, [u32; SHARDS + 1])>> = batch
                 .par_iter()
                 .map_init(
                     || (Vec::new(), Vec::new()),
                     |(buf, tris), (id, _)| {
+                        let now = read.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if now.is_multiple_of(STEP) && now < total {
+                            progress(IndexProgress { done: now, total });
+                        }
                         let text = vault.read(*id).ok()?;
                         doc_trigrams(&text, buf, tris);
                         let mut bounds = [0u32; SHARDS + 1];
