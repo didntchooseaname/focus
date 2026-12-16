@@ -25,6 +25,15 @@ pub enum Step {
         pixels: f32,
         ms: u64,
     },
+    Wheel {
+        notches: i32,
+        every: u64,
+    },
+    Swipe {
+        pixels: f32,
+        ms: u64,
+    },
+    WheelAt(f32, f32),
     Stamp(Option<String>),
     Goto(String),
     Theme(bool),
@@ -234,6 +243,36 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                     _ => return Err(fail("expected: scroll <pixels> <duration ms>")),
                 },
                 _ => return Err(fail("expected: scroll <fraction> or scroll <pixels> <ms>")),
+            },
+            "wheel" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [notches] => Step::Wheel {
+                    notches: notches
+                        .parse()
+                        .map_err(|_| fail("expected: wheel <notches, down above 0> [ms between]"))?,
+                    every: 0,
+                },
+                [notches, every] => match (notches.parse(), every.parse()) {
+                    (Ok(notches), Ok(every)) => Step::Wheel { notches, every },
+                    _ => return Err(fail("expected: wheel <notches, down above 0> [ms between]")),
+                },
+                _ => return Err(fail("expected: wheel <notches, down above 0> [ms between]")),
+            },
+            "swipe" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [pixels, ms] => match (pixels.parse::<f32>(), ms.parse::<u64>()) {
+                    (Ok(pixels), Ok(ms)) if ms >= SWIPE_STEP_MS => Step::Swipe { pixels, ms },
+                    _ => return Err(fail("expected: swipe <pixels, down above 0> <ms, from 8>")),
+                },
+                _ => return Err(fail("expected: swipe <pixels, down above 0> <ms, from 8>")),
+            },
+            "wheel-at" => match rest
+                .split_whitespace()
+                .map(str::parse::<f32>)
+                .collect::<Vec<_>>()[..]
+            {
+                [Ok(x), Ok(y)] if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+                    Step::WheelAt(x, y)
+                }
+                _ => return Err(fail("expected: wheel-at <x from 0 to 1> <y from 0 to 1>")),
             },
             "stamp" => Step::Stamp((!rest.is_empty()).then(|| rest.to_string())),
             "goto" => Step::Goto(need("heading")?),
@@ -617,12 +656,61 @@ pub async fn run(shell: WeakEntity<Shell>, steps: Vec<(usize, Step)>, cx: &mut A
                     .await;
                 Ok(())
             }
+            Step::Wheel { notches, every } => {
+                let lines = -3. * notches.signum() as f32;
+                for notch in 0..notches.unsigned_abs() {
+                    if notch > 0 && *every > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(*every))
+                            .await;
+                    }
+                    let _ = cx.update(|window, cx| {
+                        scroll_input(
+                            gpui::ScrollDelta::Lines(gpui::point(0., lines)),
+                            gpui::TouchPhase::Moved,
+                            window,
+                            cx,
+                        )
+                    });
+                }
+                Ok(())
+            }
+            Step::Swipe { pixels, ms } => {
+                let steps = (*ms / SWIPE_STEP_MS).max(1);
+                let each = -pixels / steps as f32;
+                for _ in 0..steps {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(SWIPE_STEP_MS))
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        scroll_input(
+                            gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(each))),
+                            gpui::TouchPhase::Moved,
+                            window,
+                            cx,
+                        )
+                    });
+                }
+                let _ = cx.update(|window, cx| {
+                    scroll_input(
+                        gpui::ScrollDelta::Pixels(gpui::Point::default()),
+                        gpui::TouchPhase::Ended,
+                        window,
+                        cx,
+                    )
+                });
+                Ok(())
+            }
             Step::Mark(label) => {
                 crate::profile::mark(label);
                 Ok(())
             }
             Step::Stamp(label) => {
                 stamp(label.as_deref());
+                Ok(())
+            }
+            Step::WheelAt(x, y) => {
+                POINTER.set((*x, *y));
                 Ok(())
             }
             Step::ScrollBy { pixels, ms } => {
@@ -731,8 +819,15 @@ pub async fn run(shell: WeakEntity<Shell>, steps: Vec<(usize, Step)>, cx: &mut A
         if let Err(message) = outcome {
             eprintln!("focus: {}", script_error(line, &message));
         }
-        if !matches!(step, Step::ScrollBy { .. } | Step::Stamp(_) | Step::Snap(_))
-            && !matches!(steps.peek(), Some((_, Step::Codes(_))))
+        if !matches!(
+            step,
+            Step::ScrollBy { .. }
+                | Step::Wheel { .. }
+                | Step::Swipe { .. }
+                | Step::WheelAt(..)
+                | Step::Stamp(_)
+                | Step::Snap(_)
+        ) && !matches!(steps.peek(), Some((_, Step::Codes(_))))
         {
             cx.background_executor().timer(FRAME).await;
         }
@@ -1872,7 +1967,10 @@ impl Shell {
             | Step::Snap(_)
             | Step::Codes(_)
             | Step::Stamp(_)
-            | Step::ScrollBy { .. } => {}
+            | Step::ScrollBy { .. }
+            | Step::Wheel { .. }
+            | Step::Swipe { .. }
+            | Step::WheelAt(..) => {}
         }
         cx.notify();
         Ok(())
@@ -1927,6 +2025,31 @@ impl Shell {
         }
         serde_json::json!({ "views": views }).to_string()
     }
+}
+
+const SWIPE_STEP_MS: u64 = 8;
+
+thread_local! {
+    static POINTER: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.5, 0.5)) };
+}
+
+fn scroll_input(
+    delta: gpui::ScrollDelta,
+    touch_phase: gpui::TouchPhase,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let size = window.viewport_size();
+    let (x, y) = POINTER.get();
+    window.dispatch_event(
+        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position: gpui::point(size.width * x, size.height * y),
+            delta,
+            touch_phase,
+            ..Default::default()
+        }),
+        cx,
+    );
 }
 
 #[cfg(test)]
