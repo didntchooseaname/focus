@@ -13,8 +13,8 @@ use focus_search::{FuzzyHit, FuzzyScope, SearchIndex};
 use focus_view_reading::model::LinkGoal;
 use focus_view_reading::{LinkPreview, ReadingEvent, ReadingView, Resolver, Typesetting};
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Subscription, Task, Window, actions, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode,
+    ListAlignment, ListState, Subscription, Task, Window, actions, px,
 };
 use gpui_component::input::{InputEvent, TextareaState};
 
@@ -232,23 +232,15 @@ impl AiPanel {
         }
         let snapshot = services.editor.snapshot(cx);
         let list = ListState::new(0, ListAlignment::Top, px(240.));
+        list.set_follow_mode(FollowMode::Tail);
         let weak = cx.weak_entity();
-        let tracked = list.clone();
-        let last_offset = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
-        list.set_scroll_handler(move |_, _, cx| {
-            let offset = -tracked.scroll_px_offset_for_scrollbar().y;
-            let at_bottom = tracked.max_offset_for_scrollbar().y - offset <= px(4.);
-            let moved_up = offset + px(1.) < last_offset.get();
-            last_offset.set(offset);
-            weak.update(cx, |this, _| {
-                if at_bottom {
-                    this.follow = true;
-                    this.new_below = false;
-                } else if moved_up {
-                    this.follow = false;
-                }
-            })
-            .ok();
+        list.set_scroll_handler(move |event, _, cx| {
+            let following = event.is_following_tail;
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                weak.update(cx, |this, cx| this.sync_follow(following, cx))
+                    .ok();
+            });
         });
         let connected = backend.is_some();
         AiPanel {
@@ -688,7 +680,7 @@ impl AiPanel {
     ) {
         self.history_open = false;
         self.overlay = Overlay::None;
-        self.follow = true;
+        self.follow_tail();
         let wire_start = self.wire.len();
         self.wire.push(Message {
             role: Role::User,
@@ -877,7 +869,29 @@ impl AiPanel {
 
     pub(crate) fn touch(&mut self, ix: usize) {
         if ix < self.listed {
-            self.list.splice(ix..ix + 1, 1);
+            self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    pub(crate) fn follow_tail(&mut self) {
+        self.follow = true;
+        self.new_below = false;
+        self.list.set_follow_mode(FollowMode::Tail);
+    }
+
+    fn at_bottom(&self) -> bool {
+        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
+        self.list.max_offset_for_scrollbar().y - offset <= px(1.)
+    }
+
+    fn sync_follow(&mut self, following: bool, cx: &mut Context<Self>) {
+        let follow = following || self.at_bottom();
+        if follow != self.follow {
+            self.follow = follow;
+            if follow {
+                self.new_below = false;
+            }
+            cx.notify();
         }
     }
 
@@ -1412,13 +1426,17 @@ impl AiPanel {
             let height = self.list.viewport_bounds().size.height;
             self.list
                 .scroll_by(if down { height * 0.9 } else { -height * 0.9 });
+            if self.at_bottom() {
+                self.follow_tail();
+            } else {
+                self.follow = false;
+            }
         }
         cx.notify();
     }
 
     pub(crate) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.follow = true;
-        self.new_below = false;
+        self.follow_tail();
         cx.notify();
     }
 
@@ -1428,12 +1446,14 @@ impl AiPanel {
             let offset = self.history_scroll.offset();
             self.history_scroll
                 .set_offset(gpui::point(offset.x, if end { -max.y } else { px(0.) }));
+        } else if end {
+            self.follow_tail();
         } else {
-            let item_ix = if end { self.list.item_count() } else { 0 };
             self.list.scroll_to(gpui::ListOffset {
-                item_ix,
+                item_ix: 0,
                 offset_in_item: px(0.),
             });
+            self.follow = false;
         }
         cx.notify();
     }
@@ -1482,7 +1502,7 @@ impl AiPanel {
         self.overlay = Overlay::None;
         self.listed = 0;
         self.list.reset(0);
-        self.follow = true;
+        self.follow_tail();
         cx.notify();
     }
 
@@ -1608,6 +1628,7 @@ impl AiPanel {
         self.model = conversation.model;
         self.listed = 0;
         self.list.reset(0);
+        self.follow_tail();
         cx.notify();
     }
 
@@ -1840,6 +1861,10 @@ fn rebuild_entries(messages: &[Message]) -> Vec<Entry> {
     }
     entries
 }
+
+#[cfg(test)]
+#[path = "panel_scroll_tests.rs"]
+mod scroll_tests;
 
 #[cfg(test)]
 mod tests {

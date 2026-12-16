@@ -6,9 +6,9 @@ use focus_kit::{
     Tooltip, Type, diff_marker, diff_row, icon, menu, menu_separator, size,
 };
 use gpui::{
-    AnyElement, App, Context, Div, Focusable, InteractiveElement, IntoElement, ListOffset,
-    MouseButton, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, list, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Focusable, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    list, prelude::FluentBuilder, px,
 };
 use gpui_component::input::Textarea;
 
@@ -90,15 +90,6 @@ impl Render for AiPanel {
             self.new_below = true;
         }
         self.last_extent = extent;
-        if self.follow && count > 0 {
-            let list = self.list.clone();
-            window.on_next_frame(move |_, _| {
-                list.scroll_to(ListOffset {
-                    item_ix: count - 1,
-                    offset_in_item: px(1.0e6),
-                })
-            });
-        }
 
         let body: AnyElement = if self.history_open {
             self.history_view(&t, dir, cx)
