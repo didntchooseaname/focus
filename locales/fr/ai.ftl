@@ -149,6 +149,7 @@ ai-error-protocol = { $provider } a envoyé une réponse que Focus ne peut pas l
 ai-error-refused = Le modèle a refusé cette demande (catégorie : { $category }). Reformulez-la ou choisissez un autre modèle.
 ai-error-no-model = Aucun modèle n'est réglé pour { $provider } et aucun ne peut être choisi à votre place. Réglez le modèle dans Réglages › IA, puis réessayez.
 ai-tools-disabled = Ce modèle n'accepte pas les outils : Focus a renvoyé la demande sans eux.
+ai-step-limit = La réponse a utilisé toutes ses étapes d'outils avant de finir. Écrivez « continue » pour reprendre, ou augmentez « Étapes d'outils au plus » dans Réglages › IA.
 ai-effort = Effort de raisonnement
 ai-effort-off = Aucun
 ai-effort-low = Faible

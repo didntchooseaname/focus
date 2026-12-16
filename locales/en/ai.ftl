@@ -149,6 +149,7 @@ ai-error-protocol = { $provider } sent a response Focus cannot read: { $message 
 ai-error-refused = The model declined this request (category: { $category }). Rephrase it or choose another model.
 ai-error-no-model = No model is set for { $provider }, and none can be chosen for you. Set the model in Settings › AI, then try again.
 ai-tools-disabled = This model does not accept tools: Focus sent the request again without them.
+ai-step-limit = The answer used all its tool steps before finishing. Write “continue” to resume, or raise “Most tool steps” in Settings › AI.
 ai-effort = Reasoning effort
 ai-effort-off = None
 ai-effort-low = Low

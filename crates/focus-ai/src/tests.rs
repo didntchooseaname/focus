@@ -769,7 +769,7 @@ fn agent_truncates_large_tool_results_on_a_char_boundary() {
 }
 
 #[test]
-fn agent_withholds_tools_on_the_last_step() {
+fn agent_withholds_tools_on_the_last_step_but_still_returns_the_reasoning() {
     let server = Server::start(vec![tool_reply(&[("a", "list_tags", "{}")]), ok_reply()]);
     let host = ScriptedHost {
         calls: Mutex::new(Vec::new()),
@@ -790,7 +790,135 @@ fn agent_withholds_tools_on_the_last_step() {
     let last: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
     assert!(first.get("tools").is_some());
     assert!(last.get("tools").is_none());
+    assert_eq!(last["messages"][1]["reasoning_content"], "je cherche");
     assert_eq!(messages.last().unwrap().content, "ok");
+}
+
+const DSML_CALL: &str =
+    "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_tags\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
+fn dsml_reply(before: &str) -> Reply {
+    let mut events = vec![chunk(
+        r#"{"role":"assistant","content":"","reasoning_content":"encore"}"#,
+        "null",
+        "null",
+    )];
+    let text = format!("{before}{DSML_CALL}");
+    let chars: Vec<char> = text.chars().collect();
+    for piece in chars.chunks(4) {
+        let piece: String = piece.iter().collect();
+        let delta = serde_json::json!({ "content": piece }).to_string();
+        events.push(chunk(&delta, "null", "null"));
+    }
+    events.push(chunk(r#"{"content":""}"#, r#""stop""#, USAGE));
+    let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+    Reply::sse(&refs)
+}
+
+#[test]
+fn calls_written_in_the_text_are_run_as_tools_and_never_shown() {
+    let server = Server::start(vec![dsml_reply("Je vérifie.\n"), ok_reply()]);
+    let host = ScriptedHost {
+        calls: Mutex::new(Vec::new()),
+        outcome: |_| ToolOutcome::Ok("#a".into()),
+    };
+    let mut messages = base_messages();
+    let mut events = Vec::new();
+    agent::run(
+        &client(&server),
+        &mut messages,
+        &host,
+        5,
+        &Cancel::new(),
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), ["list_tags"]);
+    let shown: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Stream(StreamEvent::Content(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, "Je vérifie.\nok");
+    assert_eq!(messages[1].content, "Je vérifie.");
+    assert_eq!(messages[1].tool_calls[0].name, "list_tags");
+    assert_eq!(
+        messages[2].tool_call_id.as_deref(),
+        Some(messages[1].tool_calls[0].id.as_str())
+    );
+    let second: serde_json::Value = serde_json::from_str(&server.requests()[1].1).unwrap();
+    assert!(!second.to_string().contains("DSML"));
+}
+
+#[test]
+fn the_last_step_asks_for_an_answer_and_drops_calls_the_model_still_writes() {
+    let server = Server::start(vec![
+        tool_reply(&[("a", "list_tags", "{}")]),
+        dsml_reply(""),
+    ]);
+    let host = ScriptedHost {
+        calls: Mutex::new(Vec::new()),
+        outcome: |_| ToolOutcome::Ok("#a".into()),
+    };
+    let mut messages = base_messages();
+    let mut events = Vec::new();
+    agent::run(
+        &client(&server),
+        &mut messages,
+        &host,
+        2,
+        &Cancel::new(),
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), ["list_tags"]);
+    let last: serde_json::Value = serde_json::from_str(&server.requests()[1].1).unwrap();
+    let sent = last["messages"].as_array().unwrap();
+    assert!(
+        sent.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Do not call any tool")
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::StepLimit)));
+    assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, AgentEvent::Stream(StreamEvent::Content(t)) if t.contains("DSML"))
+        )
+    );
+    assert_eq!(messages.last().unwrap().role, Role::Tool);
+    assert_eq!(messages.last().unwrap().content, "#a");
+}
+
+#[test]
+fn the_effort_level_reaches_each_provider_in_its_own_field() {
+    let body = |provider: Provider, effort: Effort| {
+        let mut config = Config::for_provider(provider, ApiKey::new("sk-x"));
+        config.effort = effort;
+        serde_json::from_str::<serde_json::Value>(&wire::chat_body(&config, &user("?"))).unwrap()
+    };
+    let deepseek = body(Provider::DeepSeek, Effort::Max);
+    assert_eq!(deepseek["thinking"]["type"], "enabled");
+    assert_eq!(deepseek["reasoning_effort"], "max");
+    let off = body(Provider::DeepSeek, Effort::Off);
+    assert_eq!(off["thinking"]["type"], "disabled");
+    assert!(off.get("reasoning_effort").is_none());
+    for provider in [Provider::OpenCode, Provider::OpenCodeGo] {
+        assert_eq!(body(provider, Effort::Off)["reasoning_effort"], "none");
+        assert_eq!(body(provider, Effort::Low)["reasoning_effort"], "low");
+        assert!(body(provider, Effort::High).get("thinking").is_none());
+    }
+    for provider in [Provider::OpenAi, Provider::Ollama, Provider::Compatible] {
+        assert!(
+            body(provider, Effort::Max)
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+    assert_eq!(Effort::from_index(Effort::Max.index()), Some(Effort::Max));
 }
 
 #[test]

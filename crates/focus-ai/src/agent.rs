@@ -20,10 +20,13 @@ pub enum AgentEvent {
         call_id: String,
         outcome: ToolOutcome,
     },
+    StepLimit,
     TurnFinished,
 }
 
 pub const MAX_TOOL_RESULT_BYTES: usize = 24_000;
+
+const LAST_STEP: &str = "\n\n[Focus] No tool call is left for this answer. Do not call any tool: answer the user now in Markdown with what you found, and say what remains to be checked.";
 
 pub fn run(
     client: &Client,
@@ -40,17 +43,31 @@ pub fn run(
             return Err(Error::Cancelled);
         }
         let last = step + 1 >= max_steps.max(1);
-        let request = ChatRequest {
+        let mut request = ChatRequest {
             messages: messages.clone(),
             tools: if last { Vec::new() } else { specs.clone() },
             json: false,
         };
-        let assistant = client.chat_stream(&request, cancel, &mut |event| {
+        if last
+            && !specs.is_empty()
+            && let Some(result) = request.messages.last_mut().filter(|m| m.role == Role::Tool)
+        {
+            result.content.push_str(LAST_STEP);
+        }
+        let mut assistant = client.chat_stream(&request, cancel, &mut |event| {
             if let StreamEvent::Usage(usage) = &event {
                 add(&mut total, usage);
             }
             on_event(AgentEvent::Stream(event));
         })?;
+        if last && !assistant.tool_calls.is_empty() {
+            assistant.tool_calls.clear();
+            on_event(AgentEvent::StepLimit);
+            if assistant.content.trim().is_empty() {
+                on_event(AgentEvent::TurnFinished);
+                return Ok(total);
+            }
+        }
         let calls = assistant.tool_calls.clone();
         messages.push(assistant);
         if calls.is_empty() {

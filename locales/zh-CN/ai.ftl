@@ -145,6 +145,7 @@ ai-error-protocol = { $provider } 返回了 Focus 无法读取的响应：{ $mes
 ai-error-refused = 模型拒绝了此请求（类别：{ $category }）。请改写或选择其他模型。
 ai-error-no-model = 未为 { $provider } 设置模型，也无法自动选择。请在设置 › AI 中设置模型，然后重试。
 ai-tools-disabled = 此模型不接受工具：Focus 已在不带工具的情况下重新发送请求。
+ai-step-limit = 回答在完成前已用完所有工具步数。输入“继续”以接着进行，或在 设置 › AI 中提高“最大工具步数”。
 ai-effort = 推理强度
 ai-effort-off = 无
 ai-effort-low = 低

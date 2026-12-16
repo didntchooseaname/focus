@@ -1100,6 +1100,10 @@ impl AiPanel {
                 assistant.close_reasoning();
                 assistant.parts.push(Part::Notice("ai-tools-disabled"));
             }
+            AgentEvent::StepLimit => {
+                assistant.close_reasoning();
+                assistant.parts.push(Part::Notice("ai-step-limit"));
+            }
             AgentEvent::ToolStarted(call) => {
                 assistant.close_reasoning();
                 assistant.parts.push(Part::Tool(ToolLine {

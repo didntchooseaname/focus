@@ -24,6 +24,7 @@ pub struct Accumulator {
     calls: Vec<(u64, PendingCall)>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
+    gate: crate::dsml::Gate,
 }
 
 impl Accumulator {
@@ -69,7 +70,10 @@ impl Accumulator {
                 .filter(|t| !t.is_empty())
             {
                 self.content.push_str(text);
-                emit(StreamEvent::Content(text.to_string()));
+                let shown = self.gate.push(text);
+                if !shown.is_empty() {
+                    emit(StreamEvent::Content(shown));
+                }
             }
             if let Some(fragments) = delta.get("tool_calls").and_then(Value::as_array) {
                 for fragment in fragments {
@@ -123,6 +127,31 @@ impl Accumulator {
     }
 
     pub fn finish(mut self, emit: &mut dyn FnMut(StreamEvent)) -> Message {
+        let rest = self.gate.finish();
+        if !rest.is_empty() {
+            emit(StreamEvent::Content(rest));
+        }
+        if let Some(split) = crate::dsml::split(&self.content) {
+            self.content = split.text;
+            if self.calls.is_empty() {
+                self.calls = split
+                    .calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, call)| {
+                        (
+                            index as u64,
+                            PendingCall {
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                                emitted: false,
+                            },
+                        )
+                    })
+                    .collect();
+            }
+        }
         self.flush_calls(emit);
         if let Some(usage) = self.usage.take() {
             emit(StreamEvent::Usage(usage));
