@@ -5,13 +5,18 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
+use std::ops::Range;
+
 use super::inplace::Edit;
 use super::{ReadingView, Row};
 use crate::blockmove::{self, Group};
 use crate::model::Node;
 
-const HIT: f32 = 28.;
-const SQUARE: f32 = 26.;
+const GRIP: f32 = 16.;
+const PLUS: f32 = 16.;
+const TALL: f32 = 22.;
+const NEAR: f32 = 4.;
+const PAIR: f32 = 2.;
 const STRIP: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,14 +147,19 @@ impl ReadingView {
         None
     }
 
-    fn handle_start(&self) -> f32 {
+    fn text_start(&self, at: &HandleAt, rtl: bool) -> f32 {
         let gutter = self.gutter();
-        let pad = f32::from(size::SHEET_PAD);
-        if gutter >= pad {
-            gutter - pad + 1.
-        } else {
-            (gutter - HIT).max(0.)
+        match at.inset {
+            Some(inset) if rtl => (self.width - f32::from(inset.right())).max(gutter),
+            Some(inset) => f32::from(inset.left()).max(gutter),
+            None => gutter,
         }
+    }
+
+    fn handle_starts(&self, at: &HandleAt, rtl: bool) -> (f32, Option<f32>) {
+        let grip = self.text_start(at, rtl) - NEAR - GRIP;
+        let plus = grip - PAIR - PLUS;
+        (grip.max(0.), (plus >= 0.).then_some(plus))
     }
 
     fn first_line(&self, node: &Node, t: &Tokens) -> f32 {
@@ -222,21 +232,27 @@ impl ReadingView {
             };
             let held = dragged.is_some();
             let pointed = held || self.handle_pointed;
-            let place = super::blocks::dir_of(std::slice::from_ref(&item.node))
-                .start(div().absolute(), px(self.handle_start()));
-            place
+            let dir = super::blocks::dir_of(std::slice::from_ref(&item.node));
+            let (grip_at, plus_at) = self.handle_starts(&at, dir.rtl);
+            let top = px(top + (line - TALL) / 2.);
+            let grip = dir
+                .start(div().absolute(), px(grip_at))
                 .id(("block-handle", row.item))
-                .group("block-handle")
-                .top(px(top + (line - HIT) / 2.))
-                .size(px(HIT))
+                .top(top)
+                .w(px(GRIP))
+                .h(px(TALL))
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(size::RADIUS)
                 .cursor(if held {
                     CursorStyle::ClosedHand
                 } else {
                     CursorStyle::OpenHand
                 })
+                .text_color(if pointed { t.ink } else { t.ink_3 })
+                .when(pointed, |this| this.bg(t.card_2))
+                .hover(move |s| s.bg(card).text_color(ink))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
@@ -244,18 +260,34 @@ impl ReadingView {
                         this.press_handle(at, window, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .size(px(SQUARE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(size::RADIUS)
-                        .text_color(if pointed { t.ink } else { t.ink_3 })
-                        .when(pointed, |this| this.bg(t.card_2))
-                        .group_hover("block-handle", move |s| s.bg(card).text_color(ink))
-                        .child(icon(Icon::GRIP_VERTICAL, size::ICON_DENSE)),
-                )
+                .child(icon(Icon::GRIP_VERTICAL, size::ICON_SMALL));
+            let plus = plus_at.filter(|_| !held).map(|plus_at| {
+                dir.start(div().absolute(), px(plus_at))
+                    .id(("block-plus", row.item))
+                    .top(top)
+                    .w(px(PLUS))
+                    .h(px(TALL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(size::RADIUS)
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(t.ink_3)
+                    .hover(move |s| s.bg(card).text_color(ink))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.press_plus(at, window, cx);
+                        }),
+                    )
+                    .child(icon(Icon::PLUS, size::ICON_SMALL))
+            });
+            div()
+                .absolute()
+                .inset_0()
+                .child(grip)
+                .children(plus)
                 .into_any_element()
         });
         (background, handle)
@@ -265,12 +297,27 @@ impl ReadingView {
         let Some(field) = self.in_place.clone() else {
             return;
         };
-        let Some(built) = self.built.clone() else {
+        let text = field.read(cx).text().to_string();
+        let Some((group, from)) = self.handle_unit(at, &text) else {
             return;
         };
-        let text = field.read(cx).text().to_string();
-        let outline = blockmove::outline(&text);
-        let found = match at.entry {
+        window.focus(&self.focus, cx);
+        self.handle_hover = Some(at);
+        self.handle_drag = Some(HandleDrag {
+            at,
+            group,
+            from,
+            text,
+            slot: None,
+            tried: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    fn handle_unit(&self, at: HandleAt, text: &str) -> Option<(Group, usize)> {
+        let built = self.built.as_ref()?;
+        let outline = blockmove::outline(text);
+        match at.entry {
             Some(line) => outline
                 .item_starting(line)
                 .map(|(group, from)| (group.clone(), from)),
@@ -295,21 +342,38 @@ impl ReadingView {
                     .and_then(|line| group.starting(line))
                     .map(|from| (group, from))
             }
-        };
-        let Some((group, from)) = found else {
+        }
+    }
+
+    fn press_plus(&mut self, at: HandleAt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.in_place.clone() else {
             return;
         };
-        window.focus(&self.focus, cx);
-        self.handle_hover = Some(at);
-        self.handle_drag = Some(HandleDrag {
-            at,
-            group,
-            from,
-            text,
-            slot: None,
-            tried: Vec::new(),
-        });
-        cx.notify();
+        let text = field.read(cx).text().to_string();
+        let Some((group, from)) = self.handle_unit(at, &text) else {
+            return;
+        };
+        let Some(lines) = group.units.get(from) else {
+            return;
+        };
+        let (at_byte, inserted) = slash_line_after(&text, lines.end);
+        let caret = at_byte + inserted.find('/').map_or(inserted.len(), |slash| slash + 1);
+        self.handle_hover = None;
+        self.replace_in_place(at_byte..at_byte, &inserted, caret..caret, window, cx);
+        self.plus_slash = Some((at_byte, inserted));
+        self.start_editing(window, cx);
+    }
+
+    pub fn take_plus_slash(&mut self, anchor: usize, cx: &gpui::App) -> Option<Range<usize>> {
+        let (start, inserted) = self.plus_slash.take()?;
+        let slash = start + inserted.find('/')?;
+        let text = self.field()?.read(cx).text().to_string();
+        let end = start + inserted.len();
+        (slash == anchor && text.get(start..end) == Some(inserted.as_str())).then_some(start..end)
+    }
+
+    pub fn forget_plus_slash(&mut self) {
+        self.plus_slash = None;
     }
 
     fn places(&self, drag: &HandleDrag) -> Vec<(usize, Pixels)> {
@@ -518,6 +582,31 @@ impl ReadingView {
         Ok(())
     }
 
+    pub fn script_press_plus(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.hover_handle(at, cx);
+        let target = self
+            .handle_hover
+            .ok_or("no block handle shows there, so no plus either")?;
+        let rtl = self
+            .built
+            .as_ref()
+            .and_then(|built| built.items.get(target.item))
+            .is_some_and(|item| super::blocks::dir_of(std::slice::from_ref(&item.node)).rtl);
+        if self.handle_starts(&target, rtl).1.is_none() {
+            return Err("the margin is too narrow for the plus".into());
+        }
+        self.press_plus(target, window, cx);
+        if self.plus_slash.is_none() {
+            return Err("the plus inserted no line".into());
+        }
+        Ok(())
+    }
+
     pub fn script_point_handle(
         &mut self,
         at: Point<Pixels>,
@@ -618,5 +707,66 @@ impl ReadingView {
             cx,
         );
         true
+    }
+}
+
+fn slash_line_after(text: &str, end_line: u32) -> (usize, String) {
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let line_end = |i: usize| starts.get(i + 1).map_or(text.len(), |next| next - 1);
+    let mut last = (end_line as usize).saturating_sub(1).min(starts.len() - 1);
+    while last > 0 && text[starts[last]..line_end(last)].trim().is_empty() {
+        last -= 1;
+    }
+    let mut at = line_end(last);
+    if text[..at].ends_with('\r') {
+        at -= 1;
+    }
+    let rest = &text[at..];
+    let following = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'));
+    let spaced = following.is_none_or(|f| f.lines().next().is_none_or(|l| l.trim().is_empty()));
+    let inserted = if spaced { "\n\n/" } else { "\n\n/\n" };
+    (at, inserted.to_string())
+}
+
+#[cfg(test)]
+mod plus_tests {
+    use super::slash_line_after;
+
+    fn insert(text: &str, end_line: u32) -> String {
+        let (at, inserted) = slash_line_after(text, end_line);
+        format!("{}{}{}", &text[..at], inserted, &text[at..])
+    }
+
+    #[test]
+    fn a_slash_line_follows_the_block_with_a_blank_line_on_each_side() {
+        assert_eq!(insert("# Title\n\nBody\n", 1), "# Title\n\n/\n\nBody\n");
+        assert_eq!(insert("# Title\nBody\n", 1), "# Title\n\n/\n\nBody\n");
+        assert_eq!(insert("One\ntwo\n\nThree", 2), "One\ntwo\n\n/\n\nThree");
+    }
+
+    #[test]
+    fn a_slash_line_after_the_last_block_ends_the_note() {
+        assert_eq!(insert("Only", 1), "Only\n\n/");
+        assert_eq!(insert("Only\n", 1), "Only\n\n/\n");
+        assert_eq!(insert("A\n\nB\n\n\n", 3), "A\n\nB\n\n/\n\n\n");
+    }
+
+    #[test]
+    fn blank_lines_closing_the_block_are_skipped() {
+        assert_eq!(insert("A\n\n\nB", 3), "A\n\n/\n\n\nB");
+    }
+
+    #[test]
+    fn a_list_entry_gets_its_slash_line_below_it() {
+        assert_eq!(insert("- a\n- b\n", 1), "- a\n\n/\n\n- b\n");
+    }
+
+    #[test]
+    fn crlf_lines_are_not_split() {
+        assert_eq!(insert("A\r\nB\r\n", 1), "A\n\n/\n\r\nB\r\n");
     }
 }

@@ -2268,9 +2268,9 @@ impl Shell {
             },
             {
                 let weak = cx.entity().downgrade();
-                move |_, cx| {
+                move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.slash = None;
+                        shell.close_slash(window, cx);
                         cx.notify();
                     });
                 }

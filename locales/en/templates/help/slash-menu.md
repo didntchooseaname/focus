@@ -1,6 +1,6 @@
 # The slash menu
 
-Typing `/` at the start of a line or after a space, in the source editor, opens a menu under the cursor. Back to [[index|Help]].
+Typing `/` at the start of a line or after a space, in the source editor, opens a menu under the cursor. In the live view, the `+` left of a block's handle opens the same menu on a new line below the block; Escape takes the line away again. Back to [[index|Help]].
 
 ## Using it
 

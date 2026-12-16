@@ -535,7 +535,7 @@ impl Shell {
             }
         }
         if self.slash.is_some() && self.editor_focused(window, cx).is_none() {
-            self.slash = None;
+            self.close_slash(window, cx);
             cx.notify();
             return false;
         }
@@ -563,7 +563,7 @@ impl Shell {
                     menu.editor
                         .clone()
                         .update(cx, |editor, cx| editor.source_if_unseen(cx));
-                    self.slash = None;
+                    self.close_slash(window, cx);
                 }
                 _ => return false,
             }
@@ -653,10 +653,30 @@ impl Shell {
         }
     }
 
+    pub fn close_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.slash.take() else {
+            return;
+        };
+        let reading = menu.editor.read(cx).reading.clone();
+        let Some(range) =
+            reading.update(cx, |reading, cx| reading.take_plus_slash(menu.anchor, cx))
+        else {
+            return;
+        };
+        menu.editor.update(cx, |editor, cx| {
+            editor.replace_range(range, "", 0, window, cx)
+        });
+    }
+
     pub fn pick_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.slash.take() else {
             return;
         };
+        menu.editor
+            .read(cx)
+            .reading
+            .clone()
+            .update(cx, |reading, _| reading.forget_plus_slash());
         let Some(hit) = menu.hits.get(index) else {
             return;
         };

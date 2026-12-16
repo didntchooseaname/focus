@@ -139,6 +139,7 @@ pub enum HandleStep {
     Point(String),
     Press(String),
     Move(String, Option<bool>),
+    Plus(String),
     Drop,
 }
 
@@ -472,11 +473,12 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                     HandleStep::Move(target.to_string(), nudge)
                 }
                 Some(("point", target)) => HandleStep::Point(target.trim().to_string()),
+                Some(("plus", target)) => HandleStep::Plus(target.trim().to_string()),
                 _ if rest == "drop" => HandleStep::Drop,
                 _ if !rest.is_empty() => HandleStep::Press(rest.to_string()),
                 _ => {
                     return Err(fail(
-                        "expected: <target>, point <target>, move [above|below] <target>, or drop",
+                        "expected: <target>, point <target>, plus <target>, move [above|below] <target>, or drop",
                     ));
                 }
             }),
@@ -1198,6 +1200,11 @@ impl Shell {
                         };
                         let at = at + gpui::point(gpui::px(0.), gpui::px(dy));
                         reading.update(cx, |reading, cx| reading.script_drag_handle(at, cx))?;
+                    }
+                    HandleStep::Plus(target) => {
+                        let (_, at) = self.reading_point(target, cx)?;
+                        reading
+                            .update(cx, |reading, cx| reading.script_press_plus(at, window, cx))?;
                     }
                     HandleStep::Drop => {
                         reading.update(cx, |reading, cx| reading.script_drop_handle(window, cx))?;
