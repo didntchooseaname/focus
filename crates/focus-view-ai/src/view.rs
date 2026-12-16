@@ -170,6 +170,12 @@ impl Render for AiPanel {
 impl AiPanel {
     fn header(&self, t: &Tokens, dir: Dir, cx: &mut Context<Self>) -> Div {
         let has_conversation = !self.wire.is_empty();
+        let ready = self.live_backend().is_some();
+        let (label, hint, glyph) = if ready {
+            (self.model.clone(), t_("ai-model"), Icon::CHEVRON_DOWN)
+        } else {
+            (t_("ai-setup"), t_("ai-setup-tip"), Icon::SETTINGS)
+        };
         dir.row()
             .items_center()
             .flex_none()
@@ -191,17 +197,18 @@ impl AiPanel {
                         .cursor_pointer()
                         .text_color(t.ink_2)
                         .hover(move |s| s.bg(t.card_2).text_color(t.ink))
-                        .tooltip(tip(t_("ai-model")))
+                        .tooltip(tip(hint))
                         .on_click(
                             cx.listener(|this, _, _, cx| this.toggle_overlay(Overlay::Models, cx)),
                         )
                         .child(
                             div()
                                 .min_w_0()
-                                .mono_sm()
-                                .child(focus_kit::ellipsis(self.model.clone())),
+                                .when(ready, |label| label.mono_sm())
+                                .when(!ready, |label| label.ui_sm())
+                                .child(focus_kit::ellipsis(label)),
                         )
-                        .child(icon(Icon::CHEVRON_DOWN, size::ICON_SMALL)),
+                        .child(icon(glyph, size::ICON_SMALL)),
                 ),
             )
             .child(
@@ -253,12 +260,14 @@ impl AiPanel {
                     .text_color(t.ink)
                     .child(t_("ai-no-key-title")),
             )
-            .child(div().ui_sm().text_color(t.ink_3).child(t_args(
-                "ai-no-key-body",
-                &[("provider", Arg::from(self.settings.provider.spec().label))],
-            )))
             .child(
-                Button::new("ai-open-settings", t_("ai-no-key-open"))
+                div()
+                    .ui_sm()
+                    .text_color(t.ink_3)
+                    .child(t_("ai-no-key-body")),
+            )
+            .child(
+                Button::new("ai-open-settings", t_("ai-setup"))
                     .icon(Icon::SETTINGS)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AiEvent::OpenSettings))),
             )
@@ -1181,7 +1190,13 @@ impl AiPanel {
                         let tokens = i64::from(
                             self.usage_total.prompt_tokens + self.usage_total.completion_tokens,
                         );
-                        let cost = focus_ai::estimate_cost_usd(&self.model, &self.usage_total)
+                        let cost = self
+                            .settings
+                            .provider
+                            .filter(|p| p.list_prices())
+                            .and_then(|_| {
+                                focus_ai::estimate_cost_usd(&self.model, &self.usage_total)
+                            })
                             .map_or_else(String::new, |c| {
                                 format!("${}", focus_i18n::format_decimal(c, 4))
                             });
@@ -1225,22 +1240,25 @@ impl AiPanel {
             .border_color(t.line)
             .children(chip_row)
             .children(mention)
-            .children(self.settings.ops_mode.then(|| {
-                let provider = ("provider", Arg::from(self.settings.provider.spec().label));
-                let url = ("url", Arg::from(self.settings.base_url.as_str()));
-                let (short, detail) = if focus_ai::Provider::is_loopback(&self.settings.base_url) {
-                    ("ai-ops-reminder-local", "ai-ops-reminder-local-detail")
-                } else {
-                    ("ai-ops-reminder", "ai-ops-reminder-detail")
-                };
-                let args = [provider, url];
-                div()
-                    .id("ai-ops-reminder")
-                    .ui_xs()
-                    .text_color(t.ink_3)
-                    .tooltip(tip(t_args(detail, &args)))
-                    .child(focus_kit::ellipsis(t_args(short, &args)))
-            }))
+            .children(
+                (self.settings.ops_mode && self.settings.provider.is_some()).then(|| {
+                    let provider = ("provider", Arg::from(self.settings.provider_label()));
+                    let url = ("url", Arg::from(self.settings.base_url.as_str()));
+                    let (short, detail) =
+                        if focus_ai::Provider::is_loopback(&self.settings.base_url) {
+                            ("ai-ops-reminder-local", "ai-ops-reminder-local-detail")
+                        } else {
+                            ("ai-ops-reminder", "ai-ops-reminder-detail")
+                        };
+                    let args = [provider, url];
+                    div()
+                        .id("ai-ops-reminder")
+                        .ui_xs()
+                        .text_color(t.ink_3)
+                        .tooltip(tip(t_args(detail, &args)))
+                        .child(focus_kit::ellipsis(t_args(short, &args)))
+                }),
+            )
             .child(input_box)
             .child(toolbar)
     }
@@ -1298,13 +1316,12 @@ impl AiPanel {
     }
 
     fn models_menu(&self, t: &Tokens, dir: Dir, cx: &mut Context<Self>) -> AnyElement {
-        let mut models = if self.models.is_empty() {
-            vec![
+        let mut models = match self.settings.provider {
+            Some(focus_ai::Provider::DeepSeek) if self.models.is_empty() => vec![
                 focus_ai::MODEL_FLASH.to_string(),
                 focus_ai::MODEL_PRO.to_string(),
-            ]
-        } else {
-            self.models.clone()
+            ],
+            _ => self.models.clone(),
         };
         if !models.contains(&self.model) {
             models.insert(0, self.model.clone());

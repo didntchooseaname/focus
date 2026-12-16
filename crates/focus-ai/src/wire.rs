@@ -4,11 +4,12 @@ use crate::provider::{BudgetField, Provider};
 use crate::{Balance, ChatRequest, Config, Error, Message, ModelInfo, Role};
 
 pub fn chat_body(config: &Config, request: &ChatRequest) -> String {
-    let send_reasoning = !request.tools.is_empty() && config.provider == Provider::DeepSeek;
+    let returned = reasoning_returned(config.provider, &request.messages);
     let messages: Vec<Value> = request
         .messages
         .iter()
-        .map(|m| message(m, send_reasoning))
+        .zip(returned)
+        .map(|(m, send_reasoning)| message(m, send_reasoning))
         .collect();
     let spec = config.provider.spec();
     let mut body = json!({
@@ -49,6 +50,27 @@ pub fn chat_body(config: &Config, request: &ChatRequest) -> String {
         map.insert("response_format".into(), json!({ "type": "json_object" }));
     }
     body.to_string()
+}
+
+fn reasoning_returned(provider: Provider, messages: &[Message]) -> Vec<bool> {
+    let mut returned = vec![false; messages.len()];
+    if !provider.returns_reasoning() {
+        return returned;
+    }
+    let mut start = 0;
+    for end in 1..=messages.len() {
+        if end < messages.len() && messages[end].role != Role::User {
+            continue;
+        }
+        let turn = &messages[start..end];
+        if turn.iter().any(|m| !m.tool_calls.is_empty()) {
+            for (index, m) in turn.iter().enumerate() {
+                returned[start + index] = m.role == Role::Assistant;
+            }
+        }
+        start = end;
+    }
+    returned
 }
 
 fn message(message: &Message, send_reasoning: bool) -> Value {
@@ -117,9 +139,25 @@ pub fn parse_models(text: &str) -> Result<Vec<ModelInfo>, Error> {
         .ok_or_else(|| Error::Protocol("model list: missing `data` field".into()))?;
     Ok(data
         .iter()
+        .filter(|m| speaks_chat(m) && !free_tier(m))
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .map(|id| ModelInfo { id: id.to_string() })
         .collect())
+}
+
+fn speaks_chat(model: &Value) -> bool {
+    model
+        .get("api")
+        .and_then(Value::as_object)
+        .is_none_or(|apis| apis.contains_key("chat-completions"))
+}
+
+fn free_tier(model: &Value) -> bool {
+    let id = model.get("id").and_then(Value::as_str).unwrap_or_default();
+    let price = |path: &str| model.pointer(path).and_then(Value::as_f64);
+    let unpaid = price("/cost/text/input/price") == Some(0.0)
+        && price("/cost/text/output/price") == Some(0.0);
+    id.ends_with("-free") || (unpaid && model.get("go").is_none())
 }
 
 pub fn parse_output_limit(text: &str) -> Option<u32> {

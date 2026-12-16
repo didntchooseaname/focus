@@ -42,7 +42,7 @@ A trigram index kept on disk finds a word among 100,000 notes in 5.0 ms at the m
 
 ### An assistant you control
 
-You choose the model: DeepSeek, OpenAI, Anthropic, or one on your own machine through Ollama, LM Studio or vLLM. Secrets are masked before a request leaves, the notes sent are shown as chips, and a write the model proposes waits for your confirmation. One switch in the settings turns every AI feature off.
+You choose the model: DeepSeek, OpenCode (pay as you go or the Go subscription), OpenAI, Anthropic, or one on your own machine through Ollama, LM Studio or vLLM. Secrets are masked before a request leaves, the notes sent are shown as chips, and a write the model proposes waits for your confirmation. One switch in the settings turns every AI feature off.
 
 ### Your agents in your vault
 
@@ -119,7 +119,7 @@ All images are taken with `tools/shot.sh` on a copy of `fixtures/demo-vault`, an
 - **Files.** Focus is offered in the "Open with" menu of a file manager for Markdown files and folders; a file outside any vault opens as a loose note, saved in place. Files and folders dropped on the tree, or pasted into it after a copy in a file manager, are copied into the vault without overwriting anything. `Ctrl C` in the tree puts notes and folders on the clipboard for a file manager, and an item dragged out of the tree is copied to the application under the pointer (Wayland only).
 - **Search.** A persistent trigram index with `"phrase"`, `a OR b`, `-excluded`, `/regex/`, `tag:`, `path:`, `file:`, `title:`, `heading:`, `task:` and `prop:`, replace across the vault, and a fuzzy palette (Ctrl K).
 - **Graph.** The whole vault, and a local graph in the right bar.
-- **Assistant.** DeepSeek, OpenAI, Anthropic, Ollama, LM Studio, vLLM or any server of the OpenAI chat completions format, with streaming, reasoning, tool calls and assisted search. Secrets are masked before anything is sent, the context sent is shown as chips, and every write proposed by the assistant waits for confirmation. One switch in the settings turns every AI feature off.
+- **Assistant.** DeepSeek, OpenCode, OpenAI, Anthropic, Ollama, LM Studio, vLLM or any server of the OpenAI chat completions format, with streaming, reasoning, tool calls and assisted search. Secrets are masked before anything is sent, the context sent is shown as chips, and every write proposed by the assistant waits for confirmation. One switch in the settings turns every AI feature off.
 - **MCP server and agents.** `focus-mcp` serves the vault to Claude Code, Codex CLI, Gemini CLI, Cursor and other clients, read only by default.
 - **Ops mode.** Engagements and certification exams stored as Markdown (external, internal, web, red team, lab and exam), with a timer that can be paused. Hosts from an nmap scan, a text or CSV file, a paste or by hand, each with its proofs and flags. Findings with CVSS 3.1 and 4.0 calculators and CWE identifiers, edited in place. Credentials that can set the variables, a timestamped journal, checklists, and a command library taken from the code blocks of your own notes, with variables in the Exegol convention resolved in any note. Reports are assembled in Markdown, HTML and PDF, and an engagement exports to SysReptor.
 - **Platforms.** Wayland and X11 in one binary, chosen at run time.

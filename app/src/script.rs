@@ -1216,7 +1216,11 @@ impl Shell {
                 let backend: std::sync::Arc<dyn focus_view_ai::ChatBackend> = std::sync::Arc::new(
                     crate::ai::scripted_backend(note.as_deref(), answer.as_deref()),
                 );
-                panel.update(cx, |panel, cx| panel.set_backend(Some(backend), cx));
+                let settings = crate::ai::scripted_settings(&self.store.settings);
+                panel.update(cx, |panel, cx| {
+                    panel.set_settings(settings, cx);
+                    panel.set_backend(Some(backend), cx)
+                });
                 self.search_assist = Some(std::sync::Arc::new(
                     focus_view_search::assist::ScriptedBackend::demo(),
                 ));

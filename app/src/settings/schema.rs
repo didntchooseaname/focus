@@ -249,6 +249,8 @@ pub const EXAM_PROFILES: &[&str] = &[
     "eCPPT",
 ];
 
+pub const PROVIDER_NONE: &str = "settings-option-provider-none";
+
 pub const SETTINGS: &[Setting] = &[
     setting!(
         "general.language",
@@ -629,10 +631,14 @@ pub const SETTINGS: &[Setting] = &[
             "settings-option-provider-lmstudio",
             "settings-option-provider-vllm",
             "settings-option-provider-anthropic",
-            "settings-option-provider-compatible"
+            "settings-option-provider-compatible",
+            "settings-option-provider-opencode",
+            "settings-option-provider-opencode-go",
+            PROVIDER_NONE
         ]),
-        Some(V::Choice(0))
+        Some(V::Choice(focus_ai::Provider::ALL.len()))
     ),
+    setting!("ai.provider_reviewed", Ai, Stored, Some(V::Bool(false))),
     setting!(
         "ai.openai.base_url",
         Ai,
@@ -701,6 +707,34 @@ pub const SETTINGS: &[Setting] = &[
     ),
     setting!(
         "ai.compatible.model",
+        Ai,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!(
+        "ai.opencode.base_url",
+        Ai,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed(
+            "https://opencode.ai/inference/openai/v1"
+        )))
+    ),
+    setting!(
+        "ai.opencode.model",
+        Ai,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!(
+        "ai.opencode-go.base_url",
+        Ai,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed(
+            "https://opencode.ai/inference/go/openai/v1"
+        )))
+    ),
+    setting!(
+        "ai.opencode-go.model",
         Ai,
         Text { secret: false },
         Some(V::Text(Cow::Borrowed("")))
@@ -1020,7 +1054,7 @@ impl Prefs {
         match (&setting.control, value) {
             (Control::Choice(options), Value::Choice(i)) => *i < options.len(),
             (Control::Number { min, max, .. }, Value::Number(n)) => (*min..=*max).contains(n),
-            (Control::Toggle, Value::Bool(_))
+            (Control::Toggle | Control::Stored, Value::Bool(_))
             | (Control::Text { .. } | Control::Stored, Value::Text(_)) => true,
             _ => false,
         }
@@ -1167,6 +1201,43 @@ mod tests {
             Some("settings-text-refused-variables")
         );
         assert_eq!(text_refusal("ai.preprompt", "anything"), None);
+    }
+
+    #[test]
+    fn the_provider_options_follow_the_providers_and_end_with_none_chosen() {
+        let Some(Control::Choice(options)) = setting("ai.provider").map(|s| &s.control) else {
+            panic!("the provider is a choice");
+        };
+        assert_eq!(options.len(), focus_ai::Provider::ALL.len() + 1);
+        for (provider, option) in focus_ai::Provider::ALL.iter().zip(options.iter()) {
+            assert_eq!(
+                *option,
+                format!("settings-option-provider-{}", provider.spec().id)
+            );
+            if provider.self_hosted() {
+                continue;
+            }
+            for field in ["base_url", "model"] {
+                let key = format!("ai.{}.{field}", provider.spec().id);
+                assert!(
+                    setting(&key).is_some() || *provider == focus_ai::Provider::DeepSeek,
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(options.last(), Some(&PROVIDER_NONE));
+        assert_eq!(
+            Prefs::new().choice("ai.provider"),
+            focus_ai::Provider::ALL.len(),
+            "a fresh install has no provider"
+        );
+        for provider in [focus_ai::Provider::OpenCode, focus_ai::Provider::OpenCodeGo] {
+            let key = format!("ai.{}.base_url", provider.spec().id);
+            assert_eq!(
+                setting(&key).and_then(|s| s.default.clone()),
+                Some(Value::Text(Cow::Borrowed(provider.spec().base_url)))
+            );
+        }
     }
 
     #[test]

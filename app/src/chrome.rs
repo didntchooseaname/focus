@@ -353,17 +353,16 @@ impl Shell {
             }
             _ => None,
         };
-        let model = match self
-            .prefs
-            .read(cx)
-            .get("ai.model")
+        let model = self
+            .ai
+            .as_ref()
             .filter(|_| self.prefs.read(cx).bool("ai.enabled"))
-        {
-            Some(crate::settings::schema::Value::Text(model)) if !model.is_empty() => {
-                Some(model.to_string())
-            }
-            _ => None,
-        };
+            .and_then(|panel| {
+                let panel = panel.read(cx);
+                panel
+                    .ready()
+                    .map(|ready| ready.then(|| panel.model().to_string()))
+            });
         let item = || div().flow_row().flex_none().items_center().gap(size::S2);
         let (file_path, file_items) = self.render_file_status(cx);
         let graph_counts = self.graph_status(cx);
@@ -531,8 +530,29 @@ impl Shell {
                         }),
                 )
             })
-            .when_some(model, |this, model| {
-                this.child(item().mono_sm_in_row().child(model))
+            .when_some(model, |this, model| match model {
+                Some(model) => this.child(item().mono_sm_in_row().child(model)),
+                None => this.child(
+                    item()
+                        .id("status-ai-setup")
+                        .px(size::S1)
+                        .rounded(size::RADIUS)
+                        .text_color(t.ink_2)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.card_2).text_color(t.ink))
+                        .active(move |s| s.bg(t.card_3))
+                        .child(focus_i18n::t("ai-setup"))
+                        .tooltip(|_, cx| {
+                            focus_kit::tooltip::Tooltip::view(
+                                focus_i18n::t("ai-setup-tip").into(),
+                                None,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings(crate::settings::schema::Section::Ai, window, cx)
+                        })),
+                ),
             })
             .when_some(resident_memory(), |this, rss| {
                 this.child(item().mono_sm_in_row().child(focus_i18n::format_bytes(rss)))

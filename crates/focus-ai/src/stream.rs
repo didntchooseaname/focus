@@ -2,6 +2,8 @@ use serde_json::Value;
 
 use crate::{Error, Message, Role, StreamEvent, ToolCall, Usage};
 
+const INTERRUPTIONS: [&str; 2] = ["insufficient_system_resource", "aborted"];
+
 pub enum Step {
     Continue,
     Done,
@@ -76,6 +78,11 @@ impl Accumulator {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if INTERRUPTIONS.contains(&reason) {
+                return Err(Error::Interrupted {
+                    reason: reason.to_string(),
+                });
+            }
             self.finish_reason = Some(reason.to_string());
             self.flush_calls(emit);
         }

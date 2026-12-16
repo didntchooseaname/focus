@@ -36,8 +36,30 @@ pub enum SkillState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum KeyFound {
+    Environment(&'static str),
+    Keyring,
+}
+
+impl KeyFound {
+    fn text(self) -> String {
+        match self {
+            KeyFound::Environment(variable) => environment_text(variable),
+            KeyFound::Keyring => focus_i18n::t("settings-ai-key-keyring"),
+        }
+    }
+}
+
+fn environment_text(variable: &str) -> String {
+    focus_i18n::t_args(
+        "settings-ai-key-environment",
+        &[("variable", variable.into())],
+    )
+}
+
 pub struct AiState {
-    pub provider_key: Option<Option<&'static str>>,
+    pub provider_key: Option<Option<KeyFound>>,
     pub provider_models: Vec<String>,
     pub provider_test: Probe,
     pub skill: SkillState,
@@ -246,15 +268,22 @@ fn clear_folder(dir: &Path) -> std::io::Result<usize> {
 }
 
 impl SettingsView {
-    pub(super) fn provider(&self, cx: &Context<Self>) -> focus_ai::Provider {
+    pub(super) fn provider(&self, cx: &Context<Self>) -> Option<focus_ai::Provider> {
         focus_ai::Provider::ALL
             .get(self.prefs.read(cx).choice("ai.provider"))
             .copied()
-            .unwrap_or_default()
     }
 
     pub(super) fn applies_to_provider(&self, key: &str, cx: &Context<Self>) -> bool {
-        let provider = self.provider(cx);
+        let Some(provider) = self.provider(cx) else {
+            return !key.starts_with("ai.provider_")
+                && !matches!(
+                    key,
+                    "ai.key" | "ai.key_status" | "ai.test" | "ai.balance" | "ai.models"
+                )
+                && !(key.starts_with("ai.")
+                    && (key.ends_with(".base_url") || key.ends_with(".model")));
+        };
         let deepseek_only = matches!(
             key,
             "ai.key"
@@ -287,20 +316,20 @@ impl SettingsView {
     }
 
     pub(super) fn refresh_provider_key(&mut self, cx: &mut Context<Self>) {
-        let provider = self.provider(cx);
-        if provider == focus_ai::Provider::DeepSeek {
+        let Some(provider) = self
+            .provider(cx)
+            .filter(|p| *p != focus_ai::Provider::DeepSeek)
+        else {
             return;
-        }
+        };
         let task = cx.background_spawn(async move {
             let from_env = provider
                 .spec()
                 .key_env
-                .and_then(|name| std::env::var(name).ok())
-                .is_some_and(|v| !v.trim().is_empty());
-            if from_env {
-                Some("settings-ai-key-environment")
-            } else {
-                focus_ai::keystore::provider_key::load(provider).map(|_| "settings-ai-key-keyring")
+                .filter(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+            match from_env {
+                Some(variable) => Some(KeyFound::Environment(variable)),
+                None => focus_ai::keystore::provider_key::load(provider).map(|_| KeyFound::Keyring),
             }
         });
         let handle = cx.spawn(async move |this, cx| {
@@ -313,6 +342,14 @@ impl SettingsView {
         self.ai.tasks.push(handle);
     }
 
+    pub(super) fn provider_changed(&mut self, cx: &mut Context<Self>) {
+        self.ai.provider_key = None;
+        self.ai.provider_models.clear();
+        self.ai.provider_test = Probe::Idle;
+        self.refresh_provider_key(cx);
+        cx.notify();
+    }
+
     pub(super) fn store_provider_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.inputs.get("ai.provider_key").cloned() else {
             return;
@@ -321,8 +358,10 @@ impl SettingsView {
         if key.is_empty() {
             return;
         }
+        let Some(provider) = self.provider(cx) else {
+            return;
+        };
         input.update(cx, |input, cx| set_field_value(input, "", window, cx));
-        let provider = self.provider(cx);
         let task = cx.background_spawn(async move {
             focus_ai::keystore::provider_key::store(provider, &focus_ai::ApiKey::new(key))
         });
@@ -344,11 +383,13 @@ impl SettingsView {
     }
 
     pub(super) fn test_provider(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.provider(cx) else {
+            return;
+        };
         if self.ai.provider_test == Probe::Running {
             return;
         }
         self.ai.provider_test = Probe::Running;
-        let provider = self.provider(cx);
         let base_url = self
             .prefs
             .read(cx)
@@ -404,7 +445,10 @@ impl SettingsView {
                 .child(focus_i18n::t("settings-ai-models-empty"))
                 .into_any_element();
         }
-        let key = format!("ai.{}.model", self.provider(cx).spec().id);
+        let Some(provider) = self.provider(cx) else {
+            return div().into_any_element();
+        };
+        let key = format!("ai.{}.model", provider.spec().id);
         let current = self.prefs.read(cx).text(&key);
         div()
             .flow_row()
@@ -655,9 +699,7 @@ impl SettingsView {
                 let text = match self.ai.key {
                     KeyStatus::Unknown => focus_i18n::t("settings-ai-key-checking"),
                     KeyStatus::Missing => focus_i18n::t("settings-ai-key-missing"),
-                    KeyStatus::Found(Location::Environment) => {
-                        focus_i18n::t("settings-ai-key-environment")
-                    }
+                    KeyStatus::Found(Location::Environment) => environment_text("DEEPSEEK_API_KEY"),
                     KeyStatus::Found(Location::Keyring) => focus_i18n::t("settings-ai-key-keyring"),
                     KeyStatus::Found(Location::File) => focus_i18n::t("settings-ai-key-file"),
                 };
@@ -669,7 +711,7 @@ impl SettingsView {
                 Some(plain(text, color))
             }
             "ai.provider_status" => {
-                let provider = self.provider(cx);
+                let provider = self.provider(cx)?;
                 let text = match (&self.ai.provider_test, self.ai.provider_key) {
                     (Probe::Failed(message), _) => return Some(plain(message.clone(), t.danger)),
                     (_, _) if !provider.spec().key_required && provider.spec().local => {
@@ -677,7 +719,7 @@ impl SettingsView {
                     }
                     (_, None) => focus_i18n::t("settings-ai-key-checking"),
                     (_, Some(None)) => focus_i18n::t("settings-ai-key-missing"),
-                    (_, Some(Some(source))) => focus_i18n::t(source),
+                    (_, Some(Some(found))) => found.text(),
                 };
                 let url = self
                     .prefs

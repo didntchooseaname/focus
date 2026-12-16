@@ -9,6 +9,10 @@ pub enum Provider {
     Vllm,
     Anthropic,
     Compatible,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +22,7 @@ pub enum BudgetField {
 }
 
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -33,7 +38,7 @@ pub struct Spec {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 7] = [
+    pub const ALL: [Provider; 9] = [
         Provider::DeepSeek,
         Provider::OpenAi,
         Provider::Ollama,
@@ -41,13 +46,36 @@ impl Provider {
         Provider::Vllm,
         Provider::Anthropic,
         Provider::Compatible,
+        Provider::OpenCode,
+        Provider::OpenCodeGo,
     ];
 
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             Provider::DeepSeek => Some(crate::MODEL_FLASH),
             Provider::Anthropic => Some(ANTHROPIC_DEFAULT_MODEL),
+            Provider::OpenCode | Provider::OpenCodeGo => Some(OPENCODE_DEFAULT_MODEL),
             _ => None,
+        }
+    }
+
+    pub fn opencode(self) -> bool {
+        matches!(self, Provider::OpenCode | Provider::OpenCodeGo)
+    }
+
+    pub fn returns_reasoning(self) -> bool {
+        self == Provider::DeepSeek || self.opencode()
+    }
+
+    pub fn list_prices(self) -> bool {
+        matches!(self, Provider::DeepSeek | Provider::Anthropic)
+    }
+
+    pub fn key_slot(self) -> &'static str {
+        if self.opencode() {
+            "opencode"
+        } else {
+            self.spec().id
         }
     }
 
@@ -137,6 +165,28 @@ impl Provider {
                 budget_field: BudgetField::MaxTokens,
                 balance: false,
             },
+            Provider::OpenCode => Spec {
+                id: "opencode",
+                label: "OpenCode",
+                base_url: "https://opencode.ai/inference/openai/v1",
+                key_required: true,
+                key_env: Some("OPENCODE_API_KEY"),
+                local: false,
+                thinking_switch: false,
+                budget_field: BudgetField::MaxTokens,
+                balance: false,
+            },
+            Provider::OpenCodeGo => Spec {
+                id: "opencode-go",
+                label: "OpenCode Go",
+                base_url: "https://opencode.ai/inference/go/openai/v1",
+                key_required: true,
+                key_env: Some("OPENCODE_API_KEY"),
+                local: false,
+                thinking_switch: false,
+                budget_field: BudgetField::MaxTokens,
+                balance: false,
+            },
         }
     }
 
@@ -186,6 +236,30 @@ mod tests {
             assert!(!provider.spec().key_required && provider.spec().local);
         }
         assert!(Provider::OpenAi.spec().key_required);
+    }
+
+    #[test]
+    fn both_opencode_offers_share_one_key_a_default_model_and_the_reasoning_round_trip() {
+        for provider in [Provider::OpenCode, Provider::OpenCodeGo] {
+            let spec = provider.spec();
+            assert!(spec.key_required && !spec.local && !spec.thinking_switch && !spec.balance);
+            assert_eq!(spec.key_env, Some("OPENCODE_API_KEY"));
+            assert_eq!(provider.key_slot(), "opencode");
+            assert_eq!(provider.default_model(), Some("deepseek-v4.1-flash"));
+            assert!(provider.opencode() && provider.returns_reasoning() && !provider.self_hosted());
+            assert!(spec.base_url.starts_with("https://opencode.ai/inference/"));
+        }
+        assert_ne!(
+            Provider::OpenCode.spec().base_url,
+            Provider::OpenCodeGo.spec().base_url
+        );
+        assert_eq!(Provider::OpenAi.key_slot(), "openai");
+        assert!(!Provider::OpenCodeGo.list_prices() && Provider::DeepSeek.list_prices());
+        assert!(Provider::DeepSeek.returns_reasoning() && !Provider::Ollama.returns_reasoning());
+        assert_eq!(
+            serde_json::to_string(&Provider::OpenCodeGo).unwrap(),
+            "\"opencode-go\""
+        );
     }
 
     #[test]

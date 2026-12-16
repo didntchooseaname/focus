@@ -137,6 +137,7 @@ pub struct AiPanel {
     preview_entity: Option<Entity<LinkPreview>>,
     pub(crate) models: Vec<String>,
     models_requested: bool,
+    connected: bool,
     last_parse: Instant,
     parse_due: Option<Task<()>>,
     pub(crate) blink: bool,
@@ -158,6 +159,15 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn new_conversation_id() -> String {
+    format!(
+        "c{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    )
 }
 
 fn iso_date(secs: u64) -> String {
@@ -239,6 +249,7 @@ impl AiPanel {
             })
             .ok();
         });
+        let connected = backend.is_some();
         AiPanel {
             focus: cx.focus_handle(),
             input,
@@ -273,6 +284,7 @@ impl AiPanel {
             preview_entity: None,
             models: Vec::new(),
             models_requested: false,
+            connected,
             last_parse: Instant::now(),
             parse_due: None,
             blink: true,
@@ -285,9 +297,20 @@ impl AiPanel {
 
     pub fn set_backend(&mut self, backend: Option<Arc<dyn ChatBackend>>, cx: &mut Context<Self>) {
         self.backend = backend;
+        self.connected = true;
         self.models.clear();
         self.models_requested = false;
         cx.notify();
+    }
+
+    pub fn ready(&self) -> Option<bool> {
+        self.connected
+            .then(|| self.live_backend().is_some())
+            .filter(|_| self.settings.enabled)
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     pub(crate) fn live_backend(&self) -> Option<Arc<dyn ChatBackend>> {
@@ -524,6 +547,12 @@ impl AiPanel {
     }
 
     pub(crate) fn toggle_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        if overlay == Overlay::Models && self.live_backend().is_none() {
+            self.overlay = Overlay::None;
+            cx.emit(AiEvent::OpenSettings);
+            cx.notify();
+            return;
+        }
         self.overlay = if self.overlay == overlay {
             Overlay::None
         } else {
@@ -711,6 +740,10 @@ impl AiPanel {
             tool_call_id: None,
         }];
         messages.extend(self.wire.iter().cloned());
+        let session = self
+            .conversation_id
+            .get_or_insert_with(new_conversation_id)
+            .clone();
         let options = RunOptions {
             base_url: self.settings.base_url.clone(),
             model: self.model.clone(),
@@ -718,6 +751,7 @@ impl AiPanel {
             temperature: self.settings.temperature,
             max_tokens: self.settings.max_tokens,
             max_steps: self.settings.max_steps,
+            session,
         };
         let (tools, gate, servers, writes) = (
             self.services.tools.clone(),
@@ -1118,7 +1152,7 @@ impl AiPanel {
                 None
             }
         });
-        let provider = self.settings.provider.spec().label;
+        let provider = self.settings.provider_label();
         let Some(assistant) = self.live_assistant() else {
             return;
         };
@@ -1492,14 +1526,7 @@ impl AiPanel {
         };
         let id = self
             .conversation_id
-            .get_or_insert_with(|| {
-                format!(
-                    "c{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                )
-            })
+            .get_or_insert_with(new_conversation_id)
             .clone();
         let mut conversation = self.conversation();
         conversation.id = id;

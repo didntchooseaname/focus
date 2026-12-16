@@ -138,7 +138,7 @@ pub mod provider_key {
             "service".into(),
             "focus".into(),
             "account".into(),
-            format!("provider-{}", provider.spec().id),
+            format!("provider-{}", provider.key_slot()),
         ]
     }
 
@@ -167,7 +167,13 @@ pub mod provider_key {
         let attributes = attributes(provider);
         keyring::store(
             SECRET_TOOL,
-            &format!("Focus: {} API key", provider.spec().label),
+            &format!(
+                "Focus: {} API key",
+                Provider::from_id(provider.key_slot())
+                    .unwrap_or(provider)
+                    .spec()
+                    .label
+            ),
             &attributes.each_ref().map(String::as_str),
             key.expose().trim().as_bytes(),
         )

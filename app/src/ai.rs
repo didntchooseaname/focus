@@ -9,6 +9,7 @@ use focus_view_ai::{
 use gpui::{App, AppContext, Context, Entity, Window};
 
 use crate::editor::{NoteEditor, ViewMode};
+use crate::settings::schema::Value;
 use crate::shell::{RightTab, Shell};
 
 pub type ActiveCell = Rc<RefCell<Option<Entity<NoteEditor>>>>;
@@ -170,32 +171,39 @@ impl Shell {
             return;
         }
         let provider = AiSettings::from_core(&self.store.settings).provider;
+        let review = !self.prefs.read(cx).bool("ai.provider_reviewed");
         let scripted = self.scripted;
-        let task = cx.background_spawn(async move {
-            let env = |name: &str| {
-                std::env::var(name)
-                    .ok()
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-                    .map(focus_ai::ApiKey::new)
-            };
-            match provider {
-                focus_ai::Provider::DeepSeek => env("DEEPSEEK_API_KEY").or_else(|| {
-                    if scripted {
-                        None
-                    } else {
-                        focus_ai::keystore::load().map(|(key, _)| key)
-                    }
-                }),
-                _ if scripted => provider.spec().key_env.and_then(env),
-                _ => focus_ai::keystore::provider_key::load(provider),
-            }
-        });
+        let lookup = provider.or(review.then_some(focus_ai::Provider::DeepSeek));
+        let task =
+            cx.background_spawn(
+                async move { lookup.and_then(|provider| find_key(provider, scripted)) },
+            );
         cx.spawn_in(window, async move |this, cx| {
             let key = task.await;
-            let _ = this.update_in(cx, |this, window, cx| this.use_ai_key(key, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if review && this.review_provider(provider, key.is_some(), cx) {
+                    return;
+                }
+                this.use_ai_key(key, window, cx)
+            });
         })
         .detach();
+    }
+
+    fn review_provider(
+        &mut self,
+        provider: Option<focus_ai::Provider>,
+        found: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.set_pref("ai.provider_reviewed", Value::Bool(true), cx);
+        let chosen = match (provider, found) {
+            (None, true) => 0,
+            (Some(focus_ai::Provider::DeepSeek), false) => focus_ai::Provider::ALL.len(),
+            _ => return false,
+        };
+        self.set_pref("ai.provider", Value::Choice(chosen), cx);
+        true
     }
 
     fn use_ai_key(
@@ -205,17 +213,19 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let settings = AiSettings::from_core(&self.store.settings);
-        let usable = settings.enabled && (key.is_some() || !settings.provider.spec().key_required);
-        let backend = usable.then(|| {
+        let provider = settings
+            .provider
+            .filter(|p| settings.enabled && (key.is_some() || !p.spec().key_required));
+        let backend = provider.map(|provider| {
             Arc::new(focus_view_ai::DeepSeek::for_provider(
-                settings.provider,
+                provider,
                 key.clone(),
                 settings.base_url.clone(),
             )) as Arc<dyn ChatBackend>
         });
-        self.search_assist = usable.then(|| {
+        self.search_assist = provider.map(|provider| {
             let mut config = focus_ai::Config::for_provider(
-                settings.provider,
+                provider,
                 key.unwrap_or_else(|| focus_ai::ApiKey::new("")),
             );
             config.base_url = settings.base_url.clone();
@@ -228,6 +238,7 @@ impl Shell {
             panel.update(cx, |panel, cx| panel.set_backend(backend, cx));
         }
         self.refresh_search_services(window, cx);
+        cx.notify();
     }
 
     pub fn refresh_search_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,11 +351,12 @@ impl Shell {
             }
             AiEvent::InsertAtCursor(text) => self.insert_in_note(text, window, cx),
             AiEvent::OpenExternal(url) => self.open_address(url, window, cx),
-            AiEvent::ModelChosen(model) => self.set_pref(
-                "ai.model",
-                crate::settings::schema::Value::Text(model.clone().into()),
-                cx,
-            ),
+            AiEvent::ModelChosen(model) => {
+                let provider = AiSettings::from_core(&self.store.settings).provider;
+                if let Some(key) = provider.and_then(model_setting) {
+                    self.set_pref(key, Value::Text(model.clone().into()), cx);
+                }
+            }
             AiEvent::SearchTag(tag) => {
                 self.show_search(&format!("tag:#{}", tag.trim_start_matches('#')), window, cx)
             }
@@ -496,6 +508,45 @@ fn engagement_secrets(engagements: &std::path::Path) -> Vec<String> {
     secrets.sort();
     secrets.dedup();
     secrets
+}
+
+fn find_key(provider: focus_ai::Provider, scripted: bool) -> Option<focus_ai::ApiKey> {
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(focus_ai::ApiKey::new)
+    };
+    match provider {
+        focus_ai::Provider::DeepSeek => env("DEEPSEEK_API_KEY").or_else(|| {
+            if scripted {
+                None
+            } else {
+                focus_ai::keystore::load().map(|(key, _)| key)
+            }
+        }),
+        _ if scripted => provider.spec().key_env.and_then(env),
+        _ => focus_ai::keystore::provider_key::load(provider),
+    }
+}
+
+fn model_setting(provider: focus_ai::Provider) -> Option<&'static str> {
+    if provider == focus_ai::Provider::DeepSeek {
+        return Some("ai.model");
+    }
+    let key = format!("ai.{}.model", provider.spec().id);
+    crate::settings::schema::setting(&key).map(|setting| setting.key)
+}
+
+pub fn scripted_settings(core: &focus_core::settings::Settings) -> AiSettings {
+    let mut settings = AiSettings::from_core(core);
+    if settings.provider.is_none() {
+        settings.provider = Some(focus_ai::Provider::DeepSeek);
+        settings.model = focus_ai::MODEL_FLASH.to_string();
+        settings.base_url = focus_ai::DEFAULT_BASE_URL.to_string();
+    }
+    settings
 }
 
 pub fn scripted_backend(

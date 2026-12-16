@@ -3,7 +3,7 @@ use focus_ai::prompts::Template;
 #[derive(Clone, Debug)]
 pub struct AiSettings {
     pub enabled: bool,
-    pub provider: focus_ai::Provider,
+    pub provider: Option<focus_ai::Provider>,
     pub model: String,
     pub base_url: String,
     pub redact: bool,
@@ -27,9 +27,9 @@ impl Default for AiSettings {
     fn default() -> Self {
         AiSettings {
             enabled: true,
-            provider: focus_ai::Provider::DeepSeek,
-            model: focus_ai::MODEL_FLASH.to_string(),
-            base_url: focus_ai::DEFAULT_BASE_URL.to_string(),
+            provider: None,
+            model: String::new(),
+            base_url: String::new(),
             redact: true,
             redact_ips: false,
             temperature: None,
@@ -73,12 +73,34 @@ fn custom_actions(settings: &focus_core::settings::Settings) -> Vec<Template> {
     actions
 }
 
+fn model_of(settings: &focus_core::settings::Settings, provider: focus_ai::Provider) -> String {
+    if provider == focus_ai::Provider::DeepSeek {
+        return settings.ai_model.clone();
+    }
+    stored(settings, &format!("ai.{}.model", provider.spec().id))
+        .and_then(serde_json::Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .or(provider.default_model())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn base_url_of(settings: &focus_core::settings::Settings, provider: focus_ai::Provider) -> String {
+    if provider == focus_ai::Provider::DeepSeek {
+        return settings.ai_base_url.clone();
+    }
+    stored(settings, &format!("ai.{}.base_url", provider.spec().id))
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(provider.spec().base_url)
+        .to_string()
+}
+
 impl AiSettings {
     pub fn from_core(settings: &focus_core::settings::Settings) -> AiSettings {
         let provider = stored(settings, "ai.provider")
             .and_then(serde_json::Value::as_u64)
-            .and_then(|i| focus_ai::Provider::ALL.get(i as usize).copied())
-            .unwrap_or_default();
+            .and_then(|i| focus_ai::Provider::ALL.get(i as usize).copied());
         AiSettings {
             enabled: settings
                 .ui
@@ -87,25 +109,8 @@ impl AiSettings {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true),
             provider,
-            model: if provider == focus_ai::Provider::DeepSeek {
-                settings.ai_model.clone()
-            } else {
-                stored(settings, &format!("ai.{}.model", provider.spec().id))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|m| !m.trim().is_empty())
-                    .or(provider.default_model())
-                    .unwrap_or_default()
-                    .to_string()
-            },
-            base_url: if provider == focus_ai::Provider::DeepSeek {
-                settings.ai_base_url.clone()
-            } else {
-                stored(settings, &format!("ai.{}.base_url", provider.spec().id))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|u| !u.trim().is_empty())
-                    .unwrap_or(provider.spec().base_url)
-                    .to_string()
-            },
+            model: provider.map_or_else(String::new, |p| model_of(settings, p)),
+            base_url: provider.map_or_else(String::new, |p| base_url_of(settings, p)),
             redact: settings.ai_redact,
             redact_ips: settings.ai_redact_ips,
             temperature: settings
@@ -134,6 +139,10 @@ impl AiSettings {
                 .and_then(|text| serde_json::from_str(text).ok())
                 .unwrap_or_default(),
         }
+    }
+
+    pub fn provider_label(&self) -> &'static str {
+        self.provider.map_or("", |p| p.spec().label)
     }
 
     pub fn response_language(&self, note_text: &str) -> String {
@@ -243,9 +252,14 @@ mod tests {
     #[test]
     fn the_provider_and_its_own_address_and_model_are_read_from_the_settings() {
         let mut core = focus_core::settings::Settings::default();
+        let unset = AiSettings::from_core(&core);
         assert_eq!(
-            AiSettings::from_core(&core).provider,
-            focus_ai::Provider::DeepSeek
+            (
+                unset.provider,
+                unset.model.as_str(),
+                unset.base_url.as_str()
+            ),
+            (None, "", "")
         );
         core.ui.insert(
             "settings".into(),
@@ -259,7 +273,7 @@ mod tests {
                 settings.model.as_str()
             ),
             (
-                focus_ai::Provider::LmStudio,
+                Some(focus_ai::Provider::LmStudio),
                 "http://localhost:1234/v1",
                 "qwen3-8b"
             )
@@ -269,6 +283,42 @@ mod tests {
             AiSettings::from_core(&core).base_url,
             "http://192.168.1.9:1234/v1"
         );
+    }
+
+    #[test]
+    fn deepseek_keeps_its_own_fields_opencode_gets_its_default_and_an_unknown_index_is_unset() {
+        let mut core = focus_core::settings::Settings {
+            ai_model: "deepseek-v4-pro".into(),
+            ai_base_url: "https://api.deepseek.com".into(),
+            ..Default::default()
+        };
+        let read = |core: &focus_core::settings::Settings| {
+            let s = AiSettings::from_core(core);
+            (s.provider, s.model, s.base_url)
+        };
+        core.ui
+            .insert("settings".into(), serde_json::json!({ "ai.provider": 0 }));
+        assert_eq!(
+            read(&core),
+            (
+                Some(focus_ai::Provider::DeepSeek),
+                "deepseek-v4-pro".into(),
+                "https://api.deepseek.com".into()
+            )
+        );
+        core.ui
+            .insert("settings".into(), serde_json::json!({ "ai.provider": 8 }));
+        assert_eq!(
+            read(&core),
+            (
+                Some(focus_ai::Provider::OpenCodeGo),
+                "deepseek-v4.1-flash".into(),
+                "https://opencode.ai/inference/go/openai/v1".into()
+            )
+        );
+        core.ui
+            .insert("settings".into(), serde_json::json!({ "ai.provider": 9 }));
+        assert_eq!(read(&core), (None, String::new(), String::new()));
     }
 
     #[test]

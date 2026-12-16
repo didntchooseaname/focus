@@ -61,6 +61,17 @@ pub(crate) fn describe(error: &Error, provider: &str) -> Failure {
             retry_after: None,
             settings: false,
         },
+        Error::Interrupted { reason } => Failure {
+            message: t_args(
+                "ai-error-interrupted",
+                &[
+                    ("provider", Arg::from(provider)),
+                    ("reason", Arg::from(reason.as_str())),
+                ],
+            ),
+            retry_after: None,
+            settings: false,
+        },
         Error::Network(message) => Failure {
             message: t_args(
                 "ai-error-network",

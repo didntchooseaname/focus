@@ -58,6 +58,7 @@ pub struct Config {
     pub max_tokens: Option<u32>,
     pub thinking: bool,
     pub timeout_secs: u32,
+    pub session: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +79,8 @@ pub enum Error {
     BadRequest { status: u16, message: String },
     #[error("server unavailable ({status})")]
     Server { status: u16 },
+    #[error("answer stopped by the server ({reason})")]
+    Interrupted { reason: String },
     #[error("network: {0}")]
     Network(String),
     #[error("unreadable response: {0}")]
@@ -206,8 +209,21 @@ impl Config {
             max_tokens: None,
             thinking: true,
             timeout_secs: 60,
+            session: String::new(),
         }
     }
+}
+
+pub fn new_session() -> String {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "focus-{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub struct Client {
@@ -223,7 +239,10 @@ pub struct Client {
 type OutputLimit = Option<(String, Option<u32>)>;
 
 impl Client {
-    pub fn new(config: Config) -> Self {
+    pub fn new(mut config: Config) -> Self {
+        if config.provider.opencode() && config.session.trim().is_empty() {
+            config.session = new_session();
+        }
         Client {
             config,
             retry_base: Duration::from_secs(1),
@@ -345,7 +364,7 @@ impl Client {
                 Error::RateLimited { retry_after_secs } => Some(
                     Duration::from_secs(u64::from(*retry_after_secs)).max(self.backoff(attempt)),
                 ),
-                Error::Server { .. } => Some(self.backoff(attempt)),
+                Error::Server { .. } | Error::Interrupted { .. } => Some(self.backoff(attempt)),
                 _ => None,
             };
             match wait {

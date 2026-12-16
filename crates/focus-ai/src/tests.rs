@@ -484,58 +484,65 @@ fn assistant(content: &str, reasoning: Option<&str>, calls: Vec<ToolCall>) -> Me
     }
 }
 
+fn said(role: Role, content: &str) -> Message {
+    Message {
+        role,
+        content: content.into(),
+        reasoning: None,
+        tool_calls: vec![],
+        tool_call_id: None,
+    }
+}
+
 #[test]
-fn reasoning_is_sent_back_only_when_the_request_has_tools() {
+fn reasoning_of_a_turn_with_tool_calls_goes_back_in_every_later_request() {
     let call = ToolCall {
         id: "c1".into(),
         name: "read_note".into(),
         arguments: "{}".into(),
     };
+    let tool_result = Message {
+        tool_call_id: Some("c1".into()),
+        ..said(Role::Tool, "r")
+    };
     let history = vec![
-        Message {
-            role: Role::User,
-            content: "q".into(),
-            reasoning: None,
-            tool_calls: vec![],
-            tool_call_id: None,
-        },
+        said(Role::System, "s"),
+        said(Role::User, "q"),
         assistant("", Some("raisonnement"), vec![call]),
-        Message {
-            role: Role::Tool,
-            content: "r".into(),
-            reasoning: None,
-            tool_calls: vec![],
-            tool_call_id: Some("c1".into()),
-        },
+        tool_result,
+        assistant("answer", Some("conclusion"), vec![]),
+        said(Role::User, "thanks"),
+        assistant("you are welcome", Some("politesse"), vec![]),
+        said(Role::User, "again"),
     ];
     let config = Config::new(ApiKey::new("sk-x"));
-    let without: serde_json::Value = serde_json::from_str(&wire::chat_body(
-        &config,
-        &ChatRequest {
-            messages: history.clone(),
-            ..ChatRequest::default()
-        },
-    ))
-    .unwrap();
-    assert!(without["messages"][1].get("reasoning_content").is_none());
-    let tools = agent::standard_tools(false);
-    let with: serde_json::Value = serde_json::from_str(&wire::chat_body(
-        &config,
-        &ChatRequest {
-            messages: history,
-            tools,
-            json: true,
-        },
-    ))
-    .unwrap();
-    assert_eq!(with["messages"][1]["reasoning_content"], "raisonnement");
+    let body = |tools: Vec<ToolSpec>, json: bool| -> serde_json::Value {
+        serde_json::from_str(&wire::chat_body(
+            &config,
+            &ChatRequest {
+                messages: history.clone(),
+                tools,
+                json,
+            },
+        ))
+        .unwrap()
+    };
+    let with = body(agent::standard_tools(false), true);
+    let without = body(Vec::new(), false);
+    for sent in [&with, &without] {
+        assert_eq!(sent["messages"][2]["reasoning_content"], "raisonnement");
+        assert_eq!(sent["messages"][4]["reasoning_content"], "conclusion");
+        assert!(sent["messages"][6].get("reasoning_content").is_none());
+        assert!(sent["messages"][3].get("reasoning_content").is_none());
+    }
     assert_eq!(
-        with["messages"][1]["tool_calls"][0]["function"]["name"],
+        with["messages"][2]["tool_calls"][0]["function"]["name"],
         "read_note"
     );
-    assert_eq!(with["messages"][2]["tool_call_id"], "c1");
+    assert_eq!(with["messages"][3]["tool_call_id"], "c1");
     assert_eq!(with["tools"][0]["type"], "function");
     assert_eq!(with["response_format"]["type"], "json_object");
+    assert!(without.get("tools").is_none());
 }
 
 #[test]
@@ -1420,7 +1427,7 @@ fn reasoning_comes_back_as_reasoning_or_reasoning_content() {
 }
 
 #[test]
-fn reasoning_is_not_sent_back_to_a_provider_other_than_deepseek() {
+fn reasoning_goes_back_to_deepseek_and_opencode_only() {
     let mut request = user("run it");
     request.messages.push(Message {
         role: Role::Assistant,
@@ -1438,12 +1445,18 @@ fn reasoning_is_not_sent_back_to_a_provider_other_than_deepseek() {
         description: "d".into(),
         parameters: serde_json::json!({"type":"object"}),
     }];
-    let local = wire::chat_body(
-        &Config::for_provider(Provider::Ollama, ApiKey::new("")),
-        &request,
+    let sent = |provider: Provider| {
+        wire::chat_body(
+            &Config::for_provider(provider, ApiKey::new("sk-test-0123456789")),
+            &request,
+        )
+        .contains("secret thoughts")
+    };
+    let returned: Vec<Provider> = Provider::ALL.into_iter().filter(|p| sent(*p)).collect();
+    assert_eq!(
+        returned,
+        [Provider::DeepSeek, Provider::OpenCode, Provider::OpenCodeGo]
     );
-    let deepseek = wire::chat_body(&Config::new(ApiKey::new("sk-test-0123456789")), &request);
-    assert!(!local.contains("secret thoughts") && deepseek.contains("secret thoughts"));
 }
 
 fn anthropic_client(server: &Server) -> Client {
@@ -2002,4 +2015,190 @@ fn anthropic_keeps_64000_when_the_capacity_cannot_be_read() {
     *client.output_limit.lock().unwrap() = None;
     assert!(collect(&client, &user("hi")).0.is_ok());
     assert_eq!(max_tokens_of(&server.requests()[1]), 64_000);
+}
+
+fn opencode_client(provider: Provider, server: &Server) -> Client {
+    let mut config = Config::for_provider(provider, ApiKey::new("oc-test-0123456789"));
+    config.base_url = server.url.clone();
+    config.timeout_secs = 5;
+    let mut client = Client::new(config);
+    client.retry_base = Duration::from_millis(10);
+    client
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    })
+}
+
+#[test]
+fn opencode_gets_the_chat_endpoint_its_session_and_a_focus_user_agent() {
+    for provider in [Provider::OpenCode, Provider::OpenCodeGo] {
+        let server = Server::start(vec![plain_reply(), plain_reply()]);
+        let mut client = opencode_client(provider, &server);
+        client.config.max_tokens = Some(300);
+        client.config.thinking = false;
+        assert!(collect(&client, &user("hi")).0.is_ok());
+        assert!(collect(&client, &user("again")).0.is_ok());
+        let requests = server.requests();
+        let (head, body) = &requests[0];
+        assert!(head.starts_with("POST /chat/completions "), "{head}");
+        assert_eq!(
+            header(head, "authorization"),
+            Some("Bearer oc-test-0123456789")
+        );
+        assert_eq!(
+            header(head, "user-agent"),
+            Some(concat!("focus/", env!("CARGO_PKG_VERSION")))
+        );
+        let session = header(head, "x-opencode-session").expect("a session header");
+        assert!(
+            session.starts_with("focus-") && session.len() > 10,
+            "{session}"
+        );
+        assert_eq!(
+            header(&requests[1].0, "x-opencode-session"),
+            Some(session),
+            "one client keeps its session"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], "deepseek-v4.1-flash");
+        assert_eq!(body["max_tokens"], 300);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn a_conversation_names_its_own_opencode_session_and_other_providers_get_none() {
+    let server = Server::start(vec![plain_reply(), plain_reply(), plain_reply()]);
+    let mut config = Config::for_provider(Provider::OpenCodeGo, ApiKey::new("oc-x"));
+    config.base_url = server.url.clone();
+    config.session = "c1765000000000".into();
+    assert!(collect(&Client::new(config), &user("hi")).0.is_ok());
+    let fresh = || opencode_client(Provider::OpenCode, &server).config.session;
+    let (one, two) = (fresh(), fresh());
+    assert!(one != two && !one.is_empty());
+    assert!(collect(&client(&server), &user("hi")).0.is_ok());
+    let requests = server.requests();
+    assert_eq!(
+        header(&requests[0].0, "x-opencode-session"),
+        Some("c1765000000000")
+    );
+    assert!(header(&requests[1].0, "x-opencode-session").is_none());
+    assert!(
+        Client::new(Config::new(ApiKey::new("sk-x")))
+            .config
+            .session
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_opencode_refusal_keeps_its_message() {
+    let server = Server::start(vec![
+        Reply::status(
+            400,
+            r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session"}}"#,
+        ),
+        Reply::status(
+            403,
+            r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,
+        ),
+    ]);
+    let client = opencode_client(Provider::OpenCodeGo, &server);
+    for expected in [
+        (400, "missing x-opencode-session"),
+        (403, "subscription required"),
+    ] {
+        match collect(&client, &user("hi")).0 {
+            Err(Error::BadRequest { status, message }) => {
+                assert_eq!(status, expected.0);
+                assert!(message.contains(expected.1), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_opencode_model_list_keeps_paid_chat_completions_models_only() {
+    let list = r#"{"object":"list","data":[
+        {"id":"deepseek-v4.1-flash","type":"chat","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}},"cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"featured":true}},
+        {"id":"minimax-m4","type":"chat","api":{"chat-completions":{},"messages":{}},"cost":{"text":{"input":{"price":0.3},"output":{"price":3.1}}}},
+        {"id":"beam-contributor","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+        {"id":"gpt-5.5","type":"chat","api":{"responses":{}},"cost":{"text":{"input":{"price":5},"output":{"price":30}}}},
+        {"id":"claude-opus-5-5","type":"chat","api":{"messages":{}},"cost":{"text":{"input":{"price":4},"output":{"price":20}}}},
+        {"id":"deepseek-v4.1-flash-free","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+        {"id":"big-pickle","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+        {"id":"text-embedding-3-small","type":"embedding","api":{"embeddings":{}},"cost":{"text":{"input":{"price":0.02},"output":{"price":0}}}}
+    ]}"#;
+    let ids: Vec<String> = wire::parse_models(list)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        ids,
+        ["deepseek-v4.1-flash", "minimax-m4", "beam-contributor"]
+    );
+    let plain = r#"{"object":"list","data":[{"id":"deepseek-flash","object":"model","owned_by":"deepseek"},{"id":"deepseek-v4-pro","object":"model","owned_by":"deepseek"}]}"#;
+    assert_eq!(wire::parse_models(plain).unwrap().len(), 2);
+}
+
+#[test]
+fn an_answer_stopped_for_lack_of_resources_runs_none_of_its_partial_calls_and_is_retried() {
+    let call = chunk(
+        r#"{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"create_note","arguments":"{\"path\":\"a"}}]}"#,
+        "null",
+        "null",
+    );
+    let stop = chunk(
+        r#"{"content":""}"#,
+        r#""insufficient_system_resource""#,
+        USAGE,
+    );
+    let stopped = || Reply::sse(&[&call, &stop]);
+    let server = Server::start(vec![stopped(), ok_reply()]);
+    let (result, events) = collect(&client(&server), &user("write"));
+    assert_eq!(result.unwrap().content, "ok");
+    assert!(
+        !events.iter().any(|e| matches!(e, StreamEvent::ToolCall(_))),
+        "{events:?}"
+    );
+    let server = Server::start(vec![stopped(), stopped(), stopped()]);
+    let (result, events) = collect(&client(&server), &user("write"));
+    assert!(
+        matches!(&result, Err(Error::Interrupted { reason }) if reason == "insufficient_system_resource"),
+        "{result:?}"
+    );
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn an_aborted_answer_before_any_text_is_asked_again_and_one_after_text_is_reported() {
+    let aborted = chunk(r#"{"content":""}"#, r#""aborted""#, "null");
+    let partial = chunk(r#"{"content":"Hal"}"#, "null", "null");
+    let server = Server::start(vec![
+        Reply::sse(&[&aborted]),
+        ok_reply(),
+        Reply::sse(&[&partial, &aborted]),
+    ]);
+    let client = client(&server);
+    assert_eq!(collect(&client, &user("one")).0.unwrap().content, "ok");
+    assert_eq!(server.requests().len(), 2, "asked a second time");
+    let (late, events) = collect(&client, &user("two"));
+    assert!(matches!(late, Err(Error::Interrupted { .. })), "{late:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Content(t) if t == "Hal"))
+    );
+    assert_eq!(server.requests().len(), 3, "not repeated after text");
 }

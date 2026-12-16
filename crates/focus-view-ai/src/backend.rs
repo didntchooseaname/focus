@@ -10,6 +10,7 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub max_steps: u32,
+    pub session: String,
 }
 
 pub trait ChatBackend: Send + Sync {
@@ -110,6 +111,7 @@ impl ChatBackend for DeepSeek {
         config.thinking = options.thinking;
         config.temperature = options.temperature;
         config.max_tokens = options.max_tokens;
+        config.session = options.session.clone();
         agent::run(
             &Client::new(config),
             messages,

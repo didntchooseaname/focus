@@ -94,6 +94,9 @@ impl Demo {
             .with_confirmation(gate.confirm());
         let snapshot = Rc::new(RefCell::new(Snapshot::default()));
         let settings = AiSettings {
+            provider: Some(focus_ai::Provider::DeepSeek),
+            model: focus_ai::MODEL_FLASH.to_string(),
+            base_url: focus_ai::DEFAULT_BASE_URL.to_string(),
             redact_ips: true,
             ..AiSettings::default()
         };

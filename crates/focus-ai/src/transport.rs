@@ -7,6 +7,7 @@ use crate::{Cancel, Config, Error};
 const POLL: Duration = Duration::from_millis(20);
 const READ_BUFFER: usize = 8 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const USER_AGENT: &str = concat!("focus/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy)]
 pub enum Method {
@@ -99,6 +100,12 @@ fn auth_headers(config: &Config) -> Vec<(String, String)> {
     } else if !key.is_empty() {
         headers.push(("Authorization".to_string(), format!("Bearer {key}")));
     }
+    if config.provider.opencode() && !config.session.trim().is_empty() {
+        headers.push((
+            "x-opencode-session".to_string(),
+            config.session.trim().to_string(),
+        ));
+    }
     headers
 }
 
@@ -115,7 +122,7 @@ fn work(
     let mut builder = ureq::Agent::config_builder()
         .tls_config(tls())
         .http_status_as_error(false)
-        .user_agent("focus")
+        .user_agent(USER_AGENT)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(timeout))
         .timeout_per_read(Some(timeout));

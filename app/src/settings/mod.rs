@@ -26,7 +26,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 
-use schema::{Control, Prefs, SETTINGS, Section, Setting, Value, ascii_fold};
+use schema::{Control, Prefs, PrefsEvent, SETTINGS, Section, Setting, Value, ascii_fold};
 
 #[derive(Clone, Default)]
 pub struct Facts {
@@ -167,6 +167,13 @@ impl SettingsView {
                     }
                 }),
             ];
+        subscriptions.push(
+            cx.subscribe(&prefs, |this: &mut Self, _, event: &PrefsEvent, cx| {
+                if matches!(event, PrefsEvent::Changed("ai.provider")) {
+                    this.provider_changed(cx);
+                }
+            }),
+        );
         let mut inputs = HashMap::new();
         let mut areas = HashMap::new();
         for setting in SETTINGS {
@@ -1194,6 +1201,7 @@ impl focus_kit::KeyboardMenu for SettingsView {
         options
             .iter()
             .enumerate()
+            .filter(|(_, option)| **option != schema::PROVIDER_NONE)
             .map(|(index, option)| {
                 focus_kit::MenuItem::from(
                     focus_kit::MenuEntry::new(

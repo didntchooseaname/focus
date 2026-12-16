@@ -224,6 +224,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             max_steps: 8,
+            session: String::new(),
         }
     }
 
