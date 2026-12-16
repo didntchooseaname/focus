@@ -54,7 +54,7 @@ pub fn body(
         "max_tokens": config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
         "thinking": { "type": "adaptive", "display": "summarized" },
-        "output_config": { "effort": if config.thinking { "high" } else { "low" } },
+        "output_config": { "effort": if config.effort.thinks() { "high" } else { "low" } },
         "messages": messages,
     });
     let map = body.as_object_mut().expect("object literal");

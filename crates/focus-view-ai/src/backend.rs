@@ -6,7 +6,7 @@ pub const MAX_STEPS: u32 = 8;
 pub struct RunOptions {
     pub base_url: String,
     pub model: String,
-    pub thinking: bool,
+    pub effort: focus_ai::Effort,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub max_steps: u32,
@@ -108,7 +108,7 @@ impl ChatBackend for DeepSeek {
             config.base_url = self.base_url.clone();
         }
         config.model = options.model.clone();
-        config.thinking = options.thinking;
+        config.effort = options.effort;
         config.temperature = options.temperature;
         config.max_tokens = options.max_tokens;
         config.session = options.session.clone();

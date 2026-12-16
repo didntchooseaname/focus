@@ -42,7 +42,7 @@ A trigram index kept on disk finds a word among 100,000 notes in 5.0 ms at the m
 
 ### An assistant you control
 
-You choose the model: DeepSeek, OpenCode (pay as you go or the Go subscription), OpenAI, Anthropic, or one on your own machine through Ollama, LM Studio or vLLM. Secrets are masked before a request leaves, the notes sent are shown as chips, and a write the model proposes waits for your confirmation. One switch in the settings turns every AI feature off.
+You choose the model: DeepSeek, OpenCode (pay as you go or the Go subscription), OpenAI, Anthropic, or one on your own machine through Ollama, LM Studio or vLLM. With DeepSeek and OpenCode the reasoning effort (none, low, high, max) is picked beside the prompt box. Secrets are masked before a request leaves, the notes sent are shown as chips, and a write the model proposes waits for your confirmation. One switch in the settings turns every AI feature off.
 
 ### Your agents in your vault
 

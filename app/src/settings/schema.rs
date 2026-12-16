@@ -781,11 +781,13 @@ pub const SETTINGS: &[Setting] = &[
         Some(V::Number(1.))
     ),
     setting!(
-        "ai.thinking",
+        "ai.effort",
         Ai,
         Choice(&[
-            "settings-option-thinking-off",
-            "settings-option-thinking-on"
+            "settings-option-effort-off",
+            "settings-option-effort-low",
+            "settings-option-effort-high",
+            "settings-option-effort-max"
         ]),
         Some(V::Choice(0))
     ),

@@ -7,8 +7,8 @@ use focus_kit::{
 };
 use gpui::{
     AnyElement, App, Context, Div, Focusable, InteractiveElement, IntoElement, ListOffset,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, list, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, list, prelude::FluentBuilder, px,
 };
 use gpui_component::input::Textarea;
 
@@ -161,6 +161,7 @@ impl Render for AiPanel {
                 )
                 .child(match self.overlay {
                     Overlay::Models => self.models_menu(&t, dir, cx),
+                    Overlay::Effort => self.effort_menu(&t, dir, cx),
                     _ => self.actions_menu(&t, dir, cx),
                 })
             })
@@ -1182,6 +1183,7 @@ impl AiPanel {
                             })),
                     ),
             )
+            .children(self.effort_button(t, dir, no_backend, cx))
             .child(div().flex_1())
             .children(masking)
             .children(
@@ -1338,6 +1340,65 @@ impl AiPanel {
             .into_any_element()
     }
 
+    fn effort_button(
+        &self,
+        t: &Tokens,
+        dir: Dir,
+        no_backend: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let provider = self.settings.provider.filter(|p| p.spec().effort_levels)?;
+        if no_backend {
+            return None;
+        }
+        let open = self.overlay == Overlay::Effort;
+        Some(
+            dir.row()
+                .id(id(&[&"ai-effort", &provider.spec().id]))
+                .items_center()
+                .gap(size::S1)
+                .h(size::ICON_BUTTON)
+                .px(size::S1)
+                .rounded(size::RADIUS)
+                .cursor_pointer()
+                .text_color(if open { t.ink } else { t.ink_2 })
+                .when(open, |this| this.bg(t.card_2))
+                .hover(move |s| s.bg(t.card_2).text_color(t.ink))
+                .tooltip(tip(t_("ai-effort")))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_overlay(Overlay::Effort, cx)))
+                .child(icon(Icon::BRAIN, size::ICON_DENSE))
+                .child(div().ui_xs().child(t_(effort_label(self.settings.effort))))
+                .child(icon(Icon::CHEVRON_DOWN, size::ICON_DENSE)),
+        )
+    }
+
+    fn effort_menu(&self, t: &Tokens, dir: Dir, cx: &mut Context<Self>) -> AnyElement {
+        let rows = focus_ai::Effort::ALL.into_iter().map(|effort| {
+            MenuRow::new(
+                id(&[&"ai-effort-row", &effort.id()]),
+                t_(effort_label(effort)),
+            )
+            .checked(effort == self.settings.effort)
+            .shortcut(t_(effort_hint(effort)))
+            .on_click(cx.listener(move |this, _, _, cx| this.pick_effort(effort, cx)))
+        });
+        let menu = menu(t)
+            .child(
+                div()
+                    .px(size::S3)
+                    .py(size::S1)
+                    .ui_xs()
+                    .text_color(t.ink_3)
+                    .child(t_("ai-effort")),
+            )
+            .child(menu_separator(t))
+            .children(rows);
+        dir.at_start(div().absolute().bottom(px(48.)), size::S2)
+            .max_w_full()
+            .child(focus_kit::fade_in("fade-ai-effort", menu, cx))
+            .into_any_element()
+    }
+
     fn actions_menu(&self, t: &Tokens, dir: Dir, cx: &mut Context<Self>) -> AnyElement {
         let target = if self
             .snapshot
@@ -1415,6 +1476,24 @@ impl AiPanel {
 
 fn t_(key: &str) -> String {
     t(key)
+}
+
+fn effort_label(effort: focus_ai::Effort) -> &'static str {
+    match effort {
+        focus_ai::Effort::Off => "ai-effort-off",
+        focus_ai::Effort::Low => "ai-effort-low",
+        focus_ai::Effort::High => "ai-effort-high",
+        focus_ai::Effort::Max => "ai-effort-max",
+    }
+}
+
+fn effort_hint(effort: focus_ai::Effort) -> &'static str {
+    match effort {
+        focus_ai::Effort::Off => "ai-effort-off-hint",
+        focus_ai::Effort::Low => "ai-effort-low-hint",
+        focus_ai::Effort::High => "ai-effort-high-hint",
+        focus_ai::Effort::Max => "ai-effort-max-hint",
+    }
 }
 
 fn unavailable_reason(has_note: bool) -> &'static str {

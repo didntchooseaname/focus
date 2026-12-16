@@ -9,7 +9,7 @@ pub struct AiSettings {
     pub redact: bool,
     pub redact_ips: bool,
     pub temperature: Option<f32>,
-    pub thinking: bool,
+    pub effort: focus_ai::Effort,
     pub preprompt: String,
     pub actions: Vec<Template>,
     pub reply_language: String,
@@ -33,7 +33,7 @@ impl Default for AiSettings {
             redact: true,
             redact_ips: false,
             temperature: None,
-            thinking: false,
+            effort: focus_ai::Effort::Off,
             preprompt: String::new(),
             actions: Vec::new(),
             reply_language: "interface".to_string(),
@@ -54,6 +54,17 @@ fn stored<'a>(
     key: &str,
 ) -> Option<&'a serde_json::Value> {
     settings.ui.get("settings")?.get(key)
+}
+
+pub fn effort_of(settings: &focus_core::settings::Settings) -> focus_ai::Effort {
+    stored(settings, "ai.effort")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|i| focus_ai::Effort::from_index(i as usize))
+        .unwrap_or(if settings.ai_thinking {
+            focus_ai::Effort::High
+        } else {
+            focus_ai::Effort::Off
+        })
 }
 
 fn custom_actions(settings: &focus_core::settings::Settings) -> Vec<Template> {
@@ -116,7 +127,7 @@ impl AiSettings {
             temperature: settings
                 .ai_temperature
                 .filter(|t| (t - 1.0).abs() > f32::EPSILON),
-            thinking: settings.ai_thinking,
+            effort: effort_of(settings),
             preprompt: settings.ai_preprompt.clone(),
             actions: custom_actions(settings),
             reply_language: settings.ai_reply_language.clone(),
@@ -217,6 +228,20 @@ mod tests {
         assert_eq!(settings.reply_language, "note");
         assert!(!settings.write_tools);
         assert_eq!(settings.search, Some(false));
+    }
+
+    #[test]
+    fn the_effort_follows_the_old_switch_until_a_level_is_chosen() {
+        let mut core = focus_core::settings::Settings::default();
+        assert_eq!(super::effort_of(&core), focus_ai::Effort::Off);
+        core.ai_thinking = true;
+        assert_eq!(super::effort_of(&core), focus_ai::Effort::High);
+        core.ui
+            .insert("settings".into(), serde_json::json!({ "ai.effort": 3 }));
+        assert_eq!(super::effort_of(&core), focus_ai::Effort::Max);
+        core.ui
+            .insert("settings".into(), serde_json::json!({ "ai.effort": 9 }));
+        assert_eq!(super::effort_of(&core), focus_ai::Effort::High);
     }
 
     #[test]

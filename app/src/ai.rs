@@ -351,6 +351,9 @@ impl Shell {
             }
             AiEvent::InsertAtCursor(text) => self.insert_in_note(text, window, cx),
             AiEvent::OpenExternal(url) => self.open_address(url, window, cx),
+            AiEvent::EffortChosen(effort) => {
+                self.set_pref("ai.effort", Value::Choice(effort.index()), cx);
+            }
             AiEvent::ModelChosen(model) => {
                 let provider = AiSettings::from_core(&self.store.settings).provider;
                 if let Some(key) = provider.and_then(model_setting) {

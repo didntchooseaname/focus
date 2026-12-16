@@ -39,6 +39,7 @@ pub enum AiEvent {
     SearchTag(String),
     ZoomDiagram(String),
     ModelChosen(String),
+    EffortChosen(focus_ai::Effort),
     Notify {
         tone: NoticeTone,
         text: String,

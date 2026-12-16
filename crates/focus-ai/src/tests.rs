@@ -553,7 +553,7 @@ fn temperature_is_sent_only_without_thinking() {
         serde_json::from_str::<serde_json::Value>(&wire::chat_body(c, &user("?"))).unwrap()
     };
     assert!(body(&config).get("temperature").is_none());
-    config.thinking = false;
+    config.effort = Effort::Off;
     let value = body(&config);
     assert_eq!(value["thinking"]["type"], "disabled");
     assert!((value["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
@@ -2036,12 +2036,12 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 #[test]
-fn opencode_gets_the_chat_endpoint_its_session_and_a_focus_user_agent() {
+fn opencode_gets_the_chat_endpoint_its_session_a_focus_user_agent_and_an_effort_level() {
     for provider in [Provider::OpenCode, Provider::OpenCodeGo] {
         let server = Server::start(vec![plain_reply(), plain_reply()]);
         let mut client = opencode_client(provider, &server);
         client.config.max_tokens = Some(300);
-        client.config.thinking = false;
+        client.config.effort = Effort::Off;
         assert!(collect(&client, &user("hi")).0.is_ok());
         assert!(collect(&client, &user("again")).0.is_ok());
         let requests = server.requests();
@@ -2070,7 +2070,7 @@ fn opencode_gets_the_chat_endpoint_its_session_and_a_focus_user_agent() {
         assert_eq!(body["max_tokens"], 300);
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("thinking").is_none(), "{body}");
-        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert_eq!(body["reasoning_effort"], "none");
     }
 }
 

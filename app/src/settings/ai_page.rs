@@ -275,6 +275,9 @@ impl SettingsView {
     }
 
     pub(super) fn applies_to_provider(&self, key: &str, cx: &Context<Self>) -> bool {
+        if key == "ai.effort" {
+            return self.provider(cx).is_some_and(|p| p.spec().effort_levels);
+        }
         let Some(provider) = self.provider(cx) else {
             return !key.starts_with("ai.provider_")
                 && !matches!(

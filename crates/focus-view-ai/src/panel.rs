@@ -80,6 +80,7 @@ pub(crate) enum Overlay {
     None,
     Actions,
     Models,
+    Effort,
 }
 
 pub(crate) struct Mention {
@@ -747,7 +748,7 @@ impl AiPanel {
         let options = RunOptions {
             base_url: self.settings.base_url.clone(),
             model: self.model.clone(),
-            thinking: self.settings.thinking,
+            effort: self.settings.effort,
             temperature: self.settings.temperature,
             max_tokens: self.settings.max_tokens,
             max_steps: self.settings.max_steps,
@@ -1628,6 +1629,17 @@ impl AiPanel {
         if current {
             self.conversation_id = None;
         }
+        cx.notify();
+    }
+
+    pub fn toggle_effort_menu(&mut self, cx: &mut Context<Self>) {
+        self.toggle_overlay(Overlay::Effort, cx);
+    }
+
+    pub(crate) fn pick_effort(&mut self, effort: focus_ai::Effort, cx: &mut Context<Self>) {
+        cx.emit(AiEvent::EffortChosen(effort));
+        self.settings.effort = effort;
+        self.overlay = Overlay::None;
         cx.notify();
     }
 

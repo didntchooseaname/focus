@@ -220,7 +220,7 @@ mod tests {
         RunOptions {
             base_url: String::new(),
             model: "deepseek-flash".into(),
-            thinking: false,
+            effort: focus_ai::Effort::Off,
             temperature: None,
             max_tokens: None,
             max_steps: 8,

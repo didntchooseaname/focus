@@ -180,7 +180,7 @@ pub fn answer(
     };
     client
         .derive(|c| {
-            c.thinking = false;
+            c.effort = crate::Effort::Off;
             c.temperature = Some(0.2);
             c.max_tokens = Some(c.max_tokens.unwrap_or(1200).min(1200));
         })
@@ -230,7 +230,7 @@ fn json_call(
         json: true,
     };
     let short = client.derive(|c| {
-        c.thinking = false;
+        c.effort = crate::Effort::Off;
         c.temperature = Some(0.2);
         c.max_tokens = Some(max_tokens);
     });

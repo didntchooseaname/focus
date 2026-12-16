@@ -18,7 +18,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(position) = args.iter().position(|a| a == "--model") {
         config.model = args.get(position + 1).cloned().unwrap_or(config.model);
     }
-    config.thinking = !args.iter().any(|a| a == "--no-thinking");
+    if args.iter().any(|a| a == "--no-thinking") {
+        config.effort = focus_ai::Effort::Off;
+    }
     let client = Client::new(config);
 
     if args.iter().any(|a| a == "--balance") {

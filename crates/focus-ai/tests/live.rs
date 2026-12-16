@@ -14,7 +14,11 @@ fn deepseek_key() -> ApiKey {
 
 fn deepseek(thinking: bool, max_tokens: u32) -> Client {
     let mut config = Config::new(deepseek_key());
-    config.thinking = thinking;
+    config.effort = if thinking {
+        focus_ai::Effort::High
+    } else {
+        focus_ai::Effort::Off
+    };
     config.max_tokens = Some(max_tokens);
     Client::new(config)
 }

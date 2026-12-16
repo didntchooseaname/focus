@@ -450,7 +450,16 @@ fn typed_value(s: &Settings, key: &str, stored: Option<&Map<String, Json>>) -> O
         "ai.redact" => Value::Bool(s.ai_redact),
         "ai.redact_ips" => Value::Bool(s.ai_redact_ips),
         "ai.temperature" => Value::Number(f64::from(s.ai_temperature?)),
-        "ai.thinking" => Value::Choice(usize::from(s.ai_thinking)),
+        "ai.effort" => match stored.and_then(|m| m.get(key)).and_then(Json::as_u64) {
+            Some(index) if focus_ai::Effort::from_index(index as usize).is_some() => {
+                Value::Choice(index as usize)
+            }
+            _ => Value::Choice(if s.ai_thinking {
+                focus_ai::Effort::High.index()
+            } else {
+                focus_ai::Effort::Off.index()
+            }),
+        },
         "ai.reply_language" => Value::Choice(match s.ai_reply_language.as_str() {
             "interface" => 0,
             "note" => 1,
@@ -535,7 +544,11 @@ fn set_typed(s: &mut Settings, key: &str, value: &Value) {
         "ai.redact" => s.ai_redact = flag(value).unwrap_or(s.ai_redact),
         "ai.redact_ips" => s.ai_redact_ips = flag(value).unwrap_or(s.ai_redact_ips),
         "ai.temperature" => s.ai_temperature = number(value).map(|n| n as f32),
-        "ai.thinking" => s.ai_thinking = choice(value) == Some(1),
+        "ai.effort" => {
+            s.ai_thinking = choice(value)
+                .and_then(focus_ai::Effort::from_index)
+                .is_some_and(focus_ai::Effort::thinks)
+        }
         "ai.reply_language" => {
             s.ai_reply_language = match choice(value) {
                 Some(1) => "note".into(),

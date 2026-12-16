@@ -56,9 +56,43 @@ pub struct Config {
     pub model: String,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    pub thinking: bool,
+    pub effort: Effort,
     pub timeout_secs: u32,
     pub session: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Effort {
+    Off,
+    Low,
+    #[default]
+    High,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 4] = [Effort::Off, Effort::Low, Effort::High, Effort::Max];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Effort::Off => "none",
+            Effort::Low => "low",
+            Effort::High => "high",
+            Effort::Max => "max",
+        }
+    }
+
+    pub fn thinks(self) -> bool {
+        self != Effort::Off
+    }
+
+    pub fn index(self) -> usize {
+        Effort::ALL.iter().position(|e| *e == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Option<Effort> {
+        Effort::ALL.get(index).copied()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -193,7 +227,7 @@ impl Config {
             provider,
             base_url: spec.base_url.to_string(),
             model: provider.default_model().unwrap_or_default().to_string(),
-            thinking: true,
+            effort: Effort::High,
             ..Config::new(api_key)
         }
     }
@@ -207,7 +241,7 @@ impl Config {
             model: MODEL_FLASH.to_string(),
             temperature: None,
             max_tokens: None,
-            thinking: true,
+            effort: Effort::High,
             timeout_secs: 60,
             session: String::new(),
         }

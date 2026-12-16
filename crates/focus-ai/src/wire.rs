@@ -19,11 +19,15 @@ pub fn chat_body(config: &Config, request: &ChatRequest) -> String {
         "stream_options": { "include_usage": true },
     });
     let map = body.as_object_mut().expect("object literal");
+    let thinks = config.effort.thinks();
     if spec.thinking_switch {
         map.insert(
             "thinking".into(),
-            json!({ "type": if config.thinking { "enabled" } else { "disabled" } }),
+            json!({ "type": if thinks { "enabled" } else { "disabled" } }),
         );
+    }
+    if spec.effort_levels && (thinks || !spec.thinking_switch) {
+        map.insert("reasoning_effort".into(), json!(config.effort.id()));
     }
     if let Some(max_tokens) = config.max_tokens {
         let field = match spec.budget_field {
@@ -34,7 +38,7 @@ pub fn chat_body(config: &Config, request: &ChatRequest) -> String {
     }
     if let Some(temperature) = config
         .temperature
-        .filter(|_| !spec.thinking_switch || !config.thinking)
+        .filter(|_| !spec.thinking_switch || !thinks)
     {
         map.insert("temperature".into(), json!(temperature));
     }
