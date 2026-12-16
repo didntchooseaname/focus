@@ -400,6 +400,7 @@ impl Inner {
                     if now != r.modified {
                         return Err(VaultError::Conflict(r.path.to_path_buf()));
                     }
+                    self.guard(&abs)?;
                     self.keep_version(&r.path, focus_history::Kind::Bulk)?;
                     fsx::write_atomic(&abs, r.text.as_bytes()).map_err(|e| io_err(&abs, e))?;
                     stat_of(&abs)

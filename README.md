@@ -281,6 +281,8 @@ The help note "Connect an agent to Focus" (Help menu) gives the command for each
 
 Focus has no telemetry and makes no network call at start unless you turned update offers on: it then requests the list of the latest release from GitHub, with no identifier. Provider keys stay in the environment or the system keyring (the DeepSeek key may also be in a file of mode 0600), never in the settings. Writes proposed by the assistant wait for confirmation.
 
+A vault received from someone else cannot make Focus write outside it. Focus runs nothing from `.obsidian/`, writes no file there when a vault opens, and reads only settings from it: attachment folder, link style, templates and daily notes folders, bookmarks and property types. A write whose folder resolves outside the vault through a symbolic link is refused, an attachment folder that climbs out of the vault falls back to its root, and a symbolic link already at the place of a new note or of a temporary file is never followed. Symbolic links to files outside the vault are not indexed unless you turn that on.
+
 If Focus stops on an error, it writes the message, the place in the code and the thread to `crash.log` in its data folder (`~/.local/share/focus` on Linux, `%LOCALAPPDATA%\focus\data` on Windows), keeps the last 256 KiB, and says so at the next launch. Nothing is sent.
 
 ## Architecture

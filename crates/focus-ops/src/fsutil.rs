@@ -35,7 +35,14 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temporary = path.with_file_name(format!(".{name}.focus-tmp"));
-    std::fs::write(&temporary, text).map_err(|e| io_error(&temporary, e))?;
+    let _ = std::fs::remove_file(&temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| io_error(&temporary, e))?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| io_error(&temporary, e))?;
+    drop(file);
     std::fs::rename(&temporary, path).map_err(|e| io_error(path, e))
 }
 

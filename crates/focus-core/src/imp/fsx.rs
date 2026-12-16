@@ -9,9 +9,26 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.focus-tmp", std::process::id()));
+    let (tmp, mut f) = (0..64)
+        .find_map(|n| {
+            let tmp = dir.join(format!(".{name}.{}.{n}.focus-tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => Some(Ok((tmp, f))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "no free temporary name",
+            ))
+        })?;
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_data()?;
         if let Ok(meta) = std::fs::metadata(path) {
@@ -23,6 +40,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+pub(crate) fn lands_inside(root: &Path, abs: &Path) -> bool {
+    abs.ancestors()
+        .skip(1)
+        .find_map(|dir| dunce::canonicalize(dir).ok())
+        .is_some_and(|real| real.starts_with(root))
 }
 
 pub(crate) fn normalize(path: &Path) -> Option<PathBuf> {

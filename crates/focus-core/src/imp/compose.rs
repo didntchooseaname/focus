@@ -356,6 +356,10 @@ impl Inner {
         let plan = self.plan_merge(source, destination, placement)?;
         let (src_id, src) = plan.source.clone();
         let (dst_id, dst) = plan.destination.clone();
+        self.guard(&self.root.join(&dst))?;
+        for (_, path, _, _, _) in &plan.others {
+            self.guard(&self.root.join(path))?;
+        }
         self.keep_version(&dst, focus_history::Kind::Bulk)?;
         self.keep_text(&dst, &plan.source_text)?;
         for (_, path, _, _, _) in &plan.others {

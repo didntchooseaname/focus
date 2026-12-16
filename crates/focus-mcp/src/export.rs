@@ -165,7 +165,7 @@ impl VaultTools {
                 destination.display()
             ));
         }
-        if destination.exists() {
+        if std::fs::symlink_metadata(&destination).is_ok() {
             return Err(format!(
                 "already exists: {} (an export never overwrites a file)",
                 destination.display()
@@ -251,6 +251,7 @@ impl VaultTools {
             _ => {
                 let html = focus_md::export::to_html(&source, &options, &resolver);
                 let temporary = destination.with_extension("html.focus-tmp");
+                let _ = std::fs::remove_file(&temporary);
                 std::fs::write(&temporary, html)
                     .map_err(|e| Refusal::Error(format!("{}: {e}", temporary.display())))?;
                 let made = focus_md::export::html_to_pdf(&temporary, &destination);

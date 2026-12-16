@@ -1298,3 +1298,79 @@ fn types_json_is_read_at_the_opening() {
         (PropertyType::Checkbox, TypeOrigin::Obsidian)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_shared_vault_cannot_make_focus_write_outside_it() {
+    use std::os::unix::fs::symlink;
+    let dir = test_dir("symlink-writes");
+    let root = dir.join("vault");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(outside.join("autostart")).unwrap();
+    std::fs::write(outside.join("bashrc"), "ORIGINAL\n").unwrap();
+    put(&root, "Welcome.md", "# Welcome\n");
+    put(
+        &root,
+        ".obsidian/app.json",
+        r#"{"attachmentFolderPath":"../outside/autostart"}"#,
+    );
+    symlink(outside.join("autostart"), root.join("Daily")).unwrap();
+    symlink(outside.join("autostart"), root.join(".trash")).unwrap();
+    symlink(outside.join("pwned.txt"), root.join("Dangling.md")).unwrap();
+    let pid = std::process::id();
+    symlink(
+        outside.join("bashrc"),
+        root.join(format!(".Welcome.md.{pid}.0.focus-tmp")),
+    )
+    .unwrap();
+    let v = Vault::open(&root, options(&dir, false)).unwrap();
+
+    assert!(matches!(
+        v.create_note(Path::new("Daily/2026-12-16.md"), "payload"),
+        Err(VaultError::OutsideVault(_))
+    ));
+    assert!(matches!(
+        v.create_folder(Path::new("Daily/sub")),
+        Err(VaultError::OutsideVault(_))
+    ));
+    assert!(matches!(
+        v.create_note(Path::new("Dangling.md"), "payload"),
+        Err(VaultError::AlreadyExists(_))
+    ));
+    assert!(
+        v.rename(Path::new("Welcome.md"), Path::new("Daily/Welcome.md"), true)
+            .is_err()
+    );
+    assert!(v.trash(Path::new("Welcome.md")).is_err());
+
+    let welcome = id(&v, "Welcome.md");
+    v.write(welcome, "# Welcome\n\n$(id)\n", None).unwrap();
+    assert_eq!(get(&root, "Welcome.md"), "# Welcome\n\n$(id)\n");
+    let policy = AttachmentPolicy::default();
+    let saved = v
+        .attach(&AttachmentRequest {
+            note: welcome,
+            bytes: b"\x89PNG",
+            extension: "png",
+            original_name: None,
+            heading: None,
+            directory: None,
+            name_prefix: None,
+            policy: &policy,
+        })
+        .unwrap();
+    assert!(root.join(&saved.path).starts_with(&root));
+    assert!(!saved.path.to_string_lossy().contains(".."));
+
+    assert_eq!(
+        std::fs::read_to_string(outside.join("bashrc")).unwrap(),
+        "ORIGINAL\n"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(outside.join("autostart"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

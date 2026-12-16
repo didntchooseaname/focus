@@ -13,7 +13,7 @@ pub(crate) fn attachment_dir(folder: &str, note: &Path) -> PathBuf {
     } else if let Some(rest) = f.strip_prefix("./") {
         fsx::normalize(&parent_dir(note).join(rest.trim_end_matches('/'))).unwrap_or_default()
     } else {
-        PathBuf::from(f.trim_matches('/'))
+        fsx::normalize(Path::new(f.trim_matches('/'))).unwrap_or_default()
     }
 }
 
@@ -166,6 +166,7 @@ impl Inner {
                 };
                 drop(s);
                 let abs = self.root.join(&path);
+                self.guard(&abs)?;
                 fsx::write_atomic(&abs, request.bytes).map_err(|e| io_err(&abs, e))?;
                 let (size, modified) = {
                     let m = std::fs::metadata(&abs).map_err(|e| io_err(&abs, e))?;
@@ -452,6 +453,9 @@ mod tests {
         assert_eq!(attachment_dir("", n), PathBuf::new());
         assert_eq!(attachment_dir("Files/", n), PathBuf::from("Files"));
         assert_eq!(attachment_dir("./", n), PathBuf::from("Red/AD"));
+        assert_eq!(attachment_dir("../../.config/autostart", n), PathBuf::new());
+        assert_eq!(attachment_dir("./../../../../x", n), PathBuf::new());
+        assert_eq!(attachment_dir("Files/../Media", n), PathBuf::from("Media"));
         assert_eq!(
             note_attachment_dir("./assets", n, true),
             PathBuf::from("Red/AD/assets/kerberoasting")

@@ -20,6 +20,16 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+impl Inner {
+    pub(crate) fn guard(&self, abs: &Path) -> Result<()> {
+        if fsx::lands_inside(&self.root, abs) {
+            Ok(())
+        } else {
+            Err(VaultError::OutsideVault(abs.to_path_buf()))
+        }
+    }
+}
+
 pub(crate) fn stat(abs: &Path) -> Result<(u64, SystemTime)> {
     let m = std::fs::metadata(abs).map_err(|e| io_err(abs, e))?;
     Ok((m.len(), m.modified().map_err(|e| io_err(abs, e))?))
@@ -227,6 +237,7 @@ impl Inner {
                 Err(e) => return Err(io_err(&abs, e)),
             }
         }
+        self.guard(&abs)?;
         self.keep_version(&path, kind)?;
         fsx::write_atomic(&abs, content.as_bytes()).map_err(|e| io_err(&abs, e))?;
         let (size, modified) = stat(&abs)?;
@@ -258,6 +269,7 @@ impl Inner {
         if exists(&abs) {
             return Err(VaultError::AlreadyExists(rel));
         }
+        self.guard(&abs)?;
         let parent = parent_dir(&rel).to_path_buf();
         let new_folder =
             !parent.as_os_str().is_empty() && !self.state.read().folders.contains(parent.as_path());
@@ -305,6 +317,7 @@ impl Inner {
         if exists(&abs) {
             return Err(VaultError::AlreadyExists(rel));
         }
+        self.guard(&abs)?;
         std::fs::create_dir_all(&abs).map_err(|e| io_err(&abs, e))?;
         {
             let mut s = self.state.write();
@@ -461,7 +474,14 @@ impl Inner {
         };
 
         for r in &rewrites {
+            self.guard(&self.root.join(&r.path))?;
             self.keep_version(&r.from, focus_history::Kind::Bulk)?;
+        }
+        for (_, to) in &plan.fs_moves {
+            self.guard(&self.root.join(to))?;
+        }
+        for rel in &plan.trash {
+            self.guard(&trash_destination(&self.root, rel))?;
         }
         for (from, to) in &plan.fs_moves {
             let (a, b) = (self.root.join(from), self.root.join(to));
@@ -575,6 +595,7 @@ impl Inner {
         match kind {
             TrashKind::Vault => {
                 let dest = trash_destination(&self.root, rel);
+                self.guard(&dest)?;
                 std::fs::create_dir_all(self.root.join(".trash")).map_err(|e| io_err(&dest, e))?;
                 std::fs::rename(&abs, &dest).map_err(|e| io_err(&abs, e))?;
                 let inside = dest.strip_prefix(&self.root).map(Path::to_path_buf).ok();
