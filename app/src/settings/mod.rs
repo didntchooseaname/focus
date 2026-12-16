@@ -842,7 +842,7 @@ impl SettingsView {
         let rows: Vec<(String, String)> = vec![
             (
                 focus_i18n::t("settings-about-version"),
-                env!("CARGO_PKG_VERSION").to_string(),
+                env!("FOCUS_VERSION").to_string(),
             ),
             (
                 focus_i18n::t("settings-about-window"),

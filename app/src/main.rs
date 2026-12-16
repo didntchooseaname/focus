@@ -114,7 +114,7 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .is_some_and(|a| a == "--version" || a == "-V")
     {
-        println!("focus {}", env!("CARGO_PKG_VERSION"));
+        println!("focus {}", env!("FOCUS_VERSION"));
         return Ok(());
     }
     profile::start();

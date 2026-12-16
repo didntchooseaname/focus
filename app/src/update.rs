@@ -61,7 +61,10 @@ pub struct Updates {
 type Found = Result<Option<(Release, Option<Installation>)>, Error>;
 
 pub fn running() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("the package version is a semantic version")
+    Version::parse(env!("FOCUS_VERSION")).unwrap_or_else(|_| {
+        Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("the package version is a semantic version")
+    })
 }
 
 pub fn relaunch() {
@@ -478,5 +481,18 @@ impl Shell {
                 .children(close)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_after_a_release_is_offered_only_the_next_one() {
+        let built = Version::parse("0.3.4+5.g709c1e1").unwrap();
+        assert!(Version::parse("0.3.4").unwrap() < built);
+        assert!(Version::parse("0.3.5").unwrap() > built);
+        assert!(running() > Version::parse("0.1.0").unwrap());
     }
 }
