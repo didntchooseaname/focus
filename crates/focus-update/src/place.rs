@@ -60,6 +60,7 @@ impl Installation {
         );
         Some(match image {
             Some(image) => Installation::new(Package::AppImage, image),
+            None if built_by_cargo(&program) => return None,
             None => Installation::new(Package::Archive, program),
         })
     }
@@ -109,6 +110,12 @@ impl Installation {
             self.folder().join(program)
         }
     }
+}
+
+fn built_by_cargo(program: &Path) -> bool {
+    program
+        .parent()
+        .is_some_and(|folder| folder.join(".cargo-lock").is_file())
 }
 
 fn mounted_image(
@@ -291,6 +298,19 @@ fn swap(from: &Path, to: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_built_by_cargo_is_never_replaced_in_place() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/update-cargo");
+        let _ = fs::remove_dir_all(&root);
+        let built = root.join("release");
+        let unpacked = root.join("focus-1.0.0");
+        fs::create_dir_all(&built).unwrap();
+        fs::create_dir_all(&unpacked).unwrap();
+        File::create(built.join(".cargo-lock")).unwrap();
+        assert!(built_by_cargo(&built.join(PROGRAMS[0])));
+        assert!(!built_by_cargo(&unpacked.join(PROGRAMS[0])));
+    }
 
     #[test]
     fn only_the_programs_at_the_top_of_the_archive_folder_are_taken() {
