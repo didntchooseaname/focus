@@ -77,6 +77,7 @@ pub enum Step {
     Target(String),
     Restore,
     DeleteCopy,
+    Day(focus_view_vault::Date),
     Disk {
         note: String,
         source: std::path::PathBuf,
@@ -176,6 +177,23 @@ pub enum UpdateAction {
     Dismiss,
 }
 
+fn parse_day(text: &str) -> Option<focus_view_vault::Date> {
+    let mut parts = text.trim().splitn(3, '-').map(str::parse::<u32>);
+    let (year, month, day) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    let date = focus_view_vault::Date {
+        year: year as i32,
+        month,
+        day,
+    };
+    ((1..=12).contains(&month)
+        && (1..=focus_view_vault::Month::of(date).day_count()).contains(&day))
+    .then_some(date)
+}
+
 fn script_error(line: usize, message: &str) -> String {
     format!("script, line {line}: {message}")
 }
@@ -212,8 +230,13 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                 "search" => Some(LeftTab::Search),
                 "tags" => Some(LeftTab::Tags),
                 "bookmarks" => Some(LeftTab::Bookmarks),
+                "calendar" => Some(LeftTab::Calendar),
                 "hidden" => None,
-                _ => return Err(fail("expected: files, search, tags, bookmarks or hidden")),
+                _ => {
+                    return Err(fail(
+                        "expected: files, search, tags, bookmarks, calendar or hidden",
+                    ));
+                }
             }),
             "right" => Step::Right(match rest {
                 "outline" => Some(RightTab::Outline),
@@ -355,6 +378,9 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
             "target" => Step::Target(need("host note stem")?),
             "restore" => Step::Restore,
             "delete-copy" => Step::DeleteCopy,
+            "calendar" => Step::Day(parse_day(rest).ok_or_else(|| {
+                fail("expected: calendar <YYYY-MM-DD>")
+            })?),
             "disk" => match rest.rsplit_once(char::is_whitespace) {
                 Some((note, source)) if !note.trim().is_empty() => Step::Disk {
                     note: note.trim().to_string(),
@@ -1835,6 +1861,12 @@ impl Shell {
                     .ok_or("the Versions dialog is closed")?;
                 dialog.update(cx, |dialog, cx| dialog.restore(cx));
             }
+            Step::Day(date) => {
+                let views = self.vault_views.as_ref().ok_or("no vault open")?;
+                views
+                    .calendar
+                    .update(cx, |calendar, cx| calendar.select(*date, cx));
+            }
             Step::Variables(line) => {
                 let editor = self.active_editor().cloned().ok_or("no active note")?;
                 let reading = editor.read(cx).reading.clone();
@@ -1990,6 +2022,11 @@ impl Shell {
                 "tree" => {
                     let views = self.vault_views.as_ref().ok_or("no vault open")?;
                     let handle = gpui::Focusable::focus_handle(views.tree.read(cx), cx);
+                    window.focus(&handle, cx);
+                }
+                "calendar" => {
+                    let views = self.vault_views.as_ref().ok_or("no vault open")?;
+                    let handle = gpui::Focusable::focus_handle(views.calendar.read(cx), cx);
                     window.focus(&handle, cx);
                 }
                 "editor" => {
