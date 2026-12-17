@@ -306,3 +306,163 @@ fn restoring_a_conflict_copy_keeps_the_current_text_and_the_copy() {
     );
     assert!(f.path.with_file_name(copy_path).exists());
 }
+
+fn row(
+    block: Option<usize>,
+    first: bool,
+    left: Option<(usize, &str)>,
+    right: Option<(usize, &str)>,
+) -> MergeRow {
+    let half = |side: Option<(usize, &str)>| {
+        side.map(|(number, text)| Half {
+            number,
+            text: text.to_string(),
+        })
+    };
+    MergeRow::Line {
+        block,
+        first,
+        left: half(left),
+        right: half(right),
+    }
+}
+
+#[test]
+fn differing_blocks_are_aligned_side_by_side_and_padded() {
+    let mine = text(&["# Plan", "one", "two", "end", "mine"]);
+    let theirs = text(&["# Plan", "uno", "end", "theirs 1", "theirs 2"]);
+    let sides = focus_history::Sides::new(&mine, &theirs);
+    assert_eq!(
+        merge_rows(&sides, CONTEXT),
+        [
+            row(None, false, Some((1, "# Plan")), Some((1, "# Plan"))),
+            row(Some(0), true, Some((2, "one")), Some((2, "uno"))),
+            row(Some(0), false, Some((3, "two")), None),
+            row(None, false, Some((4, "end")), Some((3, "end"))),
+            row(Some(1), true, Some((5, "mine")), Some((4, "theirs 1"))),
+            row(Some(1), false, None, Some((5, "theirs 2"))),
+        ]
+    );
+}
+
+#[test]
+fn long_unchanged_runs_fold_between_the_blocks() {
+    let mut mine = numbered(30);
+    let mut theirs = mine.clone();
+    mine[14] = "mine".into();
+    theirs[14] = "theirs".into();
+    let refs = |lines: &[String]| text(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let sides = focus_history::Sides::new(&refs(&mine), &refs(&theirs));
+    let rows = merge_rows(&sides, CONTEXT);
+    assert_eq!(rows[0], MergeRow::Fold(11));
+    assert_eq!(
+        rows[1],
+        row(None, false, Some((12, "line 12")), Some((12, "line 12")))
+    );
+    assert_eq!(
+        rows[4],
+        row(Some(0), true, Some((15, "mine")), Some((15, "theirs")))
+    );
+    assert_eq!(rows[8], MergeRow::Fold(12));
+    assert_eq!(rows.len(), 9);
+    let same = focus_history::Sides::new("a\nb\n", "a\nb\n");
+    assert_eq!(merge_rows(&same, CONTEXT), [MergeRow::Fold(2)]);
+}
+
+#[test]
+fn each_block_takes_the_side_chosen_and_all_can_take_one_side() {
+    let mine = text(&["# Plan", "mine 1", "middle", "mine 2"]);
+    let theirs = text(&["# Plan", "theirs 1", "middle", "theirs 2", "added"]);
+    let path: Arc<Path> = Path::new("Plan.sync-conflict-20261216-101010-ABC.md").into();
+    let mut merge = Merge::new(9, path, &mine, &theirs, std::time::UNIX_EPOCH);
+    assert_eq!(merge.differences(), 2);
+    assert_eq!(merge.text(), mine);
+    assert!(!merge.changes_note());
+    merge.take(1, focus_history::Take::Right);
+    assert_eq!(
+        merge.text(),
+        text(&["# Plan", "mine 1", "middle", "theirs 2", "added"])
+    );
+    assert_eq!(merge.from_copy(), 1);
+    merge.take(0, focus_history::Take::Both);
+    assert_eq!(
+        merge.text(),
+        text(&[
+            "# Plan", "mine 1", "theirs 1", "middle", "theirs 2", "added"
+        ])
+    );
+    merge.take(7, focus_history::Take::Right);
+    assert_eq!(merge.from_copy(), 2);
+    merge.take_all(focus_history::Take::Right);
+    assert_eq!(merge.text(), theirs);
+    merge.take_all(focus_history::Take::Left);
+    assert_eq!(merge.text(), mine);
+    assert_eq!(merge.first_row(1), Some(3));
+}
+
+#[test]
+fn a_saved_merge_writes_the_chosen_text_and_keeps_the_note_before_it() {
+    let copy_path = "Note.sync-conflict-20241128-143005-MFZWI3D.md";
+    let f = fixture_with(
+        "merge-save",
+        HistoryConfig::default(),
+        &[(copy_path, "# Note\n\nfrom the phone\n")],
+    );
+    let snapshot = snapshot(&f.vault, f.note).unwrap();
+    let copy = &snapshot.copies[0];
+    let theirs = f.vault.read(copy.note).unwrap();
+    let mut merge = Merge::new(
+        copy.note,
+        copy.path.clone(),
+        &snapshot.current,
+        &theirs,
+        snapshot.modified,
+    );
+    merge.take(0, focus_history::Take::Both);
+    save_merge(&f.vault, f.note, &merge.text(), merge.expected).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&f.path).unwrap(),
+        "# Note\n\nfirst\nfrom the phone\n"
+    );
+    let after = self::snapshot(&f.vault, f.note).unwrap();
+    assert_eq!(after.versions[0].kind, focus_history::Kind::Restore);
+    assert_eq!(
+        f.history
+            .read(Path::new("Note.md"), &after.versions[0].id)
+            .unwrap(),
+        "# Note\n\nfirst\n"
+    );
+    assert!(f.path.with_file_name(copy_path).exists());
+}
+
+#[test]
+fn a_merge_into_a_note_changed_on_disk_is_refused() {
+    let copy_path = "Note (Conflicted copy Phone 202612161010).md";
+    let f = fixture_with(
+        "merge-refused",
+        HistoryConfig::default(),
+        &[(copy_path, "# Note\n\nfrom the phone\n")],
+    );
+    let snapshot = snapshot(&f.vault, f.note).unwrap();
+    let copy = &snapshot.copies[0];
+    let theirs = f.vault.read(copy.note).unwrap();
+    let mut merge = Merge::new(
+        copy.note,
+        copy.path.clone(),
+        &snapshot.current,
+        &theirs,
+        snapshot.modified,
+    );
+    merge.take_all(focus_history::Take::Right);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&f.path, "written elsewhere\n").unwrap();
+    let refused = save_merge(&f.vault, f.note, &merge.text(), merge.expected);
+    assert!(matches!(
+        refused,
+        Err(Error::Vault(VaultError::Conflict(_)))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&f.path).unwrap(),
+        "written elsewhere\n"
+    );
+}

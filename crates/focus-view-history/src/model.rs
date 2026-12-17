@@ -5,6 +5,10 @@ use std::time::SystemTime;
 use focus_core::{HistoryKind, NoteId, Vault, VaultError};
 use focus_history::{CopyOrigin, DiffLine, History, Version, VersionId, conflict_copy, diff};
 
+mod merging;
+
+pub use merging::{Half, Merge, MergeRow, merge_rows, save_merge};
+
 pub const CONTEXT: usize = 3;
 
 #[derive(Debug, thiserror::Error)]
