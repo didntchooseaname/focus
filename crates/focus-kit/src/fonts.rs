@@ -33,7 +33,7 @@ pub fn install(cx: &mut App) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../vendor/gpui-pre-wgpu-0.3.16/src/font_weight.rs"]
+#[path = "../../../vendor/gpui_renderer_wgpu-0.3.0/src/font_weight.rs"]
 mod font_weight;
 
 #[cfg(test)]
