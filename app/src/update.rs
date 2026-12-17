@@ -493,6 +493,6 @@ mod tests {
         let built = Version::parse("0.3.4+5.g709c1e1").unwrap();
         assert!(Version::parse("0.3.4").unwrap() < built);
         assert!(Version::parse("0.3.5").unwrap() > built);
-        assert!(running() > Version::parse("0.1.0").unwrap());
+        assert!(running() >= Version::parse(env!("CARGO_PKG_VERSION")).unwrap());
     }
 }

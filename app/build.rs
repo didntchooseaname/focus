@@ -1,10 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/tag_version.rs"]
+mod tag_version;
+
 const UNSTAMPED: &str = "0.1.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/tag_version.rs");
     let stamped = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let version = if stamped == UNSTAMPED {
         described().unwrap_or(stamped)
@@ -31,23 +35,7 @@ fn git(args: &[&str]) -> Option<String> {
 fn described() -> Option<String> {
     watch_git();
     let description = git(&["describe", "--tags", "--long", "--match", "v[0-9]*"])?;
-    from_description(&description)
-}
-
-fn from_description(description: &str) -> Option<String> {
-    let mut parts = description.rsplitn(3, '-');
-    let hash = parts.next()?;
-    let count: u32 = parts.next()?.parse().ok()?;
-    let tag = parts.next()?.strip_prefix('v')?;
-    let numbers: Vec<&str> = tag.split('.').collect();
-    if numbers.len() != 3 || numbers.iter().any(|n| n.parse::<u64>().is_err()) {
-        return None;
-    }
-    Some(if count == 0 {
-        tag.to_string()
-    } else {
-        format!("{tag}+{count}.{hash}")
-    })
+    tag_version::from_description(&description)
 }
 
 fn watch_git() {
