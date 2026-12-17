@@ -106,6 +106,7 @@ pub enum Step {
     AiFake(Option<String>),
     AiEffort,
     AiContinue,
+    AiSetup(Option<String>),
     Notify(String),
     CrashNotice,
     Point(String),
@@ -292,7 +293,8 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                 }
                 ("effort", "") => Step::AiEffort,
                 ("continue", "") => Step::AiContinue,
-                _ => return Err(fail("expected: fake [answer file], effort or continue")),
+                ("setup", provider) => Step::AiSetup(Some(provider.trim().to_string()).filter(|p| !p.is_empty())),
+                _ => return Err(fail("expected: fake [answer file], effort, continue or setup [provider]")),
             },
             "notify" => Step::Notify(need("text")?),
             "crash-notice" => Step::CrashNotice,
@@ -1227,6 +1229,24 @@ impl Shell {
                 self.notify_user(focus_kit::Tone::Danger, text, cx);
             }
             Step::CrashNotice => self.notify_crash(crate::crash::log_path(), cx),
+            Step::AiSetup(provider) => {
+                let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
+                let provider = match provider {
+                    Some(id) => Some(
+                        focus_ai::Provider::ALL
+                            .into_iter()
+                            .find(|p| p.spec().id == id)
+                            .ok_or(format!("unknown provider: {id}"))?,
+                    ),
+                    None => None,
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.start_setup(window, cx);
+                    if let Some(provider) = provider {
+                        panel.setup_pick(provider, window, cx);
+                    }
+                });
+            }
             Step::AiContinue => {
                 let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
                 panel.update(cx, |panel, cx| panel.continue_answer(cx));

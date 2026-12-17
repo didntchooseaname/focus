@@ -94,7 +94,10 @@ impl Render for AiPanel {
         let body: AnyElement = if self.history_open {
             self.history_view(&t, dir, cx)
         } else if self.live_backend().is_none() {
-            self.no_key_view(&t, dir, cx)
+            match &self.setup {
+                Some(setup) => self.setup_view(setup, &t, dir, cx),
+                None => self.no_key_view(&t, dir, cx),
+            }
         } else if self.entries.is_empty() {
             self.empty_view(&t)
         } else {
@@ -261,7 +264,8 @@ impl AiPanel {
             .child(
                 Button::new("ai-open-settings", t_("ai-setup"))
                     .icon(Icon::SETTINGS)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AiEvent::OpenSettings))),
+                    .kind(ButtonKind::Primary)
+                    .on_click(cx.listener(|this, _, window, cx| this.start_setup(window, cx))),
             )
             .into_any_element()
     }

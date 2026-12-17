@@ -40,6 +40,11 @@ pub enum AiEvent {
     ZoomDiagram(String),
     ModelChosen(String),
     EffortChosen(focus_ai::Effort),
+    SetupDone {
+        provider: focus_ai::Provider,
+        model: String,
+        base_url: Option<String>,
+    },
     Notify {
         tone: NoticeTone,
         text: String,

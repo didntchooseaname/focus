@@ -147,6 +147,7 @@ pub struct AiPanel {
     pub(crate) input_tokens: u32,
     pub(crate) placeholder_generation: u64,
     _subscriptions: Vec<Subscription>,
+    pub(crate) setup: Option<crate::setup::Setup>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -286,6 +287,7 @@ impl AiPanel {
             input_tokens: 0,
             placeholder_generation: focus_i18n::generation(),
             _subscriptions: vec![subscription],
+            setup: None,
             _tasks: tasks,
         }
     }

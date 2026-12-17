@@ -223,3 +223,70 @@ fn continue_is_offered_only_after_a_finished_answer_stopped_by_the_step_limit(
     });
     assert!(!offered(&panel, cx), "offered with the AI turned off");
 }
+
+fn model_server() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let address = format!("http://{}/v1", listener.local_addr().expect("its address"));
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the test connects");
+        let mut request = [0u8; 4096];
+        let read = stream.read(&mut request).expect("the request");
+        let body = r#"{"object":"list","data":[{"id":"qwen3:8b"},{"id":"llama3"}]}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).expect("the answer");
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    (address, served)
+}
+
+#[gpui::test]
+fn the_setup_guide_tests_a_local_server_and_hands_over_the_choice(cx: &mut TestAppContext) {
+    use crate::setup::Step;
+    let (panel, cx) = panel_window("ai-setup", cx);
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&panel, move |_, event: &AiEvent, _| {
+            seen.borrow_mut().push(event.clone())
+        })
+        .detach()
+    });
+    panel.update(cx, |panel, cx| panel.set_backend(None, cx));
+    let (address, served) = model_server();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.start_setup(window, cx);
+        panel.setup_pick(focus_ai::Provider::Ollama, window, cx);
+        let field = panel.setup.as_ref().expect("the guide").address.clone();
+        field.update(cx, |input, cx| {
+            focus_kit::field::set_field_value(input, address.clone(), window, cx)
+        });
+        panel.setup_test(cx);
+    });
+    cx.run_until_parked();
+    let request = served.join().expect("the server ran");
+    assert!(request.starts_with("GET /v1/models "), "{request}");
+    cx.update(|_, cx| {
+        let setup = panel.read(cx).setup.as_ref().expect("the guide stays open");
+        assert_eq!(setup.step, Step::Model);
+        assert_eq!(setup.models, ["qwen3:8b", "llama3"]);
+        assert_eq!(setup.model.as_deref(), Some("qwen3:8b"));
+    });
+    panel.update(cx, |panel, cx| {
+        panel.setup_choose("llama3".into(), cx);
+        panel.setup_finish(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| panel.read(cx).setup.is_none()));
+    assert_eq!(
+        *events.borrow(),
+        [AiEvent::SetupDone {
+            provider: focus_ai::Provider::Ollama,
+            model: "llama3".into(),
+            base_url: Some(address),
+        }]
+    );
+}

@@ -13,6 +13,7 @@ mod mcp_secrets;
 mod model;
 mod panel;
 mod settings;
+mod setup;
 mod view;
 
 pub use backend::{ChatBackend, DeepSeek, MAX_STEPS, RunOptions};

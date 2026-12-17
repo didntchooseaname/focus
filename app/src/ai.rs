@@ -354,6 +354,25 @@ impl Shell {
             AiEvent::EffortChosen(effort) => {
                 self.set_pref("ai.effort", Value::Choice(effort.index()), cx);
             }
+            AiEvent::SetupDone {
+                provider,
+                model,
+                base_url,
+            } => {
+                let index = focus_ai::Provider::ALL
+                    .iter()
+                    .position(|p| p == provider)
+                    .unwrap_or_default();
+                self.set_pref("ai.enabled", Value::Bool(true), cx);
+                self.set_pref("ai.provider_reviewed", Value::Bool(true), cx);
+                if let Some(key) = model_setting(*provider) {
+                    self.set_pref(key, Value::Text(model.clone().into()), cx);
+                }
+                if let (Some(key), Some(url)) = (base_url_setting(*provider), base_url) {
+                    self.set_pref(key, Value::Text(url.clone().into()), cx);
+                }
+                self.set_pref("ai.provider", Value::Choice(index), cx);
+            }
             AiEvent::ModelChosen(model) => {
                 let provider = AiSettings::from_core(&self.store.settings).provider;
                 if let Some(key) = provider.and_then(model_setting) {
@@ -534,6 +553,14 @@ fn find_key(provider: focus_ai::Provider, scripted: bool) -> Option<focus_ai::Ap
     }
 }
 
+fn base_url_setting(provider: focus_ai::Provider) -> Option<&'static str> {
+    if provider == focus_ai::Provider::DeepSeek {
+        return Some("ai.base_url");
+    }
+    let key = format!("ai.{}.base_url", provider.spec().id);
+    crate::settings::schema::setting(&key).map(|setting| setting.key)
+}
+
 fn model_setting(provider: focus_ai::Provider) -> Option<&'static str> {
     if provider == focus_ai::Provider::DeepSeek {
         return Some("ai.model");
@@ -605,6 +632,20 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "Pl4inBareSecret";
+
+    #[test]
+    fn the_setup_guide_can_store_the_model_and_address_of_every_provider() {
+        for provider in focus_ai::Provider::ALL {
+            assert!(
+                model_setting(provider).is_some(),
+                "{provider:?} has no model setting"
+            );
+            assert!(
+                base_url_setting(provider).is_some(),
+                "{provider:?} has no address setting"
+            );
+        }
+    }
 
     #[test]
     fn the_model_never_receives_an_engagement_credential() {
