@@ -947,6 +947,16 @@ pub const SETTINGS: &[Setting] = &[
         Some(V::Bool(true))
     ),
     setting!("transfer.html_fonts", Transfer, Toggle, Some(V::Bool(true))),
+    setting!(
+        "transfer.pdf_engine",
+        Transfer,
+        Choice(&[
+            "settings-option-pdf-engine-auto",
+            "settings-option-pdf-engine-browser",
+            "settings-option-pdf-engine-native"
+        ]),
+        Some(V::Choice(0))
+    ),
     setting!("transfer.settings_export", Transfer, Action, None),
     setting!("transfer.settings_import", Transfer, Action, None),
 ];

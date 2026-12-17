@@ -669,6 +669,9 @@ impl Shell {
             dark: prefs.choice("transfer.html_theme") == 0,
             embed_images: prefs.bool("transfer.html_images"),
             embed_fonts: prefs.bool("transfer.html_fonts"),
+            pdf_engine: focus_view_transfer::export::pdf_engine(
+                prefs.choice("transfer.pdf_engine"),
+            ),
             ..Default::default()
         };
         let request = focus_view_transfer::export::Request {

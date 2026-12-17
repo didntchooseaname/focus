@@ -35,8 +35,16 @@ impl Shell {
         let (view, subscription): (AnyView, Subscription) = match which {
             Transfer::Export { vault } => {
                 let note = if vault { None } else { note };
+                let options = focus_view_transfer::export::Options {
+                    pdf_engine: focus_view_transfer::export::pdf_engine(
+                        self.prefs.read(cx).choice("transfer.pdf_engine"),
+                    ),
+                    ..Default::default()
+                };
                 self.listen_transfer(
-                    cx.new(|cx| ExportDialog::new(services, note, None, window, cx)),
+                    cx.new(|cx| {
+                        ExportDialog::new(services, note, None, window, cx).with_options(options)
+                    }),
                     window,
                     cx,
                 )
