@@ -575,6 +575,7 @@ ui-note-untitled = Sans titre
 ui-paste-no-image = Le presse-papiers ne contient pas d'image.
 ui-file-saved = Enregistré dans { $path }
 ui-attachment-saved = Pièce jointe enregistrée : { $path }
+ui-evidence-saved = Preuve enregistrée avec le constat : { $path }
 ui-attachment-reused = Fichier identique déjà dans le coffre, lié : { $path }
 ui-attachment-not-file = { $path } n'est pas un fichier : rien n'est joint.
 ui-attachment-too-large = { $path } dépasse { $limit } : non joint.

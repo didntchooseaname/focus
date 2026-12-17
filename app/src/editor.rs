@@ -909,6 +909,30 @@ impl NoteEditor {
         });
     }
 
+    pub fn insert_in_section(
+        &mut self,
+        title: &str,
+        block: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.close_block(true, window, cx);
+        self.input.update(cx, |input, cx| {
+            let text = input.text().to_string();
+            let Some(at) = focus_ops::sections::section_end(&text, title) else {
+                return false;
+            };
+            let gap = if text.contains("\r\n") {
+                "\r\n\r\n"
+            } else {
+                "\n\n"
+            };
+            let at = input.text().offset_to_offset_utf16(at);
+            input.replace_text_in_range(Some(at..at), &format!("{gap}{block}"), window, cx);
+            true
+        })
+    }
+
     pub fn insert_after_selection(
         &mut self,
         text: &str,

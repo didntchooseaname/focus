@@ -13,6 +13,8 @@ mod crumbs;
 mod editing;
 mod editor;
 mod errors;
+#[cfg(test)]
+mod evidence_tests;
 mod find;
 mod fonts;
 mod format;

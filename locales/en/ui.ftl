@@ -575,6 +575,7 @@ ui-note-untitled = Untitled
 ui-paste-no-image = The clipboard holds no image.
 ui-file-saved = Saved to { $path }
 ui-attachment-saved = Attachment saved: { $path }
+ui-evidence-saved = Evidence saved with the finding: { $path }
 ui-attachment-reused = Same file already in the vault, linked: { $path }
 ui-attachment-not-file = { $path } is not a file: nothing attached.
 ui-attachment-too-large = { $path } is larger than { $limit }: not attached.

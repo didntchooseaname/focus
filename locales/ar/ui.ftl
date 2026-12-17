@@ -599,6 +599,7 @@ ui-note-untitled = بلا عنوان
 ui-paste-no-image = لا تحتوي الحافظة على صورة.
 ui-file-saved = حُفظ في { $path }
 ui-attachment-saved = حُفظ المرفق: { $path }
+ui-evidence-saved = حُفظ الدليل مع الاكتشاف: { $path }
 ui-attachment-reused = الملف نفسه موجود في الخزنة، رُبط: { $path }
 ui-attachment-not-file = { $path } ليس ملفًا: لم يُرفق شيء.
 ui-attachment-too-large = { $path } أكبر من { $limit }: لم يُرفق.

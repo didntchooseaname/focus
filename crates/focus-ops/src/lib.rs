@@ -178,6 +178,7 @@ pub struct Finding {
 pub mod findings;
 
 pub mod burp;
+pub mod evidence;
 pub mod sections;
 
 pub mod cvss;

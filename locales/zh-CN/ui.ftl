@@ -560,6 +560,7 @@ ui-note-untitled = 无标题
 ui-paste-no-image = 剪贴板中没有图片。
 ui-file-saved = 已保存到 { $path }
 ui-attachment-saved = 附件已保存：{ $path }
+ui-evidence-saved = 证据已随发现项保存：{ $path }
 ui-attachment-reused = 库中已有相同文件，已链接：{ $path }
 ui-attachment-not-file = { $path } 不是文件：未附加任何内容。
 ui-attachment-too-large = { $path } 大于 { $limit }：未附加。
