@@ -116,3 +116,13 @@ The panel has its own shortcuts while it has the focus. The operators are in [[s
 | Shift Page Up, Shift Page Down | previous year, next year |
 | Enter | open the note of the day, or create it from the daily note template |
 | Ctrl Enter | the same, in a new tab |
+
+## Merge of a conflict copy
+
+| Shortcut | Action |
+|---|---|
+| Up, Down | previous difference, next difference |
+| Left, Right | take the lines of the side shown there |
+| B | keep both, the note first |
+| Enter | save into the note |
+| Escape | back to the versions |

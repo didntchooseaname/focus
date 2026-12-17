@@ -239,7 +239,7 @@ Focus neither syncs nor backs up a vault: both are up to you, with the tools you
 
 - a note rewritten on disk while it is open reloads, and the text it showed is kept as a version first;
 - when you had unsaved changes, a banner offers "Reload", "Keep my version", "Keep both" and "Merge", and no conflict marker is ever written into a note;
-- the conflict copies left by Syncthing and Obsidian Sync are listed in "Versions" beside the note.
+- the conflict copies left by Syncthing and Obsidian Sync are listed in "Versions" beside the note, where "Merge" shows the copy next to the note, lets you take each differing block from one side or both, saves into the note (refused if the note changed on disk meanwhile) and then offers to move the copy to the trash.
 
 Focus keeps nothing of its own in the vault: settings, caches and note versions are in `~/.config/focus/`, `~/.cache/focus/` and `~/.local/share/focus/`, and stay on each machine. Obsidian rewrites `.obsidian/workspace.json` and `.obsidian/workspace-mobile.json` as you move around in it; leaving those two files out of the sync avoids needless conflicts. Folders whose name starts with a dot, such as Syncthing's `.stversions`, are not read as notes.
 

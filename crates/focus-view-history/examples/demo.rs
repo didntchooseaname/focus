@@ -128,7 +128,7 @@ async fn settle(demo: &WeakEntity<Demo>, cx: &mut AsyncWindowContext) {
                     d.read(cx)
                         .dialog
                         .as_ref()
-                        .is_some_and(|dialog| dialog.read(cx).busy())
+                        .is_some_and(|dialog| dialog.read(cx).busy(cx))
                 })
                 .ok()
             })

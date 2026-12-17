@@ -116,3 +116,13 @@ Le panneau a ses propres raccourcis tant qu'il a le focus. Les opérateurs sont 
 | Maj Page préc., Maj Page suiv. | année précédente, année suivante |
 | Entrée | ouvrir la note du jour choisi, ou la créer depuis le modèle de note du jour |
 | Ctrl Entrée | la même chose, dans un nouvel onglet |
+
+## Fusion d'une copie de conflit
+
+| Raccourci | Action |
+|---|---|
+| Haut, Bas | différence précédente, différence suivante |
+| Gauche, Droite | prendre les lignes du côté affiché là |
+| B | garder les deux, la note d'abord |
+| Entrée | enregistrer dans la note |
+| Échap | revenir aux versions |

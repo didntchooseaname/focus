@@ -17,7 +17,8 @@ use gpui::{
     prelude::FluentBuilder, px, relative, uniform_list,
 };
 
-use crate::model::{self, Comparison, ConflictCopy, Error, Mark, Row, Snapshot, Source};
+use crate::merge_view::{MergeEvent, MergeView};
+use crate::model::{self, Comparison, ConflictCopy, Error, Mark, Merge, Row, Snapshot, Source};
 
 const WIDTH: f32 = 1040.;
 const LIST_WIDTH: f32 = 288.;
@@ -107,6 +108,7 @@ pub struct VersionsDialog {
     snapshot_task: Option<Task<()>>,
     compare_task: Option<Task<()>>,
     restore_task: Option<Task<()>>,
+    merge: Option<(Entity<MergeView>, gpui::Subscription)>,
 }
 
 impl EventEmitter<VersionsEvent> for VersionsDialog {}
@@ -140,6 +142,7 @@ impl VersionsDialog {
             snapshot_task: None,
             compare_task: None,
             restore_task: None,
+            merge: None,
         };
         window.focus(&dialog.list_focus, cx);
         dialog.reload(cx);
@@ -150,8 +153,75 @@ impl VersionsDialog {
         self.note
     }
 
-    pub fn busy(&self) -> bool {
-        self.snapshot_task.is_some() || self.compare_task.is_some() || self.restore_task.is_some()
+    pub fn busy(&self, cx: &gpui::App) -> bool {
+        self.snapshot_task.is_some()
+            || self.compare_task.is_some()
+            || self.restore_task.is_some()
+            || self
+                .merge
+                .as_ref()
+                .is_some_and(|(view, _)| view.read(cx).busy())
+    }
+
+    pub fn merge_view(&self) -> Option<&Entity<MergeView>> {
+        self.merge.as_ref().map(|(view, _)| view)
+    }
+
+    fn can_merge(&self) -> bool {
+        matches!(self.selected_entry(), Some(Entry::Copy(_)))
+            && self.comparison.as_ref().is_some_and(|c| !c.same())
+            && !self.restoring
+    }
+
+    pub fn open_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_merge() {
+            return;
+        }
+        let (Some(Entry::Copy(copy)), Some(snapshot), Some(comparison)) =
+            (self.selected_entry(), &self.snapshot, &self.comparison)
+        else {
+            return;
+        };
+        let merge = Merge::new(
+            copy.note,
+            copy.path.clone(),
+            &snapshot.current,
+            &comparison.text,
+            snapshot.modified,
+        );
+        let label = copy_label(copy);
+        let (vault, note) = (self.vault.clone(), self.note);
+        let view = cx.new(|cx| MergeView::new(vault, note, merge, label, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_merge_event);
+        self.merge = Some((view, events));
+        cx.notify();
+    }
+
+    fn on_merge_event(
+        &mut self,
+        _: &Entity<MergeView>,
+        event: &MergeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            MergeEvent::Close => {
+                self.merge = None;
+                window.focus(&self.list_focus, cx);
+                self.reload(cx);
+            }
+            MergeEvent::Saved { path } => cx.emit(VersionsEvent::Restored { path: path.clone() }),
+            MergeEvent::Trash { path } => {
+                self.merge = None;
+                window.focus(&self.list_focus, cx);
+                cx.emit(VersionsEvent::DeleteCopy { path: path.clone() });
+            }
+            MergeEvent::Notify { tone, text } => cx.emit(VersionsEvent::Notify {
+                tone: *tone,
+                text: text.clone(),
+            }),
+        }
+        cx.notify();
     }
 
     pub fn selected(&self) -> usize {
@@ -390,7 +460,7 @@ impl VersionsDialog {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if keystroke.modifiers.modified() {
+        if keystroke.modifiers.modified() || self.merge.is_some() {
             return;
         }
         match keystroke.key.as_str() {
@@ -662,6 +732,7 @@ impl VersionsDialog {
         let comparison = self.comparison.as_ref();
         let can_act = comparison.is_some() && !self.restoring;
         let can_restore = can_act && comparison.is_some_and(|c| !c.same());
+        let can_merge = self.can_merge();
         let on_copy = matches!(self.selected_entry(), Some(Entry::Copy(_)));
         div()
             .flow_row()
@@ -700,6 +771,12 @@ impl VersionsDialog {
                         .icon(Icon::TRASH)
                         .disabled(self.restoring)
                         .on_click(cx.listener(|this, _, _, cx| this.delete_copy(cx))),
+                )
+                .child(
+                    Button::new("history-merge", tr("history-merge"))
+                        .icon(Icon::COLUMNS)
+                        .disabled(!can_merge)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_merge(window, cx))),
                 )
             })
             .child(
@@ -775,13 +852,16 @@ impl VersionsDialog {
                     )
                     .into_any_element()
             }
-            Stage::Ready => div()
-                .flow_row()
-                .flex_1()
-                .min_h_0()
-                .child(self.list(t, cx))
-                .child(self.preview(t, cx))
-                .into_any_element(),
+            Stage::Ready => match &self.merge {
+                Some((view, _)) => view.clone().into_any_element(),
+                None => div()
+                    .flow_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.list(t, cx))
+                    .child(self.preview(t, cx))
+                    .into_any_element(),
+            },
         }
     }
 }
@@ -846,7 +926,8 @@ impl Render for VersionsDialog {
             .note(self.note)
             .map(|meta| meta.title.to_string())
             .unwrap_or_default();
-        let ready = matches!(self.stage, Stage::Ready) && self.entry_count() > 0;
+        let ready =
+            matches!(self.stage, Stage::Ready) && self.entry_count() > 0 && self.merge.is_none();
         let card = floating(&t)
             .flex()
             .flex_col()
