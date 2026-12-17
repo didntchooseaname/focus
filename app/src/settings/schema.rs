@@ -303,6 +303,17 @@ pub const SETTINGS: &[Setting] = &[
         Some(V::Text(Cow::Borrowed("")))
     ),
     setting!(
+        "general.week_start",
+        General,
+        Choice(&[
+            "settings-option-week-language",
+            "settings-option-week-monday",
+            "settings-option-week-sunday",
+            "settings-option-week-saturday"
+        ]),
+        Some(V::Choice(0))
+    ),
+    setting!(
         "general.capture_note",
         General,
         Text { secret: false },

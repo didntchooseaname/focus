@@ -261,6 +261,12 @@ impl Shell {
                 focus_i18n::t("ui-left-bookmarks"),
                 "",
             ),
+            (
+                LeftTab::Calendar,
+                Icon::CALENDAR,
+                focus_i18n::t("ui-left-calendar"),
+                "ui-cmd-calendar",
+            ),
         ];
         let content: AnyElement = match tab {
             LeftTab::Files => self.render_files(cx),
@@ -273,6 +279,10 @@ impl Shell {
                 None => empty_state(&t, focus_i18n::t("ui-vault-none")).into_any_element(),
             },
             LeftTab::Bookmarks => self.render_bookmarks(cx),
+            LeftTab::Calendar => match &self.vault_views {
+                Some(views) => views.calendar.clone().into_any_element(),
+                None => empty_state(&t, focus_i18n::t("ui-vault-none")).into_any_element(),
+            },
         };
         div()
             .flex()

@@ -65,6 +65,7 @@ actions!(
         CopyMarkdown,
         ShowVersions,
         DailyNote,
+        ShowCalendar,
         QuickCapture,
         NewFromTemplate,
         JournalEntry,
@@ -239,6 +240,7 @@ pub const COMMANDS: &[Command] = &[
         true
     ),
     command!("ui-cmd-daily-note", "", DailyNote, true),
+    command!("ui-cmd-calendar", "", ShowCalendar, true),
     command!("ui-cmd-quick-capture", "", QuickCapture, true),
     command!("ui-cmd-new-from-template", "", NewFromTemplate, true),
     command!("ui-cmd-go-to-page", "", GoToPage, true),

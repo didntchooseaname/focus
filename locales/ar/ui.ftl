@@ -956,3 +956,40 @@ ui-switch-why = ينتمي هذا الملف إلى { $to }. تُحفظ ملاح
 ui-switch-open = فتح الخزنة
 ui-cmd-split-right = تقسيم إلى اليمين
 ui-cmd-focus-other-group = الانتقال إلى مجموعة علامات التبويب الأخرى
+ui-left-calendar = التقويم
+ui-cmd-calendar = عرض تقويم الملاحظات اليومية
+vault-calendar-title = { $month } { $year }
+vault-calendar-previous = الشهر السابق
+vault-calendar-next = الشهر التالي
+vault-calendar-today = اليوم
+vault-calendar-day = يوم { $date }: { $state }
+vault-calendar-note = ملاحظة يومية
+vault-calendar-note-tasks =
+    { $count ->
+        [zero] ملاحظة يومية، لا مهام مفتوحة
+        [one] ملاحظة يومية، مهمة واحدة مفتوحة
+        [two] ملاحظة يومية، مهمتان مفتوحتان
+        [few] ملاحظة يومية، { $count } مهام مفتوحة
+        [many] ملاحظة يومية، { $count } مهمة مفتوحة
+       *[other] ملاحظة يومية، { $count } مهمة مفتوحة
+    }
+vault-calendar-no-note = لا ملاحظة يومية بعد، يُنشئها مفتاح Enter
+vault-calendar-month-1 = يناير
+vault-calendar-month-2 = فبراير
+vault-calendar-month-3 = مارس
+vault-calendar-month-4 = أبريل
+vault-calendar-month-5 = مايو
+vault-calendar-month-6 = يونيو
+vault-calendar-month-7 = يوليو
+vault-calendar-month-8 = أغسطس
+vault-calendar-month-9 = سبتمبر
+vault-calendar-month-10 = أكتوبر
+vault-calendar-month-11 = نوفمبر
+vault-calendar-month-12 = ديسمبر
+vault-calendar-weekday-0 = ح
+vault-calendar-weekday-1 = ن
+vault-calendar-weekday-2 = ث
+vault-calendar-weekday-3 = ر
+vault-calendar-weekday-4 = خ
+vault-calendar-weekday-5 = ج
+vault-calendar-weekday-6 = س

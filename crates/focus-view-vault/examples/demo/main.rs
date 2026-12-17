@@ -246,6 +246,13 @@ impl Demo {
             VaultViewEvent::BookmarksChanged(list) => format!("bookmarks {}", list.len()),
             VaultViewEvent::RecentChanged(list) => format!("recent {}", list.len()),
             VaultViewEvent::WriteNote => "write note".to_string(),
+            VaultViewEvent::OpenDaily { date, new_tab } => format!(
+                "daily note {:04}-{:02}-{:02}{}",
+                date.year,
+                date.month,
+                date.day,
+                if *new_tab { " in a new tab" } else { "" }
+            ),
         };
         println!("event: {line}");
         self.log.push(line);

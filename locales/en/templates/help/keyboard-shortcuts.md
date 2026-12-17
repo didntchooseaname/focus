@@ -104,3 +104,15 @@ The panel has its own shortcuts while it has the focus. The operators are in [[s
 | `+`, `-` | zoom in, zoom out |
 | `0` | fit the whole graph in the view |
 | Escape | clear the selected node |
+
+## Calendar of daily notes
+
+| Shortcut | Action |
+|---|---|
+| Left, Right | previous day, next day (mirrored in Arabic) |
+| Up, Down | same day of the previous week, of the next week |
+| Home, End | first day, last day of the week |
+| Page Up, Page Down | previous month, next month |
+| Shift Page Up, Shift Page Down | previous year, next year |
+| Enter | open the note of the day, or create it from the daily note template |
+| Ctrl Enter | the same, in a new tab |

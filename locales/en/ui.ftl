@@ -831,3 +831,36 @@ ui-switch-why = This file belongs to { $to }. The notes of { $from } are saved, 
 ui-switch-open = Open the vault
 ui-cmd-split-right = Split right
 ui-cmd-focus-other-group = Focus the other tab group
+ui-left-calendar = Calendar
+ui-cmd-calendar = Show the calendar of daily notes
+vault-calendar-title = { $month } { $year }
+vault-calendar-previous = Previous month
+vault-calendar-next = Next month
+vault-calendar-today = Today
+vault-calendar-day = { $date }: { $state }
+vault-calendar-note = Daily note
+vault-calendar-note-tasks =
+    { $count ->
+        [one] Daily note, 1 open task
+       *[other] Daily note, { $count } open tasks
+    }
+vault-calendar-no-note = No daily note yet, Enter creates it
+vault-calendar-month-1 = January
+vault-calendar-month-2 = February
+vault-calendar-month-3 = March
+vault-calendar-month-4 = April
+vault-calendar-month-5 = May
+vault-calendar-month-6 = June
+vault-calendar-month-7 = July
+vault-calendar-month-8 = August
+vault-calendar-month-9 = September
+vault-calendar-month-10 = October
+vault-calendar-month-11 = November
+vault-calendar-month-12 = December
+vault-calendar-weekday-0 = Su
+vault-calendar-weekday-1 = Mo
+vault-calendar-weekday-2 = Tu
+vault-calendar-weekday-3 = We
+vault-calendar-weekday-4 = Th
+vault-calendar-weekday-5 = Fr
+vault-calendar-weekday-6 = Sa

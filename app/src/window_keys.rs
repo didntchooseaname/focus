@@ -289,6 +289,7 @@ impl Shell {
                                 tree.update(cx, |tree, cx| tree.focus_on_active(window, cx));
                             }
                             LeftTab::Tags => window.focus(&views.tags.focus_handle(cx), cx),
+                            LeftTab::Calendar => window.focus(&views.calendar.focus_handle(cx), cx),
                             _ => window.focus(&views.bookmarks.focus_handle(cx), cx),
                         }
                     }

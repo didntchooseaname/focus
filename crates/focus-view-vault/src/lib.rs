@@ -1,5 +1,6 @@
 mod bookmarks;
 mod broken;
+mod calendar;
 mod errors;
 mod groups;
 mod keys;
@@ -15,6 +16,9 @@ use focus_core::NoteId;
 
 pub use bookmarks::{Bookmarks, RECENT_LIMIT};
 pub use broken::{BrokenIndex, BrokenLinks};
+pub use calendar::{
+    Calendar, CalendarSettings, Clock, DayNote, Month, Weekday, daily_notes, leap_year,
+};
 pub use errors::{Message, MessageArg, error_message};
 pub use groups::{Group, Grouped, Rows};
 pub use names::check_name;
@@ -38,6 +42,10 @@ pub enum VaultViewEvent {
         new_tab: bool,
     },
     OpenWithSystem(PathBuf),
+    OpenDaily {
+        date: Date,
+        new_tab: bool,
+    },
     ShowVersions(NoteId),
     SearchTag(String),
     RenameTag(String),
@@ -60,5 +68,6 @@ pub enum Tone {
 pub fn bind(cx: &mut gpui::App) {
     tree::bind(cx);
     bookmarks::bind(cx);
+    calendar::bind(cx);
     keys::bind(cx);
 }

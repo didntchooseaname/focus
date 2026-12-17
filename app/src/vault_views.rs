@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use focus_view_vault::{
-    Bookmarks, BrokenLinks, FileTree, TagTree, TaskList, TreeSettings, VaultViewEvent,
+    Bookmarks, BrokenLinks, Calendar, CalendarSettings, FileTree, TagTree, TaskList, TreeSettings,
+    VaultViewEvent, Weekday,
 };
 use gpui::{AppContext, Context, Entity, EventEmitter, Window};
 
@@ -15,6 +16,7 @@ pub struct VaultViews {
     pub tasks: Entity<TaskList>,
     pub broken: Entity<BrokenLinks>,
     pub bookmarks: Entity<Bookmarks>,
+    pub calendar: Entity<Calendar>,
 }
 
 const BOOKMARKS: &str = "bookmarks";
@@ -69,9 +71,18 @@ impl Shell {
             self.store.set_vault_list(BOOKMARKS, &root, &list);
         }
         tree.update(cx, |tree, _| tree.set_bookmarks(Some(bookmarks.clone())));
+        let calendar_settings = self.calendar_settings(cx);
         let views = VaultViews {
             tags: cx.new(|cx| TagTree::new(vault.clone(), cx)),
             tasks: cx.new(|cx| TaskList::new(vault.clone(), cx)),
+            calendar: cx.new(|cx| {
+                Calendar::new(
+                    vault.clone(),
+                    calendar_settings,
+                    std::rc::Rc::new(|| today().0),
+                    cx,
+                )
+            }),
             broken: cx.new(|cx| BrokenLinks::new(vault, folder, cx)),
             tree,
             bookmarks,
@@ -81,6 +92,7 @@ impl Shell {
         self.listen_vault_view(&views.tasks, false, window, cx);
         self.listen_vault_view(&views.broken, false, window, cx);
         self.listen_vault_view(&views.bookmarks, false, window, cx);
+        self.listen_vault_view(&views.calendar, false, window, cx);
         self._subscriptions.push(cx.subscribe(
             &views.tree,
             |this, _, status: &focus_view_vault::ImportStatus, cx| {
@@ -175,6 +187,9 @@ impl Shell {
             VaultViewEvent::BookmarksChanged(list) => self.store_vault_list(BOOKMARKS, list, cx),
             VaultViewEvent::RecentChanged(list) => self.store_vault_list(RECENT, list, cx),
             VaultViewEvent::WriteNote => self.write_new_note(window, cx),
+            VaultViewEvent::OpenDaily { date, new_tab } => {
+                self.open_daily_note_on(*date, *new_tab, window, cx)
+            }
             VaultViewEvent::OpenWithSystem(path) => {
                 if let Some(absolute) = self.library.as_ref().map(|library| library.absolute(path))
                 {
@@ -202,6 +217,9 @@ impl Shell {
             .update(cx, |view, cx| view.vault_changed(event, cx));
         views
             .bookmarks
+            .update(cx, |view, cx| view.vault_changed(event, cx));
+        views
+            .calendar
             .update(cx, |view, cx| view.vault_changed(event, cx));
     }
 
@@ -254,6 +272,41 @@ impl Shell {
             .update(cx, |broken, _| broken.set_new_note_folder(folder));
     }
 
+    fn calendar_settings(&self, cx: &gpui::App) -> CalendarSettings {
+        let week_start = match self.prefs.read(cx).choice("general.week_start") {
+            1 => Some(Weekday::Monday),
+            2 => Some(Weekday::Sunday),
+            3 => Some(Weekday::Saturday),
+            _ => None,
+        };
+        CalendarSettings {
+            folder: self.text_pref("general.daily_folder", cx),
+            format: self.text_pref("general.daily_format", cx),
+            week_start,
+        }
+    }
+
+    pub fn calendar_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = self.calendar_settings(cx);
+        if let Some(views) = &self.vault_views {
+            views
+                .calendar
+                .update(cx, |calendar, cx| calendar.set_settings(settings, cx));
+        }
+    }
+
+    pub fn show_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(views) = &self.vault_views else {
+            return;
+        };
+        let calendar = views.calendar.clone();
+        self.layout.left_open = true;
+        self.layout.left_tab = crate::shell::LeftTab::Calendar;
+        calendar.update(cx, |calendar, cx| calendar.show_today(cx));
+        window.focus(&gpui::Focusable::focus_handle(calendar.read(cx), cx), cx);
+        cx.notify();
+    }
+
     pub fn reveal_in_tree(&mut self, path: Option<Arc<Path>>, cx: &mut Context<Self>) {
         if let Some(views) = &self.vault_views {
             views.tree.update(cx, |tree, cx| tree.reveal(path, cx));
@@ -299,6 +352,16 @@ impl Shell {
     }
 
     pub fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_daily_note_on(today().0, false, window, cx);
+    }
+
+    pub fn open_daily_note_on(
+        &mut self,
+        date: focus_view_vault::Date,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(library) = self.library.clone() else {
             return;
         };
@@ -306,11 +369,11 @@ impl Shell {
             self.text_pref("general.daily_folder", cx),
             self.text_pref("general.daily_format", cx),
         );
-        let (date, time) = today();
+        let time = today().1;
         let template = self.daily_template(cx);
         match focus_view_vault::daily_note(library.vault(), &folder, &format, date, time, template)
         {
-            Ok((id, _)) => self.open_note(id, false, window, cx),
+            Ok((id, _)) => self.open_note(id, new_tab, window, cx),
             Err(error) => self.notify(
                 focus_kit::Tone::Danger,
                 crate::notices::NoticeText::Vault(focus_view_vault::error_message(&error)),

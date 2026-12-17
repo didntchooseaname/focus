@@ -26,6 +26,7 @@ pub enum LeftTab {
     Search,
     Tags,
     Bookmarks,
+    Calendar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1738,6 +1739,9 @@ impl Shell {
             "files.update_links" | "general.confirm_delete" | "general.new_note_folder" => {
                 self.vault_view_settings_changed(cx)
             }
+            "general.daily_folder" | "general.daily_format" | "general.week_start" => {
+                self.calendar_settings_changed(cx)
+            }
             "files.trash" => {
                 self.vault_view_settings_changed(cx);
                 self.apply_engagement_trash(cx);
@@ -2045,6 +2049,9 @@ impl Shell {
             .on_action(cx.listener(|this, _: &CopyHtml, _, cx| this.copy_note(true, cx)))
             .on_action(
                 cx.listener(|this, _: &DailyNote, window, cx| this.open_daily_note(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowCalendar, window, cx| this.show_calendar(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &QuickCapture, window, cx| this.open_capture(window, cx)),

@@ -831,3 +831,36 @@ ui-switch-why = Ce fichier appartient à { $to }. Les notes de { $from } sont en
 ui-switch-open = Ouvrir le coffre
 ui-cmd-split-right = Scinder à droite
 ui-cmd-focus-other-group = Passer à l'autre groupe d'onglets
+ui-left-calendar = Calendrier
+ui-cmd-calendar = Afficher le calendrier des notes du jour
+vault-calendar-title = { $month } { $year }
+vault-calendar-previous = Mois précédent
+vault-calendar-next = Mois suivant
+vault-calendar-today = Aujourd'hui
+vault-calendar-day = { $date } : { $state }
+vault-calendar-note = Note du jour
+vault-calendar-note-tasks =
+    { $count ->
+        [one] Note du jour, 1 tâche ouverte
+       *[other] Note du jour, { $count } tâches ouvertes
+    }
+vault-calendar-no-note = Pas encore de note du jour, Entrée la crée
+vault-calendar-month-1 = Janvier
+vault-calendar-month-2 = Février
+vault-calendar-month-3 = Mars
+vault-calendar-month-4 = Avril
+vault-calendar-month-5 = Mai
+vault-calendar-month-6 = Juin
+vault-calendar-month-7 = Juillet
+vault-calendar-month-8 = Août
+vault-calendar-month-9 = Septembre
+vault-calendar-month-10 = Octobre
+vault-calendar-month-11 = Novembre
+vault-calendar-month-12 = Décembre
+vault-calendar-weekday-0 = di
+vault-calendar-weekday-1 = lu
+vault-calendar-weekday-2 = ma
+vault-calendar-weekday-3 = me
+vault-calendar-weekday-4 = je
+vault-calendar-weekday-5 = ve
+vault-calendar-weekday-6 = sa

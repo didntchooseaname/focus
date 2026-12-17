@@ -104,3 +104,15 @@ Le panneau a ses propres raccourcis tant qu'il a le focus. Les opérateurs sont 
 | `+`, `-` | zoomer, dézoomer |
 | `0` | ajuster tout le graphe à la vue |
 | Échap | désélectionner le nœud |
+
+## Calendrier des notes du jour
+
+| Raccourci | Action |
+|---|---|
+| Gauche, Droite | jour précédent, jour suivant (inversés en arabe) |
+| Haut, Bas | même jour de la semaine précédente, de la semaine suivante |
+| Origine, Fin | premier jour, dernier jour de la semaine |
+| Page préc., Page suiv. | mois précédent, mois suivant |
+| Maj Page préc., Maj Page suiv. | année précédente, année suivante |
+| Entrée | ouvrir la note du jour choisi, ou la créer depuis le modèle de note du jour |
+| Ctrl Entrée | la même chose, dans un nouvel onglet |

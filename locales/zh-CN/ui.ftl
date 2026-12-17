@@ -761,3 +761,35 @@ ui-switch-why = 此文件属于 { $to }。{ $from } 的笔记会先保存，然�
 ui-switch-open = 打开库
 ui-cmd-split-right = 向右拆分
 ui-cmd-focus-other-group = 切换到另一个标签页组
+ui-left-calendar = 日历
+ui-cmd-calendar = 显示每日笔记日历
+vault-calendar-title = { $year }年{ $month }
+vault-calendar-previous = 上个月
+vault-calendar-next = 下个月
+vault-calendar-today = 今天
+vault-calendar-day = { $date }：{ $state }
+vault-calendar-note = 每日笔记
+vault-calendar-note-tasks =
+    { $count ->
+       *[other] 每日笔记，{ $count } 个未完成任务
+    }
+vault-calendar-no-note = 还没有每日笔记，按 Enter 创建
+vault-calendar-month-1 = 1月
+vault-calendar-month-2 = 2月
+vault-calendar-month-3 = 3月
+vault-calendar-month-4 = 4月
+vault-calendar-month-5 = 5月
+vault-calendar-month-6 = 6月
+vault-calendar-month-7 = 7月
+vault-calendar-month-8 = 8月
+vault-calendar-month-9 = 9月
+vault-calendar-month-10 = 10月
+vault-calendar-month-11 = 11月
+vault-calendar-month-12 = 12月
+vault-calendar-weekday-0 = 日
+vault-calendar-weekday-1 = 一
+vault-calendar-weekday-2 = 二
+vault-calendar-weekday-3 = 三
+vault-calendar-weekday-4 = 四
+vault-calendar-weekday-5 = 五
+vault-calendar-weekday-6 = 六
