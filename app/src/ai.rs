@@ -570,12 +570,18 @@ pub fn scripted_backend(
             arguments: serde_json::json!({ "path": note.to_string_lossy() }).to_string(),
         });
     }
-    beats.extend(
-        answer
-            .unwrap_or(ANSWER)
-            .split_inclusive('\n')
-            .map(|part| Beat::Content(part.to_string())),
-    );
+    beats.extend(answer.unwrap_or(ANSWER).split_inclusive('\n').map(|part| {
+        match part
+            .strip_prefix("tool ")
+            .map(|rest| rest.trim().split_once(' '))
+        {
+            Some(Some((name, arguments))) => Beat::Tool {
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            },
+            _ => Beat::Content(part.to_string()),
+        }
+    }));
     beats.push(Beat::Usage(focus_ai::Usage {
         prompt_tokens: 3412,
         completion_tokens: 187,

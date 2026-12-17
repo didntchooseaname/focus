@@ -908,6 +908,13 @@ impl AiPanel {
         self.list.max_offset_for_scrollbar().y - offset <= px(1.)
     }
 
+    pub(crate) fn lines_below(&self) -> usize {
+        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
+        let left = f32::from(self.list.max_offset_for_scrollbar().y - offset).max(0.);
+        let set = Typesetting::compact(MAX_PANEL_WIDTH);
+        (left / (set.base * set.leading)).ceil() as usize
+    }
+
     fn sync_follow(&mut self, following: bool, cx: &mut Context<Self>) {
         let follow = following || self.at_bottom();
         if follow != self.follow {
@@ -1152,6 +1159,7 @@ impl AiPanel {
                     took: None,
                     state: ToolState::Running,
                     open: false,
+                    run_open: false,
                 }));
             }
             AgentEvent::ToolFinished { call_id, outcome } => {
@@ -1422,6 +1430,16 @@ impl AiPanel {
                 Some(Part::Tool(line)) => line.open = !line.open,
                 _ => {}
             }
+            self.touch(entry);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_run(&mut self, entry: usize, start: usize, cx: &mut Context<Self>) {
+        if let Some(Entry::Assistant(a)) = self.entries.get_mut(entry)
+            && let Some(Part::Tool(line)) = a.parts.get_mut(start)
+        {
+            line.run_open = !line.run_open;
             self.touch(entry);
             cx.notify();
         }
@@ -1862,6 +1880,7 @@ fn rebuild_entries(messages: &[Message]) -> Vec<Entry> {
                             took: None,
                             state: ToolState::Refused,
                             open: false,
+                            run_open: false,
                         }));
                     }
                     if !message.content.is_empty() {

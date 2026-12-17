@@ -16,14 +16,19 @@ impl EditorContext for NoEditor {
     }
 }
 
-fn panel_window(cx: &mut TestAppContext) -> (Entity<AiPanel>, &mut VisualTestContext) {
+fn panel_window<'a>(
+    name: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<AiPanel>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
         focus_kit::init(focus_kit::Mode::Dark, cx).expect("the interface initialized");
         cx.set_smooth_wheel_scrolling(false);
         cx.set_kinetic_scrolling(false);
     });
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/ai-scroll");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-tmp")
+        .join(name);
     let _ = std::fs::remove_dir_all(&root);
     let notes = root.join("vault");
     std::fs::create_dir_all(&notes).expect("a vault under target/");
@@ -90,7 +95,7 @@ fn chunk(i: usize) -> String {
 
 #[gpui::test]
 fn a_streamed_answer_keeps_its_end_in_view_and_the_wheel_scrolls_it_back(cx: &mut TestAppContext) {
-    let (panel, cx) = panel_window(cx);
+    let (panel, cx) = panel_window("ai-scroll", cx);
     panel.update(cx, |panel, cx| {
         panel.entries.push(Entry::User(UserTurn {
             text: "Explain the note".into(),
@@ -140,6 +145,10 @@ fn a_streamed_answer_keeps_its_end_in_view_and_the_wheel_scrolls_it_back(cx: &mu
         !cx.update(|_, cx| panel.read(cx).follow),
         "the panel still follows"
     );
+    let below = cx.update(|_, cx| panel.read(cx).lines_below());
+    let expected = ((max - read_at) / 20.).ceil() as usize;
+    assert_eq!(below, expected, "lines left below the view");
+    assert!(below > 0);
 
     for i in 80..90 {
         stream(&panel, chunk(i), cx);
@@ -163,6 +172,7 @@ fn a_streamed_answer_keeps_its_end_in_view_and_the_wheel_scrolls_it_back(cx: &mu
         max - offset <= 1.,
         "back at {offset} px of {max} px after the button"
     );
+    assert_eq!(cx.update(|_, cx| panel.read(cx).lines_below()), 0);
 }
 
 fn user_turn(text: &str) -> Entry {
@@ -180,7 +190,7 @@ fn user_turn(text: &str) -> Entry {
 fn continue_is_offered_only_after_a_finished_answer_stopped_by_the_step_limit(
     cx: &mut TestAppContext,
 ) {
-    let (panel, cx) = panel_window(cx);
+    let (panel, cx) = panel_window("ai-continue", cx);
     let offered = |panel: &Entity<AiPanel>, cx: &mut VisualTestContext| {
         cx.update(|_, cx| panel.read(cx).can_continue())
     };

@@ -344,13 +344,23 @@ impl AiPanel {
                 }),
             )
             .on_click(cx.listener(|this, _, _, cx| this.scroll_to_bottom(cx)));
-            let marked = div().relative().child(button).when(self.new_below, |this| {
-                this.child(
-                    focus_kit::Dir::current()
-                        .end(div().absolute().top(px(2.)), px(2.))
-                        .child(focus_kit::dot(t.ink)),
-                )
-            });
+            let below = self.lines_below();
+            let marked = Dir::current()
+                .row()
+                .items_center()
+                .gap(size::S1)
+                .when(below > 0, |this| {
+                    this.child(
+                        div()
+                            .px(size::S1)
+                            .rounded(size::RADIUS)
+                            .bg(t.card_2)
+                            .mono_sm()
+                            .text_color(if self.new_below { t.ink } else { t.ink_3 })
+                            .child(format_number(below as i64)),
+                    )
+                })
+                .child(button);
             focus_kit::Dir::current()
                 .end(div().absolute().bottom(size::S3), size::S3)
                 .child(marked)
@@ -466,8 +476,29 @@ impl AiPanel {
         let cursor = (answer.live).then_some(self.blink || self.settings.reduce_motion);
         let last_part = answer.parts.len().saturating_sub(1);
         let mut cursor_placed = false;
+        let runs = crate::model::tool_runs(&answer.parts);
         for (part_index, part) in answer.parts.iter().enumerate() {
             let at_end = part_index == last_part;
+            if let Some(run) = runs.iter().find(|run| run.contains(&part_index)) {
+                let open = matches!(
+                    answer.parts.get(run.start),
+                    Some(Part::Tool(line)) if line.run_open
+                );
+                if part_index == run.start {
+                    column = column.child(self.tool_run_row(
+                        t,
+                        dir,
+                        index,
+                        run.clone(),
+                        &answer.parts,
+                        open,
+                        cx,
+                    ));
+                }
+                if !open {
+                    continue;
+                }
+            }
             column = column.child(match part {
                 Part::Reasoning {
                     text, open, took, ..
@@ -608,6 +639,77 @@ impl AiPanel {
                         .child(shown),
                 )
             })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tool_run_row(
+        &self,
+        t: &Tokens,
+        dir: Dir,
+        index: usize,
+        run: std::ops::Range<usize>,
+        parts: &[Part],
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lines: Vec<&ToolLine> = parts[run.clone()]
+            .iter()
+            .filter_map(|part| match part {
+                Part::Tool(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        let mut names: Vec<&str> = Vec::new();
+        for line in &lines {
+            if !names.contains(&line.name.as_str()) {
+                names.push(&line.name);
+            }
+        }
+        let failed = lines
+            .iter()
+            .filter(|line| matches!(line.state, ToolState::Failed(_)))
+            .count();
+        let took: std::time::Duration = lines.iter().filter_map(|line| line.took).sum();
+        let start = run.start;
+        dir.row()
+            .id(id(&[&"ai-tool-run", &index, &start]))
+            .items_center()
+            .gap(size::S2)
+            .h(px(22.))
+            .cursor_pointer()
+            .text_color(t.ink_3)
+            .hover(move |s| s.text_color(t.ink_2))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_run(index, start, cx)))
+            .child(icon(
+                if open {
+                    Icon::CHEVRON_DOWN
+                } else {
+                    dir.forward()
+                },
+                size::ICON_DENSE,
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .ui_xs()
+                    .text_color(t.ink_2)
+                    .child(t_args("ai-tool-run", &[("count", Arg::from(lines.len()))])),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mono_sm()
+                    .child(focus_kit::ellipsis(names.join(", "))),
+            )
+            .when(failed > 0, |this| {
+                this.child(div().flex_none().ui_xs().text_color(t.danger).child(t_args(
+                    "ai-tool-run-failed",
+                    &[("count", Arg::from(failed))],
+                )))
+            })
+            .child(div().flex_none().mono_sm().child(format_duration(took)))
             .into_any_element()
     }
 

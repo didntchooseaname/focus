@@ -133,6 +133,15 @@ ai-history-delete = حذف المحادثة
 ai-tool-refused = مرفوض
 ai-tool-failed = فشل
 ai-tool-no-output = لم تُرجع الأداة شيئًا.
+ai-tool-run = { $count ->
+    [zero] لا استدعاء للأدوات
+    [one] استدعاء أداة واحد
+    [two] استدعاءان للأدوات
+    [few] { $count } استدعاءات للأدوات
+    [many] { $count } استدعاءً للأدوات
+   *[other] { $count } استدعاء للأدوات
+}
+ai-tool-run-failed = فشل { $count }
 ai-proposal-replace = الاستبدال المقترح
 ai-confirm-applied = طُبّق
 ai-confirm-rejected = مرفوض

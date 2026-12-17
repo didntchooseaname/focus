@@ -117,6 +117,11 @@ ai-history-delete = Supprimer la conversation
 ai-tool-refused = Refusé
 ai-tool-failed = Échec
 ai-tool-no-output = L'outil n'a rien renvoyé.
+ai-tool-run = { $count ->
+    [one] { $count } appel d'outil
+   *[other] { $count } appels d'outils
+}
+ai-tool-run-failed = { $count } en échec
 ai-proposal-replace = Remplacement proposé
 ai-confirm-applied = Appliqué
 ai-confirm-rejected = Refusé

@@ -81,6 +81,32 @@ pub(crate) struct ToolLine {
     pub took: Option<Duration>,
     pub state: ToolState,
     pub open: bool,
+    pub run_open: bool,
+}
+
+pub(crate) const TOOL_RUN: usize = 3;
+
+pub(crate) fn tool_runs(parts: &[Part]) -> Vec<std::ops::Range<usize>> {
+    let finished =
+        |part: &Part| matches!(part, Part::Tool(line) if !matches!(line.state, ToolState::Running));
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (i, part) in parts.iter().enumerate() {
+        match (finished(part), start) {
+            (true, None) => start = Some(i),
+            (false, Some(from)) => {
+                if i - from >= TOOL_RUN {
+                    runs.push(from..i);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start.filter(|from| parts.len() - from >= TOOL_RUN) {
+        runs.push(from..parts.len());
+    }
+    runs
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,6 +257,56 @@ pub(crate) fn strip_fence(answer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool(state: ToolState) -> Part {
+        Part::Tool(ToolLine {
+            id: String::new(),
+            name: "search".into(),
+            arguments: String::new(),
+            started: Instant::now(),
+            took: None,
+            state,
+            open: false,
+            run_open: false,
+        })
+    }
+
+    fn done() -> Part {
+        tool(ToolState::Done(String::new()))
+    }
+
+    fn spans(parts: &[Part]) -> Vec<(usize, usize)> {
+        tool_runs(parts)
+            .into_iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    #[test]
+    fn three_finished_tool_calls_in_a_row_make_a_run() {
+        let notice = || Part::Notice("ai-step-limit");
+        assert!(spans(&[done(), done()]).is_empty());
+        assert_eq!(spans(&[done(), done(), done()]), [(0, 3)]);
+        assert_eq!(
+            spans(&[notice(), done(), done(), done(), notice(), done(), done()]),
+            [(1, 4)]
+        );
+        assert_eq!(
+            spans(&[
+                done(),
+                tool(ToolState::Failed("x".into())),
+                tool(ToolState::Refused),
+                done()
+            ]),
+            [(0, 4)]
+        );
+        assert_eq!(
+            spans(&[done(), done(), done(), tool(ToolState::Running)]),
+            [(0, 3)],
+            "a running call stays out of the run until it ends"
+        );
+        assert!(spans(&[done(), done(), tool(ToolState::Running), done()]).is_empty());
+    }
 
     #[test]
     fn chunks_of_text_accumulate_in_one_part() {
