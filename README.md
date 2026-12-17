@@ -38,7 +38,7 @@ Obsidian, Logseq, Joplin and the Notion desktop application each run in Electron
 
 ### Search for large vaults
 
-A trigram index kept on disk finds a word among 100,000 notes in 5.0 ms at the median. Queries take `"phrases"`, `OR`, `-exclusions`, `/regex/` and filters on tags, paths, headings, tasks and properties, and a replace runs across the whole vault. With its cache, a vault of 100,000 notes can be searched 659 ms after launch.
+A trigram index kept on disk finds a word among 100,000 notes in 5.0 ms at the median. Queries take `"phrases"`, `OR`, `-exclusions`, `/regex/` and filters on tags, paths, headings, tasks and properties, and a replace runs across the whole vault. With its cache, a vault of 100,000 notes can be searched 659 ms after launch. The index is built in the background: notes can be opened and found by name as soon as their files are read, and a search typed before the index is ready waits for it rather than returning part of the results.
 
 ### An assistant you control
 

@@ -181,7 +181,7 @@ pub struct Shell {
     pub ai: Option<Entity<focus_view_ai::AiPanel>>,
     pub ai_guard: Option<PathBuf>,
     pub ai_note: crate::ai::ActiveCell,
-    rebuilding: bool,
+    pub(crate) rebuilding: bool,
     pub(crate) loading: Option<crate::loading::Loading>,
     pub search_assist: Option<std::sync::Arc<dyn focus_view_search::assist::AssistBackend>>,
     pub find: Option<crate::find::FindBar>,
@@ -647,7 +647,8 @@ impl Shell {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pending -= 1;
-                this.finish_loading(&progress, cx);
+                let index = result.as_ref().ok().map(|library| library.index().clone());
+                this.finish_reading(&progress, index.as_ref(), cx);
                 match result {
                     Ok(library) => this.vault_loaded(library, window, cx),
                     Err(error) => {
@@ -782,26 +783,9 @@ impl Shell {
         if let Some(error) = library.history_error.take() {
             self.show_history_error(&error, cx);
         }
-        if std::mem::take(&mut self.rebuilding) {
-            let text = focus_i18n::t_args(
-                "ui-toast-indexed",
-                &[
-                    ("count", library.note_count().into()),
-                    (
-                        "duration",
-                        focus_i18n::format_duration(std::time::Duration::from_millis(
-                            library.open_ms as u64,
-                        ))
-                        .as_str()
-                        .into(),
-                    ),
-                ],
-            );
-            self.notify_user(focus_kit::Tone::Ok, text, cx);
-        }
         let notes = library.note_count();
         profile::mark(&format!(
-            "vault open ({notes} notes, vault and index {:.0} ms)",
+            "vault open ({notes} notes, {:.0} ms)",
             library.open_ms
         ));
         self.facts.vault_open_ms = Some(library.open_ms);

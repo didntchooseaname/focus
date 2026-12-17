@@ -12,6 +12,7 @@ const POLL: Duration = Duration::from_millis(100);
 
 pub struct Loading {
     progress: Arc<LoadProgress>,
+    index: Option<Arc<focus_search::SearchIndex>>,
     since: Instant,
     seen: (LoadStage, usize, usize),
     shown: bool,
@@ -34,6 +35,7 @@ impl Shell {
         self.loading = Some(Loading {
             seen: progress.now(),
             progress: progress.clone(),
+            index: None,
             since: Instant::now(),
             shown: false,
             _poll: poll,
@@ -52,6 +54,55 @@ impl Shell {
         }
     }
 
+    pub(crate) fn finish_reading(
+        &mut self,
+        progress: &Arc<LoadProgress>,
+        index: Option<&Arc<focus_search::SearchIndex>>,
+        cx: &mut Context<Self>,
+    ) {
+        match (index, self.loading.as_mut()) {
+            (Some(index), Some(loading))
+                if !index.is_ready() && Arc::ptr_eq(&loading.progress, progress) =>
+            {
+                loading.index = Some(index.clone());
+            }
+            _ => {
+                let since = self.loading.as_ref().map(|loading| loading.since);
+                self.finish_loading(progress, cx);
+                if let Some(index) = index {
+                    self.index_ready(index, since, cx);
+                }
+            }
+        }
+    }
+
+    fn index_ready(
+        &mut self,
+        index: &Arc<focus_search::SearchIndex>,
+        since: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        let stats = index.stats();
+        crate::profile::mark(&format!(
+            "index ready ({} notes, {} indexed, {:.0} ms)",
+            stats.notes, stats.reindexed, stats.build_ms
+        ));
+        if std::mem::take(&mut self.rebuilding) {
+            let elapsed = since.map_or(Duration::ZERO, |since| since.elapsed());
+            let text = focus_i18n::t_args(
+                "ui-toast-indexed",
+                &[
+                    ("count", stats.notes.into()),
+                    (
+                        "duration",
+                        focus_i18n::format_duration(elapsed).as_str().into(),
+                    ),
+                ],
+            );
+            self.notify_user(focus_kit::Tone::Ok, text, cx);
+        }
+    }
+
     fn poll_loading(&mut self, watched: &Arc<LoadProgress>, cx: &mut Context<Self>) -> bool {
         let Some(loading) = self
             .loading
@@ -60,6 +111,13 @@ impl Shell {
         else {
             return false;
         };
+        if let Some(index) = loading.index.clone().filter(|index| index.is_ready()) {
+            let since = loading.since;
+            self.loading = None;
+            self.index_ready(&index, Some(since), cx);
+            cx.notify();
+            return false;
+        }
         let shown = loading.since.elapsed() >= SHOWN_AFTER;
         let now = watched.now();
         if shown && (!loading.shown || now != loading.seen) {
@@ -106,7 +164,7 @@ impl Shell {
                 .flow_row()
                 .items_center()
                 .gap(size::S3)
-                .h(px(32.))
+                .h(size::TAB_BAR)
                 .px(size::S4)
                 .bg(t.bg)
                 .border_b_1()

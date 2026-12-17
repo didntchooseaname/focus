@@ -11,13 +11,13 @@ pub use mentions::{
     LinkMentionError, LinkPath, Mention, MentionHit, MentionOptions, Mentions, link_mention,
     mention_link, write_mention_link,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -196,11 +196,61 @@ pub struct SearchIndex {
     catalog: Arc<Mutex<Option<Versioned>>>,
     refreshing: Arc<AtomicBool>,
     last_fuzzy: Mutex<fuzzy::LastRun>,
-    build_ms: f32,
-    reindexed: usize,
+    built: Mutex<Option<Built>>,
+    built_signal: Condvar,
 }
 
 type Versioned = (u64, Arc<exec::Catalog>);
+
+#[derive(Debug, Clone, Copy)]
+struct Built {
+    ms: f32,
+    reindexed: usize,
+}
+
+struct Loaded {
+    postings: index::Postings,
+    dirty: bool,
+    reindexed: usize,
+}
+
+const WAIT_STEP: Duration = Duration::from_millis(50);
+
+fn load(vault: &Vault, cache_path: &Path, progress: &(dyn Fn(IndexProgress) + Sync)) -> Loaded {
+    let cached = std::fs::File::open(cache_path)
+        .ok()
+        .and_then(|f| index::Postings::open_file(vault.root(), &f));
+    let had_cache = cached.is_some();
+    let mut postings = cached.unwrap_or_default();
+    let current: std::collections::HashMap<NoteId, index::DocStamp> = vault
+        .summaries()
+        .iter()
+        .map(|m| (m.id, stamp(&m.path, m.size, m.modified)))
+        .collect();
+    let stale: roaring::RoaringBitmap = postings
+        .docs
+        .iter()
+        .filter(|(id, d)| current.get(id) != Some(*d))
+        .map(|(id, _)| *id)
+        .collect();
+    postings.remove(&stale);
+    let todo: Vec<(NoteId, index::DocStamp)> = current
+        .into_iter()
+        .filter(|(id, _)| !postings.docs.contains_key(id))
+        .collect();
+    let reindexed = todo.len();
+    postings.add(vault, todo, progress);
+    let mut dirty = had_cache && (reindexed > 0 || !stale.is_empty());
+    if !had_cache {
+        dirty = postings.write_and_remap(vault.root(), cache_path).is_err();
+        release_free_memory();
+    }
+    Loaded {
+        postings,
+        dirty,
+        reindexed,
+    }
+}
 
 fn release_free_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -230,52 +280,88 @@ impl SearchIndex {
         progress: &(dyn Fn(IndexProgress) + Sync),
     ) -> anyhow::Result<Arc<SearchIndex>> {
         let started = Instant::now();
-        let cache_path = cache_dir.join(index::FILE_NAME);
-        let cached = std::fs::File::open(&cache_path)
-            .ok()
-            .and_then(|f| index::Postings::open_file(vault.root(), &f));
-        let had_cache = cached.is_some();
-        let mut postings = cached.unwrap_or_default();
-        let summaries = vault.summaries();
-        let current: std::collections::HashMap<NoteId, index::DocStamp> = summaries
-            .iter()
-            .map(|m| (m.id, stamp(&m.path, m.size, m.modified)))
-            .collect();
-        let stale: roaring::RoaringBitmap = postings
-            .docs
-            .iter()
-            .filter(|(id, d)| current.get(id) != Some(*d))
-            .map(|(id, _)| *id)
-            .collect();
-        postings.remove(&stale);
-        let todo: Vec<(NoteId, index::DocStamp)> = current
-            .into_iter()
-            .filter(|(id, _)| !postings.docs.contains_key(id))
-            .collect();
-        let reindexed = todo.len();
-        postings.add(&vault, todo, progress);
-        let mut dirty = had_cache && (reindexed > 0 || !stale.is_empty());
-        if !had_cache {
-            dirty = postings.write_and_remap(vault.root(), &cache_path).is_err();
-            release_free_memory();
+        let index = SearchIndex::unbuilt(vault, cache_dir);
+        let loaded = load(&index.vault, &index.cache_path, progress);
+        index.install(loaded, started);
+        Ok(index)
+    }
+
+    pub fn open_in_background(
+        vault: Arc<Vault>,
+        cache_dir: &Path,
+        progress: impl Fn(IndexProgress) + Send + Sync + 'static,
+    ) -> Arc<SearchIndex> {
+        let started = Instant::now();
+        let index = SearchIndex::unbuilt(vault, cache_dir);
+        let (vault, cache_path, waiting) = (
+            index.vault.clone(),
+            index.cache_path.clone(),
+            Arc::downgrade(&index),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("focus-index".into())
+            .spawn(move || {
+                let loaded = load(&vault, &cache_path, &progress);
+                if let Some(index) = waiting.upgrade() {
+                    let dirty = loaded.dirty;
+                    index.install(loaded, started);
+                    if dirty && let Err(error) = index.persist() {
+                        eprintln!("focus: writing the index: {error:#}");
+                    }
+                }
+                release_free_memory();
+            });
+        if let Err(error) = spawned {
+            eprintln!("focus: index thread: {error}");
+            let loaded = load(&index.vault, &index.cache_path, &|_| {});
+            index.install(loaded, started);
         }
-        let catalog_notes = summaries;
-        Ok(Arc::new(SearchIndex {
+        index
+    }
+
+    fn unbuilt(vault: Arc<Vault>, cache_dir: &Path) -> Arc<SearchIndex> {
+        let catalog = Arc::new(exec::Catalog::new(vault.summaries()));
+        Arc::new(SearchIndex {
             vault,
-            cache_path,
-            postings: RwLock::new(postings),
+            cache_path: cache_dir.join(index::FILE_NAME),
+            postings: RwLock::new(index::Postings::default()),
             pending: Mutex::new(HashSet::new()),
-            dirty: AtomicBool::new(dirty),
+            dirty: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            catalog: Arc::new(Mutex::new(Some((
-                0,
-                Arc::new(exec::Catalog::new(catalog_notes)),
-            )))),
+            catalog: Arc::new(Mutex::new(Some((0, catalog)))),
             refreshing: Arc::new(AtomicBool::new(false)),
             last_fuzzy: Mutex::new(fuzzy::LastRun::default()),
-            build_ms: started.elapsed().as_secs_f32() * 1000.0,
-            reindexed,
-        }))
+            built: Mutex::new(None),
+            built_signal: Condvar::new(),
+        })
+    }
+
+    fn install(&self, loaded: Loaded, started: Instant) {
+        *self.postings.write() = loaded.postings;
+        self.dirty.store(loaded.dirty, Ordering::Relaxed);
+        *self.built.lock() = Some(Built {
+            ms: started.elapsed().as_secs_f32() * 1000.0,
+            reindexed: loaded.reindexed,
+        });
+        self.built_signal.notify_all();
+        if !self.pending.lock().is_empty() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.built.lock().is_some()
+    }
+
+    fn wait_ready(&self, cancel: &CancelToken) -> bool {
+        let mut built = self.built.lock();
+        while built.is_none() {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            self.built_signal.wait_for(&mut built, WAIT_STEP);
+        }
+        true
     }
 
     pub fn apply(&self, event: &VaultEvent) {
@@ -289,6 +375,9 @@ impl SearchIndex {
     }
 
     fn flush(&self) {
+        if !self.is_ready() {
+            return;
+        }
         let ids: Vec<NoteId> = {
             let mut p = self.pending.lock();
             if p.is_empty() {
@@ -316,6 +405,9 @@ impl SearchIndex {
     }
 
     pub fn persist(&self) -> anyhow::Result<()> {
+        if !self.is_ready() {
+            return Ok(());
+        }
         self.flush();
         let mut postings = self.postings.write();
         if postings.is_corrupt() {
@@ -396,6 +488,13 @@ impl SearchIndex {
         cancel: &CancelToken,
     ) -> SearchResults {
         let started = Instant::now();
+        if !self.wait_ready(cancel) {
+            return SearchResults {
+                cancelled: true,
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                ..Default::default()
+            };
+        }
         self.flush();
         let root = if options.regex {
             QueryNode::Term {
@@ -432,6 +531,13 @@ impl SearchIndex {
         cancel: &CancelToken,
     ) -> Mentions {
         let started = Instant::now();
+        if !self.wait_ready(cancel) {
+            return Mentions {
+                cancelled: true,
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                ..Default::default()
+            };
+        }
         self.flush();
         let catalog = self.catalog();
         let postings = self.postings.read();
@@ -468,6 +574,7 @@ impl SearchIndex {
     }
 
     pub fn stats(&self) -> IndexStats {
+        let built = *self.built.lock();
         let postings = self.postings.read();
         IndexStats {
             notes: postings.docs.len(),
@@ -476,8 +583,8 @@ impl SearchIndex {
                 .map(|m| m.len())
                 .unwrap_or(0),
             bytes_in_memory: postings.memory_bytes(),
-            build_ms: self.build_ms,
-            reindexed: self.reindexed,
+            build_ms: built.map_or(0.0, |b| b.ms),
+            reindexed: built.map_or(0, |b| b.reindexed),
         }
     }
 }

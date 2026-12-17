@@ -59,10 +59,10 @@ impl Library {
         ignore: Vec<String>,
         external: focus_core::ExternalLinks,
         history: Option<focus_core::HistoryConfig>,
-        progress: &LoadProgress,
+        progress: &Arc<LoadProgress>,
     ) -> anyhow::Result<Library> {
         let cache_dir = focus_core::settings::cache_dir_for(root);
-        Library::open_reporting(root, cache_dir, ignore, external, history, progress)
+        Library::open_reporting(root, cache_dir, ignore, external, history, progress, true)
     }
 
     #[cfg(test)]
@@ -79,7 +79,8 @@ impl Library {
             ignore,
             external,
             history,
-            &LoadProgress::default(),
+            &Arc::default(),
+            false,
         )
     }
 
@@ -89,7 +90,8 @@ impl Library {
         ignore: Vec<String>,
         external: focus_core::ExternalLinks,
         history: Option<focus_core::HistoryConfig>,
-        progress: &LoadProgress,
+        progress: &Arc<LoadProgress>,
+        in_background: bool,
     ) -> anyhow::Result<Library> {
         let started = Instant::now();
         if let Some(base) = cache_dir.parent() {
@@ -112,9 +114,17 @@ impl Library {
                 .err()
         });
         attach_ops_history(&vault);
-        let index = SearchIndex::open(vault.clone(), &cache_dir, &|step| {
-            progress.report(LoadStage::Indexing, step.done, step.total)
-        })?;
+        let index = if in_background {
+            let watched = progress.clone();
+            progress.report(LoadStage::Indexing, 0, vault.stats().notes);
+            SearchIndex::open_in_background(vault.clone(), &cache_dir, move |step| {
+                watched.report(LoadStage::Indexing, step.done, step.total)
+            })
+        } else {
+            SearchIndex::open(vault.clone(), &cache_dir, &|step| {
+                progress.report(LoadStage::Indexing, step.done, step.total)
+            })?
+        };
         Ok(Library {
             vault,
             index,

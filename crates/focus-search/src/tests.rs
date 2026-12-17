@@ -754,3 +754,59 @@ fn a_common_name_is_bounded_by_the_budget() {
     let stopped = index.unlinked_mentions(note, &MentionOptions::default(), &cancel);
     assert!(stopped.partial && stopped.cancelled && stopped.total_notes == 0);
 }
+
+#[test]
+fn a_search_during_the_background_build_waits_and_sees_every_change() {
+    let dir = test_dir("background");
+    let root = dir.join("vault");
+    put(&root, "Alpha.md", "# Alpha\nzythum\n");
+    put(&root, "Beta.md", "# Beta\nquorvex\n");
+    let vault = Vault::open(
+        &root,
+        OpenOptions {
+            cache_dir: dir.join("cache"),
+            ignore: Vec::new(),
+            watch: false,
+        },
+    )
+    .unwrap();
+    let rx = vault.subscribe();
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let index = SearchIndex::open_in_background(vault.clone(), &dir.join("cache"), move |_| {
+        let _ = held.lock().recv_timeout(Duration::from_secs(10));
+    });
+    assert!(!index.is_ready());
+    assert_eq!(
+        index.fuzzy("alph", FuzzyScope::Notes, &[], 5)[0].note,
+        vault.note_by_path(Path::new("Alpha.md"))
+    );
+    index.persist().unwrap();
+    assert!(!dir.join("cache").join(index::FILE_NAME).exists());
+
+    let beta = vault.note_by_path(Path::new("Beta.md")).unwrap();
+    vault.write(beta, "# Beta\nzythum too\n", None).unwrap();
+    for event in rx.try_iter() {
+        index.apply(&event);
+    }
+    let cancelled = index.search(&parse_query("zythum"), &all(), &{
+        let token = CancelToken::new();
+        token.cancel();
+        token
+    });
+    assert!(cancelled.cancelled && cancelled.hits.is_empty());
+
+    let searching = {
+        let (vault, index) = (vault.clone(), index.clone());
+        std::thread::spawn(move || q(&vault, &index, "zythum"))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!searching.is_finished());
+    for _ in 0..8 {
+        let _ = hold.send(());
+    }
+    assert_eq!(searching.join().unwrap(), ["Alpha.md", "Beta.md"]);
+    assert!(index.is_ready());
+    assert_eq!(index.stats().notes, 2);
+    assert!(dir.join("cache").join(index::FILE_NAME).exists());
+}

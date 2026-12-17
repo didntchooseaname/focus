@@ -505,7 +505,7 @@ impl Shell {
                         this.child(counted("ui-status-broken", broken as i64).text_color(t.warn))
                     })
             })
-            .when(self.library.is_some(), |this| {
+            .when(self.library.is_some() && self.loading.is_none(), |this| {
                 this.child(counted("ui-status-index", self.facts.notes as i64))
             })
             .when_some(self.agent.last(), |this, last| {
