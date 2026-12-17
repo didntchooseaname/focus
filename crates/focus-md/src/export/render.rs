@@ -109,7 +109,7 @@ pub(super) fn fragment(source: &str, resolver: &dyn Resolver) -> String {
     out
 }
 
-fn is_rtl_char(c: char) -> bool {
+pub(super) fn is_rtl_char(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
@@ -127,7 +127,7 @@ fn dir_attr(text: &str, page_rtl: bool) -> String {
     }
 }
 
-fn leading_text(blocks: &[Block]) -> String {
+pub(super) fn leading_text(blocks: &[Block]) -> String {
     for block in blocks {
         let text = match &block.kind {
             BlockKind::Paragraph(i) | BlockKind::Heading { inlines: i, .. } => plain_text(i),
@@ -216,7 +216,7 @@ pub(super) fn slug(text: &str) -> String {
     out
 }
 
-fn is_url(target: &str) -> bool {
+pub(super) fn is_url(target: &str) -> bool {
     target.contains("://") || target.starts_with("mailto:") || target.starts_with("tel:")
 }
 
@@ -251,7 +251,7 @@ fn percent_encode_path(path: &str) -> String {
     out
 }
 
-fn percent_decode(text: &str) -> String {
+pub(super) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -680,26 +680,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn code_block(&mut self, lang: &str, code: &str, out: &mut String) {
-        let declared = highlight::canonical(lang);
-        let hint_refs: Vec<&str> = self.hints.iter().map(String::as_str).collect();
-        let (shown, id, detected) = match declared {
-            Some(id) => (highlight::label(id).map(str::to_string), Some(id), false),
-            None if !lang.is_empty() => (Some(lang.to_string()), None, false),
-            None => match highlight::detect_in_note(
-                code,
-                &Hints {
-                    languages: &hint_refs,
-                    path: None,
-                },
-            ) {
-                Some(found) => (
-                    highlight::label(found.lang).map(str::to_string),
-                    Some(found.lang),
-                    true,
-                ),
-                None => (None, None, false),
-            },
-        };
+        let (shown, id, detected) = code_language(lang, code, &self.hints);
         let mut body = String::with_capacity(code.len() + code.len() / 2);
         let spans = match (self.cfg.colors, id) {
             (Some(_), Some(id)) => highlight::highlight(code, id),
@@ -1152,7 +1133,33 @@ impl<'a> Renderer<'a> {
     }
 }
 
-fn collect_languages(blocks: &[Block], out: &mut Vec<String>) {
+pub(super) fn code_language(
+    lang: &str,
+    code: &str,
+    hints: &[String],
+) -> (Option<String>, Option<&'static str>, bool) {
+    let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+    match highlight::canonical(lang) {
+        Some(id) => (highlight::label(id).map(str::to_string), Some(id), false),
+        None if !lang.is_empty() => (Some(lang.to_string()), None, false),
+        None => match highlight::detect_in_note(
+            code,
+            &Hints {
+                languages: &hint_refs,
+                path: None,
+            },
+        ) {
+            Some(found) => (
+                highlight::label(found.lang).map(str::to_string),
+                Some(found.lang),
+                true,
+            ),
+            None => (None, None, false),
+        },
+    }
+}
+
+pub(super) fn collect_languages(blocks: &[Block], out: &mut Vec<String>) {
     for block in blocks {
         match &block.kind {
             BlockKind::CodeBlock { lang, .. } if !lang.is_empty() => out.push(lang.clone()),
@@ -1208,7 +1215,7 @@ pub(super) fn select_anchor(blocks: &[Block], anchor: &str) -> Vec<Block> {
     blocks[start..end].to_vec()
 }
 
-fn parse_properties(raw: &str) -> Vec<(String, Vec<String>)> {
+pub(super) fn parse_properties(raw: &str) -> Vec<(String, Vec<String>)> {
     let mut props: Vec<(String, Vec<String>)> = Vec::new();
     let clean = |v: &str| v.trim().trim_matches(['"', '\'']).to_string();
     for line in raw.lines() {

@@ -166,25 +166,51 @@ fn run_browser(
     Ok(std::fs::read_to_string(log).unwrap_or_default())
 }
 
-pub(super) fn html_to_pdf(html_file: &Path, pdf_file: &Path) -> anyhow::Result<bool> {
-    let Some(browser) = find_browser() else {
-        return Ok(false);
-    };
-    let html_file = dunce::canonicalize(html_file)
-        .with_context(|| format!("page not found: {}", html_file.display()))?;
+fn new_target(pdf_file: &Path) -> anyhow::Result<PathBuf> {
     let parent = pdf_file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let parent = dunce::canonicalize(parent)?;
-    let pdf_target = parent.join(pdf_file.file_name().context("missing PDF file name")?);
+    let target = parent.join(pdf_file.file_name().context("missing PDF file name")?);
     anyhow::ensure!(
-        !pdf_target.exists(),
+        target.symlink_metadata().is_err(),
         "{} already exists",
-        pdf_target.display()
+        target.display()
     );
+    Ok(target)
+}
+
+pub(super) fn write_new(pdf_file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let target = new_target(pdf_file)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    options
+        .open(&target)
+        .and_then(|mut file| file.write_all(bytes))
+        .with_context(|| format!("writing {}", target.display()))
+}
+
+pub(super) fn html_to_pdf(html_file: &Path, pdf_file: &Path) -> anyhow::Result<bool> {
+    if find_browser().is_none() {
+        return Ok(false);
+    }
+    let html_file = dunce::canonicalize(html_file)
+        .with_context(|| format!("page not found: {}", html_file.display()))?;
     let source = std::fs::read_to_string(&html_file)?;
+    print_html(&source, pdf_file)
+}
+
+pub(super) fn print_html(source: &str, pdf_file: &Path) -> anyhow::Result<bool> {
+    let Some(browser) = find_browser() else {
+        return Ok(false);
+    };
+    let pdf_target = new_target(pdf_file)?;
+    let parent = pdf_target
+        .parent()
+        .context("missing PDF folder")?
+        .to_path_buf();
     let opened = with_print_policy(
         &source
             .replace("<details", "<details open")

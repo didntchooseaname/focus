@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use focus_md::export::{HtmlOptions, Labels, Resolver, html_to_pdf, to_html};
+use focus_md::export::{HtmlOptions, Labels, Resolver, html_to_pdf, to_html, to_pdf};
 use focus_md::mermaid;
 
 struct VaultResolver {
@@ -178,6 +178,24 @@ fn main() -> anyhow::Result<()> {
         ),
         false => println!("pdf: no Chromium browser found"),
     }
+    let native = out_dir.join(format!("{stem}_native.pdf"));
+    let started = std::time::Instant::now();
+    let options = HtmlOptions {
+        title: note_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        lang: lang.clone(),
+        ..HtmlOptions::default()
+    };
+    let bytes = to_pdf(&source, &options, &resolver)?;
+    std::fs::write(&native, &bytes)?;
+    println!(
+        "native pdf: {} ({} bytes, {:.0} ms)",
+        native.display(),
+        bytes.len(),
+        started.elapsed().as_secs_f64() * 1e3
+    );
     let _ = std::fs::remove_dir_all(out_dir.join(".profile"));
     Ok(())
 }

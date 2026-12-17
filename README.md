@@ -206,7 +206,7 @@ install -Dm644 focus.desktop ~/.local/share/applications/focus.desktop
 | `DEEPSEEK_API_KEY` | API key; wins over the keyring and the key file |
 | `FOCUS_PROFILE=1` | prints start-up timings |
 
-Optional programs: a Chromium based browser on the `PATH` for PDF export, and `secret-tool` to keep the API key in the system keyring.
+Optional programs: a Chromium based browser on the `PATH`, which prints PDF exports with the layout of the HTML page (without one, Focus writes the PDF itself), and `secret-tool` to keep the API key in the system keyring.
 
 Tests and checks:
 

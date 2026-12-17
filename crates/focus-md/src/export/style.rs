@@ -2,26 +2,26 @@ use base64::Engine;
 
 use super::CodeColors;
 
-struct Tokens {
-    bg: &'static str,
-    bg_2: &'static str,
-    card: &'static str,
-    card_2: &'static str,
-    card_3: &'static str,
-    line: &'static str,
-    line_2: &'static str,
-    hatch: &'static str,
-    ink: &'static str,
-    ink_body: &'static str,
-    ink_2: &'static str,
-    ink_3: &'static str,
-    ink_4: &'static str,
-    btn: &'static str,
-    btn_ink: &'static str,
-    ok: &'static str,
-    warn: &'static str,
-    danger: &'static str,
-    soft: [&'static str; 4],
+pub(super) struct Tokens {
+    pub(super) bg: &'static str,
+    pub(super) bg_2: &'static str,
+    pub(super) card: &'static str,
+    pub(super) card_2: &'static str,
+    pub(super) card_3: &'static str,
+    pub(super) line: &'static str,
+    pub(super) line_2: &'static str,
+    pub(super) hatch: &'static str,
+    pub(super) ink: &'static str,
+    pub(super) ink_body: &'static str,
+    pub(super) ink_2: &'static str,
+    pub(super) ink_3: &'static str,
+    pub(super) ink_4: &'static str,
+    pub(super) btn: &'static str,
+    pub(super) btn_ink: &'static str,
+    pub(super) ok: &'static str,
+    pub(super) warn: &'static str,
+    pub(super) danger: &'static str,
+    pub(super) soft: [&'static str; 4],
 }
 
 const DARK: Tokens = Tokens {
@@ -46,7 +46,7 @@ const DARK: Tokens = Tokens {
     soft: ["#9ecbff", "#c9b3ff", "#a5d6a7", "#e6c384"],
 };
 
-const LIGHT: Tokens = Tokens {
+pub(super) const LIGHT: Tokens = Tokens {
     bg: "#ffffff",
     bg_2: "#f6f6f7",
     card: "#ffffff",

@@ -1,5 +1,6 @@
 mod files;
 mod markdown;
+mod pdf;
 mod render;
 mod style;
 
@@ -100,12 +101,82 @@ pub fn to_standard_markdown(source: &str, resolver: &dyn Resolver) -> String {
     markdown::to_standard(source, resolver)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfEngine {
+    #[default]
+    Auto,
+    Browser,
+    Native,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfPrinter {
+    Browser,
+    Native,
+}
+
 pub fn pdf_available() -> bool {
     files::pdf_available()
 }
 
+pub fn choose_printer(engine: PdfEngine, browser_found: bool) -> Option<PdfPrinter> {
+    match (engine, browser_found) {
+        (PdfEngine::Native, _) | (PdfEngine::Auto, false) => Some(PdfPrinter::Native),
+        (PdfEngine::Auto | PdfEngine::Browser, true) => Some(PdfPrinter::Browser),
+        (PdfEngine::Browser, false) => None,
+    }
+}
+
+pub fn pdf_printer(engine: PdfEngine) -> Option<PdfPrinter> {
+    choose_printer(engine, engine != PdfEngine::Native && pdf_available())
+}
+
 pub fn html_to_pdf(html_file: &Path, pdf_file: &Path) -> anyhow::Result<bool> {
     files::html_to_pdf(html_file, pdf_file)
+}
+
+pub fn to_pdf(
+    source: &str,
+    options: &HtmlOptions,
+    resolver: &dyn Resolver,
+) -> anyhow::Result<Vec<u8>> {
+    pdf::render(source, options, resolver)
+}
+
+pub fn note_to_pdf(
+    source: &str,
+    options: &HtmlOptions,
+    engine: PdfEngine,
+    resolver: &dyn Resolver,
+    pdf_file: &Path,
+) -> anyhow::Result<Option<PdfPrinter>> {
+    let Some(printer) = pdf_printer(engine) else {
+        return Ok(None);
+    };
+    let printed = match printer {
+        PdfPrinter::Browser => {
+            let html = to_html(
+                source,
+                &HtmlOptions {
+                    embed_images: true,
+                    ..options.clone()
+                },
+                resolver,
+            );
+            files::print_html(&html, pdf_file)
+        }
+        PdfPrinter::Native => Ok(false),
+    };
+    match (printer, printed) {
+        (PdfPrinter::Browser, Ok(true)) => Ok(Some(PdfPrinter::Browser)),
+        (PdfPrinter::Browser, Err(error)) if engine == PdfEngine::Browser => Err(error),
+        (PdfPrinter::Browser, Ok(false)) if engine == PdfEngine::Browser => Ok(None),
+        _ => {
+            let bytes = to_pdf(source, options, resolver)?;
+            files::write_new(pdf_file, &bytes)?;
+            Ok(Some(PdfPrinter::Native))
+        }
+    }
 }
 
 pub fn zip(files: &[(PathBuf, PathBuf)], destination: &Path) -> anyhow::Result<u64> {
