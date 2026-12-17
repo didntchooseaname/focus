@@ -354,6 +354,32 @@ fn refusals_come_back_as_readable_errors() {
     assert!(!w.vault.join("New.md").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn write_mode_stays_read_only_on_a_received_vault_until_focus_trusts_it() {
+    let w = workspace("untrusted");
+    let outside = w.vault.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, w.vault.join("autostart")).unwrap();
+    std::fs::create_dir_all(w.vault.join(".obsidian/plugins/shell-commands")).unwrap();
+
+    let server = start(&w, &["--write"]);
+    let names = tool_names(&server);
+    assert!(names.contains(&"read_note".to_string()));
+    assert!(!names.contains(&"create_note".to_string()), "{names:?}");
+    drop(server);
+
+    std::fs::create_dir_all(&w.config).unwrap();
+    let trusted = std::fs::canonicalize(&w.vault).unwrap();
+    std::fs::write(
+        w.config.join("settings.json"),
+        serde_json::json!({ "trusted_vaults": [trusted] }).to_string(),
+    )
+    .unwrap();
+    let server = start(&w, &["--write"]);
+    assert!(tool_names(&server).contains(&"create_note".to_string()));
+}
+
 #[test]
 fn write_mode_writes_to_disk_and_the_index_follows() {
     let w = workspace("write");

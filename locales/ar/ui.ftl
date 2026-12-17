@@ -196,6 +196,31 @@ ui-loading-indexing = جارٍ فهرسة { $vault } للبحث…
 ui-crash-notice = أُغلق Focus بسبب خطأ في المرة الماضية. التقرير موجود في { $path }.
 ui-notice-open = فتح
 ui-notice-copy-path = نسخ المسار
+ui-trust-title = قد تكون هذه الخزنة من شخص آخر
+ui-trust-why = وجد Focus ما يمكن لخزنة مشتركة أو منزّلة أن تستخدمه للوصول إلى بقية حاسوبك:
+ui-trust-links = { $count ->
+    [zero] لا روابط رمزية تقود خارج الخزنة:
+    [one] رابط رمزي واحد يقود خارج الخزنة:
+    [two] رابطان رمزيان يقودان خارج الخزنة:
+    [few] { $count } روابط رمزية تقود خارج الخزنة:
+    [many] { $count } رابطًا رمزيًا يقود خارج الخزنة:
+   *[other] { $count } رابط رمزي يقود خارج الخزنة:
+}
+ui-trust-more = و{ $count } أخرى
+ui-trust-plugins = { $count ->
+    [zero] لا إضافات Obsidian
+    [one] إضافة Obsidian واحدة، لا يشغّلها Focus أبدًا: { $names }
+    [two] إضافتا Obsidian، لا يشغّلهما Focus أبدًا: { $names }
+    [few] { $count } إضافات Obsidian، لا يشغّلها Focus أبدًا: { $names }
+    [many] { $count } إضافةً لـ Obsidian، لا يشغّلها Focus أبدًا: { $names }
+   *[other] { $count } إضافة لـ Obsidian، لا يشغّلها Focus أبدًا: { $names }
+}
+ui-trust-effect = لا يكتب Focus أبدًا عبر هذه الروابط. وإلى أن تثق بالخزنة، يمكن للذكاء الاصطناعي وللوكلاء المتصلين عبر focus-mcp قراءتها دون تعديلها.
+ui-trust-keep = إبقاؤها مقيّدة
+ui-trust-confirm = الثقة بهذه الخزنة
+ui-trust-done = هذه الخزنة موثوقة: يمكن للذكاء الاصطناعي ولـ focus-mcp الكتابة فيها.
+ui-status-restricted = مقيّدة
+ui-status-restricted-tip = هذه الخزنة غير موثوقة بعد: لا يمكن للذكاء الاصطناعي ولا لـ focus-mcp الكتابة فيها. انقر للتفاصيل.
 ui-vault-none = لا توجد خزنة مفتوحة. اختر مجلد الملاحظات.
 ui-vault-open-folder = فتح مجلد
 ui-vault-picker-title = افتح خزنة

@@ -130,6 +130,7 @@ ai-setup-models = { $provider } answered. Choose the model:
 ai-setup-done = Start
 ai-setup-back = Back
 ai-setup-settings = All AI settings
+ai-restricted = This vault is restricted: the AI can read it but not change it.
 ai-setup-tip = Choose the AI provider and its key in Settings
 ai-history-untitled = Untitled conversation
 ai-history-delete = Delete conversation

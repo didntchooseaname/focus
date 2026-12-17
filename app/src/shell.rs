@@ -110,6 +110,7 @@ pub enum Overlay {
     TabMenu(crate::groups::TabMenu),
     ObsidianWrite(crate::obsidian::Confirmation),
     Capture(crate::capture::CaptureDialog),
+    Trust,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +143,7 @@ pub struct Shell {
     pub right_scroll: gpui::ScrollHandle,
     pub outline_scroll: gpui::UniformListScrollHandle,
     pub vault_root: Option<PathBuf>,
+    pub restricted: Option<focus_core::Survey>,
     pub vault_error: Option<String>,
     pub pending: usize,
     pub vault_views: Option<crate::vault_views::VaultViews>,
@@ -293,6 +295,7 @@ impl Shell {
             right_scroll: gpui::ScrollHandle::new(),
             outline_scroll: gpui::UniformListScrollHandle::new(),
             vault_root: vault.clone(),
+            restricted: None,
             vault_error: None,
             pending: 0,
             vault_views: None,
@@ -618,6 +621,7 @@ impl Shell {
         self.pending += 1;
         self.vault_root = Some(root.clone());
         self.vault_error = None;
+        self.survey_vault(root.clone(), cx);
         let ignore: Vec<String> = match self.prefs.read(cx).get("files.exclude") {
             Some(Value::Text(text)) => text
                 .split([',', '\n'])
@@ -2348,6 +2352,7 @@ impl Render for Shell {
             Overlay::OpenAddress(target) => Some(self.render_open_address(&target.clone(), cx)),
             Overlay::Crumbs(menu) => Some(self.render_crumb_menu(&menu.clone(), cx)),
             Overlay::SwitchVault(switch) => Some(self.render_vault_switch(&switch.clone(), cx)),
+            Overlay::Trust => self.render_trust(cx),
             Overlay::TabMenu(menu) => Some(self.render_tab_menu(*menu, cx)),
             Overlay::ObsidianWrite(confirmation) => {
                 Some(self.render_obsidian_write(&confirmation.clone(), cx))

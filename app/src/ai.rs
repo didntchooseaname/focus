@@ -82,6 +82,7 @@ impl Shell {
         self._subscriptions
             .push(cx.subscribe_in(&panel, window, Self::on_ai_event));
         self.ai = Some(panel.clone());
+        self.apply_restriction(cx);
         self.refresh_known_secrets(cx);
         self.connect_ai(window, cx);
     }

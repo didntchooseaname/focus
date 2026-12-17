@@ -196,6 +196,23 @@ ui-loading-indexing = Indexation de { $vault } pour la recherche…
 ui-crash-notice = Focus s'est fermé sur une erreur la dernière fois. Le rapport est dans { $path }.
 ui-notice-open = Ouvrir
 ui-notice-copy-path = Copier le chemin
+ui-trust-title = Ce coffre vient peut-être de quelqu'un d'autre
+ui-trust-why = Focus a trouvé ce qu'un coffre partagé ou téléchargé peut utiliser pour atteindre le reste de votre ordinateur :
+ui-trust-links = { $count ->
+    [one] { $count } lien symbolique mène hors du coffre :
+   *[other] { $count } liens symboliques mènent hors du coffre :
+}
+ui-trust-more = et { $count } de plus
+ui-trust-plugins = { $count ->
+    [one] { $count } plugin Obsidian, que Focus n'exécute jamais : { $names }
+   *[other] { $count } plugins Obsidian, que Focus n'exécute jamais : { $names }
+}
+ui-trust-effect = Focus n'écrit jamais à travers ces liens. Tant que vous ne faites pas confiance au coffre, l'IA et les agents connectés avec focus-mcp peuvent le lire mais pas le modifier.
+ui-trust-keep = Le garder restreint
+ui-trust-confirm = Faire confiance à ce coffre
+ui-trust-done = Ce coffre est approuvé : l'IA et focus-mcp peuvent y écrire.
+ui-status-restricted = Restreint
+ui-status-restricted-tip = Ce coffre n'est pas encore approuvé : l'IA et focus-mcp ne peuvent pas y écrire. Cliquez pour le détail.
 ui-vault-none = Aucun coffre ouvert. Choisissez un dossier de notes.
 ui-vault-open-folder = Ouvrir un dossier
 ui-vault-picker-title = Ouvrir un coffre

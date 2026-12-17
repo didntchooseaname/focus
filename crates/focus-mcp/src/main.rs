@@ -20,7 +20,9 @@ Options:
                         export_note, and the writing ops_* and app_* tools). They run
                         WITHOUT any confirmation: the calling agent carries the
                         authorization. Without this option the server is read-only and
-                        the write tools do not exist.
+                        the write tools do not exist. A vault with symbolic links that
+                        lead outside it or with Obsidian plugins stays read-only until
+                        'Trust this vault' is chosen for it in Focus.
   --cache-dir <path>    Cache of the vault and of the search index. Default: the Focus
                         cache for this vault (~/.cache/focus/<fingerprint of the path>).
   --ops-dir <path>      Folder of the Ops mode engagements, relative to the vault or
@@ -177,16 +179,6 @@ fn run(args: Args) -> anyhow::Result<()> {
             }
         })?;
     let stats = vault.stats();
-    eprintln!(
-        "focus-mcp: {} notes, ready in {:.0} ms ({})",
-        stats.notes,
-        started.elapsed().as_secs_f32() * 1000.0,
-        if args.write {
-            "writes enabled"
-        } else {
-            "read-only"
-        }
-    );
 
     let settings = match settings::load() {
         Ok(s) => s,
@@ -195,7 +187,22 @@ fn run(args: Args) -> anyhow::Result<()> {
             settings::Settings::default()
         }
     };
-    if args.write {
+    let survey = focus_core::survey(&root);
+    let write = args.write && (settings.trusts(&root) || !survey.notable());
+    if args.write && !write {
+        eprintln!(
+            "focus-mcp: writes refused: this vault has {} symbolic links leading outside it and {} Obsidian plugins, and Focus does not trust it yet; open it in Focus and choose \"Trust this vault\"",
+            survey.links_outside.len(),
+            survey.plugins.len()
+        );
+    }
+    eprintln!(
+        "focus-mcp: {} notes, ready in {:.0} ms ({})",
+        stats.notes,
+        started.elapsed().as_secs_f32() * 1000.0,
+        if write { "writes enabled" } else { "read-only" }
+    );
+    if write {
         let history_dir = settings::history_dir_for(vault.root());
         vault.set_history(&history_dir, settings.history)?;
         if let Some(history) = vault.history() {
@@ -227,14 +234,14 @@ fn run(args: Args) -> anyhow::Result<()> {
     if let Some(dir) = args.export_dir {
         tools = tools.with_export_dir(dir);
     }
-    if args.write {
+    if write {
         tools = tools.with_unconfirmed_writes();
     }
     let info = ServerInfo {
         name: "focus-mcp".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         instructions: "Tools to read a vault of Markdown notes (search, read, outline, links, tags, graph, tasks, attachments, export), Ops mode when the engagements folder exists, and to drive the Focus application when it is open".to_string()
-            + if args.write { ", and to write to it. Paths are relative to the vault root. Line numbers start at 1." } else { ". Paths are relative to the vault root. Line numbers start at 1. This server is read-only." },
+            + if write { ", and to write to it. Paths are relative to the vault root. Line numbers start at 1." } else { ". Paths are relative to the vault root. Line numbers start at 1. This server is read-only." },
     };
     let stdin = std::io::stdin();
     serve(stdin.lock(), std::io::stdout(), Arc::new(tools), &info)?;

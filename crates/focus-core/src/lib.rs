@@ -733,6 +733,7 @@ pub mod settings {
         pub language: Option<String>,
         pub last_vault: Option<PathBuf>,
         pub recent_vaults: Vec<PathBuf>,
+        pub trusted_vaults: Vec<PathBuf>,
         pub theme: String,
         pub reading_font_size: f32,
         pub measure_px: f32,
@@ -764,6 +765,7 @@ pub mod settings {
                 language: None,
                 last_vault: None,
                 recent_vaults: Vec::new(),
+                trusted_vaults: Vec::new(),
                 theme: "dark".into(),
                 reading_font_size: 15.0,
                 measure_px: 760.0,
@@ -787,6 +789,20 @@ pub mod settings {
                 ai_write_tools: true,
                 history: HistoryConfig::default(),
                 ui: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl Settings {
+        pub fn trusts(&self, vault_root: &Path) -> bool {
+            let root = dunce::canonicalize(vault_root).unwrap_or_else(|_| vault_root.into());
+            self.trusted_vaults.contains(&root)
+        }
+
+        pub fn trust(&mut self, vault_root: &Path) {
+            if !self.trusts(vault_root) {
+                let root = dunce::canonicalize(vault_root).unwrap_or_else(|_| vault_root.into());
+                self.trusted_vaults.push(root);
             }
         }
     }
@@ -818,3 +834,4 @@ mod imp;
 
 pub use focus_history::{HistoryConfig, Kind as HistoryKind};
 pub use imp::import::{ImportMode, ImportProgress, ImportReport, SkipReason};
+pub use imp::trust::{Survey, survey};

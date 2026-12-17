@@ -126,6 +126,7 @@ ai-setup-models = { $provider } 已回应。选择模型：
 ai-setup-done = 开始
 ai-setup-back = 返回
 ai-setup-settings = 全部 AI 设置
+ai-restricted = 此库受限：AI 可以读取但不能修改。
 ai-setup-tip = 在设置中选择 AI 提供方及其密钥
 ai-history-untitled = 未命名对话
 ai-history-delete = 删除对话

@@ -148,6 +148,7 @@ pub struct AiPanel {
     pub(crate) placeholder_generation: u64,
     _subscriptions: Vec<Subscription>,
     pub(crate) setup: Option<crate::setup::Setup>,
+    pub(crate) restricted: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -288,6 +289,7 @@ impl AiPanel {
             placeholder_generation: focus_i18n::generation(),
             _subscriptions: vec![subscription],
             setup: None,
+            restricted: false,
             _tasks: tasks,
         }
     }
@@ -315,6 +317,13 @@ impl AiPanel {
             .enabled
             .then(|| self.backend.clone())
             .flatten()
+    }
+
+    pub fn set_restricted(&mut self, restricted: bool, cx: &mut Context<Self>) {
+        if self.restricted != restricted {
+            self.restricted = restricted;
+            cx.notify();
+        }
     }
 
     pub fn set_settings(&mut self, settings: AiSettings, cx: &mut Context<Self>) {
@@ -776,7 +785,7 @@ impl AiPanel {
             self.services.tools.clone(),
             self.services.gate.clone(),
             self.settings.mcp_servers.clone(),
-            self.settings.write_tools,
+            self.settings.write_tools && !self.restricted,
         );
         let host_mask = self.mask.clone();
         let mask = self.mask.clone();

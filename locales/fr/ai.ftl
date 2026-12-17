@@ -130,6 +130,7 @@ ai-setup-models = { $provider } a répondu. Choisissez le modèle :
 ai-setup-done = Commencer
 ai-setup-back = Retour
 ai-setup-settings = Tous les réglages de l'IA
+ai-restricted = Ce coffre est restreint : l'IA peut le lire mais pas le modifier.
 ai-setup-tip = Choisir le fournisseur d'IA et sa clé dans les réglages
 ai-history-untitled = Conversation sans titre
 ai-history-delete = Supprimer la conversation

@@ -12,6 +12,7 @@ pub(crate) mod props;
 mod resolve;
 pub(crate) mod retag;
 mod tree;
+pub(crate) mod trust;
 mod walk;
 mod watch;
 #[cfg(windows)]

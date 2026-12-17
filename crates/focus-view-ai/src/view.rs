@@ -129,6 +129,19 @@ impl Render for AiPanel {
             .text_color(t.ink)
             .child(self.header(&t, dir, cx))
             .child(body)
+            .when(self.restricted && self.live_backend().is_some(), |this| {
+                this.child(
+                    dir.row()
+                        .items_start()
+                        .gap(size::S1)
+                        .px(size::S3)
+                        .py(size::S1)
+                        .ui_xs()
+                        .text_color(t.warn)
+                        .child(icon(SHIELD_CHECK, size::ICON_SMALL).flex_none().mt(px(1.)))
+                        .child(div().flex_1().min_w_0().child(t_("ai-restricted"))),
+                )
+            })
             .child(self.composer(&t, dir, window, cx))
             .children(self.preview.clone().map(|(preview, position)| {
                 gpui::deferred(

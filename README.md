@@ -283,6 +283,8 @@ Focus has no telemetry and makes no network call at start unless you turned upda
 
 A vault received from someone else cannot make Focus write outside it. Focus runs nothing from `.obsidian/`, writes no file there when a vault opens, and reads only settings from it: attachment folder, link style, templates and daily notes folders, bookmarks and property types. A write whose folder resolves outside the vault through a symbolic link is refused, an attachment folder that climbs out of the vault falls back to its root, and a symbolic link already at the place of a new note or of a temporary file is never followed. Symbolic links to files outside the vault are not indexed unless you turn that on.
 
+When a vault holds symbolic links that lead outside it, or Obsidian plugins, Focus opens it restricted until you trust it: a dialog lists what it found, the status bar shows "Restricted", the AI can read the vault but its write tools are off, and `focus-mcp --write` serves it read-only. "Trust this vault" is remembered by the real path of the vault, in the settings of the machine.
+
 If Focus stops on an error, it writes the message, the place in the code and the thread to `crash.log` in its data folder (`~/.local/share/focus` on Linux, `%LOCALAPPDATA%\focus\data` on Windows), keeps the last 256 KiB, and says so at the next launch. Nothing is sent.
 
 ## Architecture

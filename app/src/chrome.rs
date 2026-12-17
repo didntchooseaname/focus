@@ -530,6 +530,27 @@ impl Shell {
                         }),
                 )
             })
+            .when(self.restricted.is_some(), |this| {
+                this.child(
+                    item()
+                        .id("status-restricted")
+                        .px(size::S1)
+                        .rounded(size::RADIUS)
+                        .text_color(t.warn)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.card_2))
+                        .child(dot(t.warn))
+                        .child(focus_i18n::t("ui-status-restricted"))
+                        .tooltip(|_, cx| {
+                            focus_kit::tooltip::Tooltip::view(
+                                focus_i18n::t("ui-status-restricted-tip").into(),
+                                None,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.show_trust(window, cx))),
+                )
+            })
             .when_some(model, |this, model| match model {
                 Some(model) => this.child(item().mono_sm_in_row().child(model)),
                 None => this.child(
@@ -550,7 +571,10 @@ impl Shell {
                             )
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings(crate::settings::schema::Section::Ai, window, cx)
+                            this.show_ai(window, cx);
+                            if let Some(panel) = this.ai.clone() {
+                                panel.update(cx, |panel, cx| panel.start_setup(window, cx));
+                            }
                         })),
                 ),
             })

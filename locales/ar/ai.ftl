@@ -146,6 +146,7 @@ ai-setup-models = ردّ { $provider }. اختر النموذج:
 ai-setup-done = ابدأ
 ai-setup-back = رجوع
 ai-setup-settings = كل إعدادات الذكاء الاصطناعي
+ai-restricted = هذه الخزنة مقيّدة: يمكن للذكاء الاصطناعي قراءتها دون تعديلها.
 ai-setup-tip = اختر مزوّد الذكاء الاصطناعي ومفتاحه في الإعدادات
 ai-history-untitled = محادثة بلا عنوان
 ai-history-delete = حذف المحادثة

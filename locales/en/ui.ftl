@@ -196,6 +196,23 @@ ui-loading-indexing = Indexing { $vault } for search…
 ui-crash-notice = Focus closed on an error last time. The report is in { $path }.
 ui-notice-open = Open
 ui-notice-copy-path = Copy path
+ui-trust-title = This vault may come from someone else
+ui-trust-why = Focus found what a shared or downloaded vault can use to reach the rest of your computer:
+ui-trust-links = { $count ->
+    [one] { $count } symbolic link leads outside the vault:
+   *[other] { $count } symbolic links lead outside the vault:
+}
+ui-trust-more = and { $count } more
+ui-trust-plugins = { $count ->
+    [one] { $count } Obsidian plugin, which Focus never runs: { $names }
+   *[other] { $count } Obsidian plugins, which Focus never runs: { $names }
+}
+ui-trust-effect = Focus never writes through these links. Until you trust the vault, the AI and the agents connected with focus-mcp can read it but not change it.
+ui-trust-keep = Keep it restricted
+ui-trust-confirm = Trust this vault
+ui-trust-done = This vault is trusted: the AI and focus-mcp can write in it.
+ui-status-restricted = Restricted
+ui-status-restricted-tip = This vault is not trusted yet: the AI and focus-mcp cannot write in it. Click for details.
 ui-vault-none = No vault open. Choose a notes folder.
 ui-vault-open-folder = Open a folder
 ui-vault-picker-title = Open a vault

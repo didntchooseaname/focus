@@ -52,6 +52,7 @@ mod tab_order;
 mod tag_version;
 mod templates;
 mod transfer;
+mod trust;
 mod update;
 mod vault_views;
 mod versions;
