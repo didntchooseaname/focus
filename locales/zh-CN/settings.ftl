@@ -183,6 +183,12 @@ settings-search-rebuild-desc = 重新读取库中的每一篇笔记。
 settings-search-rebuild-action = 重建
 settings-search-ai-label = AI 辅助搜索
 settings-search-ai-desc = 提交时扩展查询。有 API 密钥时自动开启。
+settings-search-semantic-label = 语义搜索
+settings-search-semantic-desc = 使用在本机运行的嵌入模型（Ollama、LM Studio、llama.cpp）按内容含义查找笔记。笔记绝不会发送到其他地方。
+settings-search-semantic-url-label = 嵌入服务器
+settings-search-semantic-url-desc = 本机上兼容 OpenAI、提供 /embeddings 的端点地址。只接受 127.0.0.1、::1 和 localhost。
+settings-search-semantic-model-label = 嵌入模型
+settings-search-semantic-model-desc = 该服务器上的模型名称，例如 nomic-embed-text（ollama pull nomic-embed-text）。更换模型会重新索引整个库。
 
 settings-graph-tags-label = 标签节点
 settings-graph-tags-desc = 为每个标签添加一个方形节点，并连接到其笔记。
@@ -434,6 +440,7 @@ settings-shortcuts-reset-all = 恢复全部快捷键
 settings-mcp-error-keyring = 系统密钥环不可用：无法保存这些值，也不会写入设置文件。
 settings-mcp-plaintext-warning = 部分环境变量值仍在设置文件中：系统密钥环不可用，无法移走。
 settings-text-refused-url = 请输入以 http:// 或 https:// 开头的地址。
+settings-text-refused-local-url = 请输入本机上的地址，例如 http://127.0.0.1:11434/v1。
 settings-text-refused-empty = 此值不能为空。
 settings-text-refused-folder = 请使用相对于库的文件夹，不含 .. 且不以斜杠开头。
 settings-text-refused-variables = 每行写一个 NAME=value；名称以字母或下划线开头。

@@ -184,6 +184,12 @@ settings-search-rebuild-desc = Reads every note in the vault again.
 settings-search-rebuild-action = Rebuild
 settings-search-ai-label = AI-assisted search
 settings-search-ai-desc = Widens the query on submit. On as soon as an API key is present.
+settings-search-semantic-label = Search by meaning
+settings-search-semantic-desc = Finds notes by what they say, with an embeddings model that runs on this machine (Ollama, LM Studio, llama.cpp). Notes are never sent anywhere else.
+settings-search-semantic-url-label = Embeddings server
+settings-search-semantic-url-desc = Address of an OpenAI-compatible endpoint with /embeddings on this machine. Only 127.0.0.1, ::1 and localhost are accepted.
+settings-search-semantic-model-label = Embeddings model
+settings-search-semantic-model-desc = Name of the model on that server, such as nomic-embed-text (ollama pull nomic-embed-text). Another model indexes the vault again.
 
 settings-graph-tags-label = Tag nodes
 settings-graph-tags-desc = Adds a square node per tag, linked to its notes.
@@ -435,6 +441,7 @@ settings-shortcuts-reset-all = Restore all shortcuts
 settings-mcp-error-keyring = The system keyring is not available: values cannot be stored, and none is written to the settings file.
 settings-mcp-plaintext-warning = Some environment values are still in the settings file: the system keyring is not available to move them.
 settings-text-refused-url = Enter an address that starts with http:// or https://.
+settings-text-refused-local-url = Enter an address on this machine, such as http://127.0.0.1:11434/v1.
 settings-text-refused-empty = This value cannot be empty.
 settings-text-refused-folder = Use a folder relative to the vault, without .. and without a leading slash.
 settings-text-refused-variables = Write one NAME=value per line; a name starts with a letter or an underscore.

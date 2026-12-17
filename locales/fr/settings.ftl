@@ -184,6 +184,12 @@ settings-search-rebuild-desc = Relit toutes les notes du coffre.
 settings-search-rebuild-action = Reconstruire
 settings-search-ai-label = Recherche assistée par IA
 settings-search-ai-desc = Élargit la requête à la validation. Active dès qu'une clé API est présente.
+settings-search-semantic-label = Recherche par le sens
+settings-search-semantic-desc = Trouve les notes selon ce qu'elles disent, avec un modèle d'embeddings qui tourne sur cette machine (Ollama, LM Studio, llama.cpp). Les notes ne sont jamais envoyées ailleurs.
+settings-search-semantic-url-label = Serveur d'embeddings
+settings-search-semantic-url-desc = Adresse d'un point d'accès compatible OpenAI avec /embeddings sur cette machine. Seules 127.0.0.1, ::1 et localhost sont acceptées.
+settings-search-semantic-model-label = Modèle d'embeddings
+settings-search-semantic-model-desc = Nom du modèle sur ce serveur, par exemple nomic-embed-text (ollama pull nomic-embed-text). Un autre modèle indexe le coffre à nouveau.
 
 settings-graph-tags-label = Nœuds de tags
 settings-graph-tags-desc = Ajoute un nœud carré par tag, relié à ses notes.
@@ -435,6 +441,7 @@ settings-shortcuts-reset-all = Rétablir tous les raccourcis
 settings-mcp-error-keyring = Le trousseau du système n'est pas disponible : les valeurs ne peuvent pas être enregistrées, et aucune n'est écrite dans le fichier des réglages.
 settings-mcp-plaintext-warning = Des valeurs d'environnement sont encore dans le fichier des réglages : le trousseau du système n'est pas disponible pour les déplacer.
 settings-text-refused-url = Saisissez une adresse qui commence par http:// ou https://.
+settings-text-refused-local-url = Saisissez une adresse de cette machine, par exemple http://127.0.0.1:11434/v1.
 settings-text-refused-empty = Cette valeur ne peut pas être vide.
 settings-text-refused-folder = Utilisez un dossier relatif au coffre, sans .. et sans barre oblique initiale.
 settings-text-refused-variables = Écrivez un NOM=valeur par ligne ; un nom commence par une lettre ou un tiret bas.

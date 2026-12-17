@@ -577,6 +577,19 @@ pub const SETTINGS: &[Setting] = &[
     setting!("search.index", Search, Info, None),
     setting!("search.rebuild", Search, Action, None),
     setting!("search.ai", Search, Toggle, Some(V::Bool(true))),
+    setting!("search.semantic", Search, Toggle, Some(V::Bool(false))),
+    setting!(
+        "search.semantic_url",
+        Search,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed(focus_semantic::DEFAULT_BASE_URL)))
+    ),
+    setting!(
+        "search.semantic_model",
+        Search,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed(focus_semantic::DEFAULT_MODEL)))
+    ),
     setting!("graph.tags", Graph, Toggle, Some(V::Bool(false))),
     setting!("graph.unresolved", Graph, Toggle, Some(V::Bool(false))),
     setting!("graph.orphans", Graph, Toggle, Some(V::Bool(true))),
@@ -954,10 +967,13 @@ pub fn text_refusal(key: &str, text: &str) -> Option<&'static str> {
             (host.is_none_or(|h| h.is_empty() || h.contains(char::is_whitespace)))
                 .then_some("settings-text-refused-url")
         }
-        "ai.model" => text
+        "ai.model" | "search.semantic_model" => text
             .trim()
             .is_empty()
             .then_some("settings-text-refused-empty"),
+        "search.semantic_url" => {
+            (!focus_semantic::is_loopback(text)).then_some("settings-text-refused-local-url")
+        }
         "general.new_note_folder"
         | "general.templates"
         | "general.daily_folder"
@@ -1214,6 +1230,44 @@ mod tests {
             Some("settings-text-refused-variables")
         );
         assert_eq!(text_refusal("ai.preprompt", "anything"), None);
+    }
+
+    #[test]
+    fn search_by_meaning_is_off_and_only_accepts_a_server_of_this_machine() {
+        let prefs = Prefs::new();
+        assert!(!prefs.bool("search.semantic"));
+        assert_eq!(
+            prefs.text("search.semantic_url"),
+            focus_semantic::DEFAULT_BASE_URL
+        );
+        assert_eq!(prefs.text("search.semantic_model"), "nomic-embed-text");
+        for local in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert_eq!(text_refusal("search.semantic_url", local), None, "{local}");
+        }
+        for remote in [
+            "https://api.openai.com/v1",
+            "http://192.168.1.20:11434/v1",
+            "http://127.0.0.1@example.com/v1",
+            "",
+        ] {
+            assert_eq!(
+                text_refusal("search.semantic_url", remote),
+                Some("settings-text-refused-local-url"),
+                "{remote}"
+            );
+        }
+        assert_eq!(
+            text_refusal("search.semantic_model", " "),
+            Some("settings-text-refused-empty")
+        );
+        assert!(
+            focus_semantic::is_loopback(focus_semantic::DEFAULT_BASE_URL),
+            "the default address is accepted"
+        );
     }
 
     #[test]

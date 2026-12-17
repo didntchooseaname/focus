@@ -58,6 +58,8 @@ const AI_WITHOUT_SWITCH: [&str; 6] = [
     "ai.skill_status",
 ];
 
+const MEANING_FIELDS: [&str; 2] = ["search.semantic_url", "search.semantic_model"];
+
 gpui::actions!(settings_list, [PageUp, PageDown, FirstItem, LastItem]);
 
 #[derive(Clone, Copy)]
@@ -764,9 +766,11 @@ impl SettingsView {
     fn render_row(&self, setting: &'static Setting, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let changed = !self.prefs.read(cx).is_default(setting);
-        let off = setting.section == Section::Ai
+        let prefs = self.prefs.read(cx);
+        let off = (setting.section == Section::Ai
             && !AI_WITHOUT_SWITCH.contains(&setting.key)
-            && !self.prefs.read(cx).bool("ai.enabled");
+            && !prefs.bool("ai.enabled"))
+            || (MEANING_FIELDS.contains(&setting.key) && !prefs.bool("search.semantic"));
         let (label_ink, description_ink) = if off {
             (t.ink_4, t.ink_4)
         } else {

@@ -185,6 +185,7 @@ pub struct Shell {
     pub(crate) rebuilding: bool,
     pub(crate) loading: Option<crate::loading::Loading>,
     pub search_assist: Option<std::sync::Arc<dyn focus_view_search::assist::AssistBackend>>,
+    pub meaning: Option<crate::meaning::Running>,
     pub find: Option<crate::find::FindBar>,
     pub code_decoration: Option<std::sync::Arc<crate::ops::OpsVariables>>,
     pub link_preview: Option<Entity<focus_view_reading::LinkPreview>>,
@@ -341,6 +342,7 @@ impl Shell {
             ai_guard: None,
             ai_note: Default::default(),
             search_assist: None,
+            meaning: None,
             rebuilding: false,
             loading: None,
             find: None,
@@ -817,6 +819,7 @@ impl Shell {
         .detach();
         self.library = Some(library);
         self.refresh_search_services(window, cx);
+        self.sync_meaning(window, cx);
         let expanded = self
             .restore
             .as_ref()
@@ -847,6 +850,7 @@ impl Shell {
             return;
         };
         library.apply(&event);
+        self.meaning_vault_event();
         match &event {
             VaultEvent::NoteChanged(id) | VaultEvent::NoteMoved { id, .. } => {
                 for tab in self.all_tabs() {
@@ -1091,6 +1095,7 @@ impl Shell {
     }
 
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
+        self.close_meaning();
         for tab in self.all_tabs() {
             if tab.read(cx).follower {
                 continue;
@@ -1818,6 +1823,9 @@ impl Shell {
         }
         if matches!(key, "search.ai" | "ai.redact" | "ai.redact_ips") {
             self.refresh_search_services(window, cx);
+        }
+        if crate::meaning::KEYS.contains(&key) {
+            self.sync_meaning(window, cx);
         }
         self.apply_history_settings(cx);
         if key == "ai.enabled" {

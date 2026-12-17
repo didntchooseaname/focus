@@ -9,6 +9,7 @@ use focus_search::{FuzzyHit, FuzzyScope, SearchIndex};
 pub struct Library {
     vault: Arc<Vault>,
     index: Arc<SearchIndex>,
+    cache_dir: PathBuf,
     pub open_ms: f32,
     pub history_error: Option<VaultError>,
 }
@@ -128,6 +129,7 @@ impl Library {
         Ok(Library {
             vault,
             index,
+            cache_dir,
             open_ms: started.elapsed().as_secs_f32() * 1000.,
             history_error,
         })
@@ -165,6 +167,9 @@ impl Library {
     }
     pub fn index(&self) -> &Arc<SearchIndex> {
         &self.index
+    }
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     pub fn read(&self, id: NoteId) -> Result<String, VaultError> {

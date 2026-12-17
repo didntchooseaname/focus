@@ -188,6 +188,12 @@ settings-search-rebuild-desc = يقرأ كل ملاحظات الخزنة من ج
 settings-search-rebuild-action = إعادة البناء
 settings-search-ai-label = البحث بمساعدة الذكاء الاصطناعي
 settings-search-ai-desc = يوسّع الاستعلام عند الإرسال. يعمل بمجرد وجود مفتاح API.
+settings-search-semantic-label = البحث بالمعنى
+settings-search-semantic-desc = يجد الملاحظات بحسب ما تقوله، بنموذج تضمين يعمل على هذا الحاسوب (Ollama أو LM Studio أو llama.cpp). لا تُرسَل الملاحظات إلى أي مكان آخر.
+settings-search-semantic-url-label = خادم التضمين
+settings-search-semantic-url-desc = عنوان نقطة نهاية متوافقة مع OpenAI توفّر ‎/embeddings على هذا الحاسوب. لا يُقبل إلا 127.0.0.1 و::1 وlocalhost.
+settings-search-semantic-model-label = نموذج التضمين
+settings-search-semantic-model-desc = اسم النموذج على ذلك الخادم، مثل nomic-embed-text (ollama pull nomic-embed-text). يعيد نموذج آخر فهرسة الخزنة.
 
 settings-graph-tags-label = عقد الوسوم
 settings-graph-tags-desc = يضيف عقدة مربعة لكل وسم، مرتبطة بملاحظاته.
@@ -439,6 +445,7 @@ settings-shortcuts-reset-all = استعادة كل الاختصارات
 settings-mcp-error-keyring = سلسلة مفاتيح النظام غير متاحة: لا يمكن حفظ القيم ولا تُكتب أي قيمة في ملف الإعدادات.
 settings-mcp-plaintext-warning = ما زالت بعض قيم البيئة في ملف الإعدادات: سلسلة مفاتيح النظام غير متاحة لنقلها.
 settings-text-refused-url = أدخل عنوانًا يبدأ بـ http:// أو https://.
+settings-text-refused-local-url = أدخل عنوانًا على هذا الحاسوب، مثل http://127.0.0.1:11434/v1.
 settings-text-refused-empty = لا يمكن ترك هذه القيمة فارغة.
 settings-text-refused-folder = استخدم مجلدًا نسبيًا إلى الخزنة، دون .. ودون شرطة مائلة في البداية.
 settings-text-refused-variables = اكتب NAME=value في كل سطر؛ يبدأ الاسم بحرف أو شرطة سفلية.
