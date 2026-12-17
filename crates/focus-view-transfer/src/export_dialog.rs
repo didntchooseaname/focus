@@ -17,7 +17,9 @@ use crate::dialog::{
     TransferEvent, TransferServices, enter_confirms, escape_closes, footer_row, modal, notice,
     path_row, picker, scroll_keys, section, single_line,
 };
-use crate::export::{self, Cancel, ExportError, Format, Options, Progress, Report, Request, Scope};
+use crate::export::{
+    self, Cancel, ExportError, Format, Options, PdfPrinter, Progress, Report, Request, Scope,
+};
 
 enum Stage {
     Form,
@@ -113,11 +115,17 @@ impl ExportDialog {
         }
     }
 
+    fn pdf_blocked(&self) -> bool {
+        self.format == Format::Pdf && self.printer().is_none()
+    }
+
+    fn printer(&self) -> Option<PdfPrinter> {
+        export::choose_printer(self.options.pdf_engine, self.pdf_available)
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.stage {
-            Stage::Form if !(self.format == Format::Pdf && !self.pdf_available) => {
-                self.start(window, cx)
-            }
+            Stage::Form if !self.pdf_blocked() => self.start(window, cx),
             Stage::Done(_) => self.close(cx),
             Stage::Failed(_) => {
                 self.stage = Stage::Form;
@@ -163,7 +171,7 @@ impl ExportDialog {
     }
 
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || (self.format == Format::Pdf && !self.pdf_available) {
+        if self.is_busy() || self.pdf_blocked() {
             return;
         }
         let request = Request {
@@ -322,7 +330,9 @@ impl ExportDialog {
                 .ok();
             }
         });
-        let showing_pdf_message = self.format == Format::Pdf && !self.pdf_available;
+        let showing_pdf_message = self.pdf_blocked();
+        let showing_native_note =
+            self.format == Format::Pdf && self.printer() == Some(PdfPrinter::Native);
         let weak_scope = weak.clone();
         let weak_choose = weak.clone();
         div()
@@ -397,6 +407,9 @@ impl ExportDialog {
                             ),
                         )),
                 )
+            })
+            .when(showing_native_note, |d| {
+                d.child(notice(&t, t.ink_3, tr("export-pdf-native")))
             })
             .when(matches!(self.format, Format::Html | Format::Pdf), |d| {
                 d.child(section(
@@ -542,7 +555,7 @@ impl Render for ExportDialog {
         let weak = cx.weak_entity();
         let (body, footer) = match &self.stage {
             Stage::Form => {
-                let blocked = self.format == Format::Pdf && !self.pdf_available;
+                let blocked = self.pdf_blocked();
                 let footer = footer_row()
                     .child(
                         Button::new("export-cancel", tr("transfer-cancel"))

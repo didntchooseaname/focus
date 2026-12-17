@@ -205,7 +205,7 @@ fn vault_tool_list() -> Vec<ToolSpec> {
         ),
         tool(
             "export_note",
-            "Export a note as a standalone HTML page, as standard Markdown (wiki links converted, embeds expanded) or as PDF (needs a Chromium browser). Never overwrites an existing file. Without a destination, writes under the vault export folder.",
+            "Export a note as a standalone HTML page, as standard Markdown (wiki links converted, embeds expanded) or as PDF (printed by a Chromium browser when one is installed, otherwise written by Focus itself). Never overwrites an existing file. Without a destination, writes under the vault export folder.",
             json!({
                 "path": path(),
                 "format": { "type": "string", "enum": ["html", "markdown", "pdf"], "description": "Output format." },

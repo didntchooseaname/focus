@@ -7,8 +7,9 @@ use anyhow::Context as _;
 use focus_core::{NoteId, Vault};
 use focus_i18n::t;
 use focus_md::export::{
-    CodeColors, HtmlOptions, Labels, html_to_pdf, to_html, to_standard_markdown, zip,
+    CodeColors, HtmlOptions, Labels, note_to_pdf, to_html, to_standard_markdown, zip,
 };
+pub use focus_md::export::{PdfEngine, PdfPrinter, choose_printer};
 
 use crate::resolver::{OutputPaths, VaultResolver, is_inside};
 
@@ -64,6 +65,7 @@ pub struct Options {
     pub embed_fonts: bool,
     pub render_mermaid: bool,
     pub soft_code_colors: bool,
+    pub pdf_engine: PdfEngine,
 }
 
 impl Default for Options {
@@ -74,7 +76,16 @@ impl Default for Options {
             embed_fonts: true,
             render_mermaid: true,
             soft_code_colors: true,
+            pdf_engine: PdfEngine::Auto,
         }
+    }
+}
+
+pub fn pdf_engine(choice: usize) -> PdfEngine {
+    match choice {
+        1 => PdfEngine::Browser,
+        2 => PdfEngine::Native,
+        _ => PdfEngine::Auto,
     }
 }
 
@@ -95,6 +106,7 @@ pub struct Report {
     pub folder: PathBuf,
     pub main_file: Option<PathBuf>,
     pub skipped: Vec<(String, String)>,
+    pub printer: Option<PdfPrinter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +142,10 @@ pub enum ExportError {
 
 pub fn pdf_available() -> bool {
     focus_md::export::pdf_available()
+}
+
+pub fn pdf_printer(engine: PdfEngine) -> Option<PdfPrinter> {
+    focus_md::export::pdf_printer(engine)
 }
 
 pub fn labels() -> Labels {
@@ -320,7 +336,7 @@ pub fn run(
     if total == 0 {
         return Err(anyhow::anyhow!("nothing to export").into());
     }
-    if request.format == Format::Pdf && !pdf_available() {
+    if request.format == Format::Pdf && pdf_printer(request.options.pdf_engine).is_none() {
         return Err(ExportError::PdfUnavailable);
     }
     std::fs::create_dir_all(&request.destination)
@@ -381,6 +397,7 @@ pub fn run(
             folder: request.destination.clone(),
             main_file: Some(target),
             skipped,
+            printer: None,
         });
     }
 
@@ -471,12 +488,15 @@ pub fn run(
                 copy_images(&source, &resolver, &page_dir, &mut report);
             }
             Format::Pdf => {
-                let page =
-                    private_page(&page_dir, &to_html(&source, &html_options(true), &resolver))?;
-                let made = html_to_pdf(&page, &target);
-                let _ = std::fs::remove_file(&page);
-                if !made? {
-                    return Err(ExportError::PdfUnavailable);
+                match note_to_pdf(
+                    &source,
+                    &html_options(true),
+                    request.options.pdf_engine,
+                    &resolver,
+                    &target,
+                )? {
+                    Some(printer) => report.printer = Some(printer),
+                    None => return Err(ExportError::PdfUnavailable),
                 }
             }
             Format::Zip => unreachable!("handled above"),
@@ -490,29 +510,6 @@ pub fn run(
     }
     progress(Progress::Notes { done: total, total });
     Ok(report)
-}
-
-fn private_page(dir: &Path, html: &str) -> anyhow::Result<PathBuf> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let path = dir.join(format!(
-        ".focus-export-{}-{nanos}-{}.html",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&path)
-        .and_then(|mut file| file.write_all(html.as_bytes()))
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
 }
 
 pub fn copy_html(vault: &Vault, note: NoteId) -> anyhow::Result<String> {
@@ -692,11 +689,13 @@ mod tests {
             (Format::Html, true),
             (Format::Html, false),
             (Format::Markdown, false),
+            (Format::Pdf, true),
         ] {
             let out = root.join(format!("../export-outside-path-out-{embed}-{format:?}"));
             let _ = std::fs::remove_dir_all(&out);
             let mut req = request(Scope::Note(id), format, out.clone());
             req.options.embed_images = embed;
+            req.options.pdf_engine = PdfEngine::Native;
             let report = run(&vault, &req, &Cancel::new(), &mut silent).unwrap();
             assert!(
                 contains_secret(&out).is_empty(),
@@ -820,33 +819,6 @@ mod tests {
     }
 
     #[test]
-    fn the_page_the_browser_prints_is_private_and_never_follows_a_planted_link() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-vaults/private-page");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let victim = dir.join("victim.txt");
-        std::fs::write(&victim, "keep").unwrap();
-        std::os::unix::fs::symlink(
-            &victim,
-            dir.join(format!(".focus-export-{}.html", std::process::id())),
-        )
-        .unwrap();
-        let page = private_page(&dir, "<p>x</p>").unwrap();
-        assert_eq!(
-            std::fs::metadata(&page).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-        assert_ne!(
-            private_page(&dir, "<p>y</p>").unwrap(),
-            page,
-            "two pages never share a name"
-        );
-    }
-
-    #[test]
     fn a_note_becomes_a_standalone_page_with_embedded_image_and_page_language() {
         let (vault, root) = vault("export-note");
         let out = root.join("../export-note-out");
@@ -887,6 +859,44 @@ mod tests {
             Some(out.join("Index 2.html")),
             "an existing file is never overwritten"
         );
+    }
+
+    #[test]
+    fn a_note_exports_to_pdf_without_a_browser_when_focus_writes_it() {
+        let (vault, root) = vault("export-native-pdf");
+        let out = root.join("../export-native-pdf-out");
+        let _ = std::fs::remove_dir_all(&out);
+        let mut req = request(
+            Scope::Note(id_of(&vault, "Index")),
+            Format::Pdf,
+            out.clone(),
+        );
+        req.options.pdf_engine = PdfEngine::Native;
+        let report = run(&vault, &req, &Cancel::new(), &mut silent).unwrap();
+        assert_eq!(report.printer, Some(PdfPrinter::Native));
+        assert_eq!(report.main_file, Some(out.join("Index.pdf")));
+        let bytes = std::fs::read(out.join("Index.pdf")).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let again = run(&vault, &req, &Cancel::new(), &mut silent).unwrap();
+        assert_eq!(
+            again.main_file,
+            Some(out.join("Index 2.pdf")),
+            "an existing file is never overwritten"
+        );
+        assert_eq!(std::fs::read(out.join("Index.pdf")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn pdf_export_is_refused_only_when_the_browser_is_forced_and_missing() {
+        assert_eq!(
+            choose_printer(PdfEngine::Auto, false),
+            Some(PdfPrinter::Native)
+        );
+        assert_eq!(choose_printer(PdfEngine::Browser, false), None);
+        assert_eq!(pdf_engine(0), PdfEngine::Auto);
+        assert_eq!(pdf_engine(1), PdfEngine::Browser);
+        assert_eq!(pdf_engine(2), PdfEngine::Native);
+        assert_eq!(pdf_engine(9), PdfEngine::Auto);
     }
 
     #[test]

@@ -249,16 +249,19 @@ impl VaultTools {
                     .map_err(|e| Refusal::Error(format!("{}: {e}", destination.display())))?;
             }
             _ => {
-                let html = focus_md::export::to_html(&source, &options, &resolver);
-                let temporary = destination.with_extension("html.focus-tmp");
-                let _ = std::fs::remove_file(&temporary);
-                std::fs::write(&temporary, html)
-                    .map_err(|e| Refusal::Error(format!("{}: {e}", temporary.display())))?;
-                let made = focus_md::export::html_to_pdf(&temporary, &destination);
-                let _ = std::fs::remove_file(&temporary);
-                match made {
-                    Ok(true) => {}
-                    Ok(false) => return Err(Refusal::Error("no Chromium browser (chromium, google-chrome-stable, brave) is installed: export as html".into())),
+                match focus_md::export::note_to_pdf(
+                    &source,
+                    &options,
+                    focus_md::export::PdfEngine::Auto,
+                    &resolver,
+                    &destination,
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(Refusal::Error(
+                            "no PDF engine is available: export as html".into(),
+                        ));
+                    }
                     Err(e) => return Err(Refusal::Error(format!("PDF export: {e}"))),
                 }
             }

@@ -1015,11 +1015,6 @@ fn export_note_writes_html_markdown_and_pdf() {
         json!({ "path": "Red Team/Kerberoasting.md", "format": "pdf", "destination": destination.display().to_string() }),
         Duration::from_secs(150),
     );
-    if !focus_md::export::pdf_available() {
-        let refused = error(printed);
-        assert!(refused.contains("no Chromium browser"), "{refused}");
-        return;
-    }
     let pdf = ok(printed);
     assert!(pdf.starts_with("Exported: "), "{pdf}");
     let bytes = std::fs::read(&destination).unwrap();
