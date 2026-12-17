@@ -190,6 +190,71 @@ fn the_plus_beside_a_block_opens_a_slash_line_below_it(cx: &mut TestAppContext) 
     );
 }
 
+#[gpui::test]
+fn ctrl_shift_enter_opens_a_slash_line_below_the_block_of_the_caret(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        focus_kit::init(focus_kit::Mode::Dark, cx).expect("the interface initialized");
+    });
+    let library = library("insert-below", TEXT);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let id = library.note_by_path(Path::new(NOTE)).expect("listed");
+        let meta = library.note(id).expect("its metadata");
+        let options = EditorOptions {
+            view: ViewMode::Live,
+            line_numbers: false,
+            typesetting: Typesetting::compact(MEASURE),
+            autosave: Duration::from_secs(60),
+            wrap: true,
+            tab_width: 4,
+            font: EditorFont::from_choice(0),
+            bounds: EditorBounds::default(),
+            edit_in_place: true,
+        };
+        let editor = cx.new(|cx| {
+            let mut editor = NoteEditor::new(meta, library.clone(), options, window, cx);
+            editor.set_sheet_width(MEASURE + 96., cx);
+            editor
+        });
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        EditorHost { editor }
+    });
+    let editor = cx.update(|_, cx| host.read(cx).editor.clone());
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.load(window, cx).detach()));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let reading = cx.update(|_, cx| editor.read(cx).reading.clone());
+    let one = cx.update(|_, cx| {
+        reading
+            .read(cx)
+            .script_text_bounds("one")
+            .expect("the first entry drawn")
+    });
+    cx.simulate_click(
+        one.origin + gpui::point(gpui::px(4.), gpui::px(4.)),
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| editor.read(cx).caret_in_place(cx)),
+        "a click in the entry puts the caret there"
+    );
+    let opened = cx.update(|window, cx| {
+        reading.update(cx, |reading, cx| {
+            reading.insert_below_caret_block(window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(opened, "the shortcut opened no slash line");
+    let text = cx.update(|_, cx| editor.read(cx).input.read(cx).text().to_string());
+    assert_eq!(
+        text,
+        TEXT.replace("- one\n- two\n", "- one\n\n/\n\n- two\n"),
+        "the slash line goes below the entry that holds the caret"
+    );
+}
+
 fn long_note() -> String {
     let mut text = String::from("# Long\n\n");
     for n in 0..300 {

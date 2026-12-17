@@ -51,6 +51,19 @@ impl Shell {
         }
         editor.update(cx, |editor, cx| editor.move_block(down, window, cx));
     }
+
+    pub fn insert_block_below(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = self.active_editor().cloned() else {
+            return false;
+        };
+        if !editor.read(cx).caret_in_place(cx) {
+            return false;
+        }
+        let reading = editor.read(cx).reading.clone();
+        reading.update(cx, |reading, cx| {
+            reading.insert_below_caret_block(window, cx)
+        })
+    }
 }
 
 #[cfg(test)]

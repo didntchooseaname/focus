@@ -79,6 +79,7 @@ ui-cmd-merge-note = دمج الملاحظة الحالية مع ملاحظة أ�
 ui-cmd-extract-selection = استخراج إلى ملاحظة…
 ui-cmd-move-block-up = نقل الكتلة إلى الأعلى
 ui-cmd-move-block-down = نقل الكتلة إلى الأسفل
+ui-cmd-insert-block = إدراج كتلة أسفلها
 ui-cmd-find = البحث في الملاحظة
 ui-cmd-find-replace = البحث والاستبدال في الملاحظة
 ui-cmd-new-note = ملاحظة جديدة

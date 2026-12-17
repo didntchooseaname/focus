@@ -2046,6 +2046,9 @@ impl Shell {
                     this.move_block(true, window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &InsertBlockBelow, window, cx| {
+                this.insert_block_below(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenBlockSource, window, cx| {
                 if let Some(editor) = this.active_editor().cloned() {
                     editor.update(cx, |editor, cx| editor.open_caret_source(window, cx));

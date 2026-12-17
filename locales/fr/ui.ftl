@@ -79,6 +79,7 @@ ui-cmd-merge-note = Fusionner la note courante avec une autre note…
 ui-cmd-extract-selection = Extraire dans une note…
 ui-cmd-move-block-up = Monter le bloc
 ui-cmd-move-block-down = Descendre le bloc
+ui-cmd-insert-block = Insérer un bloc dessous
 ui-cmd-find = Rechercher dans la note
 ui-cmd-find-replace = Rechercher et remplacer dans la note
 ui-cmd-new-note = Nouvelle note

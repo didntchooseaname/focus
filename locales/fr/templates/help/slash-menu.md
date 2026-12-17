@@ -1,6 +1,6 @@
 # Le menu « / »
 
-Taper `/` en début de ligne ou après une espace, dans l'éditeur de source, ouvre un menu sous le curseur. Dans la vue en direct, le `+` à gauche de la poignée d'un bloc ouvre le même menu sur une nouvelle ligne sous le bloc ; Échap retire la ligne. Retour à [[index|l'aide]].
+Taper `/` en début de ligne ou après une espace, dans l'éditeur de source, ouvre un menu sous le curseur. Dans la vue en direct, le `+` à gauche de la poignée d'un bloc ouvre le même menu sur une nouvelle ligne sous le bloc, et Ctrl+Maj+Entrée fait de même pour le bloc où se trouve le curseur ; Échap retire la ligne. Retour à [[index|l'aide]].
 
 ## L'utiliser
 

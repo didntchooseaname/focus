@@ -71,6 +71,7 @@ actions!(
         MergeNote,
         ExtractSelection,
         MoveBlockUp,
+        InsertBlockBelow,
         MoveBlockDown,
         FindInNote,
         FindReplace,
@@ -231,6 +232,12 @@ pub const COMMANDS: &[Command] = &[
     command!("ui-cmd-extract-selection", "", ExtractSelection, true),
     command!("ui-cmd-move-block-up", "alt-up", MoveBlockUp, true),
     command!("ui-cmd-move-block-down", "alt-down", MoveBlockDown, true),
+    command!(
+        "ui-cmd-insert-block",
+        "ctrl-shift-enter",
+        InsertBlockBelow,
+        true
+    ),
     command!("ui-cmd-daily-note", "", DailyNote, true),
     command!("ui-cmd-quick-capture", "", QuickCapture, true),
     command!("ui-cmd-new-from-template", "", NewFromTemplate, true),

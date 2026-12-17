@@ -79,6 +79,7 @@ ui-cmd-merge-note = 将当前笔记与另一篇笔记合并…
 ui-cmd-extract-selection = 提取到笔记…
 ui-cmd-move-block-up = 上移块
 ui-cmd-move-block-down = 下移块
+ui-cmd-insert-block = 在下方插入块
 ui-cmd-find = 在笔记中查找
 ui-cmd-find-replace = 在笔记中查找和替换
 ui-cmd-new-note = 新建笔记

@@ -356,12 +356,47 @@ impl ReadingView {
         let Some(lines) = group.units.get(from) else {
             return;
         };
-        let (at_byte, inserted) = slash_line_after(&text, lines.end);
+        let end = lines.end;
+        self.open_slash_after(&text, end, window, cx);
+    }
+
+    fn open_slash_after(
+        &mut self,
+        text: &str,
+        end_line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (at_byte, inserted) = slash_line_after(text, end_line);
         let caret = at_byte + inserted.find('/').map_or(inserted.len(), |slash| slash + 1);
         self.handle_hover = None;
         self.replace_in_place(at_byte..at_byte, &inserted, caret..caret, window, cx);
         self.plus_slash = Some((at_byte, inserted));
         self.start_editing(window, cx);
+    }
+
+    pub fn insert_below_caret_block(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.caret_shown() || !self.live {
+            return false;
+        }
+        let Some(field) = self.in_place.clone() else {
+            return false;
+        };
+        let (text, caret) = {
+            let field = field.read(cx);
+            (field.text().to_string(), field.cursor())
+        };
+        let line = text[..caret].matches('\n').count() as u32;
+        let end = blockmove::outline(&text)
+            .holding(line)
+            .and_then(|(group, at)| group.units.get(at).map(|lines| lines.end))
+            .unwrap_or(line + 1);
+        self.open_slash_after(&text, end, window, cx);
+        self.plus_slash.is_some()
     }
 
     pub fn take_plus_slash(&mut self, anchor: usize, cx: &gpui::App) -> Option<Range<usize>> {
