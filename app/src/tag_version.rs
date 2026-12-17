@@ -20,7 +20,10 @@ mod tests {
 
     #[test]
     fn a_tag_and_the_commits_after_it_name_the_build() {
-        assert_eq!(from_description("v0.3.4-0-g709c1e1").as_deref(), Some("0.3.4"));
+        assert_eq!(
+            from_description("v0.3.4-0-g709c1e1").as_deref(),
+            Some("0.3.4")
+        );
         assert_eq!(
             from_description("v0.3.4-5-g709c1e1").as_deref(),
             Some("0.3.4+5.g709c1e1")
