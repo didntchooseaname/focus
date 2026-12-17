@@ -19,7 +19,7 @@ pub use errors::{Message, MessageArg, error_message};
 pub use groups::{Group, Grouped, Rows};
 pub use names::check_name;
 pub use notes::{
-    CaptureTo, Date, Time, append_line, capture, capture_line, daily_note, format_date,
+    CaptureTo, Date, Time, append_line, capture, capture_line, daily_note, daily_path, format_date,
     insert_template, merge_frontmatter, note_from_template, note_from_text, templates,
 };
 pub use tags::{TagIndex, TagTree};

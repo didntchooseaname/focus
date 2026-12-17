@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use focus_core::{NoteId, PropValue, Result, Vault, VaultError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Date {
     pub year: i32,
     pub month: u32,
@@ -146,14 +146,7 @@ fn fill(template: &str, title: &str, date: Date, time: Time) -> String {
     out
 }
 
-pub fn daily_note(
-    vault: &Vault,
-    folder: &str,
-    format: &str,
-    date: Date,
-    time: Time,
-    template: Option<NoteId>,
-) -> Result<(NoteId, bool)> {
+pub fn daily_path(folder: &str, format: &str, date: Date, time: Time) -> (PathBuf, String) {
     let name = format_date(
         if format.trim().is_empty() {
             "YYYY-MM-DD"
@@ -164,6 +157,18 @@ pub fn daily_note(
         time,
     );
     let path = Path::new(folder.trim_matches('/')).join(format!("{name}.md"));
+    (path, name)
+}
+
+pub fn daily_note(
+    vault: &Vault,
+    folder: &str,
+    format: &str,
+    date: Date,
+    time: Time,
+    template: Option<NoteId>,
+) -> Result<(NoteId, bool)> {
+    let (path, name) = daily_path(folder, format, date, time);
     if let Some(id) = vault.note_by_path(&path) {
         return Ok((id, false));
     }
