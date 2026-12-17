@@ -5,6 +5,7 @@ mod cvss4_table;
 mod engagement;
 mod frontmatter;
 mod fsutil;
+mod html;
 mod overview;
 mod versions;
 
@@ -175,6 +176,9 @@ pub struct Finding {
 }
 
 pub mod findings;
+
+pub mod burp;
+pub mod sections;
 
 pub mod cvss;
 pub mod cwe;

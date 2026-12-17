@@ -12,7 +12,7 @@ use focus_i18n::{Arg, t_args};
 use focus_kit::{
     ActiveTokens, Button, ButtonKind, Flow as _, Icon, IconButton, Tokens, Type, icon, size,
 };
-use focus_ops::{Host, hosts};
+use focus_ops::{Host, burp, hosts};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
@@ -82,13 +82,83 @@ pub(crate) fn ports_text(host: &Host) -> String {
 
 enum Outcome {
     Report(hosts::ImportReport),
+    Burp(burp::ImportReport),
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ImportKind {
+    Nmap,
+    Burp,
+}
+
+impl ImportKind {
+    fn placeholder(self) -> &'static str {
+        match self {
+            ImportKind::Nmap => "ops-hosts-paste-placeholder",
+            ImportKind::Burp => "ops-hosts-burp-placeholder",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            ImportKind::Nmap => "ops-hosts-import-hint",
+            ImportKind::Burp => "ops-hosts-import-burp-hint",
+        }
+    }
+
+    fn file_label(self) -> &'static str {
+        match self {
+            ImportKind::Nmap => "ops-hosts-import-file",
+            ImportKind::Burp => "ops-hosts-import-burp-file",
+        }
+    }
+}
+
+fn run_import(kind: ImportKind, dir: &std::path::Path, text: &str) -> focus_ops::Result<Outcome> {
+    let kind = if burp::looks_like_burp(text) {
+        ImportKind::Burp
+    } else {
+        kind
+    };
+    match kind {
+        ImportKind::Nmap => hosts::parse_nmap(text)
+            .and_then(|parsed| hosts::import(dir, &parsed))
+            .map(Outcome::Report),
+        ImportKind::Burp => burp::parse(text)
+            .and_then(|issues| burp::import(dir, &issues))
+            .map(Outcome::Burp),
+    }
+}
+
+fn read_burp_file(path: &std::path::Path) -> Result<String, String> {
+    let io = |source: std::io::Error| {
+        error_text(&focus_ops::OpsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let size = std::fs::metadata(path).map_err(io)?.len();
+    if size > burp::MAX_BYTES as u64 {
+        return Err(t_args(
+            "ops-hosts-import-too-large",
+            &[
+                ("size", Arg::from(focus_i18n::format_bytes(size).as_str())),
+                (
+                    "limit",
+                    Arg::from(focus_i18n::format_bytes(burp::MAX_BYTES as u64).as_str()),
+                ),
+            ],
+        ));
+    }
+    std::fs::read_to_string(path).map_err(io)
 }
 
 pub struct HostsTable {
     state: Entity<OpsState>,
     sort: (Column, bool),
     importing: bool,
+    import_kind: ImportKind,
     adding: bool,
     target_inputs: targets::Inputs,
     target_preview: Option<focus_ops::targets::Preview>,
@@ -125,6 +195,7 @@ impl HostsTable {
             state,
             sort: (Column::Address, true),
             importing: false,
+            import_kind: ImportKind::Nmap,
             adding: false,
             target_inputs: targets::Inputs::new(window, cx),
             target_preview: None,
@@ -168,6 +239,32 @@ impl HostsTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_import(ImportKind::Nmap, text, window, cx);
+    }
+
+    pub fn show_burp_import(
+        &mut self,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportKind::Burp, text, window, cx);
+    }
+
+    fn open_import(
+        &mut self,
+        kind: ImportKind,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_kind != kind {
+            self.import_kind = kind;
+            self.paste.update(cx, |input, cx| {
+                set_field_value(input, "", window, cx);
+                input.set_placeholder(t_(kind.placeholder()), window, cx);
+            });
+        }
         self.importing = true;
         self.outcome = None;
         if let Some(text) = text {
@@ -244,17 +341,28 @@ impl HostsTable {
     }
 
     pub fn import_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => self.import_text(text, cx),
-            Err(error) => {
-                self.outcome = Some(Outcome::Failed(error_text(&focus_ops::OpsError::Io {
-                    path,
+        let read = match self.import_kind {
+            ImportKind::Nmap => std::fs::read_to_string(&path).map_err(|error| {
+                error_text(&focus_ops::OpsError::Io {
+                    path: path.clone(),
                     source: error,
-                })));
+                })
+            }),
+            ImportKind::Burp => read_burp_file(&path),
+        };
+        match read {
+            Ok(text) => self.import_text(text, cx),
+            Err(message) => {
+                self.outcome = Some(Outcome::Failed(message));
                 self.importing = true;
                 cx.notify();
             }
         }
+    }
+
+    pub fn import_burp_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import(ImportKind::Burp, None, window, cx);
+        self.import_path(path, cx);
     }
 
     fn import_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -269,17 +377,16 @@ impl HostsTable {
         };
         self.busy = true;
         self.importing = true;
+        let kind = self.import_kind;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    hosts::parse_nmap(&text).and_then(|parsed| hosts::import(&dir, &parsed))
-                })
+                .background_spawn(async move { run_import(kind, &dir, &text) })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 this.outcome = Some(match result {
-                    Ok(report) => Outcome::Report(report),
+                    Ok(outcome) => outcome,
                     Err(error) => Outcome::Failed(error_text(&error)),
                 });
                 this.state.update(cx, |state, cx| state.reload(cx));
@@ -656,8 +763,9 @@ impl Render for HostsTable {
         self.menus.sync(self.status_menu, window, cx);
         if self.generation != focus_i18n::generation() {
             self.generation = focus_i18n::generation();
+            let placeholder = self.import_kind.placeholder();
             self.paste.update(cx, |input, cx| {
-                input.set_placeholder(t_("ops-hosts-paste-placeholder"), window, cx)
+                input.set_placeholder(t_(placeholder), window, cx)
             });
             for (input, key) in self.target_inputs.placeholders() {
                 input.update(cx, |input, cx| input.set_placeholder(t_(key), window, cx));
@@ -707,6 +815,13 @@ impl Render for HostsTable {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_import(None, window, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("ops-hosts-import-burp", t_("ops-hosts-import-burp"))
+                            .icon(Icon::BUG)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_burp_import(None, window, cx);
+                            })),
                     ),
             );
         let targets_panel = self.adding.then(|| self.targets_panel(&t, cx));
@@ -723,6 +838,21 @@ impl Render for HostsTable {
                                 ("created", Arg::from(r.created.len())),
                                 ("updated", Arg::from(r.updated.len())),
                                 ("services", Arg::from(r.services)),
+                            ],
+                        ))
+                        .into_any_element(),
+                ),
+                Some(Outcome::Burp(r)) => Some(
+                    div()
+                        .ui_sm()
+                        .text_color(t.ok)
+                        .child(t_args(
+                            "ops-hosts-import-burp-report",
+                            &[
+                                ("created", Arg::from(r.created.len())),
+                                ("extended", Arg::from(r.extended.len())),
+                                ("skipped", Arg::from(r.skipped)),
+                                ("ignored", Arg::from(r.false_positives)),
                             ],
                         ))
                         .into_any_element(),
@@ -756,7 +886,7 @@ impl Render for HostsTable {
                     div()
                         .ui_xs()
                         .text_color(t.ink_3)
-                        .child(t_("ops-hosts-import-hint")),
+                        .child(t_(self.import_kind.hint())),
                 )
                 .child(
                     div()
@@ -788,7 +918,7 @@ impl Render for HostsTable {
                                 })),
                         )
                         .child(
-                            Button::new("ops-hosts-import-file", t_("ops-hosts-import-file"))
+                            Button::new("ops-hosts-import-file", t_(self.import_kind.file_label()))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.choose_scan_file(cx))),
                         )
@@ -1050,6 +1180,46 @@ mod tests {
         );
         assert_eq!(compare(&a, &b, Column::Status), Ordering::Greater);
         assert_eq!(compare(&a, &b, Column::Ports), Ordering::Less);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const BURP: &str = include_str!("../../focus-ops/tests/data/burp.xml");
+    const NMAP: &str = include_str!("../../focus-ops/tests/data/scan.xml");
+
+    #[test]
+    fn a_burp_export_becomes_findings_even_from_the_nmap_import() {
+        let dir = scratch("hosts-burp-import");
+        let Ok(Outcome::Burp(report)) = run_import(ImportKind::Nmap, &dir, BURP) else {
+            panic!("the Burp export was not imported as findings");
+        };
+        assert_eq!(report.created.len(), 7);
+        assert!(dir.join("Findings").is_dir());
+        assert!(!dir.join("Hosts").exists());
+        assert!(run_import(ImportKind::Burp, &dir, NMAP).is_err());
+        assert!(matches!(
+            run_import(ImportKind::Nmap, &dir, NMAP),
+            Ok(Outcome::Report(_))
+        ));
+    }
+
+    #[test]
+    fn a_burp_file_over_the_limit_is_refused_before_it_is_read() {
+        let dir = scratch("hosts-burp-large");
+        let path = dir.join("issues.xml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(burp::MAX_BYTES as u64 + 1).unwrap();
+        assert!(read_burp_file(&path).is_err());
+        std::fs::write(&path, BURP).unwrap();
+        assert_eq!(read_burp_file(&path).unwrap(), BURP);
+        assert!(read_burp_file(&dir.join("missing.xml")).is_err());
     }
 
     #[test]

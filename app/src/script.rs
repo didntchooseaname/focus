@@ -64,6 +64,7 @@ pub enum Step {
     Substitute(bool),
     Crumb(Option<usize>),
     Evidence,
+    Burp(String),
     Host(String),
     Variables(u32),
     OpsVar(String, String),
@@ -302,6 +303,7 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
             "action" => Step::Action(need("setting key")?),
             "engagement" => Step::Engagement(need("name")?),
             "evidence" => Step::Evidence,
+            "burp" => Step::Burp(need("path of a Burp XML export")?),
             "host" => Step::Host(need("host name or address")?),
             "variables" => Step::Variables(match rest.parse::<u32>() {
                 Ok(n) if n >= 1 => n - 1,
@@ -1881,6 +1883,14 @@ impl Shell {
                 let ops = self.ops.as_ref().ok_or("Ops mode is off")?;
                 ops.sidebar
                     .update(cx, |sidebar, cx| sidebar.request_evidence(cx));
+            }
+            Step::Burp(path) => {
+                let root = self.vault_root.clone().ok_or("no vault open")?;
+                let table = self.ops.as_ref().ok_or("Ops mode is off")?.hosts.clone();
+                self.show_ops(crate::ops::OpsScreen::Hosts, window, cx);
+                table.update(cx, |table, cx| {
+                    table.import_burp_path(root.join(path), window, cx)
+                });
             }
             Step::Engagement(name) => {
                 let ops = self.ops.as_ref().ok_or("Ops mode is off")?;

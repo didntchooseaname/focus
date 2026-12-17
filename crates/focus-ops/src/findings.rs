@@ -159,6 +159,15 @@ pub fn list(engagement_dir: &Path) -> Vec<Finding> {
 }
 
 pub fn create(engagement_dir: &Path, title: &str, severity: Severity) -> Result<Finding> {
+    create_with(engagement_dir, title, severity, |_| {})
+}
+
+pub(crate) fn create_with(
+    engagement_dir: &Path,
+    title: &str,
+    severity: Severity,
+    fill: impl FnOnce(&mut Document),
+) -> Result<Finding> {
     let title = title.trim();
     if title.is_empty() {
         return Err(OpsError::Invalid("the finding title is empty".into()));
@@ -187,6 +196,7 @@ pub fn create(engagement_dir: &Path, title: &str, severity: Severity) -> Result<
     doc.set_scalar("status", Some(status_name(FindingStatus::Draft)));
     doc.set_list("assets", &[]);
     doc.set_list("attack", &[]);
+    fill(&mut doc);
     fsutil::write_atomic(&path, &doc.render())?;
     read_finding(&path)
 }

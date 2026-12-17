@@ -371,6 +371,12 @@ ops-filter-status = 状态：{ $value }
 ops-scope = 范围
 ops-scope-placeholder = 地址或域名，按 Enter 保存
 ops-hosts-import-file = 选择扫描文件…
+ops-hosts-import-burp = 导入 Burp 问题
+ops-hosts-import-burp-hint = 粘贴 Burp Suite 通过 Report selected issues（XML 格式）生成的 XML，或选择该文件。同一主机上同一类型的问题合并为一个发现项。
+ops-hosts-burp-placeholder = 在此粘贴 Burp XML
+ops-hosts-import-burp-file = 选择 Burp XML 文件…
+ops-hosts-import-burp-report = 新建发现项：{ $created }，补充新位置：{ $extended }，已导入的问题：{ $skipped }，排除的误报：{ $ignored }。
+ops-hosts-import-too-large = 文件过大：{ $size }，上限为 { $limit }。
 ops-sort-severity = 按严重程度排序
 ops-sort-creation = 最新优先
 

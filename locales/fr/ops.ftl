@@ -376,6 +376,12 @@ ops-filter-status = Statut : { $value }
 ops-scope = Périmètre
 ops-scope-placeholder = Adresses ou domaines, Entrée pour enregistrer
 ops-hosts-import-file = Choisir un fichier de scan…
+ops-hosts-import-burp = Importer des problèmes Burp
+ops-hosts-import-burp-hint = Collez le XML que Burp Suite écrit avec Report selected issues (format XML), ou choisissez le fichier. Les problèmes d'un même type sur un même hôte forment un seul constat.
+ops-hosts-burp-placeholder = Collez le XML de Burp ici
+ops-hosts-import-burp-file = Choisir un fichier XML de Burp…
+ops-hosts-import-burp-report = Constats créés : { $created }, complétés par de nouveaux emplacements : { $extended }, problèmes déjà importés : { $skipped }, faux positifs écartés : { $ignored }.
+ops-hosts-import-too-large = Fichier trop volumineux : { $size }, au plus { $limit }.
 ops-sort-severity = Trié par gravité
 ops-sort-creation = Plus récent d'abord
 

@@ -396,6 +396,12 @@ ops-filter-status = الحالة: { $value }
 ops-scope = النطاق
 ops-scope-placeholder = عناوين أو نطاقات، Enter للحفظ
 ops-hosts-import-file = اختيار ملف فحص…
+ops-hosts-import-burp = استيراد مشكلات Burp
+ops-hosts-import-burp-hint = الصق ملف XML الذي يكتبه Burp Suite عبر Report selected issues (بتنسيق XML)، أو اختر الملف. تصبح المشكلات من النوع نفسه على المضيف نفسه اكتشافًا واحدًا.
+ops-hosts-burp-placeholder = الصق ملف XML من Burp هنا
+ops-hosts-import-burp-file = اختيار ملف XML من Burp…
+ops-hosts-import-burp-report = اكتشافات أُنشئت: { $created }، اكتملت بمواقع جديدة: { $extended }، مشكلات مستوردة سابقًا: { $skipped }، إيجابيات كاذبة مستبعدة: { $ignored }.
+ops-hosts-import-too-large = الملف كبير جدًا: { $size }، والحد الأقصى { $limit }.
 ops-sort-severity = مرتبة حسب الخطورة
 ops-sort-creation = الأحدث أولًا
 
