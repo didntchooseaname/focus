@@ -15,6 +15,12 @@ pub enum Method {
     Post,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Any,
+    Local,
+}
+
 enum Message {
     Head {
         status: u16,
@@ -43,6 +49,31 @@ pub fn start(
     body: Option<String>,
     cancel: &Cancel,
 ) -> Result<Response, Error> {
+    begin(config, method, url, body, cancel, Route::Any)
+}
+
+pub fn start_local(
+    config: &Config,
+    url: &str,
+    body: String,
+    cancel: &Cancel,
+) -> Result<Response, Error> {
+    if !crate::embed::is_loopback(url) {
+        return Err(Error::Network(format!(
+            "refused: {url} is not an address on this machine"
+        )));
+    }
+    begin(config, Method::Post, url, Some(body), cancel, Route::Local)
+}
+
+fn begin(
+    config: &Config,
+    method: Method,
+    url: &str,
+    body: Option<String>,
+    cancel: &Cancel,
+    route: Route,
+) -> Result<Response, Error> {
     let (sender, receiver) = mpsc::channel();
     let worker_cancel = cancel.clone();
     let url = url.to_string();
@@ -52,11 +83,14 @@ pub fn start(
         .name("focus-ai-http".into())
         .spawn(move || {
             work(
-                method,
-                &url,
-                &headers,
-                body,
-                timeout,
+                Exchange {
+                    method,
+                    route,
+                    url: &url,
+                    headers: &headers,
+                    body,
+                    timeout,
+                },
                 &worker_cancel,
                 &sender,
             )
@@ -109,16 +143,27 @@ fn auth_headers(config: &Config) -> Vec<(String, String)> {
     headers
 }
 
-fn work(
+struct Exchange<'a> {
     method: Method,
-    url: &str,
-    headers: &[(String, String)],
+    route: Route,
+    url: &'a str,
+    headers: &'a [(String, String)],
     body: Option<String>,
     timeout: Duration,
-    cancel: &Cancel,
-    sender: &mpsc::Sender<Message>,
-) {
-    let loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+}
+
+fn work(exchange: Exchange, cancel: &Cancel, sender: &mpsc::Sender<Message>) {
+    let Exchange {
+        method,
+        route,
+        url,
+        headers,
+        body,
+        timeout,
+    } = exchange;
+    let local = route == Route::Local;
+    let loopback =
+        local || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
     let mut builder = ureq::Agent::config_builder()
         .tls_config(tls())
         .http_status_as_error(false)
@@ -128,6 +173,9 @@ fn work(
         .timeout_per_read(Some(timeout));
     if loopback {
         builder = builder.proxy(None);
+    }
+    if local {
+        builder = builder.max_redirects(0);
     }
     let agent: ureq::Agent = builder.build().into();
     let result = match method {
@@ -139,10 +187,15 @@ fn work(
             request.call()
         }
         Method::Post => {
+            let accept = if local {
+                "application/json"
+            } else {
+                "text/event-stream"
+            };
             let mut request = agent
                 .post(url)
                 .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream");
+                .header("Accept", accept);
             for (name, value) in headers {
                 request = request.header(name.as_str(), value.as_str());
             }

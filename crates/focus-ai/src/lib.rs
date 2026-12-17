@@ -570,6 +570,7 @@ pub use provider::Provider;
 pub mod agent;
 pub mod assist;
 pub mod dsml;
+pub mod embed;
 pub mod history;
 pub mod keystore;
 pub mod mcp;
