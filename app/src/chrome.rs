@@ -513,7 +513,7 @@ impl Shell {
                     "ui-status-agent-tip",
                     &[(
                         "time",
-                        focus_i18n::format_datetime(last.timestamp())
+                        focus_i18n::format_datetime(last.as_second())
                             .as_str()
                             .into(),
                     )],

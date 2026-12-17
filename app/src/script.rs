@@ -1029,7 +1029,7 @@ fn stamp(label: Option<&str>) {
     let label = label.map(|l| format!(" {l}")).unwrap_or_default();
     eprintln!(
         "[{}] stamp{label}",
-        chrono::Local::now().format("%H:%M:%S%.6f")
+        jiff::ZonedDateTime::now().strftime("%H:%M:%S%.6f")
     );
 }
 

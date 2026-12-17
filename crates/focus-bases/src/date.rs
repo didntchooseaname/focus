@@ -1,9 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{
-    Datelike, Days, FixedOffset, Local, LocalResult, Months, NaiveDate, NaiveDateTime, NaiveTime,
-    TimeDelta, TimeZone, Timelike,
-};
+use jiff::civil::{Date as CivilDate, DateTime, Time};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Span, Timestamp};
 
 use crate::eval::EvalError;
 
@@ -48,21 +47,25 @@ pub struct Duration {
     pub millis: f64,
 }
 
-fn local_of(millis: i64) -> Option<NaiveDateTime> {
-    match Local.timestamp_millis_opt(millis) {
-        LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => Some(at.naive_local()),
-        LocalResult::None => None,
-    }
+const EPOCH: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
+
+fn local_of(millis: i64) -> Option<DateTime> {
+    let at = Timestamp::from_millisecond(millis).ok()?;
+    Some(TimeZone::system().to_datetime(at))
 }
 
-fn instant_of(local: NaiveDateTime) -> Option<i64> {
-    match Local.from_local_datetime(&local) {
-        LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => Some(at.timestamp_millis()),
-        LocalResult::None => Local
-            .from_local_datetime(&local.checked_add_signed(TimeDelta::try_hours(1)?)?)
-            .earliest()
-            .map(|at| at.timestamp_millis()),
-    }
+fn instant_of(local: DateTime) -> Option<i64> {
+    TimeZone::system()
+        .to_ambiguous_timestamp(local)
+        .compatible()
+        .ok()
+        .map(Timestamp::as_millisecond)
+}
+
+fn offset_seconds(millis: i64) -> i32 {
+    Timestamp::from_millisecond(millis)
+        .map(|at| TimeZone::system().to_offset(at).seconds())
+        .unwrap_or(0)
 }
 
 fn digits(text: &str, count: usize) -> Option<(u32, &str)> {
@@ -73,7 +76,7 @@ fn digits(text: &str, count: usize) -> Option<(u32, &str)> {
     Some((head.parse().ok()?, &text[count..]))
 }
 
-fn time_of_day(text: &str) -> Option<(NaiveTime, &str)> {
+fn time_of_day(text: &str) -> Option<(Time, &str)> {
     let (hour, rest) = digits(text, 2)?;
     let (minute, mut rest) = digits(rest.strip_prefix(':')?, 2)?;
     let mut second = 0;
@@ -92,15 +95,28 @@ fn time_of_day(text: &str) -> Option<(NaiveTime, &str)> {
             rest = &after[end..];
         }
     }
-    Some((
-        NaiveTime::from_hms_milli_opt(hour, minute, second, milli)?,
-        rest,
-    ))
+    let time = Time::new(
+        i8::try_from(hour).ok()?,
+        i8::try_from(minute).ok()?,
+        i8::try_from(second).ok()?,
+        milli * 1_000_000,
+    )
+    .ok()?;
+    Some((time, rest))
 }
 
-fn offset_of(text: &str) -> Option<FixedOffset> {
+fn civil_date(year: u32, month: u32, day: u32) -> Option<CivilDate> {
+    CivilDate::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()
+}
+
+fn offset_of(text: &str) -> Option<Offset> {
     if text == "Z" || text == "z" {
-        return FixedOffset::east_opt(0);
+        return Some(Offset::UTC);
     }
     let sign = match text.as_bytes().first()? {
         b'+' => 1,
@@ -115,7 +131,11 @@ fn offset_of(text: &str) -> Option<FixedOffset> {
             _ => return None,
         },
     };
-    FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60) as i32)
+    let seconds = i32::try_from(hours * 3600 + minutes * 60).ok()?;
+    if seconds >= 86_400 {
+        return None;
+    }
+    Offset::from_seconds(sign * seconds).ok()
 }
 
 impl Date {
@@ -152,11 +172,11 @@ impl Date {
         }
     }
 
-    pub(crate) fn local(self) -> NaiveDateTime {
-        local_of(self.millis).unwrap_or_default()
+    pub(crate) fn local(self) -> DateTime {
+        local_of(self.millis).unwrap_or(EPOCH)
     }
 
-    fn at_local(local: NaiveDateTime, time: bool) -> Option<Date> {
+    fn at_local(local: DateTime, time: bool) -> Option<Date> {
         Date::from_millis(instant_of(local)?, time)
     }
 
@@ -167,33 +187,35 @@ impl Date {
         {
             let (month, rest) = digits(rest, 2)?;
             let (day, rest) = digits(rest, 2)?;
-            let date = NaiveDate::from_ymd_opt(year as i32, month, day)?;
+            let date = civil_date(year, month, day)?;
             if rest.is_empty() {
-                return Date::at_local(date.and_time(NaiveTime::MIN), false);
+                return Date::at_local(date.to_datetime(Time::midnight()), false);
             }
             let (hour, rest) = digits(rest, 2)?;
             let (minute, _) = digits(rest, 2)?;
-            return Date::at_local(date.and_hms_opt(hour, minute, 0)?, true);
+            let time =
+                Time::new(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0).ok()?;
+            return Date::at_local(date.to_datetime(time), true);
         }
         let (year, rest) = digits(text, 4)?;
         let (month, rest) = digits(rest.strip_prefix('-')?, 2)?;
         let (day, rest) = digits(rest.strip_prefix('-')?, 2)?;
-        let date = NaiveDate::from_ymd_opt(year as i32, month, day)?;
+        let date = civil_date(year, month, day)?;
         if rest.is_empty() {
-            return Date::at_local(date.and_time(NaiveTime::MIN), false);
+            return Date::at_local(date.to_datetime(Time::midnight()), false);
         }
         let rest = rest
             .strip_prefix('T')
             .or_else(|| rest.strip_prefix('t'))
             .or_else(|| rest.strip_prefix(' '))?;
         let (time, rest) = time_of_day(rest)?;
-        let local = date.and_time(time);
+        let local = date.to_datetime(time);
         if rest.is_empty() {
             return Date::at_local(local, true);
         }
         let offset = offset_of(rest.trim_start())?;
-        let at = offset.from_local_datetime(&local).single()?;
-        Date::from_millis(at.timestamp_millis(), true)
+        let at = offset.to_timestamp(local).ok()?;
+        Date::from_millis(at.as_millisecond(), true)
     }
 
     pub(crate) fn parse_property(text: &str) -> Option<Date> {
@@ -205,19 +227,19 @@ impl Date {
     }
 
     pub fn date_only(self) -> Option<Date> {
-        Date::at_local(self.local().date().and_time(NaiveTime::MIN), false)
+        Date::at_local(self.local().date().to_datetime(Time::midnight()), false)
     }
 
     pub(crate) fn field(self, name: &str) -> Option<f64> {
         let local = self.local();
         Some(match name {
-            "year" => local.year() as f64,
-            "month" => local.month() as f64,
-            "day" => local.day() as f64,
-            "hour" => local.hour() as f64,
-            "minute" => local.minute() as f64,
-            "second" => local.second() as f64,
-            "millisecond" => local.and_utc().timestamp_subsec_millis() as f64,
+            "year" => f64::from(local.year()),
+            "month" => f64::from(local.month()),
+            "day" => f64::from(local.day()),
+            "hour" => f64::from(local.hour()),
+            "minute" => f64::from(local.minute()),
+            "second" => f64::from(local.second()),
+            "millisecond" => f64::from(local.millisecond()),
             _ => return None,
         })
     }
@@ -227,8 +249,8 @@ impl Date {
             let days = self
                 .local()
                 .date()
-                .signed_duration_since(other.local().date())
-                .num_days();
+                .since(other.local().date())
+                .map_or(0, |span| span.get_days());
             return Duration {
                 months: 0.0,
                 days: days as f64,
@@ -252,15 +274,13 @@ impl Date {
             return None;
         }
         let mut local = self.local();
-        if whole_months > 0.0 {
-            local = local.checked_add_months(Months::new(whole_months as u32))?;
-        } else if whole_months < 0.0 {
-            local = local.checked_sub_months(Months::new(-whole_months as u32))?;
+        if whole_months != 0.0 {
+            let months = Span::new().try_months(whole_months as i64).ok()?;
+            local = local.checked_add(months).ok()?;
         }
-        if whole_days > 0.0 {
-            local = local.checked_add_days(Days::new(whole_days as u64))?;
-        } else if whole_days < 0.0 {
-            local = local.checked_sub_days(Days::new(-whole_days as u64))?;
+        if whole_days != 0.0 {
+            let days = Span::new().try_days(whole_days as i64).ok()?;
+            local = local.checked_add(days).ok()?;
         }
         let instant = instant_of(local)?.checked_add(millis as i64)?;
         Date::from_millis(instant, self.time || millis != 0.0)
@@ -358,18 +378,16 @@ impl Date {
             "mm", "m", "ss", "s", "A", "a", "ZZ", "Z", "X", "x", "WW", "Wo", "W", "GGGG", "GG",
         ];
         let local = self.local();
-        let offset = match Local.timestamp_millis_opt(self.millis) {
-            LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => {
-                at.offset().local_minus_utc()
-            }
-            LocalResult::None => 0,
-        };
+        let offset = offset_seconds(self.millis);
         let hour12 = match local.hour() % 12 {
             0 => 12,
             hour => hour,
         };
-        let weekday = local.weekday().num_days_from_sunday() as usize;
-        let milli = local.and_utc().timestamp_subsec_millis();
+        let weekday = local.weekday().to_sunday_zero_offset() as usize;
+        let milli = local.millisecond();
+        let month = local.month().unsigned_abs() as u32;
+        let quarter = month.div_ceil(3);
+        let week = local.iso_week_date();
         let mut out = String::new();
         let mut rest = pattern;
         while let Some(c) = rest.chars().next() {
@@ -401,25 +419,25 @@ impl Date {
                 "YYYY" => out.push_str(&format!("{:04}", local.year())),
                 "YY" => out.push_str(&format!("{:02}", local.year().rem_euclid(100))),
                 "Y" => out.push_str(&local.year().to_string()),
-                "Q" => out.push_str(&local.month().div_ceil(3).to_string()),
-                "Qo" => out.push_str(&ordinal(local.month().div_ceil(3))),
-                "MMMM" => out.push_str(MONTHS[local.month0() as usize]),
-                "MMM" => out.push_str(&MONTHS[local.month0() as usize][..3]),
-                "MM" => out.push_str(&format!("{:02}", local.month())),
-                "Mo" => out.push_str(&ordinal(local.month())),
-                "M" => out.push_str(&local.month().to_string()),
-                "DDDD" => out.push_str(&format!("{:03}", local.ordinal())),
-                "DDDo" => out.push_str(&ordinal(local.ordinal())),
-                "DDD" => out.push_str(&local.ordinal().to_string()),
+                "Q" => out.push_str(&quarter.to_string()),
+                "Qo" => out.push_str(&ordinal(quarter)),
+                "MMMM" => out.push_str(MONTHS[month as usize - 1]),
+                "MMM" => out.push_str(&MONTHS[month as usize - 1][..3]),
+                "MM" => out.push_str(&format!("{month:02}")),
+                "Mo" => out.push_str(&ordinal(month)),
+                "M" => out.push_str(&month.to_string()),
+                "DDDD" => out.push_str(&format!("{:03}", local.day_of_year())),
+                "DDDo" => out.push_str(&ordinal(local.day_of_year().unsigned_abs().into())),
+                "DDD" => out.push_str(&local.day_of_year().to_string()),
                 "DD" => out.push_str(&format!("{:02}", local.day())),
-                "Do" => out.push_str(&ordinal(local.day())),
+                "Do" => out.push_str(&ordinal(local.day().unsigned_abs().into())),
                 "D" => out.push_str(&local.day().to_string()),
                 "dddd" => out.push_str(WEEKDAYS[weekday]),
                 "ddd" => out.push_str(&WEEKDAYS[weekday][..3]),
                 "dd" => out.push_str(&WEEKDAYS[weekday][..2]),
                 "do" => out.push_str(&ordinal(weekday as u32)),
                 "d" => out.push_str(&weekday.to_string()),
-                "E" => out.push_str(&local.weekday().number_from_monday().to_string()),
+                "E" => out.push_str(&local.weekday().to_monday_one_offset().to_string()),
                 "HH" => out.push_str(&format!("{:02}", local.hour())),
                 "H" => out.push_str(&local.hour().to_string()),
                 "hh" => out.push_str(&format!("{hour12:02}")),
@@ -444,11 +462,11 @@ impl Date {
                 }
                 "X" => out.push_str(&self.millis.div_euclid(1000).to_string()),
                 "x" => out.push_str(&self.millis.to_string()),
-                "WW" => out.push_str(&format!("{:02}", local.iso_week().week())),
-                "Wo" => out.push_str(&ordinal(local.iso_week().week())),
-                "W" => out.push_str(&local.iso_week().week().to_string()),
-                "GGGG" => out.push_str(&format!("{:04}", local.iso_week().year())),
-                "GG" => out.push_str(&format!("{:02}", local.iso_week().year().rem_euclid(100))),
+                "WW" => out.push_str(&format!("{:02}", week.week())),
+                "Wo" => out.push_str(&ordinal(week.week().unsigned_abs().into())),
+                "W" => out.push_str(&week.week().to_string()),
+                "GGGG" => out.push_str(&format!("{:04}", week.year())),
+                "GG" => out.push_str(&format!("{:02}", week.year().rem_euclid(100))),
                 _ => out.push_str(token),
             }
         }

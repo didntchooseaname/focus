@@ -328,17 +328,16 @@ impl Shell {
 }
 
 fn today() -> (focus_view_vault::Date, focus_view_vault::Time) {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     (
         focus_view_vault::Date {
-            year: now.year(),
-            month: now.month(),
-            day: now.day(),
+            year: i32::from(now.year()),
+            month: now.month().unsigned_abs().into(),
+            day: now.day().unsigned_abs().into(),
         },
         focus_view_vault::Time {
-            hour: now.hour(),
-            minute: now.minute(),
+            hour: now.hour().unsigned_abs().into(),
+            minute: now.minute().unsigned_abs().into(),
         },
     )
 }

@@ -8,6 +8,7 @@ mod source;
 mod table;
 mod typed;
 mod value;
+mod yaml;
 
 pub use base::{Base, Direction, Filter, SortKey, View};
 pub use date::{Date, Duration};

@@ -34,12 +34,12 @@ const PRESENT_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct AgentPresence {
-    last: Option<chrono::DateTime<chrono::Local>>,
+    last: Option<jiff::Timestamp>,
     _expiry: Option<gpui::Task<()>>,
 }
 
 impl AgentPresence {
-    pub fn last(&self) -> Option<chrono::DateTime<chrono::Local>> {
+    pub fn last(&self) -> Option<jiff::Timestamp> {
         self.last
     }
 }
@@ -111,7 +111,7 @@ impl Shell {
     }
 
     fn agent_seen(&mut self, cx: &mut Context<Self>) {
-        self.agent.last = Some(chrono::Local::now());
+        self.agent.last = Some(jiff::Timestamp::now());
         self.agent._expiry = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESENT_FOR).await;
             let _ = this.update(cx, |this, cx| {

@@ -146,7 +146,7 @@ struct Ctx {
 }
 
 pub(super) struct Writer<'w> {
-    fonts: &'w Fonts<'w>,
+    fonts: &'w Fonts,
     resolver: &'w dyn Resolver,
     options: &'w HtmlOptions,
     pub(super) palette: Palette,
@@ -272,7 +272,7 @@ fn keep_short(rows: &mut [Row], page_height: f32) {
 
 impl<'w> Writer<'w> {
     pub(super) fn new(
-        fonts: &'w Fonts<'w>,
+        fonts: &'w Fonts,
         resolver: &'w dyn Resolver,
         options: &'w HtmlOptions,
         page_height: f32,

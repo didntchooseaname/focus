@@ -2,7 +2,7 @@ use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use ttf_parser::{Face, GlyphId};
+use skrifa::{Font, GlyphId};
 
 use crate::unicode_width::{Cluster, consume_cluster, is_cjk_wide_char};
 
@@ -141,44 +141,35 @@ impl TextMeasurer {
             style: Style::Normal,
         };
         let id = db.query(&query)?;
-        let mut loaded: Option<FontFace> = None;
-        db.with_face_data(id, |data, index| {
-            let bytes = data.to_vec();
-            if let Ok(face) = Face::parse(&bytes, index) {
-                let units_per_em = face.units_per_em().max(1);
-                loaded = Some(FontFace::new(bytes, index, units_per_em));
-            }
-        });
-        loaded
+        db.with_face_data(id, |data, index| Font::new(data.to_vec(), index))
+            .flatten()
+            .map(FontFace::new)
     }
 }
 
 struct FontFace {
-    data: Vec<u8>,
-    index: u32,
+    font: Font,
     units_per_em: u16,
-    ascii_advances: Option<[u16; 128]>,
-    glyph_cache: HashMap<char, Option<u16>>,
-    advance_cache: HashMap<u16, u16>,
+    ascii_advances: Option<[f32; 128]>,
+    glyph_cache: HashMap<char, Option<GlyphId>>,
+    advance_cache: HashMap<GlyphId, f32>,
 }
 
 impl FontFace {
-    fn new(data: Vec<u8>, index: u32, units_per_em: u16) -> Self {
-        let ascii_advances = Face::parse(&data, index).ok().map(|parsed| {
-            let mut advances = [0u16; 128];
-            for byte in 0u8..=127 {
-                let ch = byte as char;
-                if let Some(glyph_id) = parsed.glyph_index(ch) {
-                    advances[byte as usize] = parsed.glyph_hor_advance(glyph_id).unwrap_or(0);
-                }
+    fn new(font: Font) -> Self {
+        let units_per_em = font.units_per_em().max(1);
+        let charmap = font.charmap();
+        let metrics = font.glyph_metrics();
+        let mut advances = [0f32; 128];
+        for byte in 0u8..=127 {
+            if let Some(glyph_id) = charmap.map_unicode(byte as char) {
+                advances[byte as usize] = metrics.h_advance(glyph_id);
             }
-            advances
-        });
+        }
         Self {
-            data,
-            index,
+            font,
             units_per_em,
-            ascii_advances,
+            ascii_advances: Some(advances),
             glyph_cache: HashMap::new(),
             advance_cache: HashMap::new(),
         }
@@ -197,16 +188,15 @@ impl FontFace {
                     continue;
                 }
                 let advance = advances[*byte as usize];
-                if advance == 0 {
+                if advance <= 0.0 {
                     width += fallback;
                 } else {
-                    width += advance as f32 * scale;
+                    width += advance * scale;
                 }
             }
             return Some(width.max(0.0));
         }
 
-        let face = Face::parse(&self.data, self.index).ok()?;
         let scale = font_size / self.units_per_em as f32;
         let mut width = 0.0f32;
         let chars: Vec<char> = text.chars().collect();
@@ -237,7 +227,7 @@ impl FontFace {
             let glyph = if let Some(cached) = self.glyph_cache.get(&ch) {
                 *cached
             } else {
-                let glyph = face.glyph_index(ch).map(|id| id.0);
+                let glyph = self.font.charmap().map_unicode(ch);
                 self.glyph_cache.insert(ch, glyph);
                 glyph
             };
@@ -246,11 +236,11 @@ impl FontFace {
                 let advance = if let Some(value) = self.advance_cache.get(&glyph_id) {
                     *value
                 } else {
-                    let value = face.glyph_hor_advance(GlyphId(glyph_id)).unwrap_or(0);
+                    let value = self.font.glyph_metrics().h_advance(glyph_id);
                     self.advance_cache.insert(glyph_id, value);
                     value
                 };
-                width += advance as f32 * scale;
+                width += advance * scale;
             } else if is_cjk_wide_char(ch) {
                 width += font_size;
             } else {

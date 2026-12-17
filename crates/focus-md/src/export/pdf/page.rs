@@ -316,7 +316,7 @@ fn outline_nodes(entries: &[(u8, String, usize, f32)], sheet: Sheet) -> Vec<Outl
 }
 
 pub(super) struct Emit<'a> {
-    pub(super) fonts: &'a Fonts<'a>,
+    pub(super) fonts: &'a Fonts,
     pub(super) sheet: Sheet,
     pub(super) title: &'a str,
     pub(super) lang: &'a str,

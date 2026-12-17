@@ -15,3 +15,5 @@
 - `src/render.rs` (ER): cardinality symbols drawn outward from the box and oriented at both ends, circle filled with the background color; opaque background behind relation labels.
 - `src/layout/gantt.rs`: axis ticks on whole days with a step of at least one day, so a short chart never repeats a date.
 - `src/parser.rs`: a chain of open links (`A["x"] --- B["y"] --- C`) was read as the edge `A -- B["y"] -- C` with a text label, which gave the middle node its whole source as label. The text-label form now needs an opening link of exactly two dashes or equal signs (`labelled_arrow`), as in Mermaid's grammar.
+- `Cargo.toml`, `src/text_metrics.rs`: fontdb 0.24 instead of 0.23, and skrifa 0.50 instead of ttf-parser, which is unmaintained (RUSTSEC-2026-0192); widths come from `skrifa::Font` (`charmap().map_unicode`, `glyph_metrics().h_advance`), and a character the face maps to glyph 0 takes the fallback width.
+- `Cargo.toml`, `src/render.rs`: the optional `resvg` and `usvg` of the `png` feature are 0.51, where fonts come from a `FontdbResolver` in `usvg::Resolvers` instead of `Options::fontdb`.

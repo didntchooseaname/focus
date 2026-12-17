@@ -1,4 +1,4 @@
-use serde_yaml::Value as Yaml;
+use crate::yaml::{self, Mapping, Yaml};
 
 use crate::error::BasesError;
 use crate::expr::Feature;
@@ -52,8 +52,8 @@ fn invalid(what: impl Into<String>) -> BasesError {
     BasesError::Invalid(what.into())
 }
 
-fn key<'a>(map: &'a serde_yaml::Mapping, name: &str) -> Option<&'a Yaml> {
-    map.get(Yaml::String(name.to_string()))
+fn key<'a>(map: &'a Mapping, name: &str) -> Option<&'a Yaml> {
+    map.get(name)
 }
 
 fn expressions(value: Option<&Yaml>, section: &str) -> Result<Vec<(String, String)>, BasesError> {
@@ -88,7 +88,7 @@ fn plain(value: &Yaml) -> Result<Typed, BasesError> {
         ),
         Yaml::String(text) => Typed::Text(text.clone()),
         Yaml::Sequence(items) => Typed::List(items.iter().map(plain).collect::<Result<_, _>>()?),
-        Yaml::Mapping(_) | Yaml::Tagged(_) => {
+        Yaml::Mapping(_) => {
             return Err(invalid("groupOrder lists plain values"));
         }
     })
@@ -212,8 +212,7 @@ fn sort_key(value: &Yaml) -> Result<SortKey, BasesError> {
 
 impl Base {
     pub fn parse(source: &str) -> Result<Base, BasesError> {
-        let root: Yaml =
-            serde_yaml::from_str(source).map_err(|e| BasesError::Yaml(e.to_string()))?;
+        let root = yaml::parse(source).map_err(BasesError::Yaml)?;
         let map = match &root {
             Yaml::Mapping(map) => map,
             Yaml::Null => return Ok(Base::default()),

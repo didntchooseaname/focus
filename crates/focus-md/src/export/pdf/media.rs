@@ -72,14 +72,17 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     head.trim_start().starts_with('<') && head.contains("<svg")
 }
 
-fn options() -> usvg::Options<'static> {
-    usvg::Options {
-        fontdb: mermaid_rs_renderer::font_database(),
-        image_href_resolver: usvg::ImageHrefResolver {
+fn fonts() -> usvg::FontdbResolver {
+    usvg::FontdbResolver::new(mermaid_rs_renderer::font_database)
+}
+
+fn resolvers(fonts: &usvg::FontdbResolver) -> usvg::Resolvers<'_> {
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
+            resolve_string: Box::new(|_, _, _| None),
         },
-        ..usvg::Options::default()
+        font: fonts,
     }
 }
 
@@ -106,7 +109,8 @@ fn raster(tree: &usvg::Tree) -> Option<Image> {
 }
 
 fn svg(bytes: &[u8]) -> Option<Loaded> {
-    let tree = usvg::Tree::from_data(bytes, &options()).ok()?;
+    let fonts = fonts();
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers(&fonts)).ok()?;
     let size = tree.size();
     Some(Loaded {
         image: raster(&tree)?,
@@ -115,7 +119,9 @@ fn svg(bytes: &[u8]) -> Option<Loaded> {
 }
 
 pub(super) fn diagram(svg: &mermaid::Svg) -> Option<Picture> {
-    let tree = usvg::Tree::from_str(&svg.svg, &options()).ok()?;
+    let fonts = fonts();
+    let tree =
+        usvg::Tree::from_str(&svg.svg, &usvg::Options::default(), &resolvers(&fonts)).ok()?;
     Some(Picture {
         image: raster(&tree)?,
         width: svg.width * 0.75,

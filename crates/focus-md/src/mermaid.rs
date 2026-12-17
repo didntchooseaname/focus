@@ -400,12 +400,13 @@ pub fn rasterize(svg: &Svg, scale: f32, fonts: &[&[u8]]) -> Result<Raster, Error
             extended.load_font_data(font.to_vec());
         }
     }
-    let options = usvg::Options {
-        fontdb: db,
-        ..usvg::Options::default()
+    let fonts = usvg::FontdbResolver::new(move || db);
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        ..usvg::Resolvers::default()
     };
-    let tree =
-        usvg::Tree::from_str(&svg.svg, &options).map_err(|e| Error::Render(e.to_string()))?;
+    let tree = usvg::Tree::from_str(&svg.svg, &usvg::Options::default(), &resolvers)
+        .map_err(|e| Error::Render(e.to_string()))?;
     let width = (tree.size().width() * scale).ceil() as u32;
     let height = (tree.size().height() * scale).ceil() as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)

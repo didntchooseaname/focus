@@ -41,7 +41,7 @@ fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
     let thread = std::thread::current();
     format!(
         "{} focus {} ({} {})\nthread '{}' {info}\n{}\n\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z"),
         env!("FOCUS_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,

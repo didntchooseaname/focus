@@ -4,9 +4,10 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use harfrust::{Buffer, Direction, Feature, ShapeOptions, ShaperFont};
 use krilla::text::{Font as PdfFont, GlyphId, KrillaGlyph};
 use resvg::usvg::fontdb;
-use rustybuzz::{Direction, Feature, UnicodeBuffer};
+use skrifa::MetadataProvider;
 
 const BUNDLED: [&[u8]; 11] = [
     include_bytes!("../../../../../assets/fonts/Inter-Regular.ttf"),
@@ -101,15 +102,15 @@ pub(super) struct Metrics {
     pub(super) descent: f32,
 }
 
-struct Loaded<'a> {
-    shaper: rustybuzz::Face<'a>,
+struct Loaded {
+    shaper: harfrust::Font,
     pdf: PdfFont,
     features: Vec<Feature>,
     metrics: Metrics,
 }
 
-pub(super) struct Fonts<'a> {
-    loaded: Vec<Loaded<'a>>,
+pub(super) struct Fonts {
+    loaded: Vec<Loaded>,
     missing: RefCell<BTreeSet<char>>,
 }
 
@@ -125,12 +126,18 @@ fn features(index: usize) -> Vec<Feature> {
         .collect()
 }
 
-fn load<'a>(data: &'a [u8], pdf: krilla::Data, face: u32, index: usize) -> Option<Loaded<'a>> {
-    let shaper = rustybuzz::Face::from_slice(data, face)?;
+fn load(
+    data: impl Into<harfrust::font::Source>,
+    pdf: krilla::Data,
+    face: u32,
+    index: usize,
+) -> Option<Loaded> {
+    let shaper = harfrust::Font::new(data, face)?;
     let units = shaper.units_per_em().max(1) as f32;
+    let line = shaper.metrics().h_line()?;
     let metrics = Metrics {
-        ascent: f32::from(shaper.ascender()) / units,
-        descent: -f32::from(shaper.descender()) / units,
+        ascent: line.ascender.to_f32() / units,
+        descent: -line.descender.to_f32() / units,
     };
     Some(Loaded {
         pdf: PdfFont::new(pdf, face)?,
@@ -178,12 +185,13 @@ fn rank(face: &fontdb::FaceInfo) -> (usize, u16, bool) {
 }
 
 fn covered(data: &[u8], index: u32, wanted: &BTreeSet<char>) -> BTreeSet<char> {
-    rustybuzz::ttf_parser::Face::parse(data, index)
+    skrifa::FontRef::from_index(data, index)
         .map(|face| {
+            let charmap = face.charmap();
             wanted
                 .iter()
                 .copied()
-                .filter(|c| face.glyph_index(*c).is_some())
+                .filter(|c| charmap.map(*c).is_some_and(|glyph| glyph.to_u32() != 0))
                 .collect()
         })
         .unwrap_or_default()
@@ -237,19 +245,20 @@ pub(super) fn is_neutral(c: char) -> bool {
     !c.is_alphanumeric() && !is_mark(c)
 }
 
-impl<'a> Fonts<'a> {
-    pub(super) fn new(system: &'a [SystemFont]) -> anyhow::Result<Fonts<'a>> {
+impl Fonts {
+    pub(super) fn new(system: &[SystemFont]) -> anyhow::Result<Fonts> {
         let mut loaded = BUNDLED
             .iter()
             .enumerate()
             .map(|(index, data)| {
-                load(data, krilla::Data::from(*data), 0, index)
+                load(*data, krilla::Data::from(*data), 0, index)
                     .ok_or_else(|| anyhow::anyhow!("the bundled font {index} could not be read"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         loaded.extend(system.iter().filter_map(|font| {
+            let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = font.data.clone();
             load(
-                &font.data,
+                shared,
                 krilla::Data::from(font.data.clone()),
                 font.index,
                 usize::MAX,
@@ -275,7 +284,7 @@ impl<'a> Fonts<'a> {
     }
 
     fn covers(&self, font: usize, c: char) -> bool {
-        self.loaded[font].shaper.glyph_index(c).is_some()
+        self.loaded[font].shaper.charmap().map_unicode(c).is_some()
     }
 
     pub(super) fn keeps(&self, font: usize, c: char) -> bool {
@@ -306,15 +315,24 @@ impl<'a> Fonts<'a> {
         rtl: bool,
     ) -> Vec<KrillaGlyph> {
         let loaded = &self.loaded[font];
-        let mut buffer = UnicodeBuffer::new();
-        buffer.push_str(&text[range.clone()]);
-        buffer.set_direction(if rtl {
+        let mut shaped = Buffer::new();
+        shaped.push_str(&text[range.clone()]);
+        shaped.set_direction(if rtl {
             Direction::RightToLeft
         } else {
             Direction::LeftToRight
         });
-        buffer.guess_segment_properties();
-        let shaped = rustybuzz::shape(&loaded.shaper, &loaded.features, buffer);
+        shaped.guess_segment_properties();
+        let shaper = ShaperFont::new(&loaded.shaper);
+        if harfrust::shape(
+            &shaper,
+            &mut shaped,
+            ShapeOptions::new().features(&loaded.features),
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
         let units = loaded.shaper.units_per_em().max(1) as f32;
         let mut starts: Vec<usize> = shaped
             .glyph_infos()

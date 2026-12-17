@@ -817,9 +817,14 @@ impl Shell {
                 return;
             }
             Insert::Template(template) => template.clone(),
-            Insert::Date => chrono::Local::now().format("%Y-%m-%d").to_string() + "$0",
-            Insert::Time => chrono::Local::now().format("%H:%M").to_string() + "$0",
-            Insert::DateTime => chrono::Local::now().format("%Y-%m-%d %H:%M").to_string() + "$0",
+            Insert::Date => jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string() + "$0",
+            Insert::Time => jiff::ZonedDateTime::now().strftime("%H:%M").to_string() + "$0",
+            Insert::DateTime => {
+                jiff::ZonedDateTime::now()
+                    .strftime("%Y-%m-%d %H:%M")
+                    .to_string()
+                    + "$0"
+            }
             Insert::Toc => table_of_contents(&input.text(cx).to_string()),
         };
         let insertion = if insertion.starts_with("---") && under_text(input.text(cx), range.start) {
