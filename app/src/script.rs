@@ -77,6 +77,7 @@ pub enum Step {
     Target(String),
     Restore,
     DeleteCopy,
+    Merge(MergeStep),
     Day(focus_view_vault::Date),
     Disk {
         note: String,
@@ -157,6 +158,39 @@ pub enum HandleStep {
     Move(String, Option<bool>),
     Plus(String),
     Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStep {
+    Open,
+    Take(usize, focus_history::Take),
+    All(focus_history::Take),
+    Save,
+    Trash,
+    Keep,
+}
+
+impl MergeStep {
+    fn parse(text: &str) -> Option<MergeStep> {
+        let side = |word: &str| match word {
+            "note" => Some(focus_history::Take::Left),
+            "copy" => Some(focus_history::Take::Right),
+            "both" => Some(focus_history::Take::Both),
+            _ => None,
+        };
+        match text.split_whitespace().collect::<Vec<_>>()[..] {
+            ["open"] => Some(MergeStep::Open),
+            ["take", rank, which] => {
+                let rank = rank.parse::<usize>().ok().filter(|r| *r >= 1)?;
+                Some(MergeStep::Take(rank - 1, side(which)?))
+            }
+            ["all", which] => Some(MergeStep::All(side(which)?)),
+            ["save"] => Some(MergeStep::Save),
+            ["trash"] => Some(MergeStep::Trash),
+            ["keep"] => Some(MergeStep::Keep),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +414,9 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
             "delete-copy" => Step::DeleteCopy,
             "calendar" => Step::Day(parse_day(rest).ok_or_else(|| {
                 fail("expected: calendar <YYYY-MM-DD>")
+            })?),
+            "merge" => Step::Merge(MergeStep::parse(rest).ok_or_else(|| {
+                fail("expected: merge open|take <rank from 1> note|copy|both|all note|copy|both|save|trash|keep")
             })?),
             "disk" => match rest.rsplit_once(char::is_whitespace) {
                 Some((note, source)) if !note.trim().is_empty() => Step::Disk {
@@ -1866,6 +1903,32 @@ impl Shell {
                 views
                     .calendar
                     .update(cx, |calendar, cx| calendar.select(*date, cx));
+            }
+            Step::Merge(step) => {
+                let dialog = self
+                    .versions_dialog()
+                    .cloned()
+                    .ok_or("the Versions dialog is closed")?;
+                if *step == MergeStep::Open {
+                    dialog.update(cx, |dialog, cx| dialog.open_merge(window, cx));
+                    if dialog.read(cx).merge_view().is_none() {
+                        return Err("no merge: select a conflict copy that differs".into());
+                    }
+                    return Ok(());
+                }
+                let view = dialog
+                    .read(cx)
+                    .merge_view()
+                    .cloned()
+                    .ok_or("no merge open")?;
+                view.update(cx, |view, cx| match step {
+                    MergeStep::Take(block, take) => view.take(*block, *take, cx),
+                    MergeStep::All(take) => view.take_all(*take, cx),
+                    MergeStep::Save => view.save(cx),
+                    MergeStep::Trash => view.trash(cx),
+                    MergeStep::Keep => view.close(cx),
+                    MergeStep::Open => {}
+                });
             }
             Step::Variables(line) => {
                 let editor = self.active_editor().cloned().ok_or("no active note")?;
