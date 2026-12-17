@@ -104,6 +104,10 @@ impl Shell {
         }
     }
 
+    pub fn open_document(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.hand_over(&path.display().to_string(), cx);
+    }
+
     pub fn open_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let target = attachment_target(path);
         self.hand_over(&target.display().to_string(), cx);

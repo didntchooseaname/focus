@@ -1,11 +1,10 @@
-use crate::dir::Flow as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ClickEvent, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
     Window, div, px,
 };
 
-use crate::button::IconButton;
+use crate::button::{Button, IconButton};
 use crate::icons::Icon;
 use crate::menu::floating;
 use crate::tokens::{ActiveTokens, size};
@@ -23,6 +22,7 @@ pub enum Tone {
 pub struct Toast {
     tone: Tone,
     text: SharedString,
+    actions: Vec<Button>,
     close: Option<IconButton>,
 }
 
@@ -31,8 +31,14 @@ impl Toast {
         Toast {
             tone,
             text: text.into(),
+            actions: Vec::new(),
             close: None,
         }
+    }
+
+    pub fn action(mut self, button: Button) -> Self {
+        self.actions.push(button);
+        self
     }
 
     pub fn on_close(
@@ -63,7 +69,8 @@ impl RenderOnce for Toast {
         dir.flow(floating(&t))
             .relative()
             .items_center()
-            .h(px(32.))
+            .min_h(px(32.))
+            .py(px(5.))
             .min_w_0()
             .max_w(px(640.))
             .gap(size::S2)
@@ -90,9 +97,11 @@ impl RenderOnce for Toast {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flow_row()
-                    .child(crate::ellipsis(self.text)),
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(self.text),
             )
+            .children(self.actions)
             .children(self.close)
     }
 }

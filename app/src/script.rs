@@ -106,6 +106,8 @@ pub enum Step {
     AiFake(Option<String>),
     AiEffort,
     AiContinue,
+    Notify(String),
+    CrashNotice,
     Point(String),
     Bar(crate::selbar::Press),
     Pointer {
@@ -292,6 +294,8 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                 ("continue", "") => Step::AiContinue,
                 _ => return Err(fail("expected: fake [answer file], effort or continue")),
             },
+            "notify" => Step::Notify(need("text")?),
+            "crash-notice" => Step::CrashNotice,
             "drop" => Step::Drop(need("relative path")?),
             "action" => Step::Action(need("setting key")?),
             "engagement" => Step::Engagement(need("name")?),
@@ -1210,6 +1214,19 @@ impl Shell {
                 let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
                 panel.update(cx, |panel, cx| panel.toggle_effort_menu(cx));
             }
+            Step::Notify(text) => {
+                let text = text.replace(
+                    "{vault}",
+                    &self
+                        .vault_root
+                        .as_ref()
+                        .ok_or("no vault open")?
+                        .display()
+                        .to_string(),
+                );
+                self.notify_user(focus_kit::Tone::Danger, text, cx);
+            }
+            Step::CrashNotice => self.notify_crash(crate::crash::log_path(), cx),
             Step::AiContinue => {
                 let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
                 panel.update(cx, |panel, cx| panel.continue_answer(cx));

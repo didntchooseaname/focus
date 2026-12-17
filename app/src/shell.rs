@@ -408,14 +408,7 @@ impl Shell {
         }
         shell.watch_updates(crate::update::AT_LAUNCH, cx);
         if let Some(log) = crate::crash::unseen().filter(|_| !scripted) {
-            shell.notify_user(
-                focus_kit::Tone::Danger,
-                focus_i18n::t_args(
-                    "ui-crash-notice",
-                    &[("path", log.display().to_string().as_str().into())],
-                ),
-                cx,
-            );
+            shell.notify_crash(log, cx);
         }
         shell
     }
