@@ -61,3 +61,60 @@ mod fallback_tests {
         assert_eq!(nearest_weight(600, &[]), None);
     }
 }
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod right_to_left_tests {
+    use super::*;
+    use gpui::{FontRun, LineLayout, PlatformTextSystem, px};
+
+    const DECEMBER: &str = "\u{62f}\u{64a}\u{633}\u{645}\u{628}\u{631}";
+
+    fn layout(text: &str) -> LineLayout {
+        let system = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Inter");
+        system
+            .add_fonts(vec![Cow::Borrowed(FILES[0]), Cow::Borrowed(FILES[13])])
+            .unwrap();
+        let font_id = system.font_id(&gpui::font("Inter")).unwrap();
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        system.layout_line(text, px(14.), &runs)
+    }
+
+    fn indices(layout: &LineLayout) -> Vec<usize> {
+        let mut all: Vec<usize> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn a_number_that_starts_a_right_to_left_line_is_drawn() {
+        for (text, number) in [
+            (format!("17 {DECEMBER} 2026"), "17"),
+            (format!("143 {DECEMBER}"), "143"),
+        ] {
+            let with = layout(&text);
+            let without = layout(text.strip_prefix(number).unwrap());
+            let shown = indices(&with);
+            assert!(
+                (0..number.len()).all(|index| shown.contains(&index)),
+                "{text:?}: {shown:?}"
+            );
+            assert!(with.width > without.width + px(10.), "{text:?}");
+            let right = with
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .filter(|glyph| glyph.index < number.len())
+                .map(|glyph| glyph.position.x)
+                .fold(px(0.), |a, b| if b > a { b } else { a });
+            assert!(right < with.width && right > with.width / 2., "{text:?}");
+        }
+    }
+}
