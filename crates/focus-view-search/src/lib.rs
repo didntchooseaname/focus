@@ -6,5 +6,5 @@ mod replace;
 mod rows;
 
 pub use panel::{
-    SearchEvent, SearchPanel, SearchServices, SearchSettings, Timing, diagnostic_message,
+    Meaning, SearchEvent, SearchPanel, SearchServices, SearchSettings, Timing, diagnostic_message,
 };

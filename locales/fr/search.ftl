@@ -124,3 +124,27 @@ search-replace-unreadable =
         [one] { $count } note écartée : UTF-8 invalide
        *[other] { $count } notes écartées : UTF-8 invalide
     }
+search-meaning-toggle = Sens
+search-meaning-toggle-tip = Recherche par le sens, sur cette machine
+search-meaning-placeholder = Décrivez ce que vous cherchez
+search-meaning-empty-title = Recherche par le sens
+search-meaning-empty-hint = Décrivez une idée avec vos mots. Les notes remontent selon la proximité de leurs passages, même sans les mêmes mots.
+search-meaning-off-title = La recherche par le sens est désactivée
+search-meaning-off-hint = Activez-la dans Réglages › Recherche. Vos notes ne sont envoyées qu’à un serveur d’embeddings de cette machine, comme Ollama ou LM Studio.
+search-meaning-ai-off-hint = Les fonctions d’IA sont désactivées dans Réglages › IA. La recherche par le sens en a besoin, avec son propre interrupteur dans Réglages › Recherche.
+search-meaning-not-local-title = La recherche par le sens est suspendue
+search-meaning-not-local-hint = L’adresse { $address } n’est pas sur cette machine, et vos notes ne la quittent jamais. Saisissez une adresse locale comme http://127.0.0.1:11434/v1 dans Réglages › Recherche.
+search-meaning-open-settings = Ouvrir les réglages
+search-meaning-loading = Lecture de l’index du sens…
+search-meaning-indexing = Indexation pour la recherche par le sens : { $done } notes sur { $total }
+search-meaning-unreachable = Le serveur d’embeddings à l’adresse { $address } ne répond pas. Lancez Ollama, LM Studio ou llama.cpp avec le modèle { $model }, ou changez l’adresse dans Réglages › Recherche.
+search-meaning-refused = Le serveur d’embeddings a refusé la requête : { $detail }
+search-meaning-unreadable = La réponse du serveur d’embeddings est illisible : { $detail }
+search-meaning-retry = Réessayer
+search-meaning-count =
+    { $files ->
+        [one] { $files } note
+       *[other] { $files } notes
+    }
+search-meaning-similarity = Similarité entre la requête et le passage le plus proche, de 0 à 1
+search-meaning-none-hint = Aucun passage n’est proche de cette description. Les notes encore en cours d’indexation seront trouvées une fois indexées.

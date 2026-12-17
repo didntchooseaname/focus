@@ -270,6 +270,9 @@ impl Shell {
                     focus_view_search::SearchEvent::NotesWritten(notes) => {
                         this.reload_notes(notes, window, cx)
                     }
+                    focus_view_search::SearchEvent::OpenSettings => {
+                        this.open_settings(Section::Search, window, cx)
+                    }
                 },
             ),
             cx.subscribe_in(&prefs, window, |this, _, event: &PrefsEvent, window, cx| {

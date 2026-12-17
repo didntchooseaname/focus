@@ -15,6 +15,7 @@ pub enum Row {
         path: SharedString,
         title_ranges: Vec<Range<usize>>,
         count: u32,
+        similarity: Option<f32>,
         collapsed: bool,
         cite: Option<usize>,
         keep: Option<bool>,
@@ -102,6 +103,7 @@ pub fn flatten(hits: &[FileHit], labels: &Labels) -> Vec<Row> {
             path,
             title_ranges: hit.title_ranges.clone(),
             count: hit.match_count.max(hit.matches.len() as u32),
+            similarity: None,
             collapsed,
             cite: labels.cites.get(&hit.note).copied(),
             keep: None,
@@ -125,6 +127,36 @@ pub fn flatten(hits: &[FileHit], labels: &Labels) -> Vec<Row> {
     rows
 }
 
+pub fn flatten_meaning(hits: &[focus_semantic::Hit], labels: &Labels) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(hits.len() * 2);
+    for hit in hits {
+        let Some((title, path)) = (labels.title_and_path)(hit.note) else {
+            continue;
+        };
+        let collapsed = labels.collapsed.contains(&hit.note);
+        rows.push(Row::Header {
+            note: hit.note,
+            title,
+            path,
+            title_ranges: Vec::new(),
+            count: 1,
+            similarity: Some(hit.score),
+            collapsed,
+            cite: None,
+            keep: None,
+        });
+        if !collapsed && !hit.snippet.is_empty() {
+            rows.push(Row::Line {
+                note: hit.note,
+                line: hit.line,
+                text: hit.snippet.clone().into(),
+                ranges: Vec::new(),
+            });
+        }
+    }
+    rows
+}
+
 pub fn flatten_plan(plan: &Plan, exclusions: &Exclusions, collapsed: &HashSet<NoteId>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(plan.line_count() * 2 + plan.notes.len());
     for note in &plan.notes {
@@ -135,6 +167,7 @@ pub fn flatten_plan(plan: &Plan, exclusions: &Exclusions, collapsed: &HashSet<No
             path: note.folder.clone().into(),
             title_ranges: Vec::new(),
             count: note.lines.len() as u32,
+            similarity: None,
             collapsed: folded,
             cite: None,
             keep: Some(!exclusions.notes.contains(&note.note)),
@@ -277,6 +310,62 @@ mod tests {
         ));
         assert_eq!(flat[1].target(), (1, Some(3)));
         assert_eq!(flat[0].target(), (1, None));
+    }
+
+    #[test]
+    fn meaning_hits_give_one_passage_under_each_note() {
+        let hits = [
+            focus_semantic::Hit {
+                note: 1,
+                score: 0.82,
+                line: 12,
+                snippet: "The cat sat".into(),
+            },
+            focus_semantic::Hit {
+                note: 9,
+                score: 0.7,
+                line: 0,
+                snippet: "unknown".into(),
+            },
+            focus_semantic::Hit {
+                note: 2,
+                score: 0.41,
+                line: 0,
+                snippet: String::new(),
+            },
+        ];
+        let lookup =
+            |id: NoteId| (id != 9).then(|| (SharedString::from("Note"), SharedString::from("dir")));
+        let (reasons, cites) = (HashMap::new(), HashMap::new());
+        let collapsed = HashSet::new();
+        let labels = Labels {
+            title_and_path: &lookup,
+            reasons: &reasons,
+            cites: &cites,
+            collapsed: &collapsed,
+        };
+        let flat = flatten_meaning(&hits, &labels);
+        assert_eq!(flat.len(), 3);
+        assert!(matches!(
+            &flat[0],
+            Row::Header {
+                note: 1,
+                similarity: Some(s),
+                ..
+            } if (*s - 0.82).abs() < f32::EPSILON
+        ));
+        assert_eq!(flat[1].target(), (1, Some(12)));
+        assert_eq!(flat[1].found(), None, "nothing to highlight in the note");
+        assert!(matches!(&flat[2], Row::Header { note: 2, .. }));
+        let collapsed = HashSet::from([1]);
+        let folded = flatten_meaning(
+            &hits,
+            &Labels {
+                collapsed: &collapsed,
+                ..labels
+            },
+        );
+        assert_eq!(folded.len(), 2);
     }
 
     #[test]

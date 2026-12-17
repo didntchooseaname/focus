@@ -172,3 +172,31 @@ search-replace-unreadable =
         [many] استُبعدت { $count } ملاحظة: الترميز ليس UTF-8 صالحًا
        *[other] استُبعدت { $count } ملاحظة: الترميز ليس UTF-8 صالحًا
     }
+search-meaning-toggle = المعنى
+search-meaning-toggle-tip = البحث بالمعنى، على هذا الحاسوب
+search-meaning-placeholder = صِف ما تبحث عنه
+search-meaning-empty-title = البحث بالمعنى
+search-meaning-empty-hint = صِف فكرة بكلماتك. تظهر الملاحظات بحسب قرب مقاطعها منها، حتى من دون الكلمات نفسها.
+search-meaning-off-title = البحث بالمعنى معطّل
+search-meaning-off-hint = فعّله في الإعدادات › البحث. لا تُرسَل ملاحظاتك إلا إلى خادم تضمين على هذا الحاسوب، مثل Ollama أو LM Studio.
+search-meaning-ai-off-hint = ميزات الذكاء الاصطناعي معطّلة في الإعدادات › الذكاء الاصطناعي. يحتاج البحث بالمعنى إلى تفعيلها، مع مفتاحه الخاص في الإعدادات › البحث.
+search-meaning-not-local-title = البحث بالمعنى متوقف مؤقتًا
+search-meaning-not-local-hint = العنوان { $address } ليس على هذا الحاسوب، وملاحظاتك لا تغادره أبدًا. أدخل عنوانًا محليًا مثل http://127.0.0.1:11434/v1 في الإعدادات › البحث.
+search-meaning-open-settings = فتح الإعدادات
+search-meaning-loading = جارٍ قراءة فهرس المعاني…
+search-meaning-indexing = جارٍ الفهرسة للبحث بالمعنى: { $done } من { $total } ملاحظة
+search-meaning-unreachable = لا يجيب خادم التضمين على العنوان { $address }. شغّل Ollama أو LM Studio أو llama.cpp مع النموذج { $model }، أو غيّر العنوان في الإعدادات › البحث.
+search-meaning-refused = رفض خادم التضمين الطلب: { $detail }
+search-meaning-unreadable = تعذّرت قراءة رد خادم التضمين: { $detail }
+search-meaning-retry = إعادة المحاولة
+search-meaning-count =
+    { $files ->
+        [zero] لا ملاحظات
+        [one] ملاحظة واحدة
+        [two] ملاحظتان
+        [few] { $files } ملاحظات
+        [many] { $files } ملاحظة
+       *[other] { $files } ملاحظة
+    }
+search-meaning-similarity = التشابه بين الاستعلام وأقرب مقطع، من 0 إلى 1
+search-meaning-none-hint = لا يوجد مقطع قريب من هذا الوصف. ستظهر الملاحظات التي لم تُفهرَس بعد عند فهرستها.

@@ -27,6 +27,9 @@ pub(super) struct ReplaceState {
 
 impl SearchPanel {
     pub fn set_replace_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open && self.meaning_active() {
+            self.set_meaning_active(false, window, cx);
+        }
         self.replace.open = open;
         self.selected = None;
         if open {

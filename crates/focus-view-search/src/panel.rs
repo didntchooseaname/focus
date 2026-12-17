@@ -32,7 +32,12 @@ use crate::assist::{
 use crate::excerpt::excerpt;
 use crate::rows::{self, Labels, Row};
 
+#[cfg(test)]
+mod meaning_tests;
+mod meaning_ui;
 mod replace_ui;
+pub use meaning_ui::Meaning;
+use meaning_ui::MeaningState;
 use replace_ui::ReplaceState;
 
 const CASE_SENSITIVE: Icon = Icon("\u{E3D9}");
@@ -97,6 +102,7 @@ pub enum SearchEvent {
     },
     FocusReleased,
     NotesWritten(Vec<NoteId>),
+    OpenSettings,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -157,6 +163,7 @@ pub struct SearchPanel {
     visible: Range<usize>,
     assist: Assist,
     assist_run: u64,
+    meaning: MeaningState,
     typed_at: Option<Instant>,
     timing: Timing,
     _subscriptions: Vec<Subscription>,
@@ -200,6 +207,40 @@ fn tool_button(
         .child(icon(glyph, size::ICON_DENSE))
         .tooltip(move |_, cx| -> AnyView {
             Tooltip::view(label.clone().into(), Some(shortcut.into()), cx)
+        })
+}
+
+fn mode_pill(
+    id: &'static str,
+    glyph: Icon,
+    label: String,
+    tip: String,
+    shortcut: &'static str,
+    on: bool,
+    t: Tokens,
+) -> Stateful<Div> {
+    div()
+        .flow_row()
+        .id(id)
+        .flex_shrink_1()
+        .min_w(px(24.))
+        .items_center()
+        .gap(size::S1)
+        .h(px(24.))
+        .px(size::S2)
+        .rounded(size::RADIUS)
+        .cursor_pointer()
+        .ui_xs()
+        .when(on, |d| d.bg(t.btn).text_color(t.btn_ink))
+        .when(!on, |d| {
+            d.text_color(t.ink_3)
+                .hover(move |s| s.bg(t.card_2).text_color(t.ink))
+                .active(move |s| s.bg(t.card_3).text_color(t.ink))
+        })
+        .child(icon(glyph, size::ICON_SMALL))
+        .child(div().flex().min_w_0().child(ellipsis(label)))
+        .tooltip(move |_, cx| -> AnyView {
+            Tooltip::view(tip.clone().into(), Some(shortcut.into()), cx)
         })
 }
 
@@ -393,6 +434,7 @@ impl SearchPanel {
             visible: 0..0,
             assist: Assist::default(),
             assist_run: 0,
+            meaning: MeaningState::default(),
             typed_at: None,
             timing: Timing::default(),
             _subscriptions: subscriptions,
@@ -414,8 +456,9 @@ impl SearchPanel {
                 }
                 seen = now;
                 let alive = this.update_in(cx, |this, window, cx| {
+                    let placeholder = this.field_placeholder();
                     this.input.update(cx, |input, cx| {
-                        input.set_placeholder(tr("search-placeholder"), window, cx)
+                        input.set_placeholder(placeholder, window, cx)
                     });
                     this.editor.update(cx, |input, cx| {
                         input.set_placeholder(tr("search-ai-query-placeholder"), window, cx)
@@ -431,6 +474,14 @@ impl SearchPanel {
             }
         })
         .detach();
+    }
+
+    fn field_placeholder(&self) -> String {
+        tr(if self.meaning.active {
+            "search-meaning-placeholder"
+        } else {
+            "search-placeholder"
+        })
     }
 
     pub fn set_services(
@@ -473,6 +524,7 @@ impl SearchPanel {
 
     pub fn is_busy(&self) -> bool {
         self.searching
+            || self.meaning.searching
             || self.assist.running
             || self.services.is_none()
             || self.replace.building
@@ -544,6 +596,13 @@ impl SearchPanel {
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(previous) = self.cancel.take() {
             previous.cancel();
+        }
+        if self.meaning.active {
+            self.searching = false;
+            self.selected = None;
+            self.diagnostics.clear();
+            self.run_meaning_typed(window, cx);
+            return;
         }
         self.generation += 1;
         let generation = self.generation;
@@ -659,6 +718,7 @@ impl SearchPanel {
             collapsed: &self.collapsed,
         };
         let rows = match &self.replace.plan {
+            _ if self.meaning.active => rows::flatten_meaning(self.meaning_hits(), &labels),
             Some(plan) if self.replace.open => {
                 rows::flatten_plan(plan, &self.replace.exclusions, &self.collapsed)
             }
@@ -720,6 +780,7 @@ impl SearchPanel {
             return;
         }
         let asking = self.ai_on
+            && !self.meaning.active
             && !self.replace.open
             && !new_tab
             && self.assist_backend().is_some()
@@ -793,6 +854,7 @@ impl SearchPanel {
             }
             "h" if m.alt => self.set_help_open(!self.help_open, cx),
             "a" if m.alt && self.assist_backend().is_some() => self.set_ai(!self.ai_on, cx),
+            "m" if m.alt => self.set_meaning_active(!self.meaning.active, window, cx),
             "s" if m.alt => self.cycle_sort(window, cx),
             _ => return false,
         }
@@ -1072,6 +1134,32 @@ impl SearchPanel {
     }
 
     fn total_line(&self, t: Tokens) -> Div {
+        let (text, elapsed) = if self.meaning.active {
+            self.meaning_total()
+        } else {
+            self.search_total()
+        };
+        div()
+            .flow_row()
+            .items_center()
+            .gap(size::S2)
+            .h(px(24.))
+            .px(size::S3)
+            .ui_sm()
+            .text_color(t.ink_2)
+            .child(div().flex().flex_1().min_w_0().child(ellipsis(text)))
+            .when_some(elapsed, |this, elapsed| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .mono_sm()
+                        .text_color(t.ink_3)
+                        .child(focus_i18n::format_duration(elapsed)),
+                )
+            })
+    }
+
+    fn search_total(&self) -> (String, Option<Duration>) {
         let text = if self.replace.open {
             if self.replace.building {
                 tr("search-replace-reading")
@@ -1091,30 +1179,39 @@ impl SearchPanel {
         } else {
             String::new()
         };
-        let elapsed = (self.has_results && !self.searching && !self.replace.open).then(|| {
-            focus_i18n::format_duration(Duration::from_millis(self.elapsed_ms.round() as u64))
-        });
-        div()
-            .flow_row()
-            .items_center()
-            .gap(size::S2)
-            .h(px(24.))
-            .px(size::S3)
-            .ui_sm()
-            .text_color(t.ink_2)
-            .child(div().flex().flex_1().min_w_0().child(ellipsis(text)))
-            .when_some(elapsed, |this, elapsed| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .mono_sm()
-                        .text_color(t.ink_3)
-                        .child(elapsed),
-                )
-            })
+        let elapsed = (self.has_results && !self.searching && !self.replace.open)
+            .then(|| Duration::from_millis(self.elapsed_ms.round() as u64));
+        (text, elapsed)
     }
 
     fn toolbar(&mut self, t: Tokens, cx: &mut Context<Self>) -> Div {
+        let on = self.meaning.active;
+        let pill = mode_pill(
+            "meaning-toggle",
+            Icon::BRAIN,
+            tr("search-meaning-toggle"),
+            tr("search-meaning-toggle-tip"),
+            "Alt+M",
+            on,
+            t,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.set_meaning_active(!this.meaning.active, window, cx)
+        }));
+        if on {
+            return div()
+                .flow_row()
+                .items_center()
+                .gap(px(2.))
+                .h(size::CONTROL)
+                .px(size::S3)
+                .child(div().flex_1())
+                .child(pill);
+        }
+        self.search_toolbar(t, cx).child(pill)
+    }
+
+    fn search_toolbar(&mut self, t: Tokens, cx: &mut Context<Self>) -> Div {
         let options = self.options.clone();
         let ai_available = self.assist_backend().is_some();
         let sort_label = tr(SORTS
@@ -1231,41 +1328,17 @@ impl SearchPanel {
                 .on_click(cx.listener(|this, _, _, cx| this.set_help_open(!this.help_open, cx))),
             )
             .when(ai_available, |this| {
-                let on = self.ai_on;
                 this.child(
-                    div()
-                        .flow_row()
-                        .id("ai-toggle")
-                        .flex_shrink_1()
-                        .min_w(px(24.))
-                        .items_center()
-                        .gap(size::S1)
-                        .h(px(24.))
-                        .px(size::S2)
-                        .rounded(size::RADIUS)
-                        .cursor_pointer()
-                        .ui_xs()
-                        .when(on, |d| d.bg(t.btn).text_color(t.btn_ink))
-                        .when(!on, |d| {
-                            d.text_color(t.ink_3)
-                                .hover(move |s| s.bg(t.card_2).text_color(t.ink))
-                                .active(move |s| s.bg(t.card_3).text_color(t.ink))
-                        })
-                        .child(icon(Icon::SPARKLES, size::ICON_SMALL))
-                        .child(
-                            div()
-                                .flex()
-                                .min_w_0()
-                                .child(ellipsis(tr("search-ai-toggle"))),
-                        )
-                        .tooltip(|_, cx| -> AnyView {
-                            Tooltip::view(
-                                tr("search-ai-toggle-tip").into(),
-                                Some("Alt+A".into()),
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.set_ai(!this.ai_on, cx))),
+                    mode_pill(
+                        "ai-toggle",
+                        Icon::SPARKLES,
+                        tr("search-ai-toggle"),
+                        tr("search-ai-toggle-tip"),
+                        "Alt+A",
+                        self.ai_on,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_ai(!this.ai_on, cx))),
                 )
             })
             .when(self.sort_open, |this| {
@@ -1401,6 +1474,7 @@ impl SearchPanel {
                 path,
                 title_ranges,
                 count,
+                similarity,
                 collapsed,
                 cite,
                 keep,
@@ -1470,13 +1544,24 @@ impl SearchPanel {
                             })
                             .child(ellipsis(path.clone())),
                     )
-                    .child(
-                        div()
+                    .child(match similarity {
+                        Some(score) => div()
+                            .id(("similarity", i))
                             .flex_none()
                             .mono_sm()
                             .text_color(t.ink_3)
-                            .child(focus_i18n::format_number(i64::from(*count))),
-                    )
+                            .tooltip(|_, cx| -> AnyView {
+                                Tooltip::view(tr("search-meaning-similarity").into(), None, cx)
+                            })
+                            .child(focus_i18n::format_decimal(f64::from(*score), 2))
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .mono_sm()
+                            .text_color(t.ink_3)
+                            .child(focus_i18n::format_number(i64::from(*count)))
+                            .into_any_element(),
+                    })
                     .into_any_element()
             }
             Row::Reason { text, .. } => {
@@ -1883,6 +1968,9 @@ impl SearchPanel {
                 )
                 .into_any_element();
         }
+        if let Some(body) = self.meaning_body(t, cx) {
+            return body;
+        }
         let query_empty = self.query(cx).trim().is_empty();
         if query_empty {
             let hints = div()
@@ -1941,7 +2029,7 @@ impl SearchPanel {
                 .into_any_element();
         }
         let count = self.rows.len();
-        let truncated = self.truncated.then(|| {
+        let truncated = (self.truncated && !self.meaning.active).then(|| {
             t_args(
                 "search-results-truncated",
                 &[("limit", Arg::Int(self.options.max_files as i64))],
@@ -2056,8 +2144,13 @@ impl Render for SearchPanel {
             .when_some(clear, |f, clear| f.suffix(clear));
         let toolbar = self.toolbar(t, cx);
         let total = self.total_line(t);
-        let help = self.help_open.then(|| self.help(t, cx));
-        let card = self.assist_card(t, cx);
+        let help = (self.help_open && !self.meaning.active).then(|| self.help(t, cx));
+        let card = if self.meaning.active {
+            None
+        } else {
+            self.assist_card(t, cx)
+        };
+        let banner = self.meaning_banner(t, cx);
         let replace_card = self.replace_card(t);
         let replace_field = self.replace.open.then(|| {
             Field::new(&self.replacement)
@@ -2083,6 +2176,7 @@ impl Render for SearchPanel {
             .child(toolbar)
             .child(total)
             .child(div().flex_none().h(px(1.)).bg(t.line))
+            .when_some(banner, |d, banner| d.child(banner))
             .when_some(help, |d, help| {
                 d.child(
                     div()

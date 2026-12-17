@@ -124,3 +124,27 @@ search-replace-unreadable =
         [one] { $count } note left out: not valid UTF-8
        *[other] { $count } notes left out: not valid UTF-8
     }
+search-meaning-toggle = Meaning
+search-meaning-toggle-tip = Search by meaning, on this machine
+search-meaning-placeholder = Describe what you are looking for
+search-meaning-empty-title = Search by meaning
+search-meaning-empty-hint = Describe an idea in your own words. Notes come up by how close their passages are to it, even without the same words.
+search-meaning-off-title = Search by meaning is off
+search-meaning-off-hint = Turn it on in Settings › Search. Your notes are only sent to an embeddings server on this machine, such as Ollama or LM Studio.
+search-meaning-ai-off-hint = The AI features are off in Settings › AI. Search by meaning needs them on, with its own switch in Settings › Search.
+search-meaning-not-local-title = Search by meaning is paused
+search-meaning-not-local-hint = The address { $address } is not on this machine, and your notes never leave it. Enter a local address such as http://127.0.0.1:11434/v1 in Settings › Search.
+search-meaning-open-settings = Open the settings
+search-meaning-loading = Reading the index of meanings…
+search-meaning-indexing = Indexing for search by meaning: { $done } of { $total } notes
+search-meaning-unreachable = No answer from the embeddings server at { $address }. Start Ollama, LM Studio or llama.cpp with the model { $model }, or change the address in Settings › Search.
+search-meaning-refused = The embeddings server refused the request: { $detail }
+search-meaning-unreadable = The answer of the embeddings server could not be read: { $detail }
+search-meaning-retry = Try again
+search-meaning-count =
+    { $files ->
+        [one] { $files } note
+       *[other] { $files } notes
+    }
+search-meaning-similarity = Similarity between the query and the closest passage, from 0 to 1
+search-meaning-none-hint = No passage is close to this description. Notes still being indexed will be found once they are.
