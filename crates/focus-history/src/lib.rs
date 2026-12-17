@@ -2,10 +2,12 @@ mod copies;
 mod diff;
 mod merge;
 mod owner_only;
+mod sides;
 
 pub use copies::{ConflictName, CopyOrigin, conflict_copy};
 pub use diff::{DiffLine, diff};
 pub use merge::merge;
+pub use sides::{Block, Sides, Take};
 
 use owner_only::{DirBuilderExt as _, OpenOptionsExt as _};
 use parking_lot::RwLock;
