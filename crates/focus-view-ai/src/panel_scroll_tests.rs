@@ -6,7 +6,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::fake::FakeBackend;
-use crate::model::{Assistant, UserTurn};
+use crate::model::{Assistant, Part, UserTurn};
 
 struct NoEditor;
 
@@ -50,6 +50,7 @@ fn panel_window(cx: &mut TestAppContext) -> (Entity<AiPanel>, &mut VisualTestCon
     let backend: Arc<dyn ChatBackend> = Arc::new(FakeBackend::new(Vec::new(), Duration::ZERO));
     let settings = AiSettings {
         provider: Some(focus_ai::Provider::DeepSeek),
+        enabled: true,
         reduce_motion: true,
         ..AiSettings::default()
     };
@@ -162,4 +163,53 @@ fn a_streamed_answer_keeps_its_end_in_view_and_the_wheel_scrolls_it_back(cx: &mu
         max - offset <= 1.,
         "back at {offset} px of {max} px after the button"
     );
+}
+
+fn user_turn(text: &str) -> Entry {
+    Entry::User(UserTurn {
+        text: text.into(),
+        chips: Vec::new(),
+        masked: 0,
+        wire_start: 0,
+        prompt: text.into(),
+        action: None,
+    })
+}
+
+#[gpui::test]
+fn continue_is_offered_only_after_a_finished_answer_stopped_by_the_step_limit(
+    cx: &mut TestAppContext,
+) {
+    let (panel, cx) = panel_window(cx);
+    let offered = |panel: &Entity<AiPanel>, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| panel.read(cx).can_continue())
+    };
+    assert!(!offered(&panel, cx), "offered in an empty conversation");
+    panel.update(cx, |panel, _| {
+        panel.entries.push(user_turn("Find the broken links"));
+        let mut answer = Assistant::new();
+        answer.parts.push(Part::Notice(STEP_LIMIT));
+        panel.entries.push(Entry::Assistant(answer));
+    });
+    assert!(!offered(&panel, cx), "offered while the answer streams");
+    panel.update(cx, |panel, _| {
+        if let Some(Entry::Assistant(answer)) = panel.entries.last_mut() {
+            answer.live = false;
+        }
+    });
+    assert!(offered(&panel, cx), "not offered after the step limit");
+    panel.update(cx, |panel, _| {
+        panel.entries.push(user_turn("Thanks"));
+        let mut answer = Assistant::new();
+        answer.live = false;
+        panel.entries.push(Entry::Assistant(answer));
+    });
+    assert!(!offered(&panel, cx), "offered for an answer that finished");
+    panel.update(cx, |panel, cx| {
+        panel.entries.truncate(2);
+        let mut settings = panel.settings.clone();
+        settings.enabled = false;
+        panel.set_settings(settings, cx);
+    });
+    assert!(!offered(&panel, cx), "offered with the AI turned off");
 }

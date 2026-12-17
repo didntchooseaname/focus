@@ -94,6 +94,8 @@ pub(crate) struct Run {
     pub started: Instant,
 }
 
+pub(crate) const STEP_LIMIT: &str = "ai-step-limit";
+
 enum Msg {
     Masked(usize),
     McpFailed(String, String),
@@ -576,6 +578,28 @@ impl AiPanel {
         self.input
             .update(cx, |input, cx| set_field_value(input, "", window, cx));
         self.input_tokens = 0;
+        self.begin_turn(text, chips, prompt, None, cx);
+    }
+
+    pub(crate) fn can_continue(&self) -> bool {
+        self.run.is_none()
+            && self.live_backend().is_some()
+            && matches!(
+                self.entries.last(),
+                Some(Entry::Assistant(answer))
+                    if !answer.live
+                        && answer.parts.iter().any(|p| matches!(p, Part::Notice(STEP_LIMIT)))
+            )
+    }
+
+    pub fn continue_answer(&mut self, cx: &mut Context<Self>) {
+        if !self.can_continue() {
+            return;
+        }
+        self.refresh_context(cx);
+        let text = t("ai-continue-prompt");
+        let chips = self.chips();
+        let prompt = context::compose(&chips, &text);
         self.begin_turn(text, chips, prompt, None, cx);
     }
 
@@ -1116,7 +1140,7 @@ impl AiPanel {
             }
             AgentEvent::StepLimit => {
                 assistant.close_reasoning();
-                assistant.parts.push(Part::Notice("ai-step-limit"));
+                assistant.parts.push(Part::Notice(STEP_LIMIT));
             }
             AgentEvent::ToolStarted(call) => {
                 assistant.close_reasoning();

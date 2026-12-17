@@ -105,6 +105,7 @@ pub enum Step {
     Graph,
     AiFake(Option<String>),
     AiEffort,
+    AiContinue,
     Point(String),
     Bar(crate::selbar::Press),
     Pointer {
@@ -288,7 +289,8 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                     Step::AiFake(Some(answer.trim().to_string()).filter(|path| !path.is_empty()))
                 }
                 ("effort", "") => Step::AiEffort,
-                _ => return Err(fail("expected: fake [answer file], or effort")),
+                ("continue", "") => Step::AiContinue,
+                _ => return Err(fail("expected: fake [answer file], effort or continue")),
             },
             "drop" => Step::Drop(need("relative path")?),
             "action" => Step::Action(need("setting key")?),
@@ -1207,6 +1209,10 @@ impl Shell {
             Step::AiEffort => {
                 let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
                 panel.update(cx, |panel, cx| panel.toggle_effort_menu(cx));
+            }
+            Step::AiContinue => {
+                let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;
+                panel.update(cx, |panel, cx| panel.continue_answer(cx));
             }
             Step::AiFake(answer) => {
                 let panel = self.ai.clone().ok_or("no AI panel: open a vault first")?;

@@ -111,7 +111,7 @@ impl ChatBackend for FakeBackend {
 
     fn run(
         &self,
-        _options: &RunOptions,
+        options: &RunOptions,
         messages: &mut Vec<Message>,
         host: &dyn ToolHost,
         cancel: &Cancel,
@@ -121,6 +121,7 @@ impl ChatBackend for FakeBackend {
         let mut reasoning = String::new();
         let mut usage = Usage::default();
         let mut next_call = 0;
+        let mut stopped = false;
         for beat in self.next_script() {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -139,6 +140,11 @@ impl ChatBackend for FakeBackend {
                         on_event(AgentEvent::Stream(StreamEvent::Content(piece)));
                         sleep(self.chunk_pause, cancel)?;
                     }
+                }
+                Beat::Tool { .. } if stopped => {}
+                Beat::Tool { .. } if next_call + 1 >= options.max_steps.max(1) => {
+                    stopped = true;
+                    on_event(AgentEvent::StepLimit);
                 }
                 Beat::Tool { name, arguments } => {
                     next_call += 1;
@@ -285,5 +291,40 @@ mod tests {
         cancel.cancel();
         let result = fake.run(&options(), &mut vec![], &NoTools, &cancel, &mut |_| {});
         assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn a_tool_call_at_the_last_step_is_dropped_as_the_real_loop_does() {
+        let tool = |n: u32| Beat::Tool {
+            name: "read_note".into(),
+            arguments: format!("{{\"path\": \"{n}.md\"}}"),
+        };
+        let fake = FakeBackend::new(
+            vec![vec![
+                tool(1),
+                tool(2),
+                tool(3),
+                Beat::Content("found".into()),
+            ]],
+            Duration::ZERO,
+        );
+        let mut events = Vec::new();
+        let result = fake.run(
+            &RunOptions {
+                max_steps: 2,
+                ..options()
+            },
+            &mut vec![],
+            &NoTools,
+            &Cancel::new(),
+            &mut |event| match event {
+                AgentEvent::ToolStarted(call) => events.push(call.arguments),
+                AgentEvent::StepLimit => events.push("limit".into()),
+                AgentEvent::Stream(StreamEvent::Content(text)) => events.push(text),
+                _ => {}
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(events, ["{\"path\": \"1.md\"}", "limit", "found"]);
     }
 }

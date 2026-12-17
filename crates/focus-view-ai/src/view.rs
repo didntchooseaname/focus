@@ -492,6 +492,19 @@ impl AiPanel {
                 }
                 Part::Tool(line) => self.tool_row(t, dir, index, part_index, line, cx),
                 Part::Write(card) => self.write_card(t, dir, index, Some(part_index), card, cx),
+                Part::Notice(key) if *key == crate::panel::STEP_LIMIT && last => div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(size::S2)
+                    .child(div().ui_xs().text_color(t.ink_3).child(t_(key)))
+                    .child(
+                        Button::new(id(&[&"ai-continue", &index]), t_("ai-continue"))
+                            .icon(dir.forward())
+                            .disabled(!self.can_continue())
+                            .on_click(cx.listener(|this, _, _, cx| this.continue_answer(cx))),
+                    )
+                    .into_any_element(),
                 Part::Notice(key) => div()
                     .ui_xs()
                     .text_color(t.ink_3)
