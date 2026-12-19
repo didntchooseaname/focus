@@ -30,7 +30,7 @@ Focus opens an Obsidian vault as it is and draws it on the GPU, in Rust, without
 
 ### Your notes stay files
 
-A vault is a folder of Markdown files, and Focus keeps it one: it converts nothing, and opening a vault creates nothing in it. Links resolve by Obsidian's rules, and embeds, callouts, frontmatter, Bases tables and Mermaid diagrams render. Syncthing, git and Obsidian Sync keep working on the folder, and Focus recognizes their conflict copies. Before a write replaces a note, the previous text is kept outside the vault as a version, at most one every 5 minutes.
+A vault is a folder of Markdown files, and Focus keeps it one: it converts nothing, and opening a vault creates nothing in it. Links resolve by Obsidian's rules, and embeds, callouts, frontmatter, Bases tables and Mermaid diagrams render. Focus can sync a vault itself through a private git repository on GitHub, Forgejo or Gitea; Syncthing, git and Obsidian Sync keep working on the folder too, and Focus recognizes their conflict copies. Before a write replaces a note, the previous text is kept outside the vault as a version, at most one every 5 minutes.
 
 ### No browser inside
 
@@ -71,7 +71,7 @@ Both open the same folder, so you do not have to choose: Focus on the desktop, O
 | Systems | Linux; Windows builds, never run on Windows yet | Windows, macOS, Linux, iOS, Android |
 | Extensions | None | Community plugins and themes |
 | Canvas | Read for its links, not drawn | Drawn and edited |
-| Sync | [Any tool that syncs a folder](#backup-and-sync) | Obsidian Sync (paid) or any tool that syncs a folder |
+| Sync | [Built in, through a private git repository on GitHub, Forgejo or Gitea](#sync-through-git), or any tool that syncs a folder | Obsidian Sync (paid) or any tool that syncs a folder |
 | Price | Free | Free; Sync, Publish and a commercial license are paid options |
 
 Obsidian is the better choice when you need a phone, macOS, canvases or a workflow built on plugins.
@@ -119,6 +119,7 @@ All images are taken with `tools/shot.sh` on a copy of `fixtures/demo-vault`, an
 - **Daily notes.** "Open today's note" opens or creates the note of the day from its template, and a calendar in the left bar shows the month with the days that have a note (a dot when it has open tasks); a click or `Enter` on another day opens or creates its note the same way. The week starts with the language of the interface or with the day chosen in the settings.
 - **Files.** Focus is offered in the "Open with" menu of a file manager for Markdown files and folders; a file outside any vault opens as a loose note, saved in place. Files and folders dropped on the tree, or pasted into it after a copy in a file manager, are copied into the vault without overwriting anything. `Ctrl C` in the tree puts notes and folders on the clipboard for a file manager, and an item dragged out of the tree is copied to the application under the pointer (Wayland only).
 - **Search.** A persistent trigram index with `"phrase"`, `a OR b`, `-excluded`, `/regex/`, `tag:`, `path:`, `file:`, `title:`, `heading:`, `task:` and `prop:`, replace across the vault, and a fuzzy palette (Ctrl K). Search by meaning, off by default, finds notes by what they say with an embeddings model on your own machine (Ollama, LM Studio or a llama.cpp server): Focus refuses any address that is not on the machine, and the vectors stay in its cache, outside the vault.
+- **Sync.** A vault syncs through a private git repository on GitHub, Forgejo, Gitea or any git server: when it opens, at an interval, after a pause in your changes, on demand and when Focus closes. A note changed on two devices keeps your text and gets the other version in a copy to merge in "Versions"; many deletions at once wait for your answer; every version the sync replaces is kept in "Versions".
 - **Graph.** The whole vault, and a local graph in the right bar.
 - **Assistant.** DeepSeek, OpenCode, OpenAI, Anthropic, Ollama, LM Studio, vLLM or any server of the OpenAI chat completions format, with streaming, reasoning, tool calls and assisted search. Secrets are masked before anything is sent, the context sent is shown as chips, and every write proposed by the assistant waits for confirmation. One switch in the settings turns every AI feature off.
 - **MCP server and agents.** `focus-mcp` serves the vault to Claude Code, Codex CLI, Gemini CLI, Cursor and other clients, read only by default.
@@ -206,15 +207,25 @@ install -Dm644 focus.desktop ~/.local/share/applications/focus.desktop
 | `FOCUS_CONFIG_DIR` | settings folder; in script mode the only place settings are read and written |
 | `FOCUS_CACHE_DIR` | root of the per-vault caches (default `$XDG_CACHE_HOME/focus`) |
 | `DEEPSEEK_API_KEY` | API key; wins over the keyring and the key file |
+| `FOCUS_SYNC_TOKEN` | access token of the sync; wins over the keyring |
+| `FOCUS_GIT` | the git program the sync runs (default `git` on the `PATH`) |
 | `FOCUS_PROFILE=1` | prints start-up timings |
 
-Optional programs: a Chromium based browser on the `PATH`, which prints PDF exports with the layout of the HTML page (without one, Focus writes the PDF itself), and `secret-tool` to keep the API key in the system keyring.
+Optional programs: a Chromium based browser on the `PATH`, which prints PDF exports with the layout of the HTML page (without one, Focus writes the PDF itself), `secret-tool` to keep the API key and the sync token in the system keyring, and `git` for the sync.
 
 Tests and checks:
 
 ```
-cargo test -j 3 -p focus-core -p focus-search -p focus-md -p focus-ai -p focus-ops -p focus-i18n -p focus-mcp
+cargo test -j 3 -p focus-core -p focus-search -p focus-md -p focus-ai -p focus-ops -p focus-i18n -p focus-mcp -p focus-sync
 cargo clippy --all-targets -j 3
+```
+
+The tests of `focus-sync` run git against local repositories. `tests/live.rs` runs two devices against a real server, conflicts and deletions included; it creates the repository and pushes to it, so it only runs when asked, on a scratch repository you delete after:
+
+```
+FOCUS_SYNC_LIVE_FORGE=forgejo FOCUS_SYNC_LIVE_SERVER=https://git.example.org \
+FOCUS_SYNC_LIVE_REPOSITORY=you/focus-sync-scratch FOCUS_SYNC_LIVE_TOKEN=... \
+cargo test -p focus-sync --test live -- --ignored
 ```
 
 ## Getting started
@@ -237,15 +248,40 @@ The full list is in `locales/en/templates/help/keyboard-shortcuts.md`.
 
 ## Backup and sync
 
-Focus neither syncs nor backs up a vault: both are up to you, with the tools you choose. A vault is a folder of files, so any tool that syncs a folder works with it, and Focus is made to live next to one:
+Focus syncs a vault itself [through git](#sync-through-git), or leaves the sync to the tool you choose: a vault is a folder of files, so any tool that syncs a folder works with it, and Focus is made to live next to one. It does not back up a vault. With any sync:
 
 - a note rewritten on disk while it is open reloads, and the text it showed is kept as a version first;
 - when you had unsaved changes, a banner offers "Reload", "Keep my version", "Keep both" and "Merge", and no conflict marker is ever written into a note;
-- the conflict copies left by Syncthing and Obsidian Sync are listed in "Versions" beside the note, where "Merge" shows the copy next to the note, lets you take each differing block from one side or both, saves into the note (refused if the note changed on disk meanwhile) and then offers to move the copy to the trash.
+- the conflict copies left by Focus, Syncthing and Obsidian Sync are listed in "Versions" beside the note, where "Merge" shows the copy next to the note, lets you take each differing block from one side or both, saves into the note (refused if the note changed on disk meanwhile) and then offers to move the copy to the trash.
 
 Focus keeps nothing of its own in the vault: settings, caches and note versions are in `~/.config/focus/`, `~/.cache/focus/` and `~/.local/share/focus/`, and stay on each machine. Obsidian rewrites `.obsidian/workspace.json` and `.obsidian/workspace-mobile.json` as you move around in it; leaving those two files out of the sync avoids needless conflicts. Folders whose name starts with a dot, such as Syncthing's `.stversions`, are not read as notes.
 
-### Sync
+### Sync through git
+
+Settings, Sync, for the open vault (each vault has its own settings and repository):
+
+1. Turn on "Sync this vault" and choose the service: GitHub, Forgejo, Gitea, or Other git for any address git accepts, SSH included.
+2. For Forgejo and Gitea, write the server address, such as `https://codeberg.org`. Write the repository as `owner/name`.
+3. Paste an access token and press Enter. "Create a token" opens the page of the service. GitHub: a fine-grained token limited to the repository, with Contents in read and write. Forgejo and Gitea: `write:repository` and `read:user`, plus `write:user` to create the repository from Focus.
+4. "Check" tests the token, the repository and the access of git without changing anything. If the repository does not exist, "Create the repository" creates it, private.
+
+The first sync turns the vault into a git repository if it is not one, and an empty folder receives the notes of the repository. A folder that is already a git repository keeps its history; one that sits inside another repository is refused.
+
+A sync saves the open notes, records the changes in a commit that names the device, brings in the changes of the server, merges them and sends the result. It runs when the vault opens, every 5 minutes, 60 seconds after the last change, on demand (the status bar, the palette or the settings) and when Focus closes, at most 10 seconds then. Each of these can be changed or turned off, and the direction can be one way: "Receive only" never sends anything, "Send only" stops when the server has news. The status bar shows the last sync, the conflict copies waiting and the errors; an error is shown once, not at every attempt.
+
+Nothing is lost:
+
+- Local changes are committed before anything comes in, and Focus never forces a push nor rewrites the history: every state that was synced stays in the history of the repository, on the server and on each device.
+- When a note changed on both sides, the note keeps your text and the other version goes into a copy next to it, `Plan (Sync conflict laptop 20261218193000).md`, which "Versions" merges block by block. You can choose to keep this device or the server instead; the version set aside is then kept in "Versions". No conflict marker is written into a note.
+- A change always wins over a deletion: a note edited on one device and deleted on another stays, with the edit.
+- When the sync replaces a note, its previous text is kept in "Versions", marked "Before a sync replaced it"; a note it deletes stays in the git history.
+- When one sync would delete more than 10 files, on the server because they were deleted here, or here because another device deleted them, the deletions wait and Focus asks: bring them back or delete them on the server too, or keep them or delete them here too. Kept files are sent back to the server. A renamed folder is not a deletion. The limit is a setting; 0 asks for every deletion.
+- A sync cut off in the middle of a merge, by a crash or a power loss, is finished at the next one, and a note typed into meanwhile is kept as a copy. A stop asked when Focus closes only interrupts the network steps, never a commit or a merge.
+- Files larger than 50 MB and the patterns of "Leave out" (by default the two Obsidian workspace files) stay on the device. A file the repository already holds keeps syncing until it is removed from the repository: leaving it out never deletes it on the other devices.
+
+The token is kept in the system keyring, or read from `FOCUS_SYNC_TOKEN`. It goes to git as an HTTP header for its own server only, never in an address, a command line or `.git/config`. Focus needs `git` on the `PATH` (or `FOCUS_GIT`); without a token, git uses its own credentials, so SSH keys and credential helpers keep working.
+
+### Other ways to sync
 
 | Tool | Desktop | Phone, with Obsidian | Cost |
 |---|---|---|---|
@@ -254,7 +290,7 @@ Focus keeps nothing of its own in the vault: settings, caches and note versions 
 | [Proton Drive](https://proton.me/drive) | The official application on Windows and macOS; on Linux, no official sync client yet: the official command line tool uploads and downloads, and rclone has an unofficial `protondrive` backend | No sync of a local folder | Free plan, paid plans for more storage |
 | S3 or WebDAV storage | [`rclone bisync`](https://rclone.org/bisync/) | The Remotely Save plugin | Set by the provider; free when self-hosted |
 | [Obsidian Sync](https://obsidian.md/sync) | `obsidian-headless` (open beta, Node.js 22 or newer), with no Obsidian window | Obsidian | Paid |
-| git | Any git client, by hand or on a timer | Possible; conflicts are resolved by hand | Free |
+| git | Focus itself, or any git client by hand or on a timer | The Obsidian Git community plugin, whose mobile support is marked experimental | Free; GitHub, Codeberg or a server of your own |
 
 Syncthing needs no server: two devices sync whenever both are on. A device that stays on, a machine at home or a server, lets the others sync without being on at the same time, and it can be declared untrusted so that it keeps only an encrypted copy.
 
@@ -265,7 +301,7 @@ A client that can leave files online only, such as Nextcloud with virtual files,
 A sync carries a deletion or a damaged file to every device. A backup is a copy the sync cannot reach, kept with its history:
 
 - a snapshot tool such as [restic](https://restic.net) or [borg](https://www.borgbackup.org) on a timer, to another disk or another machine;
-- a git repository of the vault, committed on a timer and pushed to another machine;
+- a git repository of the vault, committed on a timer and pushed to another machine; the sync of Focus does this, and its history gives back any state it synced, but not the files it leaves out;
 - Syncthing's file versioning on one device, which keeps replaced and deleted files in `.stversions`.
 
 The note versions of Focus are not a backup. They hold the previous text of a note Focus replaced or saw replaced, at most one every 5 minutes, 14 days and 200 MB per vault by default, on that machine only.
@@ -282,7 +318,7 @@ The help note "Connect an agent to Focus" (Help menu) gives the command for each
 
 ## Security
 
-Focus has no telemetry and makes no network call at start unless you turned update offers on: it then requests the list of the latest release from GitHub, with no identifier. Provider keys stay in the environment or the system keyring (the DeepSeek key may also be in a file of mode 0600), never in the settings. Writes proposed by the assistant wait for confirmation.
+Focus has no telemetry and makes no network call at start unless you turned update offers on: it then requests the list of the latest release from GitHub, with no identifier. Provider keys stay in the environment or the system keyring (the DeepSeek key may also be in a file of mode 0600), never in the settings. Writes proposed by the assistant wait for confirmation. The sync contacts only the server you set, and its token stays in the keyring.
 
 A vault received from someone else cannot make Focus write outside it. Focus runs nothing from `.obsidian/`, writes no file there when a vault opens, and reads only settings from it: attachment folder, link style, templates and daily notes folders, bookmarks and property types. A write whose folder resolves outside the vault through a symbolic link is refused, an attachment folder that climbs out of the vault falls back to its root, and a symbolic link already at the place of a new note or of a temporary file is never followed. Symbolic links to files outside the vault are not indexed unless you turn that on.
 
@@ -306,6 +342,7 @@ Service crates have no dependency on GPUI.
 | `focus-mcp` | the vault tools shared by the assistant and the `focus-mcp` program |
 | `focus-i18n` | Fluent translations, language, direction, number and date formats |
 | `focus-update` | latest release, signature and checksum verification, replacement of the programs in place |
+| `focus-sync` | sync of a vault through git: commit, fetch, merge, conflict copies, deletion guard, push; the GitHub, Forgejo and Gitea API |
 | `focus-kit` | design tokens, embedded fonts, icons, base components, mirroring helpers |
 | `focus-view-*` | reading, search, graph, AI, Ops, transfer and vault screens |
 | `app` | the `focus` binary: window, shell, tabs, editor, palette, settings |
