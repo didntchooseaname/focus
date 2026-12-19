@@ -75,6 +75,7 @@ ui-cmd-orphan-attachments = Find orphan attachments
 ui-cmd-copy-html = Copy the note as HTML
 ui-cmd-copy-markdown = Copy the note as Markdown
 ui-cmd-versions = Show the versions of the note
+ui-cmd-sync-now = Sync the vault now
 ui-cmd-merge-note = Merge current note with another note…
 ui-cmd-extract-selection = Extract into a note…
 ui-cmd-move-block-up = Move the block up

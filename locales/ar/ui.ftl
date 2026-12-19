@@ -75,6 +75,7 @@ ui-cmd-orphan-attachments = البحث عن المرفقات اليتيمة
 ui-cmd-copy-html = نسخ الملاحظة بصيغة HTML
 ui-cmd-copy-markdown = نسخ الملاحظة بصيغة Markdown
 ui-cmd-versions = عرض إصدارات الملاحظة
+ui-cmd-sync-now = مزامنة الخزنة الآن
 ui-cmd-merge-note = دمج الملاحظة الحالية مع ملاحظة أخرى…
 ui-cmd-extract-selection = استخراج إلى ملاحظة…
 ui-cmd-move-block-up = نقل الكتلة إلى الأعلى

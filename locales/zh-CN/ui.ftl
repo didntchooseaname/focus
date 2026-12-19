@@ -75,6 +75,7 @@ ui-cmd-orphan-attachments = 查找孤立附件
 ui-cmd-copy-html = 将笔记复制为 HTML
 ui-cmd-copy-markdown = 将笔记复制为 Markdown
 ui-cmd-versions = 查看笔记的历史版本
+ui-cmd-sync-now = 立即同步库
 ui-cmd-merge-note = 将当前笔记与另一篇笔记合并…
 ui-cmd-extract-selection = 提取到笔记…
 ui-cmd-move-block-up = 上移块

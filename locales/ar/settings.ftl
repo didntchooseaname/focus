@@ -513,3 +513,118 @@ settings-option-week-language = حسب اللغة
 settings-option-week-monday = الاثنين
 settings-option-week-sunday = الأحد
 settings-option-week-saturday = السبت
+
+settings-section-sync = المزامنة
+settings-unit-s = ث
+settings-unit-files = ملفات
+settings-option-sync-github = GitHub
+settings-option-sync-forgejo = Forgejo
+settings-option-sync-gitea = Gitea
+settings-option-sync-other = git آخر
+settings-option-sync-both = في الاتجاهين
+settings-option-sync-receive = الاستقبال فقط
+settings-option-sync-send = الإرسال فقط
+settings-option-sync-keep-both = الاحتفاظ بالنسختين
+settings-option-sync-keep-local = الاحتفاظ بهذا الجهاز
+settings-option-sync-keep-remote = الاحتفاظ بالخادم
+settings-sync-vault-label = هذه الخزنة
+settings-sync-vault-desc = إعدادات المزامنة خاصة بالخزنة المفتوحة. كل خزنة تُزامَن مع مستودعها الخاص.
+settings-sync-enabled-label = مزامنة هذه الخزنة
+settings-sync-enabled-desc = يحفظ الملاحظات في مستودع git خاص على GitHub أو Forgejo أو Gitea، ويجلب التغييرات التي أجريتها على أجهزتك الأخرى. يتطلب git على هذا الحاسوب.
+settings-sync-service-label = الخدمة
+settings-sync-service-desc = مكان المستودع. يقبل git آخر أي عنوان يقبله git، مثل عنوان SSH، ويستخدم بيانات اعتماد git.
+settings-sync-server-label = الخادم
+settings-sync-server-desc = عنوان Forgejo أو Gitea الخاص بك، مثل https://git.example.org. لـ Codeberg: https://codeberg.org.
+settings-sync-server-placeholder = https://git.example.org
+settings-sync-repository-label = المستودع
+settings-sync-repository-desc = المالك والاسم، مثل ana/notes، أو العنوان الكامل مع git آخر. اجعله خاصًا: فهو يحوي كل الملاحظات.
+settings-sync-repository-placeholder = owner/notes
+settings-sync-token-label = رمز الوصول
+settings-sync-token-desc = الصق رمزًا واضغط Enter. يُحفظ في حلقة مفاتيح النظام، ولا يُكتب أبدًا في ملف الإعدادات. GitHub: رمز fine-grained مع Contents قراءة وكتابة على المستودع. Forgejo وGitea: write:repository وread:user، وwrite:user لإنشاء المستودع من هنا.
+settings-sync-token-placeholder = الصق رمزًا
+settings-sync-token-status-label = الرمز
+settings-sync-token-status-desc = الرمز الذي يستخدمه Focus لهذا الخادم.
+settings-sync-connection-label = الاتصال
+settings-sync-connection-desc = يتحقق من الرمز والمستودع ووصول git، دون تغيير أي شيء.
+settings-sync-status-label = آخر مزامنة
+settings-sync-status-desc = ما فعلته آخر مزامنة على هذا الجهاز.
+settings-sync-now-label = المزامنة الآن
+settings-sync-now-desc = يحفظ الملاحظات المفتوحة، ويسجل التغييرات، ويجلب تغييرات الخادم ويرسل الباقي. متاح أيضًا في لوحة الأوامر وشريط الحالة.
+settings-sync-now-action = مزامنة
+settings-sync-branch-label = الفرع
+settings-sync-branch-desc = الفرع الذي تزامنه كل الأجهزة. تنشئه أول مزامنة على الخادم إن لم يكن موجودًا.
+settings-sync-direction-label = الاتجاه
+settings-sync-direction-desc = الاستقبال فقط لا يرسل شيئًا أبدًا، لجهاز يقرأ فقط. الإرسال فقط يتوقف حين يكون على الخادم تغييرات ليست على هذا الجهاز.
+settings-sync-conflicts-label = حين تتغير ملاحظة على الجانبين
+settings-sync-conflicts-desc = الاحتفاظ بالنسختين يترك نصك في الملاحظة ويضع النسخة الأخرى في نسخة بجانبها، لدمجها في الإصدارات. الخياران الآخران يحتفظان بجانب واحد؛ وتبقى النسخة المستبعدة في الإصدارات وفي سجل git. التعديل يغلب الحذف دائمًا.
+settings-sync-confirm-deletions-label = السؤال قبل حذف أكثر من
+settings-sync-confirm-deletions-desc = حين تحذف مزامنة واحدة ملفات أكثر من هذا العدد، هنا أو من جهاز آخر، تنتظر جوابك ولا يُحذف شيء. إعادة تسمية مجلد ليست حذفًا. 0 يسأل عن كل حذف.
+settings-sync-interval-label = المزامنة كل
+settings-sync-interval-desc = 0 يزامن فقط في المناسبات أدناه.
+settings-sync-after-change-label = بعد تغيير، الانتظار
+settings-sync-after-change-desc = يزامن حين لا تتغير الملاحظات طوال هذه المدة. 0 يوقفه.
+settings-sync-on-open-label = المزامنة عند فتح الخزنة
+settings-sync-on-open-desc = يجلب تغييرات الأجهزة الأخرى قبل أن تبدأ الكتابة.
+settings-sync-on-close-label = المزامنة عند إغلاق Focus
+settings-sync-on-close-desc = يرسل آخر التغييرات قبل الخروج. ينتظر Focus عشر ثوانٍ على الأكثر.
+settings-sync-device-label = اسم الجهاز
+settings-sync-device-desc = يُكتب في الإيداعات وفي أسماء نسخ التعارض. إن تُرك فارغًا يُستخدم اسم هذا الحاسوب.
+settings-sync-device-placeholder = اسم هذا الحاسوب
+settings-sync-message-label = رسالة الإيداع
+settings-sync-message-desc = تُستبدل { "{device}" } و{ "{date}" } و{ "{count}" } باسم الجهاز والتاريخ وعدد الملفات.
+settings-sync-max-file-label = أكبر ملف
+settings-sync-max-file-desc = الملفات الأكبر تبقى على هذا الجهاز. يرفض GitHub الملفات التي تتجاوز 100 ميغابايت.
+settings-sync-leave-out-label = الاستثناء
+settings-sync-leave-out-desc = نمط في كل سطر، كما في .gitignore. الملفات المطابقة تبقى على هذا الجهاز؛ أما الملف الموجود في المستودع فيبقى متزامنًا حتى يُحذف منه.
+settings-text-refused-sync-server = اكتب عنوانًا يبدأ بـ https://. لا يعمل http:// إلا على هذا الحاسوب.
+settings-text-refused-branch = اسم الفرع بلا مسافات، ولا يحوي ~ ^ : ? * [ \ ولا نقطتين متتاليتين.
+settings-text-refused-device = 40 حرفًا على الأكثر، دون / \ ( أو ).
+settings-sync-connection-idle = لم يُتحقق بعد.
+settings-sync-checking = جارٍ التحقق…
+settings-sync-creating = جارٍ إنشاء المستودع…
+settings-sync-check = تحقق
+settings-sync-create = إنشاء المستودع
+settings-sync-open-page = فتح على الخادم
+settings-sync-running = جارٍ المزامنة…
+settings-sync-connection-refused = رفض الخادم الرمز. تأكد من نسخه كاملًا ومن أنه لم تنتهِ صلاحيته.
+settings-sync-connection-forbidden = ينقص الرمز صلاحية: { $detail }
+settings-sync-connection-network = تعذر الوصول إلى الخادم: { $detail }
+settings-sync-connection-incomplete = املأ الخدمة والخادم والمستودع أولًا.
+settings-sync-connection-created = أُنشئ { $repository } خاصًا. ترسل أول مزامنة الملاحظات.
+settings-sync-connection-missing = { $repository } غير موجود بعد، أو لا يراه هذا الرمز.
+settings-sync-connection-read-only = يستطيع هذا الرمز قراءة { $repository } لكن لا يستطيع الكتابة فيه.
+settings-sync-connection-private = { $repository } خاص، والرمز يصل إليه.
+settings-sync-connection-public = { $repository } عام: يستطيع أي شخص قراءة الملاحظات.
+settings-sync-connection-git = يصل git إلى المستودع.
+settings-sync-connection-new-branch = تنشئ أول مزامنة الفرع { $branch }.
+settings-sync-token-no-server = املأ الخادم أولًا.
+settings-sync-token-looking = جارٍ البحث في حلقة المفاتيح…
+settings-sync-token-environment = مأخوذ من FOCUS_SYNC_TOKEN.
+settings-sync-token-stored = يوجد رمز لـ { $server } في حلقة المفاتيح.
+settings-sync-token-none = لا رمز لـ { $server }. دون رمز، يستخدم git بيانات اعتماده.
+settings-sync-token-create = إنشاء رمز
+settings-sync-token-forget = إزالة
+settings-sync-token-store-failed = تعذر حفظ الرمز في حلقة المفاتيح. تأكد من أن خدمة حلقة المفاتيح تعمل، أو عيّن FOCUS_SYNC_TOKEN.
+settings-sync-vault-none = افتح خزنة لضبط مزامنتها.
+settings-sync-vault-looking = جارٍ فحص المجلد…
+settings-sync-vault-plain = { $path } ليس مستودع git بعد. تجعله أول مزامنة مستودعًا.
+settings-sync-vault-repository = مستودع git على { $branch }، والبعيد { $origin }. { $count ->
+        [zero] لا شيء ينتظر الإرسال.
+        [one] ملف واحد ينتظر الإرسال.
+        [two] ملفان ينتظران الإرسال.
+        [few] { $count } ملفات تنتظر الإرسال.
+        [many] { $count } ملفًا ينتظر الإرسال.
+       *[other] { $count } ملف ينتظر الإرسال.
+    }
+settings-sync-vault-new-origin = تجعل أول مزامنة البعيد origin يشير إلى { $url }.
+settings-sync-status-never = لا مزامنة بعد على هذا الجهاز.
+settings-sync-status-done = { $time }. ملفات مُرسلة: { $sent }. مُستقبلة: { $received }.
+settings-sync-status-failed = { $time }. { $detail }
+settings-sync-status-copies = { $count ->
+        [zero] لا نسخ تعارض تنتظر الدمج.
+        [one] نسخة تعارض واحدة تنتظر الدمج.
+        [two] نسختا تعارض تنتظران الدمج.
+        [few] { $count } نسخ تعارض تنتظر الدمج.
+        [many] { $count } نسخة تعارض تنتظر الدمج.
+       *[other] { $count } نسخة تعارض تنتظر الدمج.
+    }

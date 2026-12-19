@@ -75,6 +75,7 @@ ui-cmd-orphan-attachments = Trouver les pièces jointes orphelines
 ui-cmd-copy-html = Copier la note en HTML
 ui-cmd-copy-markdown = Copier la note en Markdown
 ui-cmd-versions = Afficher les versions de la note
+ui-cmd-sync-now = Synchroniser le coffre maintenant
 ui-cmd-merge-note = Fusionner la note courante avec une autre note…
 ui-cmd-extract-selection = Extraire dans une note…
 ui-cmd-move-block-up = Monter le bloc

@@ -67,6 +67,7 @@ macro_rules! embedded {
                 domain!($code, "errors"),
                 domain!($code, "export"),
                 domain!($code, "history"),
+                domain!($code, "sync"),
                 domain!($code, "help"),
             ],
             templates: &[

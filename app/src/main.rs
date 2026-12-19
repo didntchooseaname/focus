@@ -49,6 +49,7 @@ mod session;
 mod settings;
 mod shell;
 mod slash;
+mod sync;
 mod tab_keys;
 mod tab_order;
 #[cfg(test)]

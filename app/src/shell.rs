@@ -207,6 +207,7 @@ pub struct Shell {
     pub import: Option<focus_view_vault::ImportStatus>,
     pub history_error: Option<String>,
     pub updates: crate::update::Updates,
+    pub sync: crate::sync::Runtime,
     applied_history: Option<focus_core::HistoryConfig>,
     pub closed: Vec<crate::tab_keys::Closed>,
     pub tab_order: crate::tab_order::TabOrder,
@@ -366,6 +367,7 @@ impl Shell {
             import: None,
             history_error: None,
             updates: Default::default(),
+            sync: Default::default(),
             applied_history: None,
             closed: Vec::new(),
             tab_order: Default::default(),
@@ -377,6 +379,7 @@ impl Shell {
         shell._subscriptions.push(interceptor);
         shell._subscriptions.push(cx.on_app_quit(|this, cx| {
             this.flush_all(cx);
+            this.sync_at_quit(cx);
             async {}
         }));
         let closing = cx.entity().downgrade();
@@ -459,6 +462,10 @@ impl Shell {
                 .collect()
         };
         self.store.set_values(values.iter().map(|(k, v)| (*k, v)));
+        if let Some(root) = self.sync_prefs_vault() {
+            self.store
+                .set_vault_values(&root, values.iter().map(|(k, v)| (*k, v)));
+        }
         let session = self.session_now(cx);
         self.store.set_session(&session);
         self.saved_session = session;
@@ -625,6 +632,7 @@ impl Shell {
 
     pub fn load_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.pending += 1;
+        self.load_sync_prefs(&root, cx);
         self.vault_root = Some(root.clone());
         self.vault_error = None;
         self.survey_vault(root.clone(), cx);
@@ -836,6 +844,7 @@ impl Shell {
         self.mount_local_graph(window, cx);
         self.sync_ops(window, cx);
         self.sync_agent_socket(window, cx);
+        self.sync_vault_opened(cx);
         self.schedule_save(cx);
     }
 
@@ -851,6 +860,7 @@ impl Shell {
         };
         library.apply(&event);
         self.meaning_vault_event();
+        self.sync_vault_event(!matches!(event, VaultEvent::NoteChanged(_)), cx);
         match &event {
             VaultEvent::NoteChanged(id) | VaultEvent::NoteMoved { id, .. } => {
                 for tab in self.all_tabs() {
@@ -1593,6 +1603,7 @@ impl Shell {
             .library
             .as_ref()
             .and_then(|library| library.vault().history());
+        facts.sync = Some(self.sync_model(cx));
         facts.engagement = self.ops.as_ref().and_then(|ops| {
             ops.state
                 .read(cx)
@@ -1627,6 +1638,13 @@ impl Shell {
                 }
                 SettingsEvent::Action(crate::update::CHECK_NOW) => {
                     this.check_updates(true, cx).detach()
+                }
+                SettingsEvent::Action("sync.now") => {
+                    this.sync_now(crate::sync::Trigger::Manual, cx)
+                }
+                SettingsEvent::OpenAddress(address) => {
+                    let address = address.clone();
+                    this.open_address(&address, window, cx)
                 }
                 SettingsEvent::Action(_) => {}
             },
@@ -1826,6 +1844,9 @@ impl Shell {
         }
         if crate::meaning::KEYS.contains(&key) {
             self.sync_meaning(window, cx);
+        }
+        if key.starts_with("sync.") {
+            self.sync_pref_changed(key, cx);
         }
         self.apply_history_settings(cx);
         if key == "ai.enabled" {
@@ -2035,6 +2056,9 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ShowVersions, window, cx| {
                 this.show_active_versions(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &SyncNow, window, cx| this.sync_from_palette(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &MergeNote, window, cx| this.open_merge(None, window, cx)),
             )

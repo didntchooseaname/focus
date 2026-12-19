@@ -124,6 +124,9 @@ impl Store {
             let Some(default) = &setting.default else {
                 continue;
             };
+            if is_vault_setting(setting.key) {
+                continue;
+            }
             let typed = typed_value(s, setting.key, stored);
             let value = typed.or_else(|| {
                 stored
@@ -147,7 +150,7 @@ impl Store {
             _ => Map::new(),
         };
         for (key, value) in values {
-            if key == "ai.key" {
+            if key == "ai.key" || is_vault_setting(key) {
                 continue;
             }
             set_typed(&mut self.settings, key, value);
@@ -156,6 +159,69 @@ impl Store {
         self.settings
             .ui
             .insert("settings".into(), Json::Object(stored));
+    }
+
+    pub fn vault_values(&self, root: &Path) -> Vec<(&'static str, Value)> {
+        let stored = self
+            .settings
+            .ui
+            .get(VAULT_SETTINGS)
+            .and_then(|vaults| vaults.get(root.to_string_lossy().as_ref()))
+            .and_then(Json::as_object);
+        SETTINGS
+            .iter()
+            .filter(|setting| is_vault_setting(setting.key) && setting.key != SYNC_TOKEN)
+            .filter_map(|setting| {
+                let default = setting.default.as_ref()?;
+                let value = stored
+                    .and_then(|m| m.get(setting.key))
+                    .and_then(|j| from_json(j, default))
+                    .filter(|value| crate::settings::schema::Prefs::accepts(setting, value))
+                    .unwrap_or_else(|| default.clone());
+                Some((setting.key, value))
+            })
+            .collect()
+    }
+
+    pub fn has_vault_values(&self, root: &Path) -> bool {
+        self.settings
+            .ui
+            .get(VAULT_SETTINGS)
+            .and_then(|vaults| vaults.get(root.to_string_lossy().as_ref()))
+            .is_some()
+    }
+
+    pub fn set_vault_values<'a>(
+        &mut self,
+        root: &Path,
+        values: impl IntoIterator<Item = (&'static str, &'a Value)>,
+    ) {
+        let stored: Map<String, Json> = values
+            .into_iter()
+            .filter(|(key, _)| is_vault_setting(key) && *key != SYNC_TOKEN)
+            .filter(|(key, value)| {
+                crate::settings::schema::setting(key)
+                    .and_then(|setting| setting.default.as_ref())
+                    .is_some_and(|default| default != *value)
+            })
+            .map(|(key, value)| (key.to_string(), to_json(value)))
+            .collect();
+        let entry = self
+            .settings
+            .ui
+            .entry(VAULT_SETTINGS.to_string())
+            .or_insert_with(|| Json::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Json::Object(Map::new());
+        }
+        if let Json::Object(vaults) = entry {
+            let key = root.to_string_lossy().into_owned();
+            if stored.is_empty() {
+                vaults.remove(&key);
+            } else {
+                vaults.insert(key, Json::Object(stored));
+            }
+        }
     }
 
     pub fn session(&self) -> Session {
@@ -351,6 +417,12 @@ pub fn write(settings: &Settings) -> anyhow::Result<()> {
 }
 
 const SETTINGS_FILE: &str = "settings.json";
+const VAULT_SETTINGS: &str = "vault_settings";
+const SYNC_TOKEN: &str = "sync.token";
+
+pub fn is_vault_setting(key: &str) -> bool {
+    key.starts_with("sync.")
+}
 
 fn from_json(json: &Json, default: &Value) -> Option<Value> {
     Some(match default {

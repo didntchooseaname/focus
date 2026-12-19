@@ -9,6 +9,7 @@ pub enum Section {
     Appearance,
     Editor,
     Files,
+    Sync,
     Search,
     Graph,
     Ai,
@@ -19,11 +20,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::General,
         Section::Appearance,
         Section::Editor,
         Section::Files,
+        Section::Sync,
         Section::Search,
         Section::Graph,
         Section::Ai,
@@ -44,6 +46,7 @@ impl Section {
             Section::Appearance => Icon::SLIDERS,
             Section::Editor => Icon::PENCIL,
             Section::Files => Icon::LINK,
+            Section::Sync => Icon::GIT_BRANCH,
             Section::Search => Icon::SEARCH,
             Section::Graph => Icon::WAYPOINTS,
             Section::Ai => Icon::SPARKLES,
@@ -60,6 +63,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Editor => "editor",
             Section::Files => "files",
+            Section::Sync => "sync",
             Section::Search => "search",
             Section::Graph => "graph",
             Section::Ai => "ai",
@@ -195,7 +199,14 @@ impl Setting {
                 "placeholder",
                 matches!(
                     self.key,
-                    "ai.preprompt" | "ops.author" | "ops.library_folders" | "ops.variables"
+                    "ai.preprompt"
+                        | "ops.author"
+                        | "ops.library_folders"
+                        | "ops.variables"
+                        | "sync.server"
+                        | "sync.repository"
+                        | "sync.token"
+                        | "sync.device"
                 ) || base.ends_with("-provider-model"),
             ),
             action: read("action", matches!(self.control, Control::Action)),
@@ -250,6 +261,15 @@ pub const EXAM_PROFILES: &[&str] = &[
 ];
 
 pub const PROVIDER_NONE: &str = "settings-option-provider-none";
+
+pub const SYNC_SERVICES: &[&str] = &[
+    "settings-option-sync-github",
+    "settings-option-sync-forgejo",
+    "settings-option-sync-gitea",
+    "settings-option-sync-other",
+];
+
+pub const SYNC_LEAVE_OUT: &str = ".obsidian/workspace.json\n.obsidian/workspace-mobile.json";
 
 pub const SETTINGS: &[Setting] = &[
     setting!(
@@ -555,6 +575,122 @@ pub const SETTINGS: &[Setting] = &[
     ),
     setting!("files.history_used", Files, Info, None),
     setting!("files.history_clear", Files, Action, None),
+    setting!("sync.vault", Sync, Info, None),
+    setting!("sync.enabled", Sync, Toggle, Some(V::Bool(false))),
+    setting!(
+        "sync.service",
+        Sync,
+        Choice(SYNC_SERVICES),
+        Some(V::Choice(0))
+    ),
+    setting!(
+        "sync.server",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!(
+        "sync.repository",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!(
+        "sync.token",
+        Sync,
+        Text { secret: true },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!("sync.token_status", Sync, Info, None),
+    setting!("sync.connection", Sync, Info, None),
+    setting!("sync.status", Sync, Info, None),
+    setting!("sync.now", Sync, Action, None),
+    setting!(
+        "sync.branch",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("main")))
+    ),
+    setting!(
+        "sync.direction",
+        Sync,
+        Choice(&[
+            "settings-option-sync-both",
+            "settings-option-sync-receive",
+            "settings-option-sync-send"
+        ]),
+        Some(V::Choice(0))
+    ),
+    setting!(
+        "sync.conflicts",
+        Sync,
+        Choice(&[
+            "settings-option-sync-keep-both",
+            "settings-option-sync-keep-local",
+            "settings-option-sync-keep-remote"
+        ]),
+        Some(V::Choice(0))
+    ),
+    setting!(
+        "sync.confirm_deletions",
+        Sync,
+        Number {
+            min: 0.,
+            max: 100000.,
+            unit: "files"
+        },
+        Some(V::Number(10.))
+    ),
+    setting!(
+        "sync.interval",
+        Sync,
+        Number {
+            min: 0.,
+            max: 1440.,
+            unit: "min"
+        },
+        Some(V::Number(5.))
+    ),
+    setting!(
+        "sync.after_change",
+        Sync,
+        Number {
+            min: 0.,
+            max: 3600.,
+            unit: "s"
+        },
+        Some(V::Number(60.))
+    ),
+    setting!("sync.on_open", Sync, Toggle, Some(V::Bool(true))),
+    setting!("sync.on_close", Sync, Toggle, Some(V::Bool(true))),
+    setting!(
+        "sync.device",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("")))
+    ),
+    setting!(
+        "sync.message",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed("Sync from {device}")))
+    ),
+    setting!(
+        "sync.max_file",
+        Sync,
+        Number {
+            min: 1.,
+            max: 2000.,
+            unit: "mb"
+        },
+        Some(V::Number(50.))
+    ),
+    setting!(
+        "sync.leave_out",
+        Sync,
+        Text { secret: false },
+        Some(V::Text(Cow::Borrowed(SYNC_LEAVE_OUT)))
+    ),
     setting!(
         "search.accents",
         Search,
@@ -977,6 +1113,22 @@ pub fn text_refusal(key: &str, text: &str) -> Option<&'static str> {
             (host.is_none_or(|h| h.is_empty() || h.contains(char::is_whitespace)))
                 .then_some("settings-text-refused-url")
         }
+        "sync.server" => (!text.trim().is_empty()
+            && focus_sync::forge::server_address(text).is_none())
+        .then_some("settings-text-refused-sync-server"),
+        "sync.branch" => {
+            let name = text.trim();
+            (name.is_empty()
+                || name.starts_with(['-', '/', '.'])
+                || name.ends_with(['/', '.'])
+                || name.contains("..")
+                || name.contains(|c: char| {
+                    c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c)
+                }))
+            .then_some("settings-text-refused-branch")
+        }
+        "sync.device" => (text.chars().count() > 40 || text.contains(['/', '\\', '(', ')']))
+            .then_some("settings-text-refused-device"),
         "ai.model" | "search.semantic_model" => text
             .trim()
             .is_empty()
@@ -1174,6 +1326,7 @@ mod tests {
             include_str!("mcp_editor.rs"),
             include_str!("shortcuts.rs"),
             include_str!("transfer.rs"),
+            include_str!("sync_page.rs"),
         ] {
             for part in source.split("\"settings-").skip(1) {
                 let name = part.split('"').next().unwrap_or_default();

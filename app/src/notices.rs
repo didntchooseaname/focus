@@ -43,6 +43,8 @@ pub(crate) fn shorten_paths(text: &str, root: Option<&Path>, home: Option<&Path>
 pub enum NoticeAction {
     OpenFile(PathBuf),
     CopyPath(String),
+    Review(PathBuf),
+    Sync(crate::sync::Answer),
 }
 
 impl NoticeAction {
@@ -50,6 +52,8 @@ impl NoticeAction {
         focus_i18n::t(match self {
             NoticeAction::OpenFile(_) => "ui-notice-open",
             NoticeAction::CopyPath(_) => "ui-notice-copy-path",
+            NoticeAction::Review(_) => "sync-notice-review",
+            NoticeAction::Sync(answer) => answer.label(),
         })
     }
 }
@@ -96,13 +100,34 @@ impl Shell {
         actions: Vec<NoticeAction>,
         cx: &mut Context<Self>,
     ) {
+        self.show_notice(tone, text, actions, false, cx);
+    }
+
+    pub fn notify_until_answered(
+        &mut self,
+        tone: Tone,
+        text: NoticeText,
+        actions: Vec<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_notice(tone, text, actions, true, cx);
+    }
+
+    fn show_notice(
+        &mut self,
+        tone: Tone,
+        text: NoticeText,
+        actions: Vec<NoticeAction>,
+        lasting: bool,
+        cx: &mut Context<Self>,
+    ) {
         let notices = &mut self.notices;
         notices
             .shown
             .retain(|notice| !(notice.tone == tone && notice.text == text));
         let id = notices.next;
         notices.next += 1;
-        let left = (tone != Tone::Danger).then_some(focus_kit::motion::TOAST);
+        let left = (tone != Tone::Danger && !lasting).then_some(focus_kit::motion::TOAST);
         notices.shown.push(Notice {
             id,
             tone,
@@ -174,8 +199,15 @@ impl Shell {
         cx.notify();
     }
 
-    fn run_notice_action(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
+    fn run_notice_action(
+        &mut self,
+        action: NoticeAction,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
+            NoticeAction::Review(path) => self.review_sync_copy(&path, window, cx),
+            NoticeAction::Sync(answer) => self.answer_deletions(answer, cx),
             NoticeAction::OpenFile(path) => self.open_document(&path, cx),
             NoticeAction::CopyPath(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -202,8 +234,8 @@ impl Shell {
                     toast.action(
                         Button::new(("notice-action", id as usize * 4 + n), action.label())
                             .kind(ButtonKind::Ghost)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_notice_action(action.clone(), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_notice_action(action.clone(), window, cx)
                             })),
                     )
                 },

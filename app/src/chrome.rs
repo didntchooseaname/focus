@@ -551,6 +551,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| this.show_trust(window, cx))),
                 )
             })
+            .when_some(self.render_sync_status(cx), |this, sync| this.child(sync))
             .when_some(model, |this, model| match model {
                 Some(model) => this.child(item().mono_sm_in_row().child(model)),
                 None => this.child(

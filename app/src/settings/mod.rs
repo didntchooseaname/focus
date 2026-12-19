@@ -5,6 +5,7 @@ mod mcp_editor;
 mod recent;
 pub mod schema;
 pub mod shortcuts;
+mod sync_page;
 mod transfer;
 
 use focus_kit::field::set_field_value;
@@ -40,6 +41,7 @@ pub struct Facts {
     pub recent: Vec<std::path::PathBuf>,
     pub engagement: Option<String>,
     pub history: Option<std::sync::Arc<focus_history::History>>,
+    pub sync: Option<Entity<crate::sync::SyncModel>>,
 }
 
 pub enum SettingsEvent {
@@ -47,6 +49,7 @@ pub enum SettingsEvent {
     OpenVault,
     SwitchVault(std::path::PathBuf),
     Action(&'static str),
+    OpenAddress(String),
 }
 
 const AI_WITHOUT_SWITCH: [&str; 6] = [
@@ -91,6 +94,7 @@ pub struct SettingsView {
     scroll: ScrollHandle,
     ai: ai_page::AiState,
     history: history_page::HistoryState,
+    sync: sync_page::SyncState,
     actions_draft: Option<actions_editor::Draft>,
     server_draft: Option<mcp_editor::ServerDraft>,
     server_checks: HashMap<String, mcp_editor::Check>,
@@ -109,7 +113,12 @@ pub struct SettingsView {
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
-const MULTILINE: &[&str] = &["ai.preprompt", "ops.variables", "ops.library_folders"];
+const MULTILINE: &[&str] = &[
+    "ai.preprompt",
+    "ops.variables",
+    "ops.library_folders",
+    "sync.leave_out",
+];
 
 fn format_number(value: f64) -> String {
     if value.fract() == 0. {
@@ -174,6 +183,9 @@ impl SettingsView {
                 if matches!(event, PrefsEvent::Changed("ai.provider")) {
                     this.provider_changed(cx);
                 }
+                if matches!(event, PrefsEvent::Changed("sync.service" | "sync.server")) {
+                    this.sync_service_changed(cx);
+                }
             }),
         );
         let mut inputs = HashMap::new();
@@ -223,6 +235,10 @@ impl SettingsView {
                     if key == "ai.provider_key" {
                         if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                             this.store_provider_key(window, cx);
+                        }
+                    } else if key == "sync.token" {
+                        if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                            this.store_sync_token(window, cx);
                         }
                     } else if key == "ai.key" {
                         if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
@@ -282,6 +298,7 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             ai: ai_page::AiState::new(),
             history: history_page::HistoryState::default(),
+            sync: sync_page::SyncState::default(),
             actions_draft: None,
             server_draft: None,
             server_checks: HashMap::new(),
@@ -296,6 +313,7 @@ impl SettingsView {
         view.refresh_agents();
         view.refresh_history_size(cx);
         view.refresh_provider_key(cx);
+        view.start_sync_page(cx);
         view.migrate_server_secrets(cx);
         if let Ok(request) = std::env::var("FOCUS_SETTINGS_OPEN") {
             view.open_for_capture(&request, window, cx);
@@ -653,6 +671,7 @@ impl SettingsView {
             Control::Action => self
                 .ai_action(key, cx)
                 .or_else(|| self.history_action(key, cx))
+                .or_else(|| self.sync_action(key, cx))
                 .unwrap_or_else(|| {
                     Button::new(
                         key,
@@ -676,13 +695,16 @@ impl SettingsView {
             Control::Custom if key == "ai.actions" => self.render_actions(cx),
             Control::Custom if key == "ai.mcp_servers" => self.render_servers(cx),
             Control::Custom | Control::Stored => div().into_any_element(),
-            Control::Info => self.ai_info(key, cx).unwrap_or_else(|| {
-                div()
-                    .mono()
-                    .text_color(t.ink_2)
-                    .child(self.info(key))
-                    .into_any_element()
-            }),
+            Control::Info => self
+                .ai_info(key, cx)
+                .or_else(|| self.sync_info(key, cx))
+                .unwrap_or_else(|| {
+                    div()
+                        .mono()
+                        .text_color(t.ink_2)
+                        .child(self.info(key))
+                        .into_any_element()
+                }),
             _ => div().into_any_element(),
         }
     }
@@ -959,6 +981,7 @@ impl Render for SettingsView {
             .iter()
             .filter(|s| s.shown())
             .filter(|s| self.applies_to_provider(s.key, cx))
+            .filter(|s| self.applies_to_sync(s.key, cx))
             .filter(|s| {
                 if searching {
                     let text = s.text();
