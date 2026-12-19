@@ -2008,6 +2008,11 @@ impl Shell {
                     window.dispatch_action(Box::new(crate::actions::OpsNewEngagement), cx)
                 }
                 "capture" => window.dispatch_action(Box::new(crate::actions::QuickCapture), cx),
+                "sync.now" => self.sync_now(crate::sync::Trigger::Manual, cx),
+                "sync.restore" => self.answer_deletions(crate::sync::Answer::Restore, cx),
+                "sync.send" => self.answer_deletions(crate::sync::Answer::Send, cx),
+                "sync.keep" => self.answer_deletions(crate::sync::Answer::Keep, cx),
+                "sync.apply" => self.answer_deletions(crate::sync::Answer::Apply, cx),
                 other => return Err(format!("no scripted action for {other}")),
             },
             Step::Set(key, text) => {
