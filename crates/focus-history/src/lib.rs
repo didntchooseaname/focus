@@ -76,6 +76,7 @@ pub enum Kind {
     External,
     Unsaved,
     Reload,
+    Sync,
 }
 
 impl Kind {
@@ -87,6 +88,7 @@ impl Kind {
             Kind::External => 'x',
             Kind::Unsaved => 'u',
             Kind::Reload => 'l',
+            Kind::Sync => 's',
         }
     }
 
@@ -98,6 +100,7 @@ impl Kind {
             "x" => Some(Kind::External),
             "u" => Some(Kind::Unsaved),
             "l" => Some(Kind::Reload),
+            "s" => Some(Kind::Sync),
             _ => None,
         }
     }

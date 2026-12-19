@@ -885,6 +885,7 @@ fn kind_label(kind: Kind) -> String {
         Kind::External => "history-kind-external",
         Kind::Unsaved => "history-kind-unsaved",
         Kind::Reload => "history-kind-reload",
+        Kind::Sync => "history-kind-sync",
     })
 }
 
@@ -892,8 +893,10 @@ fn copy_label(copy: &ConflictCopy) -> String {
     let (key, device) = match (copy.origin, &copy.device) {
         (CopyOrigin::Syncthing, Some(device)) => ("history-copy-syncthing-device", device),
         (CopyOrigin::ObsidianSync, Some(device)) => ("history-copy-obsidian-device", device),
+        (CopyOrigin::FocusSync, Some(device)) => ("history-copy-sync-device", device),
         (CopyOrigin::Syncthing, None) => return tr("history-copy-syncthing"),
         (CopyOrigin::ObsidianSync, None) => return tr("history-copy-obsidian"),
+        (CopyOrigin::FocusSync, None) => return tr("history-copy-sync"),
     };
     t_args(key, &[("device", Arg::Str(device))])
 }

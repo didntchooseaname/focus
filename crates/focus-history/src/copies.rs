@@ -2,6 +2,7 @@
 pub enum CopyOrigin {
     Syncthing,
     ObsidianSync,
+    FocusSync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +17,9 @@ fn digits(text: &str, count: usize) -> bool {
 }
 
 pub fn conflict_copy(file_name: &str) -> Option<ConflictName> {
-    syncthing(file_name).or_else(|| obsidian_sync(file_name))
+    syncthing(file_name)
+        .or_else(|| obsidian_sync(file_name))
+        .or_else(|| focus_sync(file_name))
 }
 
 fn syncthing(name: &str) -> Option<ConflictName> {
@@ -70,6 +73,31 @@ fn obsidian_sync(name: &str) -> Option<ConflictName> {
         original: format!("{stem}{extension}"),
         origin: CopyOrigin::ObsidianSync,
         device: Some(device.to_string()),
+    })
+}
+
+fn focus_sync(name: &str) -> Option<ConflictName> {
+    const MARK: &str = " (Sync conflict ";
+    let at = name.rfind(MARK)?;
+    let stem = &name[..at];
+    let rest = &name[at + MARK.len()..];
+    let close = rest.rfind(')')?;
+    let (inner, extension) = (&rest[..close], &rest[close + 1..]);
+    let (device, stamp) = match inner.rsplit_once(' ') {
+        Some((device, stamp)) => (Some(device), stamp),
+        None => (None, inner),
+    };
+    if stem.is_empty()
+        || !digits(stamp, 14)
+        || device.is_some_and(|d| d.trim().is_empty())
+        || !(extension.is_empty() || extension.starts_with('.'))
+    {
+        return None;
+    }
+    Some(ConflictName {
+        original: format!("{stem}{extension}"),
+        origin: CopyOrigin::FocusSync,
+        device: device.map(str::to_string),
     })
 }
 
@@ -127,6 +155,30 @@ mod tests {
     }
 
     #[test]
+    fn focus_sync_names_with_and_without_a_device() {
+        assert_eq!(
+            found("Meeting notes (Sync conflict laptop 20261218193005).md"),
+            (
+                "Meeting notes.md".into(),
+                CopyOrigin::FocusSync,
+                Some("laptop".into())
+            )
+        );
+        assert_eq!(
+            found("Plan (draft) (Sync conflict Pixel 8 Pro 20261218193005).md"),
+            (
+                "Plan (draft).md".into(),
+                CopyOrigin::FocusSync,
+                Some("Pixel 8 Pro".into())
+            )
+        );
+        assert_eq!(
+            found("README (Sync conflict 20261218193005)"),
+            ("README".into(), CopyOrigin::FocusSync, None)
+        );
+    }
+
+    #[test]
     fn ordinary_names_are_not_copies() {
         for name in [
             "Meeting notes.md",
@@ -143,6 +195,10 @@ mod tests {
             "Note.sync-conflict-20241128-143005-.md",
             ".sync-conflict-20241128-143005-ABC.md",
             "Note (unsaved copy).md",
+            "Note (Sync conflict).md",
+            "Note (Sync conflict laptop 202612181930).md",
+            "Note (Sync conflict  20261218193005).md",
+            " (Sync conflict laptop 20261218193005).md",
         ] {
             assert_eq!(conflict_copy(name), None, "{name}");
         }
