@@ -185,6 +185,55 @@ pub mod provider_key {
     }
 }
 
+pub mod sync_token {
+    use super::*;
+
+    pub const ENV_VAR: &str = "FOCUS_SYNC_TOKEN";
+
+    fn attributes(server: &str) -> [&str; 6] {
+        ["service", "focus", "account", "sync", "server", server]
+    }
+
+    pub fn from_environment() -> bool {
+        std::env::var(ENV_VAR).is_ok_and(|value| !value.trim().is_empty())
+    }
+
+    pub fn load(server: &str) -> Option<String> {
+        if let Some(value) = std::env::var(ENV_VAR)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            return Some(value);
+        }
+        let value = String::from_utf8(keyring::lookup(
+            SECRET_TOOL,
+            &attributes(server),
+            LOOKUP_TIMEOUT,
+        )?)
+        .ok()?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+
+    pub fn store(server: &str, token: &str) -> anyhow::Result<()> {
+        let token = token.trim();
+        if token.is_empty() || server.is_empty() {
+            bail!("empty token or server");
+        }
+        keyring::store(
+            SECRET_TOOL,
+            &format!("Focus: sync token for {server}"),
+            &attributes(server),
+            token.as_bytes(),
+        )
+    }
+
+    pub fn delete(server: &str) {
+        keyring::clear(SECRET_TOOL, &attributes(server));
+    }
+}
+
 pub mod server_env {
     use super::*;
 
