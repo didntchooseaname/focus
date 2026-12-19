@@ -176,7 +176,7 @@ nix profile add github:didntchooseaname/focus
 nix run github:didntchooseaname/focus#focus-mcp -- --vault <path>
 ```
 
-No binary cache serves it: the first run compiles the workspace, 17 min with two cores on the development machine (2026-12-05). `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: leave "Offer updates" off and update with `nix profile upgrade --all`.
+No binary cache serves it: the first run compiles the workspace, 17 min with two cores on the development machine (2026-12-05). It is built with [crane](https://github.com/ipetkov/crane): the dependencies, the vendored GPUI included, are a derivation of their own, built again only when `Cargo.lock`, a manifest or `vendor/` changes, so a new commit compiles the workspace's crates alone. `nix flake check` also runs clippy (`-D warnings`) and rustfmt. `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: leave "Offer updates" off and update with `nix profile upgrade --all`.
 
 ### Updates
 
