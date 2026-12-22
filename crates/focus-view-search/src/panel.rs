@@ -2107,6 +2107,7 @@ fn field_row(field: Field, top: Pixels) -> Div {
 
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("search");
         let t = *cx.tokens();
         let clear = (!self.input.read(cx).value().is_empty()).then(|| {
             div()

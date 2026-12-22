@@ -735,6 +735,7 @@ impl OpsSidebar {
 
 impl Render for OpsSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("ops");
         let t = *cx.tokens();
         self.menus.sync(self.open != Open::None, window, cx);
         if self.generation != focus_i18n::generation() {

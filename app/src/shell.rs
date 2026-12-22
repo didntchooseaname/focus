@@ -793,7 +793,12 @@ impl Shell {
         }
     }
 
-    fn vault_loaded(&mut self, mut library: Library, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn vault_loaded(
+        &mut self,
+        mut library: Library,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(error) = library.history_error.take() {
             self.show_history_error(&error, cx);
         }
@@ -2316,6 +2321,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("shell");
         self.remember_focus_giver(window, cx);
         if !self.first_frame_seen {
             self.first_frame_seen = true;

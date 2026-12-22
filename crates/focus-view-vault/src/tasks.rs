@@ -253,6 +253,7 @@ impl TaskList {
 
 impl Render for TaskList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("tasks");
         let t = *cx.tokens();
         let selected = match self.filter {
             TaskFilter::Open => 0,

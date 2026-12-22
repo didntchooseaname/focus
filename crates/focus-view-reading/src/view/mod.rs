@@ -1923,6 +1923,7 @@ impl ReadingView {
 
 impl Render for ReadingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("note");
         let t = *cx.tokens();
         self.read_frame(window, cx);
         self.keep_caret_line();

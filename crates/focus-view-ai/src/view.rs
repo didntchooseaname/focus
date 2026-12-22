@@ -69,6 +69,7 @@ pub(crate) fn summarize_arguments(arguments: &str) -> String {
 
 impl Render for AiPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("ai");
         let t = *cx.tokens();
         let dir = Dir::current();
         if self.placeholder_generation != focus_i18n::generation() {

@@ -350,6 +350,7 @@ fn remove(list: &mut Vec<PathBuf>, gone: &Path) -> bool {
 
 impl Render for Bookmarks {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("bookmarks");
         let t = *cx.tokens();
         if self.selected.is_none() && self.focus.is_focused(window) {
             self.selected = self

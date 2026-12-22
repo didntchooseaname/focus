@@ -1779,6 +1779,7 @@ impl FileTree {
 
 impl Render for FileTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("tree");
         if self.language != focus_i18n::generation() {
             self.language = focus_i18n::generation();
             self.filter.update(cx, |state, cx| {

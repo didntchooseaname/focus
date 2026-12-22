@@ -383,6 +383,7 @@ fn tag_rows(counts: &BTreeMap<String, (String, u32)>, expanded: &HashSet<String>
 
 impl Render for TagTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("tags");
         let t = *cx.tokens();
         if self.selected.is_none() && !self.rows.is_empty() && self.focus.is_focused(window) {
             self.selected = Some(0);

@@ -18,6 +18,8 @@ mod evidence_tests;
 mod find;
 mod fonts;
 mod format;
+#[cfg(test)]
+mod frame_tests;
 mod graph;
 mod groups;
 mod inplace;

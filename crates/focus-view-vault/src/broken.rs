@@ -277,6 +277,7 @@ fn is_note_target(target: &str) -> bool {
 
 impl Render for BrokenLinks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("broken");
         let t = *cx.tokens();
         let links = self.rows.items().count();
         let total = if self.canvases == 0 {

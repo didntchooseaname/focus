@@ -138,6 +138,7 @@ impl JournalPanel {
 
 impl Render for JournalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("journal");
         self.menus.sync(self.menu, window, cx);
         let t = *cx.tokens();
         if self.generation != focus_i18n::generation() {

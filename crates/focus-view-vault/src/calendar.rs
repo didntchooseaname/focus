@@ -600,6 +600,7 @@ fn day_name(date: Date) -> String {
 
 impl Render for Calendar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        focus_kit::draws::count("calendar");
         let t = *cx.tokens();
         let today = (self.clock)();
         let focused = self.focus.is_focused(window);
