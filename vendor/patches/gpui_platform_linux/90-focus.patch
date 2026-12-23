@@ -1,0 +1,460 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -74,11 +74,11 @@ path = "src/gpui_platform_linux.rs"
+ doctest = false
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.accesskit]
+-version = "0.24.0"
++version = "0.25.2"
+ features = ["enumn"]
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.accesskit_unix]
+-version = "0.22"
++version = "0.24.2"
+ optional = true
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.anyhow]
+@@ -89,7 +89,7 @@ version = "1"
+ optional = true
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ashpd]
+-version = "0.13"
++version = "0.14"
+ features = [
+     "async-io",
+     "inhibit",
+diff --git a/src/linux/platform.rs b/src/linux/platform.rs
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -19,7 +19,6 @@ use ashpd::{
+         Request,
+         inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
+     },
+-    enumflags2::BitFlags,
+ };
+ use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+ use futures::channel::oneshot;
+@@ -1720,7 +1719,7 @@ async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Res
+     let request = proxy
+         .inhibit(
+             None,
+-            BitFlags::from(InhibitFlags::Suspend),
++            InhibitFlags::SUSPEND,
+             InhibitOptions::default().set_reason(reason.as_str()),
+         )
+         .await
+diff --git a/src/linux/power.rs b/src/linux/power.rs
+--- a/src/linux/power.rs
++++ b/src/linux/power.rs
+@@ -35,15 +35,15 @@ pub(super) async fn monitor_power_mode(
+     let mut changes = Vec::new();
+     for (service, path) in POWER_PROFILES_SERVICES {
+         let proxy = Builder::<Proxy<'_>>::new(connection)
+-            .destination(service)?
+-            .path(path)?
+-            .interface(service)?
++            .destination(service)
++            .path(path)
++            .interface(service)
+             .cache_properties(CacheProperties::No)
+             .build()
+             .await?;
+         let properties = PropertiesProxy::builder(connection)
+-            .destination(service)?
+-            .path(path)?
++            .destination(service)
++            .path(path)
+             .build()
+             .await?;
+         changes.push(
+diff --git a/src/linux/wayland/client.rs b/src/linux/wayland/client.rs
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -45,7 +45,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
++    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+ };
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+     self, ZwpPrimarySelectionOfferV1,
+@@ -121,6 +121,15 @@ const MIN_KEYCODE: u32 = 8;
+ const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unknown");
+ const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
+ 
++/// Focus: the cursor size the session asks for (`XCURSOR_SIZE`, 8 to 256), else 24. A
++/// compositor without the settings portal never corrects the size the cursor starts with.
++fn initial_cursor_size(xcursor_size: Option<&str>) -> u32 {
++    xcursor_size
++        .and_then(|size| size.trim().parse::<u32>().ok())
++        .filter(|size| (8..=256).contains(size))
++        .unwrap_or(24)
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct ImeCursorRectangle {
+     x: i32,
+@@ -365,6 +374,7 @@ pub(crate) struct WaylandClientState {
+     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
++    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+@@ -402,6 +412,7 @@ pub(crate) struct WaylandClientState {
+     vertical_modifier: f32,
+     horizontal_modifier: f32,
+     scroll_event_received: bool,
++    scroll_stopped: bool,
+     enter_token: Option<()>,
+     button_pressed: Option<MouseButton>,
+     mouse_focused_window: Option<WaylandWindowStatePtr>,
+@@ -700,7 +711,7 @@ impl WaylandClientStatePtr {
+         let source =
+             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
+         source.offer(FILE_LIST_MIME_TYPE.to_string());
+-        source.set_actions(DndAction::Copy | DndAction::Move);
++        source.set_actions(DndAction::Copy);
+         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+ 
+         state.external_drag = Some(ExternalDrag {
+@@ -1061,7 +1072,11 @@ impl WaylandConnection {
+             .as_ref()
+             .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
+ 
+-        let cursor = Cursor::new(&conn, &globals, 24);
++        let cursor = Cursor::new(
++            &conn,
++            &globals,
++            initial_cursor_size(std::env::var("XCURSOR_SIZE").ok().as_deref()),
++        );
+ 
+         let state = Rc::new(RefCell::new(WaylandClientState {
+             serial_tracker: SerialTracker::new(),
+@@ -1072,6 +1087,7 @@ impl WaylandConnection {
+             wl_pointer: None,
+             wl_keyboard: None,
+             pinch_gesture: None,
++            hold_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+             data_device,
+@@ -1119,6 +1135,7 @@ impl WaylandConnection {
+             },
+             capslock: Capslock { on: false },
+             scroll_event_received: false,
++            scroll_stopped: false,
+             axis_source: AxisSource::Wheel,
+             mouse_location: None,
+             continuous_scroll_delta: None,
+@@ -2022,6 +2039,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+                     },
+                 );
+ 
++                if let Some(hold_gesture) = state.hold_gesture.take() {
++                    hold_gesture.destroy();
++                }
++                state.hold_gesture = state
++                    .globals
++                    .gesture_manager
++                    .as_ref()
++                    .filter(|gesture_manager| gesture_manager.version() >= 3)
++                    .map(|gesture_manager| gesture_manager.get_hold_gesture(&pointer, qh, ()));
++
+                 if let Some(wl_pointer) = &state.wl_pointer {
+                     wl_pointer.release();
+                 }
+@@ -2665,6 +2692,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     _ => unreachable!(),
+                 }
+             }
++            wl_pointer::Event::AxisStop { .. } => {
++                if state.axis_source == AxisSource::Finger {
++                    state.scroll_stopped = true;
++                    state.scroll_event_received = true;
++                }
++            }
+             wl_pointer::Event::AxisDiscrete {
+                 axis: WEnum::Value(axis),
+                 discrete,
+@@ -2725,30 +2758,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     state.scroll_event_received = false;
+                     let continuous = state.continuous_scroll_delta.take();
+                     let discrete = state.discrete_scroll_delta.take();
+-                    if let Some(continuous) = continuous {
+-                        if let Some(window) = state.mouse_focused_window.clone() {
+-                            let input = PlatformInput::Scroll(ScrollEvent {
+-                                position: state.mouse_location.unwrap(),
+-                                delta: ScrollDelta::Pixels(continuous),
+-                                modifiers: state.modifiers,
+-                                touch_phase: TouchPhase::Moved,
+-                                source: ScrollSource::Pointer,
+-                            });
+-                            drop(state);
+-                            window.handle_input(input);
+-                        }
+-                    } else if let Some(discrete) = discrete
+-                        && let Some(window) = state.mouse_focused_window.clone()
+-                    {
+-                        let input = PlatformInput::Scroll(ScrollEvent {
+-                            position: state.mouse_location.unwrap(),
+-                            delta: ScrollDelta::Lines(discrete),
+-                            modifiers: state.modifiers,
+-                            touch_phase: TouchPhase::Moved,
++                    let stopped = std::mem::take(&mut state.scroll_stopped);
++                    let Some(window) = state.mouse_focused_window.clone() else {
++                        return;
++                    };
++                    let position = state.mouse_location.unwrap_or_default();
++                    let modifiers = state.modifiers;
++                    let delta = continuous
++                        .map(ScrollDelta::Pixels)
++                        .or(discrete.map(ScrollDelta::Lines));
++                    drop(state);
++                    let scroll = |delta, touch_phase| {
++                        PlatformInput::Scroll(ScrollEvent {
++                            position,
++                            delta,
++                            modifiers,
++                            touch_phase,
+                             source: ScrollSource::Pointer,
+-                        });
+-                        drop(state);
+-                        window.handle_input(input);
++                        })
++                    };
++                    if let Some(delta) = delta {
++                        window.handle_input(scroll(delta, TouchPhase::Moved));
++                    }
++                    if stopped {
++                        window.handle_input(scroll(
++                            ScrollDelta::Pixels(Point::default()),
++                            TouchPhase::Ended,
++                        ));
+                     }
+                 }
+             }
+@@ -2770,6 +2806,35 @@ impl Dispatch<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, ()> for WaylandClie
+     }
+ }
+ 
++impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
++        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let zwp_pointer_gesture_hold_v1::Event::Begin { .. } = event else {
++            return;
++        };
++        let client = this.get_client();
++        let state = client.borrow_mut();
++        let Some(window) = state.mouse_focused_window.clone() else {
++            return;
++        };
++        let input = PlatformInput::Scroll(ScrollEvent {
++            position: state.mouse_location.unwrap_or_default(),
++            delta: ScrollDelta::Pixels(Point::default()),
++            modifiers: state.modifiers,
++            touch_phase: TouchPhase::Started,
++            source: ScrollSource::Pointer,
++        });
++        drop(state);
++        window.handle_input(input);
++    }
++}
++
+ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+     for WaylandClientStatePtr
+ {
+@@ -3230,6 +3295,19 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn cursor_size_comes_from_xcursor_size_within_bounds() {
++        assert_eq!(initial_cursor_size(Some("32")), 32);
++        assert_eq!(initial_cursor_size(Some(" 48\n")), 48);
++        assert_eq!(initial_cursor_size(Some("8")), 8);
++        assert_eq!(initial_cursor_size(Some("256")), 256);
++        assert_eq!(initial_cursor_size(Some("7")), 24);
++        assert_eq!(initial_cursor_size(Some("257")), 24);
++        assert_eq!(initial_cursor_size(Some("large")), 24);
++        assert_eq!(initial_cursor_size(Some("")), 24);
++        assert_eq!(initial_cursor_size(None), 24);
++    }
++
+     #[test]
+     fn ascii_ranges_map_one_to_one() {
+         assert_eq!(utf8_byte_range_to_utf16_range("abc", 1, 2), Some(1..2));
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -1910,6 +1910,13 @@ impl PlatformWindow for WaylandWindow {
+ 
+     fn activate(&self) {
+         let state = self.borrow();
++        // Focus: a token handed over by another process carries that user's request.
++        if let (Some(activation), Some(token)) =
++            (&state.globals.activation, gpui::take_activation_token())
++        {
++            activation.activate(token, &state.surface);
++            return;
++        }
+         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+         {
+             let token = activation.get_activation_token(
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -2018,19 +2018,19 @@ impl X11ClientState {
+                 // Ideally this would be re-queried when the window changes screens, but there
+                 // doesn't seem to be an efficient / straightforward way to do this. Should also be
+                 // updated when screen configurations change.
+-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
+-                    let crtc_info = self
+-                        .xcb_connection
+-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+-                        .ok()?
+-                        .reply()
+-                        .ok()?;
+-
+-                    screen_resources
+-                        .modes
+-                        .iter()
+-                        .find(|m| m.id == crtc_info.mode)
+-                });
++                let crtcs: Vec<_> = screen_resources
++                    .crtcs
++                    .iter()
++                    .filter_map(|crtc| {
++                        self.xcb_connection
++                            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
++                            .ok()?
++                            .reply()
++                            .ok()
++                    })
++                    .collect();
++                let centre = self.window_centre(x_window);
++                let mode_info = refresh_mode(&crtcs, &screen_resources.modes, centre);
+                 let refresh_rate = match mode_info {
+                     Some(mode_info) => mode_refresh_rate(mode_info),
+                     None => {
+@@ -2054,6 +2054,25 @@ impl X11ClientState {
+         }
+     }
+ 
++    /// Focus: the centre of the window in root coordinates, where its refresh rate is read.
++    fn window_centre(&self, x_window: xproto::Window) -> Option<(i32, i32)> {
++        let geometry = get_reply(
++            || "X11 GetGeometry failed",
++            self.xcb_connection.get_geometry(x_window),
++        )
++        .log_err()?;
++        let origin = get_reply(
++            || "X11 TranslateCoordinates failed",
++            self.xcb_connection
++                .translate_coordinates(x_window, geometry.root, 0, 0),
++        )
++        .log_err()?;
++        Some((
++            i32::from(origin.dst_x) + i32::from(geometry.width) / 2,
++            i32::from(origin.dst_y) + i32::from(geometry.height) / 2,
++        ))
++    }
++
+     #[must_use]
+     fn start_refresh_loop(
+         &self,
+@@ -2227,6 +2246,29 @@ impl X11ClientState {
+     }
+ }
+ 
++/// Focus: the mode that paces a window centred at `centre`: that of the CRTC under it, else
++/// that of the first CRTC with a mode. With two screens at different rates, the first CRTC
++/// listed is not always the window's.
++fn refresh_mode<'a>(
++    crtcs: &[randr::GetCrtcInfoReply],
++    modes: &'a [randr::ModeInfo],
++    centre: Option<(i32, i32)>,
++) -> Option<&'a randr::ModeInfo> {
++    let mode_of = |crtc: &randr::GetCrtcInfoReply| modes.iter().find(|mode| mode.id == crtc.mode);
++    let under = |crtc: &&randr::GetCrtcInfoReply| {
++        centre.is_some_and(|(x, y)| {
++            let (left, top) = (i32::from(crtc.x), i32::from(crtc.y));
++            (left..left + i32::from(crtc.width)).contains(&x)
++                && (top..top + i32::from(crtc.height)).contains(&y)
++        })
++    };
++    crtcs
++        .iter()
++        .filter(under)
++        .find_map(mode_of)
++        .or_else(|| crtcs.iter().find_map(mode_of))
++}
++
+ // Adapted from:
+ // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
+ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
+@@ -2903,6 +2945,55 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
+     key_event_state
+ }
+ 
++#[cfg(test)]
++mod refresh_mode_tests {
++    use super::*;
++
++    fn crtc(x: i16, y: i16, width: u16, height: u16, mode: randr::Mode) -> randr::GetCrtcInfoReply {
++        randr::GetCrtcInfoReply {
++            x,
++            y,
++            width,
++            height,
++            mode,
++            ..Default::default()
++        }
++    }
++
++    fn mode(id: u32) -> randr::ModeInfo {
++        randr::ModeInfo {
++            id,
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn the_crtc_under_the_window_centre_gives_the_mode() {
++        let crtcs = [crtc(0, 0, 1920, 1080, 1), crtc(1920, 0, 2560, 1440, 2)];
++        let modes = [mode(1), mode(2)];
++        let id = |centre| refresh_mode(&crtcs, &modes, centre).map(|mode| mode.id);
++        assert_eq!(id(Some((2500, 700))), Some(2));
++        assert_eq!(id(Some((960, 540))), Some(1));
++        assert_eq!(id(Some((1920, 0))), Some(2));
++        assert_eq!(id(Some((1919, 1079))), Some(1));
++    }
++
++    #[test]
++    fn without_a_crtc_under_the_centre_the_first_with_a_mode_is_taken() {
++        let crtcs = [
++            crtc(0, 0, 0, 0, 0),
++            crtc(0, 0, 1920, 1080, 1),
++            crtc(1920, 0, 2560, 1440, 2),
++        ];
++        let modes = [mode(1), mode(2)];
++        let id = |centre| refresh_mode(&crtcs, &modes, centre).map(|mode| mode.id);
++        assert_eq!(id(None), Some(1));
++        assert_eq!(id(Some((-50, -50))), Some(1));
++        assert_eq!(id(Some((10_000, 10))), Some(1));
++        assert!(refresh_mode(&crtcs[..1], &modes, Some((0, 0))).is_none());
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

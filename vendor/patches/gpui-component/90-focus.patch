@@ -1,0 +1,269 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -324,8 +324,8 @@ version = "1.1.0"
+ default-features = false
+ 
+ [dependencies.gpui_macros]
+-version = "=0.3.16"
+-package = "gpui-pre-macros"
++version = "=0.3.0"
++package = "gpui-macros"
+ 
+ [dependencies.itertools]
+ version = "0.14.0"
+@@ -353,8 +353,8 @@ version = "0.2"
+ [dependencies.once_cell]
+ version = "1.19.0"
+ 
+-[dependencies.paste]
+-version = "1"
++[dependencies.pastey]
++version = "0.2.3"
+ 
+ [dependencies.regex]
+ version = "1"
+@@ -691,7 +691,7 @@ package = "gpui_platform_apple"
+ version = "0.6.2"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.resvg]
+-version = "0.49.0"
++version = "0.51.0"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.windows]
+ version = "0.62"
+diff --git a/src/input/editor.rs b/src/input/editor.rs
+--- a/src/input/editor.rs
++++ b/src/input/editor.rs
+@@ -955,6 +955,46 @@ mod tests {
+         assert_eq!(opened[1], defaults);
+     }
+ 
++    struct PlainEditor(Entity<EditorState>);
++
++    impl Render for PlainEditor {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().size_full().child(Editor::new(&self.0))
++        }
++    }
++
++    #[gpui::test]
++    fn focus_a_right_click_menu_global_replaces_the_built_in_menu(cx: &mut TestAppContext) {
++        use crate::input::{AnyInputState, RightClickMenu};
++        cx.update(crate::init);
++        let opened: Rc<std::cell::RefCell<Vec<(bool, bool)>>> = Default::default();
++        cx.update(|cx| {
++            let opened = opened.clone();
++            cx.set_global(RightClickMenu(Rc::new(move |field, _, editable, _, cx| {
++                opened
++                    .borrow_mut()
++                    .push((matches!(field, AnyInputState::Editor(_)), editable));
++                field.hold_for_menu(true, cx);
++            })));
++        });
++        let mut editor = None;
++        let (_, cx) = cx.add_window_view(|window, cx| {
++            let state = cx.new(|cx| EditorState::new(window, cx).default_value("one\ntwo"));
++            editor = Some(state.clone());
++            PlainEditor(state)
++        });
++        let editor = editor.unwrap();
++        VisualTestContext::update(cx, |window, cx| window.draw(cx).clear(cx));
++        let position = cx.read(|cx| {
++            let bounds = editor.read(cx).range_to_bounds(&(4..4)).unwrap();
++            gpui::point(bounds.left() + px(2.), bounds.center().y)
++        });
++        cx.simulate_mouse_down(position, gpui::MouseButton::Right, Default::default());
++        cx.simulate_mouse_up(position, gpui::MouseButton::Right, Default::default());
++        cx.run_until_parked();
++        assert_eq!(*opened.borrow(), vec![(true, true)]);
++    }
++
+     #[gpui::test]
+     fn test_on_paste_builder(cx: &mut TestAppContext) {
+         use gpui::{AppContext as _, Render};
+diff --git a/src/input/input.rs b/src/input/input.rs
+--- a/src/input/input.rs
++++ b/src/input/input.rs
+@@ -716,6 +716,12 @@ impl RenderOnce for Input {
+                     info: cx.theme().highlight_theme.style.status.info(cx),
+                     hint: cx.theme().highlight_theme.style.status.hint(cx),
+                 },
++                search_match: gpui_base::input::SearchMatchColors {
++                    background: cx.theme().accent,
++                    underline: cx.theme().muted_foreground,
++                    current_background: cx.theme().primary,
++                    current_foreground: cx.theme().primary_foreground,
++                },
+                 highlight_styles: cx.theme().highlight_theme.clone(),
+                 editor_invisible: cx.theme().highlight_theme.style.editor_invisible,
+                 editor_active_line: cx.theme().highlight_theme.style.editor_active_line,
+@@ -757,11 +763,24 @@ impl RenderOnce for Input {
+                 } else {
+                     (self.size.input_px(), gutter_padding)
+                 };
++                // Focus patch: a padding set on a multi-line element insets its text in
++                // place of the size's, and is not applied to the frame as well.
++                let rem_size = window.rem_size();
++                let set = |edge: &mut Option<DefiniteLength>, default: gpui::Pixels| match edge
++                    .take()
++                {
++                    Some(DefiniteLength::Absolute(length)) => length.to_pixels(rem_size),
++                    other => {
++                        *edge = other;
++                        default
++                    }
++                };
++                let padding = &mut self.style.padding;
+                 Edges {
+-                    top: self.size.input_py(),
+-                    right,
+-                    bottom: self.size.input_py(),
+-                    left,
++                    top: set(&mut padding.top, self.size.input_py()),
++                    right: set(&mut padding.right, right),
++                    bottom: set(&mut padding.bottom, self.size.input_py()),
++                    left: set(&mut padding.left, left),
+                 }
+             } else {
+                 Edges::default()
+@@ -773,8 +792,16 @@ impl RenderOnce for Input {
+         state.set_text_align(text_align, cx);
+         let custom = self.context_menu_builder.clone();
+         let misspelling = state.context_menu_misspelling();
++        let field = state.any_when_alive();
+         state.on_context_menu(
+             Rc::new(move |_, capabilities, position, window, cx| {
++                let host_menu = cx.try_global::<super::RightClickMenu>().cloned();
++                if let (None, Some(host_menu)) = (custom.as_ref(), host_menu) {
++                    if let Some(field) = field() {
++                        (host_menu.0)(field, position, capabilities.is_editable(), window, cx);
++                    }
++                    return;
++                }
+                 let menu = match custom.as_ref() {
+                     Some(custom) => custom(NativeMenu::new(), window, cx),
+                     None => {
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -65,7 +65,7 @@ pub use lsp_types::Position;
+ pub use number_input::{NumberInput, NumberInputEvent, NumberStep, StepAction};
+ pub use otp_input::*;
+ pub use search::{ReplaceAll, ReplaceNext};
+-pub use state::AnyInputState;
++pub use state::{AnyInputState, RightClickMenu};
+ pub use textarea::Textarea;
+ 
+ pub(crate) fn init(cx: &mut gpui::App) {
+diff --git a/src/input/state.rs b/src/input/state.rs
+--- a/src/input/state.rs
++++ b/src/input/state.rs
+@@ -1,5 +1,5 @@
+ use crate::root::WindowState;
+-use gpui::{App, Bounds, Entity, FocusHandle, Focusable as _, Pixels, SharedString, Window};
++use gpui::{App, Bounds, Entity, FocusHandle, Focusable as _, Pixels, Point, SharedString, Window};
+ use gpui_base::OtpState;
+ use ropey::Rope;
+ use std::rc::Rc;
+@@ -7,6 +7,18 @@ use std::rc::Rc;
+ use super::overlay::{self, InputOverlays};
+ use super::{EditorState, InputState, TextareaState};
+ 
++/// Focus patch: a global the host sets to draw its own menu on a right click in a field
++/// rendered by [`crate::input::Input`], [`crate::input::Textarea`] or
++/// [`crate::input::Editor`], in place of the built-in one, unless the element was given
++/// its own `context_menu`. It is called with the field, the pointer position in window
++/// coordinates and whether the text can change.
++#[derive(Clone)]
++pub struct RightClickMenu(
++    pub Rc<dyn Fn(AnyInputState, Point<Pixels>, bool, &mut Window, &mut App)>,
++);
++
++impl gpui::Global for RightClickMenu {}
++
+ /// Any input-like state, regardless of which input element renders it.
+ ///
+ /// [`InputState`], [`TextareaState`], [`EditorState`] and [`OtpState`] are
+@@ -94,6 +106,15 @@ impl TextInputState {
+         })
+     }
+ 
++    /// Focus patch: the state, held weakly, so a handler the state keeps can own it
++    /// without keeping the state alive.
++    pub(crate) fn any_when_alive(&self) -> Rc<dyn Fn() -> Option<AnyInputState>> {
++        dispatch!(self, |state| {
++            let state = state.downgrade();
++            Rc::new(move || state.upgrade().map(AnyInputState::from))
++        })
++    }
++
+     pub(crate) fn entity_id(&self) -> gpui::EntityId {
+         dispatch!(self, |state| state.entity_id())
+     }
+@@ -369,6 +390,27 @@ impl AnyInputState {
+         }
+     }
+ 
++    /// Focus patch: the selected text, empty for a one-time-code input.
++    pub fn selected_value(&self, cx: &App) -> SharedString {
++        match self {
++            Self::Input(state) => state.read(cx).selected_value(),
++            Self::Textarea(state) => state.read(cx).selected_value(),
++            Self::Editor(state) => state.read(cx).selected_value(),
++            Self::Otp(_) => SharedString::default(),
++        }
++    }
++
++    /// Focus patch: see `InputBaseState::hold_for_menu`. A one-time-code input has no
++    /// menu to hold for and ignores it.
++    pub fn hold_for_menu(&self, held: bool, cx: &mut App) {
++        match self {
++            Self::Input(state) => state.update(cx, |state, _| state.hold_for_menu(held)),
++            Self::Textarea(state) => state.update(cx, |state, _| state.hold_for_menu(held)),
++            Self::Editor(state) => state.update(cx, |state, _| state.hold_for_menu(held)),
++            Self::Otp(_) => {}
++        }
++    }
++
+     /// Returns the focus handle of the input.
+     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+         match self {
+diff --git a/src/native_menu/windows.rs b/src/native_menu/windows.rs
+--- a/src/native_menu/windows.rs
++++ b/src/native_menu/windows.rs
+@@ -419,7 +419,12 @@ fn hwnd_ptr(window: &Window) -> Option<isize> {
+ unsafe fn rasterize_svg(data: &[u8], image_px: u32) -> Option<HBITMAP> {
+     use resvg::{tiny_skia, usvg};
+ 
+-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
++    let tree = usvg::Tree::from_data(
++        data,
++        &usvg::Options::default(),
++        &usvg::Resolvers::default(),
++    )
++    .ok()?;
+ 
+     let size = image_px;
+     let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
+diff --git a/src/theme/color.rs b/src/theme/color.rs
+--- a/src/theme/color.rs
++++ b/src/theme/color.rs
+@@ -604,7 +604,7 @@ where
+ 
+ macro_rules! color_method {
+     ($color:tt, $scale:tt) => {
+-        paste::paste! {
++        pastey::paste! {
+             #[inline]
+             #[allow(unused)]
+             pub fn [<$color _ $scale>]() -> Hsla {
+@@ -620,7 +620,7 @@ macro_rules! color_method {
+ 
+ macro_rules! color_methods {
+     ($color:tt) => {
+-        paste::paste! {
++        pastey::paste! {
+             /// Get color by scale number.
+             ///
+             /// The possible scale numbers are:
