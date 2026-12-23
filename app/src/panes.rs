@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use focus_core::{LinkTarget, NoteId};
 use focus_kit::Flow as _;
 use focus_kit::{ActiveTokens, Button, Icon, IconButton, Tokens, TreeRow, Type, size};
 use gpui::{
@@ -12,6 +15,9 @@ mod queries;
 pub(crate) use mentions::open_unlinked_mentions;
 
 use crate::editor::ViewMode;
+use crate::library::Library;
+use crate::links::{LinkRow, NoteLinks};
+use crate::pieces::kept;
 use crate::settings::schema::Section;
 use crate::shell::{BottomTab, Edge, LeftTab, RightTab, Shell};
 
@@ -23,6 +29,23 @@ pub fn empty_state(t: &Tokens, text: impl Into<SharedString>) -> Div {
         .ui_sm()
         .text_color(t.ink_3)
         .child(text)
+}
+
+/// A row of the links panel over the line of text it was found in.
+fn with_excerpt(row: TreeRow, excerpt: String, t: &Tokens) -> AnyElement {
+    div()
+        .w_full()
+        .child(row)
+        .child(
+            div()
+                .pad_start(px(42.))
+                .pad_end(size::S3)
+                .pb(size::S1)
+                .ui_sm()
+                .text_color(t.ink_3)
+                .child(focus_kit::ellipsis(excerpt)),
+        )
+        .into_any_element()
 }
 
 fn header(t: &Tokens) -> Div {
@@ -270,17 +293,14 @@ impl Shell {
         ];
         let content: AnyElement = match tab {
             LeftTab::Files => self.render_files(cx),
-            LeftTab::Search => div()
-                .size_full()
-                .child(self.search.clone())
-                .into_any_element(),
+            LeftTab::Search => kept(&self.search),
             LeftTab::Tags => match &self.vault_views {
-                Some(views) => views.tags.clone().into_any_element(),
+                Some(views) => kept(&views.tags),
                 None => empty_state(&t, focus_i18n::t("ui-vault-none")).into_any_element(),
             },
             LeftTab::Bookmarks => self.render_bookmarks(cx),
             LeftTab::Calendar => match &self.vault_views {
-                Some(views) => views.calendar.clone().into_any_element(),
+                Some(views) => kept(&views.calendar),
                 None => empty_state(&t, focus_i18n::t("ui-vault-none")).into_any_element(),
             },
         };
@@ -355,7 +375,7 @@ impl Shell {
                 .into_any_element();
         }
         match &self.vault_views {
-            Some(views) => views.tree.clone().into_any_element(),
+            Some(views) => kept(&views.tree),
             None => empty_state(&t, focus_i18n::t("ui-vault-loading")).into_any_element(),
         }
     }
@@ -363,7 +383,7 @@ impl Shell {
     fn render_bookmarks(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         match &self.vault_views {
-            Some(views) => views.bookmarks.clone().into_any_element(),
+            Some(views) => kept(&views.bookmarks),
             None => empty_state(&t, focus_i18n::t("ui-vault-none")).into_any_element(),
         }
     }
@@ -392,21 +412,14 @@ impl Shell {
             tabs.push((RightTab::Ops, focus_i18n::t("ui-right-ops")));
         }
         let whole: Option<AnyElement> = match tab {
-            RightTab::Ai => self.ai.clone().map(|panel| panel.into_any_element()),
-            RightTab::Ops => self
-                .ops
-                .as_ref()
-                .map(|ops| ops.sidebar.clone().into_any_element()),
-            RightTab::Links => Some(self.render_links(cx)),
-            RightTab::Outline => Some(self.render_outline(cx)),
-            _ => None,
+            RightTab::Ai => self.ai.as_ref().map(kept),
+            RightTab::Ops => self.ops.as_ref().map(|ops| kept(&ops.sidebar)),
+            RightTab::Links => Some(self.pieces.links()),
+            RightTab::Outline => Some(self.pieces.outline()),
+            RightTab::Info => Some(self.pieces.info()),
         };
         let content: AnyElement = match tab {
-            RightTab::Outline => gpui::Empty.into_any_element(),
-            RightTab::Links => {
-                empty_state(&t, focus_i18n::t("ui-links-unavailable")).into_any_element()
-            }
-            RightTab::Info => self.render_info(cx),
+            RightTab::Outline | RightTab::Links | RightTab::Info => gpui::Empty.into_any_element(),
             RightTab::Ai => div()
                 .flex()
                 .flex_col()
@@ -456,115 +469,50 @@ impl Shell {
             .child(match whole {
                 Some(view) => div().flex_1().min_h_0().child(view).into_any_element(),
                 None => div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .id("right-content")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.right_scroll)
-                            .child(content),
-                    )
-                    .child(focus_kit::scrollbar(
-                        "right-scrollbar",
-                        self.right_scroll.clone(),
-                    ))
+                    .child(self.scrolled_right(content))
                     .into_any_element(),
             })
     }
 
-    fn render_links(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn scrolled_right(&self, content: AnyElement) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id("right-content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.right_scroll)
+                    .child(content),
+            )
+            .child(focus_kit::scrollbar(
+                "right-scrollbar",
+                self.right_scroll.clone(),
+            ))
+            .into_any_element()
+    }
+
+    pub fn render_links(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let (Some(library), Some(note)) = (self.library.clone(), self.last_note(cx)) else {
             return empty_state(&t, focus_i18n::t("ui-info-no-note")).into_any_element();
         };
-        let backlinks = library.vault().backlinks(note);
-        let outgoing = library.vault().links_of(note);
-        let section = |title: String, count: usize| {
-            div()
-                .flow_row()
-                .items_center()
-                .gap(size::S2)
-                .px(size::S4)
-                .pt(size::S4)
-                .pb(size::S1)
-                .ui_xs()
-                .text_color(t.ink_3)
-                .child(title)
-                .child(
-                    div()
-                        .mono_sm()
-                        .child(focus_i18n::format_number(count as i64)),
-                )
+        let Some(links) = self.note_links(note, cx) else {
+            return div().into_any_element();
         };
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(section(focus_i18n::t("ui-links-backlinks"), backlinks.len()).into_any_element());
-        for (i, link) in backlinks.iter().enumerate() {
-            let (source, line) = (link.source, link.line);
-            let row = match library.note(source) {
-                Some(meta) => TreeRow::new(("backlink", i), meta.title.to_string())
-                    .icon(Icon::FILE_TEXT)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_note(source, false, window, cx);
-                        this.pending_line = Some((source, line));
-                    })),
-                None => {
-                    let Some(path) = library.vault().source_path(source) else {
-                        continue;
-                    };
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let absolute = library.vault().absolute(&path);
-                    TreeRow::new(("backlink", i), name)
-                        .icon(Icon::FILE)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_file(&absolute, cx)))
-                }
-            };
-            rows.push(row.into_any_element());
-            rows.push(
-                div()
-                    .pad_start(px(42.))
-                    .pad_end(size::S3)
-                    .pb(size::S1)
-                    .ui_sm()
-                    .text_color(t.ink_3)
-                    .child(focus_kit::ellipsis(link.context.clone()))
-                    .into_any_element(),
-            );
-        }
-        rows.extend(self.unlinked_mention_rows(&library, note, &t, cx));
-        rows.push(section(focus_i18n::t("ui-links-outgoing"), outgoing.len()).into_any_element());
-        for (i, (link, target)) in outgoing.iter().enumerate() {
-            let (label, id) = match target {
-                focus_core::LinkTarget::Note { id, .. } => (
-                    library
-                        .note(*id)
-                        .map(|m| m.title.to_string())
-                        .unwrap_or_else(|| link.target.clone()),
-                    Some(*id),
-                ),
-                _ => (link.target.clone(), None),
-            };
-            let row = TreeRow::new(("outgoing", i), label).icon(if id.is_some() {
-                Icon::FILE_TEXT
-            } else {
-                Icon::UNLINK
-            });
-            rows.push(match id {
-                Some(id) => row
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_note(id, false, window, cx)
-                        }),
-                    )
-                    .into_any_element(),
-                None => row.into_any_element(),
-            });
-        }
+        let mut rows = vec![LinkRow::Backlinks(links.backlinks.len())];
+        rows.extend((0..links.backlinks.len()).map(LinkRow::Backlink));
+        rows.extend(self.unlinked_mention_rows(&library, note, cx));
+        rows.push(LinkRow::Outgoing(links.outgoing.len()));
+        rows.extend((0..links.outgoing.len()).map(LinkRow::Target));
+        let (list, rows) = self.links.list(note, rows);
+        let row = cx.processor(move |this, at: usize, _, cx| {
+            this.link_row(&library, note, &links, &rows[at], cx)
+                .unwrap_or_else(|| div().into_any_element())
+        });
         let local = self.local_graph.clone().map(|graph| {
             div()
                 .flex_none()
@@ -584,24 +532,105 @@ impl Shell {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .id("links-content")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.right_scroll)
-                            .pb(size::S4)
-                            .children(rows),
-                    )
-                    .child(focus_kit::scrollbar(
-                        "links-scrollbar",
-                        self.right_scroll.clone(),
-                    )),
+                    .child(gpui::list(list.clone(), row).size_full().pb(size::S4))
+                    .child(focus_kit::scrollbar("links-scrollbar", list)),
             )
             .into_any_element()
     }
 
-    fn render_outline(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn link_row(
+        &self,
+        library: &Arc<Library>,
+        note: NoteId,
+        links: &NoteLinks,
+        row: &LinkRow,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = *cx.tokens();
+        let section = |title: &str, count: usize| {
+            div()
+                .flow_row()
+                .w_full()
+                .items_center()
+                .gap(size::S2)
+                .px(size::S4)
+                .pt(size::S4)
+                .pb(size::S1)
+                .ui_xs()
+                .text_color(t.ink_3)
+                .child(focus_i18n::t(title))
+                .child(
+                    div()
+                        .mono_sm()
+                        .child(focus_i18n::format_number(count as i64)),
+                )
+                .into_any_element()
+        };
+        Some(match row {
+            LinkRow::Backlinks(count) => section("ui-links-backlinks", *count),
+            LinkRow::Outgoing(count) => section("ui-links-outgoing", *count),
+            LinkRow::Unlinked => self.unlinked_header(note, &t, cx),
+            LinkRow::Mention { hit, at, nth } => {
+                return self.mention_row(library, note, (*hit, *at, *nth), &t, cx);
+            }
+            LinkRow::Remark(text) => div()
+                .w_full()
+                .px(size::S4)
+                .py(size::S1)
+                .ui_sm()
+                .text_color(t.ink_3)
+                .child(text.clone())
+                .into_any_element(),
+            LinkRow::Backlink(i) => {
+                let link = links.backlinks.get(*i)?;
+                let (source, line) = (link.source, link.line);
+                let row = match library.note(source) {
+                    Some(meta) => TreeRow::new(("backlink", *i), meta.title.to_string())
+                        .icon(Icon::FILE_TEXT)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_note(source, false, window, cx);
+                            this.pending_line = Some((source, line));
+                        })),
+                    None => {
+                        let path = library.vault().source_path(source)?;
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let absolute = library.vault().absolute(&path);
+                        TreeRow::new(("backlink", *i), name)
+                            .icon(Icon::FILE)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_file(&absolute, cx)),
+                            )
+                    }
+                };
+                with_excerpt(row, link.context.clone(), &t)
+            }
+            LinkRow::Target(i) => {
+                let (link, target) = links.outgoing.get(*i)?;
+                match target {
+                    LinkTarget::Note { id, .. } => {
+                        let id = *id;
+                        let title = library
+                            .note(id)
+                            .map_or_else(|| link.target.clone(), |note| note.title.to_string());
+                        TreeRow::new(("outgoing", *i), title)
+                            .icon(Icon::FILE_TEXT)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_note(id, false, window, cx)
+                            }))
+                            .into_any_element()
+                    }
+                    _ => TreeRow::new(("outgoing", *i), link.target.clone())
+                        .icon(Icon::UNLINK)
+                        .into_any_element(),
+                }
+            }
+        })
+    }
+
+    pub fn render_outline(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(outline) = self.render_file_outline(cx) {
             return outline;
         }
@@ -679,7 +708,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_info(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_info(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let Some(editor) = self.active_editor() else {
             return empty_state(&t, focus_i18n::t("ui-info-no-note")).into_any_element();
@@ -718,7 +747,7 @@ impl Shell {
                         .child(value),
                 )
         };
-        div()
+        let rows = div()
             .flex()
             .flex_col()
             .py(size::S2)
@@ -758,8 +787,8 @@ impl Shell {
                         .iter()
                         .map(|(key, value)| row(key.clone(), prop_text(value), false)),
                 )
-            })
-            .into_any_element()
+            });
+        self.scrolled_right(rows.into_any_element())
     }
 
     fn render_bottom(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -821,17 +850,17 @@ impl Shell {
                 (BottomTab::Journal, Some(ops), _) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(ops.journal.clone())
+                    .child(kept(&ops.journal))
                     .into_any_element(),
                 (BottomTab::Tasks, _, Some(views)) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(views.tasks.clone())
+                    .child(kept(&views.tasks))
                     .into_any_element(),
                 (BottomTab::Broken, _, Some(views)) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(views.broken.clone())
+                    .child(kept(&views.broken))
                     .into_any_element(),
                 _ => empty_state(&t, text).into_any_element(),
             })

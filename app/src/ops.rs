@@ -46,14 +46,14 @@ pub struct OpsViews {
 
 impl OpsViews {
     pub fn screen(&self, screen: OpsScreen) -> gpui::AnyElement {
-        use gpui::IntoElement;
+        use crate::pieces::kept;
         match screen {
-            OpsScreen::Dashboard => self.dashboard.clone().into_any_element(),
-            OpsScreen::Hosts => self.hosts.clone().into_any_element(),
-            OpsScreen::Findings => self.findings.clone().into_any_element(),
-            OpsScreen::Credentials => self.credentials.clone().into_any_element(),
-            OpsScreen::Commands => self.commands.clone().into_any_element(),
-            OpsScreen::Report => self.report.clone().into_any_element(),
+            OpsScreen::Dashboard => kept(&self.dashboard),
+            OpsScreen::Hosts => kept(&self.hosts),
+            OpsScreen::Findings => kept(&self.findings),
+            OpsScreen::Credentials => kept(&self.credentials),
+            OpsScreen::Commands => kept(&self.commands),
+            OpsScreen::Report => kept(&self.report),
         }
     }
 }

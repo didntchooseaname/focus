@@ -8,21 +8,29 @@ use focus_search::{CancelToken, LinkMentionError, LinkPath, Mention, MentionOpti
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _, Global,
     InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement,
-    Styled, Task, Window, div, prelude::FluentBuilder, px,
+    Styled, Task, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::RopeExt as _;
 
 use crate::editor::{Load, NoteEditor};
 use crate::library::Library;
+use crate::links::LinkRow;
 use crate::shell::Shell;
 
 #[derive(Default)]
 struct UnlinkedMentions {
     open: bool,
     asked: Option<(NoteId, u64)>,
-    found: Option<(NoteId, Mentions)>,
+    found: Option<(NoteId, Arc<Mentions>)>,
     cancel: CancelToken,
     task: Option<Task<()>>,
+}
+
+impl UnlinkedMentions {
+    fn of(&self, note: NoteId) -> Option<Arc<Mentions>> {
+        let (of, found) = self.found.as_ref()?;
+        (*of == note).then(|| found.clone())
+    }
 }
 
 struct Slot(Entity<UnlinkedMentions>);
@@ -39,7 +47,10 @@ fn state(cx: &mut App) -> Entity<UnlinkedMentions> {
 }
 
 pub(crate) fn open_unlinked_mentions(cx: &mut App) {
-    state(cx).update(cx, |s, _| s.open = true);
+    state(cx).update(cx, |s, cx| {
+        s.open = true;
+        cx.notify();
+    });
 }
 
 impl Shell {
@@ -47,9 +58,8 @@ impl Shell {
         &mut self,
         library: &Arc<Library>,
         note: NoteId,
-        t: &Tokens,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> Vec<LinkRow> {
         let state = state(cx);
         let generation = library.index().generation();
         let (open, asked) = {
@@ -59,16 +69,54 @@ impl Shell {
         if open && asked != Some((note, generation)) {
             self.search_mentions(&state, library, note, generation, cx);
         }
-        let s = state.read(cx);
-        let found = s
-            .found
-            .as_ref()
-            .filter(|(of, _)| *of == note)
-            .map(|(_, m)| m);
-        let toggle = state.clone();
-        let header = div()
+        let mut rows = vec![LinkRow::Unlinked];
+        if !open {
+            return rows;
+        }
+        let Some(found) = state.read(cx).of(note) else {
+            rows.push(LinkRow::Remark(focus_i18n::t("search-searching")));
+            return rows;
+        };
+        if found.hits.is_empty() && !found.partial {
+            rows.push(LinkRow::Remark(focus_i18n::t("ui-links-unlinked-none")));
+        }
+        let mentions = found
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, found)| library.note(found.note).is_some())
+            .flat_map(|(hit, found)| (0..found.mentions.len()).map(move |at| (hit, at)))
+            .enumerate();
+        rows.extend(mentions.map(|(nth, (hit, at))| LinkRow::Mention { hit, at, nth }));
+        if found.total_notes > found.hits.len() {
+            rows.push(LinkRow::Remark(t_args(
+                "ui-links-unlinked-more",
+                &[(
+                    "count",
+                    Arg::Int((found.total_notes - found.hits.len()) as i64),
+                )],
+            )));
+        }
+        if found.partial {
+            rows.push(LinkRow::Remark(focus_i18n::t("ui-links-unlinked-partial")));
+        }
+        rows
+    }
+
+    pub(super) fn unlinked_header(
+        &self,
+        note: NoteId,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let toggle = state(cx);
+        let state = toggle.read(cx);
+        let open = state.open;
+        let total = state.of(note).map(|found| found.total_mentions);
+        div()
             .id("unlinked-mentions")
             .flow_row()
+            .w_full()
             .items_center()
             .gap(size::S2)
             .px(size::S4)
@@ -87,98 +135,56 @@ impl Shell {
                 size::ICON_DENSE,
             ))
             .child(focus_i18n::t("ui-links-unlinked"))
-            .when_some(found.filter(|_| open), |this, found| {
+            .when_some(total.filter(|_| open), |this, total| {
                 this.child(
                     div()
                         .mono_sm()
-                        .child(focus_i18n::format_number(found.total_mentions as i64)),
+                        .child(focus_i18n::format_number(total as i64)),
                 )
             })
             .on_click(cx.listener(move |_, _, _, cx| {
                 toggle.update(cx, |s, _| s.open = !s.open);
                 cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn mention_row(
+        &self,
+        library: &Library,
+        note: NoteId,
+        (hit, at, nth): (usize, usize, usize),
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let found = state(cx).read(cx).of(note)?;
+        let hit = found.hits.get(hit)?;
+        let (source, mention) = (hit.note, hit.mentions.get(at)?);
+        let meta = library.note(source)?;
+        let line = mention.line;
+        let link = mention.clone();
+        let button = div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                IconButton::new(
+                    ("link-mention", nth),
+                    Icon::LINK,
+                    focus_i18n::t("ui-links-link"),
+                )
+                .dense(true)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.link_mention(note, source, link.clone(), window, cx);
+                })),
+            );
+        let row = TreeRow::new(("mention", nth), meta.title.to_string())
+            .icon(Icon::FILE_TEXT)
+            .trailing(button)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_note(source, false, window, cx);
+                this.pending_line = Some((source, line));
             }));
-        let mut rows = vec![header.into_any_element()];
-        if !open {
-            return rows;
-        }
-        let line = |text: String| {
-            div()
-                .px(size::S4)
-                .py(size::S1)
-                .ui_sm()
-                .text_color(t.ink_3)
-                .child(text)
-                .into_any_element()
-        };
-        let Some(found) = found else {
-            rows.push(line(focus_i18n::t("search-searching")));
-            return rows;
-        };
-        if found.hits.is_empty() && !found.partial {
-            rows.push(line(focus_i18n::t("ui-links-unlinked-none")));
-        }
-        let mut n: usize = 0;
-        for hit in &found.hits {
-            let source = hit.note;
-            let Some(meta) = library.note(source) else {
-                continue;
-            };
-            for mention in &hit.mentions {
-                let at = mention.line;
-                let link = mention.clone();
-                let button = div()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        IconButton::new(
-                            ("link-mention", n),
-                            Icon::LINK,
-                            focus_i18n::t("ui-links-link"),
-                        )
-                        .dense(true)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.link_mention(note, source, link.clone(), window, cx);
-                            },
-                        )),
-                    );
-                rows.push(
-                    TreeRow::new(("mention", n), meta.title.to_string())
-                        .icon(Icon::FILE_TEXT)
-                        .trailing(button)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_note(source, false, window, cx);
-                            this.pending_line = Some((source, at));
-                        }))
-                        .into_any_element(),
-                );
-                rows.push(
-                    div()
-                        .pad_start(px(42.))
-                        .pad_end(size::S3)
-                        .pb(size::S1)
-                        .ui_sm()
-                        .text_color(t.ink_3)
-                        .child(focus_kit::ellipsis(mention.text.clone()))
-                        .into_any_element(),
-                );
-                n += 1;
-            }
-        }
-        if found.total_notes > found.hits.len() {
-            rows.push(line(t_args(
-                "ui-links-unlinked-more",
-                &[(
-                    "count",
-                    Arg::Int((found.total_notes - found.hits.len()) as i64),
-                )],
-            )));
-        }
-        if found.partial {
-            rows.push(line(focus_i18n::t("ui-links-unlinked-partial")));
-        }
-        rows
+        Some(super::with_excerpt(row, mention.text.clone(), t))
     }
 
     fn search_mentions(
@@ -207,7 +213,7 @@ impl Shell {
             }
             let _ = this.update(cx, |_, cx| {
                 slot.update(cx, |s, _| {
-                    s.found = Some((note, found));
+                    s.found = Some((note, Arc::new(found)));
                     s.task = None;
                 });
                 cx.notify();
@@ -368,6 +374,7 @@ impl Shell {
             Ok(()) => {
                 state.update(cx, |s, _| {
                     if let Some((_, found)) = &mut s.found {
+                        let found = Arc::make_mut(found);
                         for hit in found.hits.iter_mut().filter(|h| h.note == source) {
                             hit.mentions.retain(|m| m.span != mention.span);
                         }

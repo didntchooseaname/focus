@@ -482,6 +482,7 @@ impl PrimitiveKind {
     }
 }
 
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
@@ -489,6 +490,7 @@ pub(crate) enum PaintOperation {
 }
 
 #[derive(Clone)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),

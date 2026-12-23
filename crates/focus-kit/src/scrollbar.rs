@@ -219,6 +219,7 @@ impl Element for Scrollbar {
         window.paint_quad(fill(thumb, color).corner_radii(crate::tokens::size::RADIUS));
         window.set_cursor_style(CursorStyle::Arrow, &state.hitbox);
 
+        let view = window.current_view();
         let horizontal = self.horizontal;
         let along = move |p: gpui::Point<Pixels>| if horizontal { p.x } else { p.y };
         let (track, length, start) = if horizontal {
@@ -252,31 +253,31 @@ impl Element for Scrollbar {
             source.drag_started();
             source.set_top(place(along(event.position), grab));
             cx.stop_propagation();
-            window.refresh();
+            cx.notify(view);
         });
 
         let drag = state.drag.clone();
         let source = self.source.clone();
         let hitbox = state.hitbox.clone();
         let was_hovered = hovered;
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
             if let Some(grab) = drag.0.get() {
                 source.set_top(to_top(along(event.position), grab));
-                window.refresh();
+                cx.notify(view);
             } else if hitbox.is_hovered(window) != was_hovered {
-                window.refresh();
+                cx.notify(view);
             }
         });
 
         let drag = state.drag.clone();
         let source = self.source.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && drag.0.take().is_some() {
                 source.drag_ended();
-                window.refresh();
+                cx.notify(view);
             }
         });
     }

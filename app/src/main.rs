@@ -27,6 +27,7 @@ mod instance;
 mod ipc;
 mod kit;
 mod library;
+mod links;
 mod live;
 #[cfg(test)]
 mod live_view_tests;
@@ -42,6 +43,7 @@ mod ops;
 mod outside;
 mod palette;
 mod panes;
+mod pieces;
 mod private;
 mod profile;
 mod props;

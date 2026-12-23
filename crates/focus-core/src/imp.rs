@@ -98,6 +98,7 @@ pub(crate) struct State {
     pub tree: Arc<TreeSnapshot>,
     pub generation: u64,
     pub dirty: bool,
+    pub revision: u64,
     pub open_ms: f32,
     pub reparsed: usize,
     pub tags: Option<Arc<TagIndex>>,
@@ -239,6 +240,7 @@ impl State {
             tree: Arc::new(TreeSnapshot::default()),
             generation: 0,
             dirty: false,
+            revision: 0,
             open_ms: 0.0,
             reparsed: 0,
             tags: None,
@@ -363,6 +365,7 @@ impl State {
         self.rebuild_tree();
         self.tags = None;
         self.dirty = true;
+        self.revision += 1;
     }
 
     fn rebuild_incoming(&mut self) {
@@ -432,6 +435,7 @@ impl State {
         self.insert_note(entry);
         self.tags = None;
         self.dirty = true;
+        self.revision += 1;
         aliases_changed
     }
 }
@@ -1082,6 +1086,20 @@ impl Inner {
             .collect();
         out.sort_by(|a, b| a.source.cmp(&b.source).then(a.line.cmp(&b.line)));
         out
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.state.read().revision
+    }
+
+    pub(crate) fn backlink_count(&self, id: NoteId) -> usize {
+        let s = self.state.read();
+        let sources = s.incoming.get(&id).into_iter().flatten();
+        sources
+            .filter_map(|&source| s.source(source))
+            .flat_map(|entry| entry.resolved.iter())
+            .filter(|resolved| **resolved == Resolved::Note(id))
+            .count()
     }
 
     pub(crate) fn unresolved(&self, id: NoteId) -> Vec<OutLink> {

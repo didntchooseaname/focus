@@ -214,6 +214,9 @@ pub struct Shell {
     pub right_strip: gpui::FocusHandle,
     pub bottom_strip: gpui::FocusHandle,
     pub wheel_zoom: std::rc::Rc<std::cell::Cell<f32>>,
+    pub pieces: crate::pieces::Pieces,
+    pub links: crate::links::Links,
+    session_unchecked: bool,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -374,9 +377,15 @@ impl Shell {
             right_strip: cx.focus_handle(),
             bottom_strip: cx.focus_handle(),
             wheel_zoom: Default::default(),
+            pieces: crate::pieces::Pieces::new(cx),
+            links: Default::default(),
+            session_unchecked: true,
             _subscriptions: subscriptions,
         };
         shell._subscriptions.push(interceptor);
+        shell
+            ._subscriptions
+            .push(cx.observe_self(|this, _| this.session_unchecked = true));
         shell._subscriptions.push(cx.on_app_quit(|this, cx| {
             this.flush_all(cx);
             this.sync_at_quit(cx);
@@ -831,6 +840,7 @@ impl Shell {
         })
         .detach();
         self.library = Some(library);
+        self.links = Default::default();
         self.refresh_search_services(window, cx);
         self.sync_meaning(window, cx);
         let expanded = self
@@ -984,7 +994,7 @@ impl Shell {
                 self.open_note(id, new_tab, window, cx);
                 if let (Some(anchor), Some(editor)) = (anchor, self.active_editor().cloned()) {
                     let reading = editor.read(cx).reading.clone();
-                    reading.update(cx, |reading, _| {
+                    reading.update(cx, |reading, cx| {
                         let line = reading.built().and_then(|b| {
                             b.headings
                                 .iter()
@@ -993,6 +1003,7 @@ impl Shell {
                         });
                         if let Some(line) = line {
                             reading.scroll_to_line(line);
+                            cx.notify();
                         }
                     });
                 }
@@ -2358,7 +2369,10 @@ impl Render for Shell {
         if *self.ai_note.borrow() != front {
             *self.ai_note.borrow_mut() = front;
         }
-        if self.library.is_some() && self.session_now(cx) != self.saved_session {
+        if std::mem::take(&mut self.session_unchecked)
+            && self.library.is_some()
+            && self.session_now(cx) != self.saved_session
+        {
             self.schedule_save(cx);
         }
         let body = match &self.screen {
@@ -2476,10 +2490,10 @@ impl Render for Shell {
                     }
                 }),
             )
-            .child(self.render_titlebar(window, cx))
+            .child(self.pieces.titlebar())
             .children(self.render_update(cx))
             .child(body)
-            .child(self.render_statusbar(cx))
+            .child(self.pieces.statusbar())
             .children(self.render_loading(cx))
             .children(overlay)
             .children(self.render_preview(cx))

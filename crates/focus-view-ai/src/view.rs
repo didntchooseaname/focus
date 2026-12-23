@@ -91,6 +91,16 @@ impl Render for AiPanel {
             self.new_below = true;
         }
         self.last_extent = extent;
+        if !self.follow {
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.list.max_offset_for_scrollbar().y != this.last_extent {
+                        cx.notify();
+                    }
+                });
+            });
+        }
 
         let body: AnyElement = if self.history_open {
             self.history_view(&t, dir, cx)

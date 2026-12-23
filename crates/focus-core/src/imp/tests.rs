@@ -347,6 +347,54 @@ fn rename_note_rewrites_links_in_their_style() {
 }
 
 #[test]
+fn a_backlink_count_agrees_with_the_backlinks_it_counts() {
+    let (dir, root) = sample("backlink-count");
+    put(
+        &root,
+        "Board.canvas",
+        r#"{"nodes":[{"id":"a","type":"file","file":"Labs/Box.md"},{"id":"b","type":"file","file":"Labs/Box.md"}],"edges":[]}"#,
+    );
+    put(
+        &root,
+        "Twice.md",
+        "[[Box]] then [[Box|again]] on one line\n\n[[Twice]]\n",
+    );
+    let v = Vault::open(&root, options(&dir, false)).unwrap();
+    let mut counted = 0;
+    for note in v.summaries() {
+        let full = v.backlinks(note.id).len();
+        assert_eq!(v.backlink_count(note.id), full, "{}", note.path.display());
+        counted += full;
+    }
+    assert!(counted >= 10, "{counted}");
+    assert_eq!(v.backlink_count(id(&v, "Labs/Box.md")), 4);
+}
+
+#[test]
+fn the_revision_moves_with_every_change_and_only_then() {
+    let (dir, root) = sample("revision");
+    let v = Vault::open(&root, options(&dir, false)).unwrap();
+    let mut last = v.revision();
+    let _ = (v.tags(), v.backlinks(id(&v, "Home.md")), v.all_unresolved());
+    assert_eq!(v.revision(), last, "reading changes nothing");
+    let mut moved = |what: &str| {
+        let now = v.revision();
+        assert!(now > last, "{what}");
+        last = now;
+    };
+    let home = id(&v, "Home.md");
+    v.write(home, "# Accueil\n\n[[Box]]\n", None).unwrap();
+    moved("a note written");
+    v.create_note(Path::new("New.md"), "[[Home]]\n").unwrap();
+    moved("a note created");
+    v.rename(Path::new("New.md"), Path::new("Newer.md"), true)
+        .unwrap();
+    moved("a note renamed");
+    v.trash(Path::new("Newer.md")).unwrap();
+    moved("a note removed");
+}
+
+#[test]
 fn rename_folder_and_attachment() {
     let (dir, root) = sample("rename-folder");
     let v = Vault::open(&root, options(&dir, false)).unwrap();

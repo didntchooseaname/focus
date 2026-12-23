@@ -642,8 +642,10 @@ impl NoteEditor {
             reading.update(cx, |reading, cx| reading.set_built(built, cx));
             let _ = this.update(cx, |this, cx| {
                 if let Some(item) = this.parked_top.take() {
-                    this.reading
-                        .update(cx, |reading, _| reading.scroll_to_item(item));
+                    this.reading.update(cx, |reading, cx| {
+                        reading.scroll_to_item(item);
+                        cx.notify();
+                    });
                 }
             });
             let _ = this.update(cx, |this, cx| {
@@ -979,8 +981,10 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reading
-            .update(cx, |reading, _| reading.scroll_to_line(line));
+        self.reading.update(cx, |reading, cx| {
+            reading.scroll_to_line(line);
+            cx.notify();
+        });
         if self.view != ViewMode::Reading {
             self.go_to_line(line, window, cx);
         }

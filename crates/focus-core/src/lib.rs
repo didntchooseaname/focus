@@ -645,6 +645,12 @@ impl Vault {
     pub fn backlinks(&self, id: NoteId) -> Vec<Backlink> {
         self.inner.backlinks(id)
     }
+    pub fn backlink_count(&self, id: NoteId) -> usize {
+        self.inner.backlink_count(id)
+    }
+    pub fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
     pub fn unresolved(&self, id: NoteId) -> Vec<OutLink> {
         self.inner.unresolved(id)
     }

@@ -105,9 +105,10 @@ impl Shell {
                 self.set_view(crate::editor::ViewMode::Reading, window, cx);
                 if let Some(line) = line {
                     editor.update(cx, |editor, cx| {
-                        editor
-                            .reading
-                            .update(cx, |reading, _| reading.scroll_to_line(line))
+                        editor.reading.update(cx, |reading, cx| {
+                            reading.scroll_to_line(line);
+                            cx.notify();
+                        })
                     });
                 }
             }

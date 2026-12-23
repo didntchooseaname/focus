@@ -238,6 +238,7 @@ pub struct Calendar {
     notes: HashMap<Date, DayNote>,
     loading: Option<(Task<()>, bool)>,
     focus: FocusHandle,
+    _midnight: Task<()>,
 }
 
 impl EventEmitter<VaultViewEvent> for Calendar {}
@@ -251,6 +252,7 @@ impl Focusable for Calendar {
 const CELL: f32 = 34.;
 const DAY: f32 = 28.;
 const TASK_DOT: f32 = 4.;
+const DAY_CHECK: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Calendar {
     pub fn new(
@@ -269,9 +271,28 @@ impl Calendar {
             notes: HashMap::new(),
             loading: None,
             focus: cx.focus_handle(),
+            _midnight: Self::follow_midnight(today, cx),
         };
         calendar.load(cx);
         calendar
+    }
+
+    fn follow_midnight(mut shown: Date, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DAY_CHECK).await;
+                let followed = this.update(cx, |this, cx| {
+                    let today = (this.clock)();
+                    if today != shown {
+                        shown = today;
+                        cx.notify();
+                    }
+                });
+                if followed.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     pub fn month(&self) -> Month {

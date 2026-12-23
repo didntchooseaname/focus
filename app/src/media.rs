@@ -245,8 +245,8 @@ impl Shell {
 
     pub fn file_element(&self, id: u64) -> Option<AnyElement> {
         Some(match &self.files.get(id)?.view {
-            FileView::Image(view) => view.clone().into_any_element(),
-            FileView::Pdf(view) => view.clone().into_any_element(),
+            FileView::Image(view) => crate::pieces::kept(view),
+            FileView::Pdf(view) => crate::pieces::kept(view),
         })
     }
 

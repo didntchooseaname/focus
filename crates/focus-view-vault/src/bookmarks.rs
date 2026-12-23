@@ -131,7 +131,10 @@ impl Bookmarks {
                     self.recent_changed(cx);
                 }
             }
-            VaultEvent::NoteAdded(_) | VaultEvent::NoteChanged(_) | VaultEvent::TreeChanged => {}
+            // The rows show the titles the notes have now.
+            VaultEvent::NoteAdded(_) | VaultEvent::NoteChanged(_) | VaultEvent::TreeChanged => {
+                cx.notify()
+            }
         }
     }
 

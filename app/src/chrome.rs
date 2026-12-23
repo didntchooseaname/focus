@@ -14,6 +14,9 @@ use crate::shell::Shell;
 const CRUMB_WHOLE: usize = 12;
 
 pub fn resident_memory() -> Option<u64> {
+    if cfg!(test) {
+        return Some(1 << 27);
+    }
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * 4096)
@@ -336,23 +339,11 @@ impl Shell {
 
     pub fn render_statusbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = *cx.tokens();
+        let shown = self.active_editor().map(|e| e.read(cx).id);
+        let links = shown.and_then(|note| self.link_counts(note));
         let editor = self.active_editor().map(|e| e.read(cx));
         let cursor = editor.and_then(|e| e.status_cursor(cx));
-        let links = match (editor, &self.library) {
-            (Some(editor), Some(library)) => {
-                let backlinks = library.vault().backlinks(editor.id).len();
-                let broken = self.prefs.read(cx).bool("editor.check_links").then(|| {
-                    library
-                        .vault()
-                        .links_of(editor.id)
-                        .iter()
-                        .filter(|(_, target)| matches!(target, focus_core::LinkTarget::Unresolved))
-                        .count()
-                });
-                Some((backlinks, broken))
-            }
-            _ => None,
-        };
+        let check_links = self.prefs.read(cx).bool("editor.check_links");
         let model = self
             .ai
             .as_ref()
@@ -499,10 +490,11 @@ impl Shell {
             .when_some(editor, |this, editor| {
                 this.child(counted("ui-status-words", editor.meta.words as i64))
             })
-            .when_some(links, |this, (backlinks, broken)| {
-                this.child(counted("ui-status-backlinks", backlinks as i64))
-                    .when_some(broken.filter(|n| *n > 0), |this, broken| {
-                        this.child(counted("ui-status-broken", broken as i64).text_color(t.warn))
+            .when_some(links, |this, links| {
+                this.child(counted("ui-status-backlinks", links.backlinks as i64))
+                    .when(check_links && links.broken > 0, |this| {
+                        let broken = counted("ui-status-broken", links.broken as i64);
+                        this.child(broken.text_color(t.warn))
                     })
             })
             .when(self.library.is_some() && self.loading.is_none(), |this| {

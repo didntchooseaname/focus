@@ -10,7 +10,8 @@ use gpui::{Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, 
 
 use crate::editor::{Load, ViewMode};
 use crate::library::Library;
-use crate::shell::Shell;
+use crate::settings::schema::Value;
+use crate::shell::{BottomTab, LeftTab, RightTab, Shell};
 
 const SHORT: &str = "Bench/200 lines.md";
 const LONG: &str = "Bench/10000 lines.md";
@@ -344,6 +345,79 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// The window as its kept views show it, then drawn again from scratch: they must agree.
+    #[track_caller]
+    fn agrees(&mut self, after: &str) {
+        self.settle();
+        let kept = self.cx.update(|window, _| window.painted());
+        let anew = self.drawn_anew();
+        assert!(
+            kept.len() > 50,
+            "{after}: only {} operations painted",
+            kept.len()
+        );
+        if kept != anew {
+            let only = |all: &[String], other: &[String]| -> String {
+                let other: std::collections::HashSet<&String> = other.iter().collect();
+                let missing = all.iter().filter(|one| !other.contains(one));
+                missing.take(4).map(|one| format!("\n  {one}")).collect()
+            };
+            panic!(
+                "{after}: {} operations kept, {} drawn anew, {} the time after\nonly kept:{}\nonly anew:{}",
+                kept.len(),
+                anew.len(),
+                self.drawn_anew().len(),
+                only(&kept, &anew),
+                only(&anew, &kept),
+            );
+        }
+    }
+
+    fn drawn_anew(&mut self) -> Vec<String> {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+        self.cx.update(|window, _| window.painted())
+    }
+
+    fn set(&mut self, key: &'static str, value: Value) {
+        self.update(|shell, _, cx| shell.set_pref(key, value, cx));
+    }
+
+    /// Writes a note as another program would, and waits for the events the vault sends from
+    /// its own thread.
+    fn write(&mut self, path: &str, text: &str) {
+        let library = self.update(|shell, _, _| shell.library.clone().expect("a vault"));
+        let before = library.index().generation();
+        match library.note_by_path(Path::new(path)) {
+            Some(id) => drop(library.vault().write(id, text, None).expect("written")),
+            None => drop(
+                library
+                    .vault()
+                    .create_note(Path::new(path), text)
+                    .expect("created"),
+            ),
+        }
+        let heard = |bench: &mut Bench, wait: Duration| {
+            std::thread::sleep(wait);
+            bench.cx.run_until_parked();
+            library.index().generation() != before
+        };
+        assert!((0..500).any(|_| heard(self, Duration::from_millis(2))));
+        heard(self, Duration::from_millis(20));
+    }
+
+    fn show(&mut self, left: LeftTab, right: RightTab, bottom: BottomTab) {
+        self.update(|shell, _, cx| {
+            shell.layout.left_tab = left;
+            shell.layout.right_tab = right;
+            shell.layout.bottom_tab = bottom;
+            shell.layout.bottom_open = true;
+            cx.notify();
+        });
+    }
+}
+
 fn center(bench: &mut Bench) -> Point<Pixels> {
     bench.cx.update(|window, _| {
         let size = window.viewport_size();
@@ -406,5 +480,159 @@ fn a_bench_note_is_drawn_with_its_side_panels() {
     let cost = bench.measure(1, |bench, _| bench.cx.update(|window, _| window.refresh()));
     for view in ["shell", "note", "tree"] {
         assert_eq!(cost.drawn(view), 1, "{view} drawn: {:?}", cost.drawn);
+    }
+}
+
+const PANELS: [(LeftTab, RightTab, BottomTab); 5] = [
+    (LeftTab::Files, RightTab::Outline, BottomTab::Tasks),
+    (LeftTab::Search, RightTab::Links, BottomTab::Broken),
+    (LeftTab::Tags, RightTab::Info, BottomTab::Journal),
+    (LeftTab::Bookmarks, RightTab::Ops, BottomTab::Tasks),
+    (LeftTab::Calendar, RightTab::Ai, BottomTab::Broken),
+];
+
+fn read_note(step: usize) -> String {
+    format!(
+        "---\ntags: [fresh{step}]\n---\n# Fresh {step}\n\n## Part {step}\n\n[[Bench/200 lines]] and [[Nowhere {step}]]\n\n- [ ] do {step}\n"
+    )
+}
+
+#[test]
+fn kept_panels_follow_every_change() {
+    let mut bench = Bench::new("fresh");
+    bench.set("ops.enabled", Value::Bool(true));
+    bench.open("Bench/200 lines.md", ViewMode::Live);
+    for (step, (left, right, bottom)) in PANELS.into_iter().enumerate() {
+        let at = |what: &str| format!("{what}, with {left:?}, {right:?} and {bottom:?}");
+        bench.show(left, right, bottom);
+        bench.agrees(&at("shown"));
+        bench.set("appearance.theme", Value::Choice(1));
+        bench.agrees(&at("light theme"));
+        bench.set("appearance.theme", Value::Choice(0));
+        bench.set("appearance.density", Value::Choice(1));
+        bench.agrees(&at("compact lists"));
+        bench.set("appearance.density", Value::Choice(0));
+        bench.set("appearance.ui_scale", Value::Number(110.));
+        bench.agrees(&at("larger interface"));
+        bench.set("appearance.ui_scale", Value::Number(100.));
+        bench.write("Bench/Fresh.md", &read_note(step));
+        bench.agrees(&at("a note that links here written"));
+        let text = note(200).replace(
+            "## Section 1",
+            &format!("## Renamed {step}\n\n[[Lost {step}]]"),
+        );
+        bench.write(SHORT, &text);
+        bench.agrees(&at("the open note written"));
+        bench.open("Bench/Fresh.md", ViewMode::Reading);
+        bench.agrees(&at("another note opened"));
+        bench.update(|shell, window, cx| shell.activate(0, window, cx));
+        bench.agrees(&at("the first tab again"));
+        bench.point_to(IN_TREE);
+        bench.agrees(&at("the pointer over the left panel"));
+        bench.wheel(IN_TREE, -60.);
+        bench.agrees(&at("the left panel scrolled"));
+        let middle = center(&mut bench);
+        bench.point_to(middle);
+        bench.wheel(middle, -200.);
+        bench.agrees(&at("the note scrolled"));
+        bench.wheel(middle, 400.);
+        let paragraph = bench.point_of("Paragraph 2:");
+        bench.cx.simulate_click(paragraph, Modifiers::default());
+        bench.cx.simulate_input("typed ");
+        bench.agrees(&at("text typed"));
+        bench.update(|shell, window, cx| shell.close_tab(1, window, cx));
+        bench.agrees(&at("a tab closed"));
+    }
+}
+
+/// A kept view is laid out on its own: it must fill its place as it does within its parent.
+#[test]
+fn a_kept_view_is_drawn_as_a_plain_one() {
+    use crate::ops::OpsScreen;
+    use crate::shell::Pane;
+    let mut bench = Bench::new("plain");
+    bench.set("ops.enabled", Value::Bool(true));
+    bench.open(SHORT, ViewMode::Live);
+    let mut wrong = Vec::new();
+    let mut compare = |bench: &mut Bench, what: String| {
+        bench.settle();
+        let kept = bench.drawn_anew();
+        crate::pieces::PLAIN.set(true);
+        let plain = bench.drawn_anew();
+        crate::pieces::PLAIN.set(false);
+        bench.drawn_anew();
+        let only = |all: &[String], other: &[String]| {
+            let missing = all.iter().filter(|one| !other.contains(one));
+            let short = |one: &String| one.replace(" (scaled)", "").chars().take(330).collect();
+            missing
+                .take(3)
+                .map(short)
+                .collect::<Vec<String>>()
+                .join("\n    ")
+        };
+        if kept != plain {
+            wrong.push(format!(
+                "{what}: {} kept, {} plain\n  kept:\n    {}\n  plain:\n    {}",
+                kept.len(),
+                plain.len(),
+                only(&kept, &plain),
+                only(&plain, &kept),
+            ));
+        }
+    };
+    for (left, right, bottom) in PANELS {
+        bench.show(left, right, bottom);
+        compare(&mut bench, format!("{left:?}, {right:?} and {bottom:?}"));
+    }
+    for screen in [
+        OpsScreen::Dashboard,
+        OpsScreen::Hosts,
+        OpsScreen::Findings,
+        OpsScreen::Credentials,
+        OpsScreen::Commands,
+        OpsScreen::Report,
+    ] {
+        bench.update(|shell, window, cx| shell.show_pane(Pane::Ops(screen), window, cx));
+        compare(&mut bench, format!("{screen:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+#[ignore = "changes the language of the whole process"]
+fn frame_language() {
+    let mut bench = Bench::new("language");
+    bench.set("ops.enabled", Value::Bool(true));
+    bench.open(SHORT, ViewMode::Live);
+    for (left, right, bottom) in PANELS {
+        bench.show(left, right, bottom);
+        for language in ["fr", "ar", "en"] {
+            bench.update(|shell, window, cx| shell.apply_language(language, window, cx));
+            bench.agrees(&format!(
+                "{language}, with {left:?}, {right:?} and {bottom:?}"
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_gesture_draws_only_the_views_it_changes() {
+    let mut bench = Bench::new("spared");
+    bench.open(SHORT, ViewMode::Live);
+    let still = ["tree", "titlebar", "tabs"];
+    let middle = center(&mut bench);
+    let scrolled = bench.measure(3, |bench, _| bench.wheel(middle, -40.));
+    assert_eq!(scrolled.drawn("note"), 3, "{:?}", scrolled.drawn);
+    bench.point_to(IN_TREE);
+    let hovered = bench.measure(3, |bench, step| {
+        let at = IN_TREE + point(px(0.), px(24. * step as f32));
+        bench.point_to(at);
+    });
+    assert!(hovered.drawn("tree") >= 2, "{:?}", hovered.drawn);
+    for view in still {
+        assert_eq!(scrolled.drawn(view), 0, "scrolling: {:?}", scrolled.drawn);
+    }
+    for view in ["note", "titlebar", "statusbar", "tabs", "outline"] {
+        assert_eq!(hovered.drawn(view), 0, "hovering: {:?}", hovered.drawn);
     }
 }

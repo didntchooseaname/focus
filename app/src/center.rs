@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::editor::{Load, NoteEditor, ViewMode};
 use crate::groups::{DraggedTab, TabItem, TabMenu};
+use crate::pieces::kept;
 use crate::shell::{Edge, Pane, Shell};
 
 fn sheet_message(t: &Tokens, text: String, danger: bool) -> AnyElement {
@@ -167,8 +168,8 @@ impl Shell {
                 match pane {
                     Pane::Graph => self
                         .graph
-                        .clone()
-                        .map(|g| g.into_any_element())
+                        .as_ref()
+                        .map(kept)
                         .unwrap_or_else(|| div().into_any_element()),
                     Pane::Ops(screen) => self
                         .ops
@@ -186,7 +187,7 @@ impl Shell {
                     _ => None,
                 };
                 let overlay: Option<AnyElement> = match (&base, &editor) {
-                    (Some(view), _) => Some(view.clone().into_any_element()),
+                    (Some(view), _) => Some(kept(view)),
                     (None, Some(editor)) => self.render_reading(editor, cx),
                     (None, None) => None,
                 };
@@ -264,7 +265,7 @@ impl Shell {
                     cx.listener(move |this, _, window, cx| this.focus_group(second, window, cx)),
                 )
             })
-            .child(self.render_tabs(&view, cx))
+            .child(self.pieces.tabs(second))
             .on_drop(
                 cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                     let paths = paths.paths().to_vec();
@@ -417,9 +418,10 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_tabs(&mut self, view: &GroupView, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_tabs(&mut self, second: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let (second, focused) = (view.second, view.focused);
+        let view = &self.group_view(second);
+        let focused = view.focused;
         let front = view.active.filter(|_| view.active_pane.is_none());
         let slot = usize::from(second);
         let front_item = match (view.active_pane, view.active) {
@@ -658,17 +660,19 @@ impl Shell {
                 }
             })
             .collect();
-        bar.children(drawn).child(
-            div().flex_1().h_full().relative().child(
-                div()
-                    .absolute()
-                    .start_at(px(0.))
-                    .end_at(px(0.))
-                    .bottom_0()
-                    .h(px(1.))
-                    .bg(t.line),
-            ),
-        )
+        bar.children(drawn)
+            .child(
+                div().flex_1().h_full().relative().child(
+                    div()
+                        .absolute()
+                        .start_at(px(0.))
+                        .end_at(px(0.))
+                        .bottom_0()
+                        .h(px(1.))
+                        .bg(t.line),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_reading(
@@ -690,7 +694,7 @@ impl Shell {
                     note.view == ViewMode::Live && note.edit_in_place(),
                     |this| crate::format::in_place_actions(this, editor),
                 )
-                .child(note.reading.clone())
+                .child(kept(&note.reading))
                 .child(crate::window_keys::zoom_wheel(self.wheel_zoom.clone()))
                 .into_any_element(),
         )
