@@ -199,7 +199,7 @@ impl Shell {
                 let pad = if framed {
                     size::SHEET_PAD
                 } else {
-                    size::SHEET_PAD_NARROW
+                    ((width - measure) / 2.).max(size::SHEET_PAD_NARROW)
                 };
                 let sheet = div()
                     .flex()

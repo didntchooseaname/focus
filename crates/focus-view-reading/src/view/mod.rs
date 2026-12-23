@@ -1157,7 +1157,8 @@ impl ReadingView {
         if self.width <= 0. || self.width >= framed {
             ((self.width - framed) / 2.).max(0.).round() + 1. + pad
         } else {
-            f32::from(size::SHEET_PAD_NARROW)
+            let beside = (self.width - self.typesetting.measure) / 2.;
+            beside.max(f32::from(size::SHEET_PAD_NARROW))
         }
     }
 

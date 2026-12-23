@@ -491,6 +491,35 @@ fn a_bench_note_is_drawn_with_its_side_panels() {
     }
 }
 
+/// The text once grew past its width, and shrank again when the margins of the sheet showed: a
+/// paragraph wrapped back and forth as a panel moved.
+#[test]
+fn a_wider_note_never_has_narrower_text() {
+    let mut bench = Bench::new("width");
+    bench.open(SHORT, ViewMode::Live);
+    let measure = bench.update(|shell, _, cx| {
+        shell.layout.left_open = false;
+        shell.layout.right_open = false;
+        px(shell.prefs.read(cx).number("appearance.measure") as f32)
+    });
+    let mut last = px(0.);
+    for window in (600..1100).step_by(10) {
+        bench
+            .cx
+            .simulate_resize(gpui::size(px(window as f32), px(800.)));
+        bench.settle();
+        let text = bench.update(|shell, _, cx| {
+            let editor = shell.active_editor().expect("a note open").read(cx);
+            let bounds = editor.reading.read(cx).script_text_bounds("Paragraph 2:");
+            bounds.expect("the paragraph drawn").size.width
+        });
+        assert!(text >= last, "{text} after {last} in a window of {window}");
+        assert!(text <= measure, "{text} in a window of {window}");
+        last = text;
+    }
+    assert_eq!(last, measure);
+}
+
 const PANELS: [(LeftTab, RightTab, BottomTab); 5] = [
     (LeftTab::Files, RightTab::Outline, BottomTab::Tasks),
     (LeftTab::Search, RightTab::Links, BottomTab::Broken),
