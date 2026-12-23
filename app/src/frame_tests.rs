@@ -448,6 +448,12 @@ fn frame_costs() {
         let at = bench.point_of("Paragraph 2:");
         bench.cx.simulate_click(at, Modifiers::default());
         bench.figure(&format!("key live {label}"), 40, |bench, _| bench.key("a"));
+        // The clock stands still between keys: only a pause has the whole note read again.
+        bench.figure(&format!("key then pause {label}"), 20, |bench, _| {
+            bench.key("a");
+            bench.cx.run_until_parked();
+            bench.cx.executor().advance_clock(crate::editor::REPARSE);
+        });
         bench.open(path, ViewMode::Source);
         bench.update(|shell, window, cx| shell.focus_content(window, cx));
         bench.figure(&format!("key source {label}"), 40, |bench, _| {
@@ -637,4 +643,40 @@ fn a_gesture_draws_only_the_views_it_changes() {
     for view in ["note", "titlebar", "statusbar", "tabs", "outline"] {
         assert_eq!(hovered.drawn(view), 0, "hovering: {:?}", hovered.drawn);
     }
+}
+
+/// Allocations are the same on every machine, unlike times: a gesture that makes many more than
+/// it did has lost something it kept from one frame to the next.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn a_gesture_allocates_no_more_than_it_did() {
+    let mut bench = Bench::new("budget");
+    bench.open(SHORT, ViewMode::Live);
+    let middle = center(&mut bench);
+    let mut over = Vec::new();
+    let mut spend = |what: &str, most: usize, cost: Cost| {
+        let mut each: Vec<usize> = cost.each.iter().map(|work| work.allocations).collect();
+        each.sort_unstable();
+        let median = each[each.len() / 2];
+        println!("{what}: {median} allocations, {most} at most");
+        if median > most {
+            over.push(format!("{what}: {median} allocations, {most} at most"));
+        }
+    };
+    let cost = bench.measure(9, |bench, _| bench.wheel(middle, -40.));
+    spend("wheel in a note", 2900, cost);
+    bench.wheel(middle, 4000.);
+    bench.settle();
+    let at = bench.point_of("Paragraph 2:");
+    bench.cx.simulate_click(at, Modifiers::default());
+    bench.key("a");
+    let cost = bench.measure(9, |bench, _| bench.key("a"));
+    spend("key in a note", 3800, cost);
+    let cost = bench.measure(9, |bench, step| {
+        bench.point_to(IN_TREE + point(px(0.), px(24. * (step % 12) as f32)))
+    });
+    spend("pointer over the tree", 2150, cost);
+    let cost = bench.measure(9, |bench, _| bench.update(|_, _, cx| cx.notify()));
+    spend("window drawn again", 2050, cost);
+    assert!(over.is_empty(), "{}", over.join("\n"));
 }
