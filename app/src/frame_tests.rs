@@ -95,10 +95,69 @@ struct Bench {
     cx: &'static mut VisualTestContext,
 }
 
+/// The instructions this thread runs, which other programs do not change as they do the time.
+#[cfg(target_os = "linux")]
+struct Instructions(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl Instructions {
+    fn count() -> Option<Instructions> {
+        use std::os::fd::FromRawFd as _;
+        const HARDWARE: u32 = 0;
+        const INSTRUCTIONS: u64 = 1;
+        const IN_USER_SPACE: u64 = 1 << 5 | 1 << 6;
+        // The first version of perf_event_attr: type, size, config, period, sample type,
+        // read format, flags, and what this count leaves at zero.
+        let size = size_of::<[u64; 8]>() as u32;
+        let head = u64::from_ne_bytes(in_one_word(HARDWARE, size));
+        let attributes: [u64; 8] = [head, INSTRUCTIONS, 0, 0, 0, IN_USER_SPACE, 0, 0];
+        // SAFETY: the kernel reads the 64 bytes announced by `size`, and the descriptor it
+        // returns belongs to this file alone.
+        unsafe {
+            let fd = libc::syscall(libc::SYS_perf_event_open, attributes.as_ptr(), 0, -1, -1, 0);
+            (fd >= 0).then(|| Instructions(std::fs::File::from_raw_fd(fd as i32)))
+        }
+    }
+
+    fn now(&self) -> u64 {
+        use std::io::Read as _;
+        let mut count = [0; 8];
+        let read = (&self.0).read(&mut count);
+        read.map_or(0, |_| u64::from_ne_bytes(count))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn in_one_word(first: u32, second: u32) -> [u8; 8] {
+    let ([a, b, c, d], [e, f, g, h]) = (first.to_ne_bytes(), second.to_ne_bytes());
+    [a, b, c, d, e, f, g, h]
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Instructions;
+
+#[cfg(not(target_os = "linux"))]
+impl Instructions {
+    fn count() -> Option<Instructions> {
+        None
+    }
+
+    fn now(&self) -> u64 {
+        0
+    }
+}
+
+/// What the interface thread did, without the tasks that run beside it in the application.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    ms: f64,
+    instructions: u64,
+    allocations: usize,
+}
+
 #[derive(Default)]
 struct Cost {
-    ms: Vec<f64>,
-    allocations: Vec<usize>,
+    each: Vec<Work>,
     drawn: BTreeMap<&'static str, usize>,
 }
 
@@ -108,23 +167,23 @@ impl Cost {
     }
 
     fn line(&self, label: &str) -> String {
-        let at = |values: &[f64], share: f64| {
-            let mut sorted = values.to_vec();
+        let at = |figure: fn(&Work) -> f64, share: f64| {
+            let mut sorted: Vec<f64> = self.each.iter().map(figure).collect();
             sorted.sort_by(f64::total_cmp);
             sorted[((sorted.len() - 1) as f64 * share).round() as usize]
         };
-        let allocations: Vec<f64> = self.allocations.iter().map(|&n| n as f64).collect();
         let drawn: Vec<String> = self
             .drawn
             .iter()
             .map(|(view, n)| format!("{view} {n}"))
             .collect();
         format!(
-            "{label:<28} median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms  {:7.0} allocations  {}",
-            at(&self.ms, 0.5),
-            at(&self.ms, 0.95),
-            at(&self.ms, 1.),
-            at(&allocations, 0.5),
+            "{label:<28} median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms  {:7.1} M instructions  {:7.0} allocations  {}",
+            at(|work| work.ms, 0.5),
+            at(|work| work.ms, 0.95),
+            at(|work| work.ms, 1.),
+            at(|work| work.instructions as f64 / 1e6, 0.5),
+            at(|work| work.allocations as f64, 0.5),
             drawn.join(", ")
         )
     }
@@ -214,22 +273,70 @@ impl Bench {
     fn measure(&mut self, times: usize, mut gesture: impl FnMut(&mut Bench, usize)) -> Cost {
         self.settle();
         let mut cost = Cost::default();
+        let counter = Instructions::count();
+        let ran = || counter.as_ref().map_or(0, Instructions::now);
         focus_kit::draws::take();
         for step in 0..times {
-            let allocated = crate::profile::allocations();
-            let start = Instant::now();
-            gesture(self, step);
-            self.cx.run_until_parked();
-            cost.ms.push(start.elapsed().as_secs_f64() * 1000.);
-            cost.allocations
-                .push(crate::profile::allocations() - allocated);
+            let mut work = Work::default();
+            let mut timed = |bench: &mut Bench, run: &mut dyn FnMut(&mut Bench) -> bool| {
+                let (allocated, ran_before) = (crate::profile::allocations(), ran());
+                let start = Instant::now();
+                let more = run(bench);
+                work.ms += start.elapsed().as_secs_f64() * 1000.;
+                work.instructions += ran() - ran_before;
+                work.allocations += crate::profile::allocations() - allocated;
+                more
+            };
+            timed(self, &mut |bench| {
+                gesture(bench, step);
+                true
+            });
+            loop {
+                while self.cx.dispatcher.tick(true) {}
+                if !timed(self, &mut |bench| bench.cx.dispatcher.tick(false)) {
+                    break;
+                }
+            }
+            cost.each.push(work);
         }
         cost.drawn = focus_kit::draws::take();
         cost
     }
 
+    /// Prints what a gesture costs. FOCUS_BENCH leaves out the gestures it does not name, and
+    /// FOCUS_BENCH_TIMES repeats them more, for a profiler.
+    fn figure(&mut self, label: &str, times: usize, gesture: impl FnMut(&mut Bench, usize)) {
+        let wanted = std::env::var("FOCUS_BENCH").unwrap_or_default();
+        if label.contains(&wanted) {
+            let times = std::env::var("FOCUS_BENCH_TIMES")
+                .ok()
+                .and_then(|times| times.parse().ok())
+                .unwrap_or(times);
+            println!("{}", self.measure(times, gesture).line(label));
+        }
+    }
+
+    fn send(&mut self, event: impl gpui::InputEvent) {
+        self.cx
+            .update(|window, cx| window.dispatch_event(event.to_platform_input(), cx));
+    }
+
+    fn point_to(&mut self, at: Point<Pixels>) {
+        self.send(gpui::MouseMoveEvent {
+            position: at,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+    }
+
+    fn key(&mut self, key: &'static str) {
+        let key = gpui::Keystroke::parse(key).expect("a key");
+        self.cx
+            .update(|window, cx| window.dispatch_keystroke(key, cx));
+    }
+
     fn wheel(&mut self, at: Point<Pixels>, pixels: f32) {
-        self.cx.simulate_event(gpui::ScrollEvent {
+        self.send(gpui::ScrollEvent {
             position: at,
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(pixels))),
             ..Default::default()
@@ -253,47 +360,43 @@ const IN_TREE: Point<Pixels> = Point {
 #[ignore = "prints figures, checks nothing"]
 fn frame_costs() {
     let mut bench = Bench::new("costs");
-    let mut lines = Vec::new();
     for (label, path) in [("200 lines", SHORT), ("10000 lines", LONG)] {
         bench.open(path, ViewMode::Live);
         let middle = center(&mut bench);
-        let cost = bench.measure(60, |bench, _| bench.wheel(middle, -40.));
-        lines.push(cost.line(&format!("scroll live {label}")));
-        let cost = bench.measure(60, |bench, _| bench.wheel(middle, 40.));
-        lines.push(cost.line(&format!("scroll back {label}")));
+        bench.figure(&format!("scroll live {label}"), 60, |bench, _| {
+            bench.wheel(middle, -40.)
+        });
+        bench.figure(&format!("scroll back {label}"), 60, |bench, _| {
+            bench.wheel(middle, 40.)
+        });
         let at = bench.point_of("Paragraph 2:");
         bench.cx.simulate_click(at, Modifiers::default());
-        let cost = bench.measure(40, |bench, _| bench.cx.simulate_input("a"));
-        lines.push(cost.line(&format!("key live {label}")));
+        bench.figure(&format!("key live {label}"), 40, |bench, _| bench.key("a"));
         bench.open(path, ViewMode::Source);
         bench.update(|shell, window, cx| shell.focus_content(window, cx));
-        let cost = bench.measure(40, |bench, _| bench.cx.simulate_input("a"));
-        lines.push(cost.line(&format!("key source {label}")));
+        bench.figure(&format!("key source {label}"), 40, |bench, _| {
+            bench.key("a")
+        });
         bench.update(|shell, window, cx| shell.set_view(ViewMode::Live, window, cx));
     }
-    let cost = bench.measure(60, |bench, step| {
-        let at = IN_TREE + point(px(0.), px(24. * (step % 12) as f32));
-        bench.cx.simulate_mouse_move(at, None, Modifiers::default());
+    bench.figure("hover the tree", 60, |bench, step| {
+        bench.point_to(IN_TREE + point(px(0.), px(24. * (step % 12) as f32)))
     });
-    lines.push(cost.line("hover the tree"));
-    let cost = bench.measure(60, |bench, step| {
+    bench.figure("scroll the tree", 60, |bench, step| {
         bench.wheel(IN_TREE, if step % 20 < 10 { -24. } else { 24. })
     });
-    lines.push(cost.line("scroll the tree"));
-    let cost = bench.measure(40, |bench, step| {
+    bench.figure("switch tabs", 40, |bench, step| {
         bench.update(|shell, window, cx| shell.activate(step % 2, window, cx))
     });
-    lines.push(cost.line("switch tabs"));
-    let cost = bench.measure(40, |bench, step| {
+    bench.figure("drag the left handle", 40, |bench, step| {
         bench.update(|shell, _, cx| {
             shell.layout.left_w = px(260. + (step % 20) as f32 * 4.);
             cx.notify();
         })
     });
-    lines.push(cost.line("drag the left handle"));
-    let cost = bench.measure(40, |bench, _| bench.update(|_, _, cx| cx.notify()));
-    lines.push(cost.line("notify the window"));
-    println!("{}", lines.join("\n"));
+    bench.figure("notify the window", 40, |bench, _| {
+        bench.update(|_, _, cx| cx.notify())
+    });
 }
 
 #[test]
