@@ -45,6 +45,8 @@ mod palette;
 mod panes;
 mod pieces;
 mod private;
+#[cfg(test)]
+mod process_state;
 mod profile;
 mod props;
 mod script;

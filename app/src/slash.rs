@@ -697,6 +697,7 @@ mod tests {
 
     #[test]
     fn a_row_is_drawn_after_the_titles_of_the_groups_above_it() {
+        let _process = crate::process_state::Process::alone();
         focus_i18n::set_language("en").expect("English is embedded");
         let entries = catalog();
         let all = filter(&entries, "", &[]);
@@ -724,6 +725,7 @@ mod tests {
 
     #[test]
     fn table_is_found_in_three_spellings() {
+        let _process = crate::process_state::Process::alone();
         focus_i18n::set_language("fr").expect("French is embedded");
         let entries = catalog();
         for query in ["tab", "table", "tableau"] {

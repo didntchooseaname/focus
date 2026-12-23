@@ -10,6 +10,7 @@ use gpui::{Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, 
 
 use crate::editor::{Load, ViewMode};
 use crate::library::Library;
+use crate::process_state::Process;
 use crate::settings::schema::Value;
 use crate::shell::{BottomTab, LeftTab, RightTab, Shell};
 
@@ -96,6 +97,7 @@ fn context() -> TestAppContext {
 struct Bench {
     shell: Entity<Shell>,
     cx: &'static mut VisualTestContext,
+    _process: Process,
 }
 
 /// The instructions this thread runs, which other programs do not change as they do the time.
@@ -194,6 +196,15 @@ impl Cost {
 
 impl Bench {
     fn new(name: &str) -> Bench {
+        Bench::with(name, Process::shared())
+    }
+
+    /// For a test that changes what the whole process shares.
+    fn alone(name: &str) -> Bench {
+        Bench::with(name, Process::alone())
+    }
+
+    fn with(name: &str, process: Process) -> Bench {
         let cx: &'static mut TestAppContext = Box::leak(Box::new(context()));
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -208,7 +219,11 @@ impl Bench {
             let (store, _) = crate::session::Store::load(true);
             Shell::new(None, Vec::new(), true, store, window, cx)
         });
-        let mut bench = Bench { shell, cx };
+        let mut bench = Bench {
+            shell,
+            cx,
+            _process: process,
+        };
         bench.update(|shell, window, cx| {
             cx.set_smooth_wheel_scrolling(false);
             cx.set_kinetic_scrolling(false);
@@ -536,7 +551,7 @@ fn read_note(step: usize) -> String {
 
 #[test]
 fn kept_panels_follow_every_change() {
-    let mut bench = Bench::new("fresh");
+    let mut bench = Bench::alone("fresh");
     bench.set("ops.enabled", Value::Bool(true));
     bench.open("Bench/200 lines.md", ViewMode::Live);
     for (step, (left, right, bottom)) in PANELS.into_iter().enumerate() {
@@ -638,7 +653,7 @@ fn a_kept_view_is_drawn_as_a_plain_one() {
 #[test]
 #[ignore = "changes the language of the whole process"]
 fn frame_language() {
-    let mut bench = Bench::new("language");
+    let mut bench = Bench::alone("language");
     bench.set("ops.enabled", Value::Bool(true));
     bench.open(SHORT, ViewMode::Live);
     for (left, right, bottom) in PANELS {

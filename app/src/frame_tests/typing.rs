@@ -102,7 +102,7 @@ fn a_note_is_read_again_during_a_long_typing() {
 #[test]
 fn only_the_source_view_keeps_a_parser() {
     let mut bench = Bench::new("parser");
-    let mut parsed = |bench: &mut Bench, view| {
+    let parsed = |bench: &mut Bench, view| {
         bench.open(SHORT, view);
         bench.settle();
         bench.update(|shell, _, cx| {
