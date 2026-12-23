@@ -98,3 +98,30 @@ fn a_note_is_read_again_during_a_long_typing() {
     let (drawn, whole) = bench.blocks();
     assert_eq!(drawn, whole);
 }
+
+#[test]
+fn only_the_source_view_keeps_a_parser() {
+    let mut bench = Bench::new("parser");
+    let mut parsed = |bench: &mut Bench, view| {
+        bench.open(SHORT, view);
+        bench.settle();
+        bench.update(|shell, _, cx| {
+            let editor = shell.active_editor().expect("a note open").read(cx);
+            editor.input.read(cx).has_parser()
+        })
+    };
+    assert!(!parsed(&mut bench, ViewMode::Live));
+    assert!(parsed(&mut bench, ViewMode::Source));
+    assert!(!parsed(&mut bench, ViewMode::Live));
+    bench.key("a");
+    bench.settle();
+    assert!(!parsed(&mut bench, ViewMode::Live));
+
+    assert!(parsed(&mut bench, ViewMode::Source));
+    bench.open(LONG, ViewMode::Live);
+    bench.open(SHORT, ViewMode::Live);
+    assert!(
+        !parsed(&mut bench, ViewMode::Live),
+        "nor once its tab is back"
+    );
+}

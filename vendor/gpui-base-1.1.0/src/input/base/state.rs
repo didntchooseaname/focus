@@ -5333,6 +5333,32 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.silent_replace_text = false;
     }
 
+    /// Until it is drawn, a code editor has no parser to keep up with its text.
+    fn parses_when_drawn(&self) -> bool {
+        self.is_code_editor() && self.last_layout.is_none() && !self.has_parser()
+    }
+
+    /// Focus patch: whether a parser follows the text, see [`Self::leave_screen`].
+    pub fn has_parser(&self) -> bool {
+        self.mode
+            .highlighter()
+            .is_some_and(|highlighter| highlighter.borrow().is_some())
+    }
+
+    /// Focus patch: a field that leaves the screen lets go of its layout and its parser. The
+    /// next frame that draws it makes them again.
+    pub fn leave_screen(&mut self) {
+        if !self.is_code_editor() {
+            return;
+        }
+        self.last_layout = None;
+        self.token_layout_cache = None;
+        if let Some(highlighter) = self.mode.highlighter() {
+            *highlighter.borrow_mut() = None;
+        }
+        self._pending_update = true;
+    }
+
     /// Apply a batch of edits as one atomic history transaction.
     ///
     /// `edits` are `(byte range in the current pre-edit document, replacement)`
@@ -5460,7 +5486,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.display_map
             .on_text_changed_batch(&initial_text, &self.text, &ascending_edits, cx);
 
-        if group {
+        if self.parses_when_drawn() {
+            self._pending_update = true;
+            if group {
+                self.undo_manager.commit_transaction();
+            }
+        } else if group {
             self.mode
                 .update_highlighter_batch::<M>(&highlighter_edits, window, cx);
 
@@ -6031,30 +6062,20 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             self.last_input_edits.push((edit, self.text.clone()));
         }
 
-        // Until it is drawn, a code editor has no parser to keep up with the text.
-        let parse_when_drawn = self.is_code_editor()
-            && self.last_layout.is_none()
-            && self
-                .mode
-                .highlighter()
-                .is_some_and(|highlighter| highlighter.borrow().is_none());
-        if parse_when_drawn {
-            self._pending_update = true;
-        } else {
-            self.mode.update_highlighter::<M>(
-                super::mode::HighlighterUpdate {
-                    selected_range: &range,
-                    old_text: &old_text,
-                    new_text: &self.text,
-                    change_text: &new_text,
-                    force: true,
-                    input_edit: Some(edit),
-                },
-                window,
-                cx,
-            );
-            self.update_fold_candidates_incremental(&range, new_text);
-        }
+        self.mode.update_highlighter::<M>(
+            super::mode::HighlighterUpdate {
+                selected_range: &range,
+                old_text: &old_text,
+                new_text: &self.text,
+                change_text: &new_text,
+                force: true,
+                input_edit: Some(edit),
+            },
+            window,
+            cx,
+        );
+
+        self.update_fold_candidates_incremental(&range, new_text);
         M::refresh_language_features(self, window, cx);
         self.set_cursor_to(new_offset);
         self.ime_marked_range.take();
@@ -11347,6 +11368,96 @@ mod tests {
         });
     }
 
+    /// Focus patch: a field that is not drawn parses nothing, whatever is typed in it, and is
+    /// parsed once with its whole text by the frame that draws it.
+    #[gpui::test]
+    fn a_field_off_screen_is_parsed_when_it_is_drawn(cx: &mut TestAppContext) {
+        use crate::input::{FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter};
+        use gpui::HighlightStyle;
+        use std::cell::RefCell;
+
+        struct Parses(Rc<RefCell<Vec<String>>>);
+
+        impl InputHighlighter for Parses {
+            fn language(&self) -> SharedString {
+                "parses".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                text: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+                self.0.borrow_mut().push(text.to_string());
+            }
+
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, HighlightStyle)> {
+                vec![(range.clone(), HighlightStyle::default())]
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+                Vec::new()
+            }
+        }
+
+        let parses = Rc::new(RefCell::new(Vec::new()));
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        // The window is drawn at the end of each update.
+        let parsed = || std::mem::take(&mut *parses.borrow_mut());
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let parses = parses.clone();
+                state.set_highlighter_factory(
+                    Rc::new(move |_: &str| {
+                        let parser: Box<dyn InputHighlighter> = Box::new(Parses(parses.clone()));
+                        Some(parser)
+                    }),
+                    cx,
+                );
+                state.set_value("one two", window, cx);
+                state.replace_text_in_range(Some(0..3), "1", window, cx);
+            });
+            assert!(parsed().is_empty());
+        });
+        assert_eq!(parsed(), ["1 two"]);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(Some(2..5), "2", window, cx)
+            });
+            assert_eq!(parsed(), ["1 2"], "a field on screen follows each key");
+        });
+        assert!(parsed().is_empty());
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.leave_screen();
+                state.replace_text_in_range(Some(3..3), " 3", window, cx);
+                state.replace_text_in_ranges(
+                    &[(0..1, "a".to_string()), (2..3, "b".to_string())],
+                    window,
+                    cx,
+                );
+            });
+            assert!(parsed().is_empty());
+        });
+        assert_eq!(parsed(), ["a b 3"]);
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.undo(&Undo, window, cx));
+        });
+        assert_eq!(input.read_with(&cx, |state, _| state.value()), "1 2 3");
+    }
+
     /// A multi-edit change reaches the highlighter once, with every edit in
     /// application order and the text right after each, which is what the
     /// default `update_batch` replays through `update` one edit at a time.
@@ -11415,6 +11526,12 @@ mod tests {
                     }),
                     cx,
                 );
+            });
+        });
+        // A field parses nothing until it is drawn (Focus patch).
+        updates.borrow_mut().clear();
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| {
                 s.replace_text_in_ranges(
                     &[(0..3, "X".to_string()), (8..11, "Y".to_string())],
                     window,
@@ -11522,6 +11639,11 @@ mod tests {
                     cx,
                 );
                 s.set_value(doc, window, cx);
+            });
+        });
+        // A field parses nothing until it is drawn (Focus patch).
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| {
                 s.display_map.ensure_text_prepared(&s.text, cx);
                 s.update_fold_candidates();
 

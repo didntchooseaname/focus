@@ -168,6 +168,9 @@ impl NoteEditor {
             self.reading
                 .update(cx, |reading, cx| reading.remove_caret(cx));
         }
+        if self.view == ViewMode::Source && view != ViewMode::Source {
+            self.input.update(cx, |input, _| input.leave_screen());
+        }
         self.view = view;
         if view != ViewMode::Reading {
             self.editing_view = view;
