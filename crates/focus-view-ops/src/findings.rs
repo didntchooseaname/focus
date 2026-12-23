@@ -10,9 +10,9 @@ use focus_ops::cvss::{self, Metric};
 use focus_ops::{Finding, FindingStatus, Severity, findings};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, anchored, deferred, div,
-    prelude::FluentBuilder, px,
+    InteractiveElement, IntoElement, ListSizingBehavior, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, anchored,
+    deferred, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 
@@ -117,7 +117,7 @@ pub struct FindingsList {
     open_filter: Option<u8>,
     menus: crate::ui::MenuFocus,
     focus: FocusHandle,
-    rows_scroll: ScrollHandle,
+    rows_scroll: UniformListScrollHandle,
     copied: crate::ui::CopyConfirm,
     asset_input: Entity<InputState>,
     technique_input: Entity<InputState>,
@@ -256,7 +256,7 @@ impl FindingsList {
             open_filter: None,
             menus: crate::ui::MenuFocus::new(cx),
             focus: crate::ui::list_focus(cx),
-            rows_scroll: ScrollHandle::new(),
+            rows_scroll: UniformListScrollHandle::new(),
             copied: Default::default(),
             asset_input,
             technique_input,
@@ -339,10 +339,11 @@ impl FindingsList {
             .selected
             .as_ref()
             .and_then(|path| rows.iter().position(|f| &f.path == path));
-        let page = crate::ui::rows_per_page(&self.rows_scroll, 56.);
+        let page = crate::ui::rows_per_page(&self.rows_scroll.0.borrow().base_handle, 56.);
         if let Some(n) = crate::ui::landing(current, rows.len(), page, jump) {
             self.select_nth(n, cx);
-            self.rows_scroll.scroll_to_item(n);
+            self.rows_scroll
+                .scroll_to_item(n, gpui::ScrollStrategy::Nearest);
         }
     }
 
@@ -1156,6 +1157,132 @@ pub(crate) fn sorted(
     rows
 }
 
+impl FindingsList {
+    fn finding_row(
+        &self,
+        i: usize,
+        f: &Finding,
+        narrow: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = *t;
+        let selected = self.selected.as_ref() == Some(&f.path);
+        let path = f.path.clone();
+        let open_path = f.path.clone();
+        let vector = f.cvss_vector.clone();
+        div()
+            .id(("ops-finding-row", i))
+            .w_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .h(px(if narrow { 76. } else { 56. }))
+            .px(size::S3)
+            .border_b_1()
+            .border_color(t.line_2)
+            .cursor_pointer()
+            .when(selected, |this| this.bg(t.card_2))
+            .hover(move |s| s.bg(t.card_2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(vector) = &vector {
+                    this.load_vector(vector, cx);
+                }
+                this.select(path.clone(), cx);
+            }))
+            .child(
+                crate::ui::row()
+                    .items_center()
+                    .gap(size::S3)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ui()
+                            .text_color(t.ink)
+                            .child(focus_kit::ellipsis(f.title.clone())),
+                    )
+                    .child(
+                        crate::ui::row()
+                            .flex_none()
+                            .w(px(36.))
+                            .children(f.cvss_score.map(|s| mono_chip(&t, format!("{s:.1}")))),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("ops-finding-open", i),
+                            Icon::FILE_TEXT,
+                            t_("ops-open-note"),
+                        )
+                        .dense(true)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(OpsEvent::OpenNote {
+                                path: open_path.clone(),
+                                line: None,
+                            })
+                        })),
+                    ),
+            )
+            .child(
+                crate::ui::row()
+                    .items_center()
+                    .gap(size::S3)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(76.))
+                            .child(severity_tag(&t, f.severity)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(44.))
+                            .mono_sm()
+                            .text_color(t.ink_3)
+                            .child(f.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .ui_sm()
+                            .text_color(t.ink_2)
+                            .child(t_(finding_status_key(f.status))),
+                    )
+                    .when(!narrow, |this| {
+                        this.children(f.cwe.iter().take(3).map(|c| mono_chip(&t, c.clone())))
+                    })
+                    .when(!narrow, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .ui_sm()
+                                .text_color(t.ink_3)
+                                .child(focus_kit::ellipsis(f.assets.join(", "))),
+                        )
+                    }),
+            )
+            .when(narrow, |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .ui_sm()
+                        .text_color(t.ink_3)
+                        .child(focus_kit::ellipsis(
+                            f.cwe
+                                .iter()
+                                .chain(&f.assets)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for FindingsList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.menus.sync(self.open_filter.is_some(), window, cx);
@@ -1427,127 +1554,21 @@ impl Render for FindingsList {
         let list: AnyElement = if rows.is_empty() {
             hatched_empty(&t, t_("ops-findings-empty"), None).into_any_element()
         } else {
-            div()
-                .id("ops-finding-rows")
-                .flex()
-                .flex_col()
-                .flex_shrink_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.rows_scroll)
-                .children(rows.into_iter().enumerate().map(|(i, f)| {
-                    let selected = self.selected.as_ref() == Some(&f.path);
-                    let path = f.path.clone();
-                    let open_path = f.path.clone();
-                    let vector = f.cvss_vector.clone();
-                    div()
-                        .id(("ops-finding-row", i))
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(2.))
-                        .h(px(if narrow { 76. } else { 56. }))
-                        .px(size::S3)
-                        .border_b_1()
-                        .border_color(t.line_2)
-                        .cursor_pointer()
-                        .when(selected, |this| this.bg(t.card_2))
-                        .hover(move |s| s.bg(t.card_2))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(vector) = &vector {
-                                this.load_vector(vector, cx);
-                            }
-                            this.select(path.clone(), cx);
-                        }))
-                        .child(
-                            crate::ui::row()
-                                .items_center()
-                                .gap(size::S3)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .ui()
-                                        .text_color(t.ink)
-                                        .child(focus_kit::ellipsis(f.title.clone())),
-                                )
-                                .child(crate::ui::row().flex_none().w(px(36.)).children(
-                                    f.cvss_score.map(|s| mono_chip(&t, format!("{s:.1}"))),
-                                ))
-                                .child(
-                                    IconButton::new(
-                                        ("ops-finding-open", i),
-                                        Icon::FILE_TEXT,
-                                        t_("ops-open-note"),
-                                    )
-                                    .dense(true)
-                                    .on_click(cx.listener(
-                                        move |_, _, _, cx| {
-                                            cx.emit(OpsEvent::OpenNote {
-                                                path: open_path.clone(),
-                                                line: None,
-                                            })
-                                        },
-                                    )),
-                                ),
-                        )
-                        .child(
-                            crate::ui::row()
-                                .items_center()
-                                .gap(size::S3)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(76.))
-                                        .child(severity_tag(&t, f.severity)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(44.))
-                                        .mono_sm()
-                                        .text_color(t.ink_3)
-                                        .child(f.id.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .ui_sm()
-                                        .text_color(t.ink_2)
-                                        .child(t_(finding_status_key(f.status))),
-                                )
-                                .when(!narrow, |this| {
-                                    this.children(
-                                        f.cwe.iter().take(3).map(|c| mono_chip(&t, c.clone())),
-                                    )
-                                })
-                                .when(!narrow, |this| {
-                                    this.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .ui_sm()
-                                            .text_color(t.ink_3)
-                                            .child(focus_kit::ellipsis(f.assets.join(", "))),
-                                    )
-                                }),
-                        )
-                        .when(narrow, |this| {
-                            this.child(
-                                div().min_w_0().ui_sm().text_color(t.ink_3).child(
-                                    focus_kit::ellipsis(
-                                        f.cwe
-                                            .iter()
-                                            .chain(&f.assets)
-                                            .cloned()
-                                            .collect::<Vec<_>>()
-                                            .join(", "),
-                                    ),
-                                ),
-                            )
-                        })
-                }))
-                .into_any_element()
+            let rows: std::rc::Rc<[Finding]> = rows.into();
+            uniform_list(
+                "ops-finding-rows",
+                rows.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| this.finding_row(i, &rows[i], narrow, &t, cx))
+                        .collect()
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .flex_shrink_1()
+            .min_h_0()
+            .track_scroll(&self.rows_scroll)
+            .into_any_element()
         };
 
         crate::ui::pageable(

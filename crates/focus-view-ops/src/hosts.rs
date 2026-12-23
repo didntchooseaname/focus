@@ -15,8 +15,8 @@ use focus_kit::{
 use focus_ops::{Host, burp, hosts};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::FluentBuilder, px,
+    IntoElement, ListSizingBehavior, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Textarea, TextareaState};
 
@@ -167,7 +167,7 @@ pub struct HostsTable {
     status_menu: bool,
     menus: crate::ui::MenuFocus,
     focus: FocusHandle,
-    rows_scroll: ScrollHandle,
+    rows_scroll: UniformListScrollHandle,
     generation: u64,
     outcome: Option<Outcome>,
     busy: bool,
@@ -204,7 +204,7 @@ impl HostsTable {
             status_menu: false,
             menus: crate::ui::MenuFocus::new(cx),
             focus: crate::ui::list_focus(cx),
-            rows_scroll: ScrollHandle::new(),
+            rows_scroll: UniformListScrollHandle::new(),
             outcome: None,
             busy: false,
             selected: None,
@@ -316,10 +316,11 @@ impl HostsTable {
             .selected
             .as_ref()
             .and_then(|path| rows.iter().position(|h| &h.path == path));
-        let page = crate::ui::rows_per_page(&self.rows_scroll, 30.);
+        let page = crate::ui::rows_per_page(&self.rows_scroll.0.borrow().base_handle, 30.);
         if let Some(n) = crate::ui::landing(current, rows.len(), page, jump) {
             self.select_nth(n, cx);
-            self.rows_scroll.scroll_to_item(n);
+            self.rows_scroll
+                .scroll_to_item(n, gpui::ScrollStrategy::Nearest);
         }
     }
 
@@ -757,6 +758,110 @@ fn cells(t: &Tokens, host: &Host) -> [AnyElement; 5] {
     ]
 }
 
+impl HostsTable {
+    fn host_row(
+        &self,
+        i: usize,
+        host: &Host,
+        target: Option<&PathBuf>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = *t;
+        let is_target = target.is_some_and(|target| *target == host.path);
+        let stem = host
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = host.path.clone();
+        let has_note = !path.as_os_str().is_empty();
+        let [address, name, system, status, ports] = cells(&t, host);
+        div()
+            .id(("ops-host-row", i))
+            .w_full()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(size::S3)
+            .h(px(30.))
+            .px(size::S3)
+            .border_b_1()
+            .border_color(t.line)
+            .cursor_pointer()
+            .when(self.selected.as_ref() == Some(&host.path), |this| {
+                this.bg(t.card_2)
+            })
+            .on_click(cx.listener({
+                let path = host.path.clone();
+                move |this, _, _, cx| {
+                    this.selected = (!path.as_os_str().is_empty()
+                        && this.selected.as_ref() != Some(&path))
+                    .then(|| path.clone());
+                    cx.notify();
+                }
+            }))
+            .hover(move |s| s.bg(t.card_2))
+            .when(is_target, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(t.ink),
+                )
+            })
+            .child(address)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(size::S2)
+                    .child(name)
+                    .when(is_target, |this| {
+                        this.child(mono_chip(&t, t_("ops-target")))
+                    }),
+            )
+            .child(system)
+            .child(status)
+            .child(ports)
+            .child(
+                crate::ui::row()
+                    .flex_none()
+                    .w(px(60.))
+                    .child(
+                        IconButton::new(
+                            ("ops-host-target", i),
+                            Icon::CROSSHAIR,
+                            t_("ops-set-target"),
+                        )
+                        .dense(true)
+                        .active(is_target)
+                        .disabled(!has_note)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_target(stem.clone(), is_target, cx)
+                        })),
+                    )
+                    .child(
+                        IconButton::new(("ops-host-open", i), Icon::FILE_TEXT, t_("ops-open-note"))
+                            .dense(true)
+                            .disabled(!has_note)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(OpsEvent::OpenNote {
+                                    path: path.clone(),
+                                    line: None,
+                                })
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for HostsTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
@@ -977,113 +1082,21 @@ impl Render for HostsTable {
         let body: AnyElement = if rows.is_empty() {
             hatched_empty(&t, t_("ops-hosts-empty"), None).into_any_element()
         } else {
-            div()
-                .id("ops-hosts-rows")
-                .flex_shrink_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.rows_scroll)
-                .children(rows.into_iter().enumerate().map(|(i, host)| {
-                    let is_target = focus.as_ref().is_some_and(|f| *f == host.path);
-                    let stem = host
-                        .path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let path = host.path.clone();
-                    let has_note = !path.as_os_str().is_empty();
-                    let [address, name, system, status, ports] = cells(&t, &host);
-                    let selected = self.selected.clone();
-                    div()
-                        .id(("ops-host-row", i))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(size::S3)
-                        .h(px(30.))
-                        .px(size::S3)
-                        .border_b_1()
-                        .border_color(t.line)
-                        .cursor_pointer()
-                        .when(selected.as_ref() == Some(&host.path), |this| {
-                            this.bg(t.card_2)
-                        })
-                        .on_click(cx.listener({
-                            let path = host.path.clone();
-                            move |this, _, _, cx| {
-                                this.selected = (!path.as_os_str().is_empty()
-                                    && this.selected.as_ref() != Some(&path))
-                                .then(|| path.clone());
-                                cx.notify();
-                            }
-                        }))
-                        .hover(move |s| s.bg(t.card_2))
-                        .when(is_target, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(t.ink),
-                            )
-                        })
-                        .child(address)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(size::S2)
-                                .child(name)
-                                .when(is_target, |this| {
-                                    this.child(mono_chip(&t, t_("ops-target")))
-                                }),
-                        )
-                        .child(system)
-                        .child(status)
-                        .child(ports)
-                        .child(
-                            crate::ui::row()
-                                .flex_none()
-                                .w(px(60.))
-                                .child(
-                                    IconButton::new(
-                                        ("ops-host-target", i),
-                                        Icon::CROSSHAIR,
-                                        t_("ops-set-target"),
-                                    )
-                                    .dense(true)
-                                    .active(is_target)
-                                    .disabled(!has_note)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.set_target(stem.clone(), is_target, cx)
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        ("ops-host-open", i),
-                                        Icon::FILE_TEXT,
-                                        t_("ops-open-note"),
-                                    )
-                                    .dense(true)
-                                    .disabled(!has_note)
-                                    .on_click(cx.listener(
-                                        move |_, _, _, cx| {
-                                            cx.emit(OpsEvent::OpenNote {
-                                                path: path.clone(),
-                                                line: None,
-                                            })
-                                        },
-                                    )),
-                                ),
-                        )
-                }))
-                .into_any_element()
+            let rows: std::rc::Rc<[Host]> = rows.into();
+            uniform_list(
+                "ops-hosts-rows",
+                rows.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| this.host_row(i, &rows[i], focus.as_ref(), &t, cx))
+                        .collect()
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .flex_shrink_1()
+            .min_h_0()
+            .track_scroll(&self.rows_scroll)
+            .into_any_element()
         };
 
         self.ensure_proofs(cx);

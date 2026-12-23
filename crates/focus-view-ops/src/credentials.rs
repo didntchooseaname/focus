@@ -3,13 +3,14 @@ use std::collections::HashSet;
 use focus_i18n::{Arg, t_args};
 use focus_kit::field::set_field_value;
 use focus_kit::{
-    ActiveTokens, Button, ButtonKind, Field, Flow as _, Icon, IconButton, MenuRow, Type, icon,
-    menu, size,
+    ActiveTokens, Button, ButtonKind, Field, Flow as _, Icon, IconButton, MenuRow, Tokens, Type,
+    icon, menu, size,
 };
 use focus_ops::{Credential, loot};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ListSizingBehavior, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 
@@ -36,7 +37,7 @@ pub struct CredentialsTable {
     menus: crate::ui::MenuFocus,
     copied: crate::ui::CopyConfirm,
     focus: gpui::FocusHandle,
-    rows_scroll: gpui::ScrollHandle,
+    rows_scroll: gpui::UniformListScrollHandle,
     compact: crate::rich::Compact,
     _subscriptions: Vec<Subscription>,
 }
@@ -64,7 +65,7 @@ impl CredentialsTable {
     }
 
     fn jump(&mut self, jump: crate::ui::Jump, _: &mut Window, cx: &mut Context<Self>) {
-        crate::ui::scroll_jump(&self.rows_scroll, jump);
+        crate::ui::scroll_jump(&self.rows_scroll.0.borrow().base_handle, jump);
         cx.notify();
     }
 
@@ -129,7 +130,7 @@ impl CredentialsTable {
             menus: crate::ui::MenuFocus::new(cx),
             copied: Default::default(),
             focus: crate::ui::list_focus(cx),
-            rows_scroll: gpui::ScrollHandle::new(),
+            rows_scroll: gpui::UniformListScrollHandle::new(),
             compact: crate::rich::Compact::new(),
             _subscriptions: vec![observe, enter, enter_user, enter_domain],
         }
@@ -221,11 +222,146 @@ impl CredentialsTable {
     }
 }
 
+impl CredentialsTable {
+    fn credential_row(
+        &mut self,
+        i: usize,
+        c: &Credential,
+        hosts: &[focus_ops::Host],
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = *t;
+        let mut cell =
+            |name: &str, text: &str| self.compact.element(format!("{name}-{i}"), text, hosts, cx);
+        let source_cell = cell("source", &c.source);
+        let valid_cell = cell("valid", &c.valid_on);
+        let key = identity(c);
+        let mask = self.state.read(cx).settings.mask_secrets;
+        let shown = !mask || self.revealed.contains(&key);
+        let secret = c.secret.clone();
+        let copy = c.secret.clone();
+        crate::ui::row()
+            .w_full()
+            .items_center()
+            .gap(size::S3)
+            .h(px(30.))
+            .px(size::S3)
+            .border_b_1()
+            .border_color(t.line)
+            .hover(move |s| s.bg(t.card_2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mono()
+                    .text_color(t.ink)
+                    .child(focus_kit::ellipsis(c.user.clone())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .ui()
+                    .text_color(t.ink_2)
+                    .child(focus_kit::ellipsis(c.domain.clone())),
+            )
+            .child(
+                crate::ui::row()
+                    .flex_none()
+                    .w(px(84.))
+                    .child(mono_chip(&t, c.kind.clone())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mono()
+                    .text_color(if shown { t.ink } else { t.ink_3 })
+                    .child(focus_kit::ellipsis(if shown {
+                        secret
+                    } else {
+                        MASK.to_string()
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .child(source_cell),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .child(valid_cell),
+            )
+            .child(
+                crate::ui::row()
+                    .flex_none()
+                    .w(px(92.))
+                    .child(
+                        IconButton::new(
+                            ("ops-credential-use", i),
+                            Icon::CHECK_CIRCLE,
+                            t_("ops-credentials-use"),
+                        )
+                        .dense(true)
+                        .on_click({
+                            let credential = c.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.use_credential(credential.clone(), cx)
+                            })
+                        }),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("ops-credential-reveal", i),
+                            if shown { EYE_OFF } else { EYE },
+                            t_(if shown {
+                                "ops-credentials-hide"
+                            } else {
+                                "ops-credentials-reveal"
+                            }),
+                        )
+                        .dense(true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.revealed.remove(&key) {
+                                this.revealed.insert(key.clone());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child({
+                        let (face, label) = self.copied.face(
+                            &format!("credential-{i}"),
+                            Icon::COPY,
+                            "ops-credentials-copy",
+                        );
+                        IconButton::new(("ops-credential-copy", i), face, label)
+                            .dense(true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                focus_kit::clipboard::copy_text(cx, copy.clone());
+                                this.copied.mark(
+                                    format!("credential-{i}"),
+                                    |view: &mut CredentialsTable| &mut view.copied,
+                                    cx,
+                                );
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for CredentialsTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.menus.sync(self.kind_menu, window, cx);
         let t = *cx.tokens();
-        let mask = self.state.read(cx).settings.mask_secrets;
         if self.generation != focus_i18n::generation() {
             self.generation = focus_i18n::generation();
             self.user.update(cx, |input, cx| {
@@ -247,20 +383,6 @@ impl Render for CredentialsTable {
                 .flex()
                 .child(hatched_empty(&t, t_("ops-no-engagement"), None));
         };
-        let cells: Vec<(AnyElement, AnyElement)> = active
-            .credentials
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                (
-                    self.compact
-                        .element(format!("source-{i}"), &c.source, &active.hosts, cx),
-                    self.compact
-                        .element(format!("valid-{i}"), &c.valid_on, &active.hosts, cx),
-                )
-            })
-            .collect();
-        let mut cells = cells.into_iter();
         let count = t_args(
             "ops-credentials-count",
             &[("count", Arg::from(active.credentials.len()))],
@@ -383,135 +505,22 @@ impl Render for CredentialsTable {
         let body: AnyElement = if active.credentials.is_empty() {
             hatched_empty(&t, t_("ops-credentials-empty"), None).into_any_element()
         } else {
-            div()
-                .id("ops-credential-rows")
-                .flex_shrink_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.rows_scroll)
-                .children(active.credentials.iter().enumerate().map(|(i, c)| {
-                    let (source_cell, valid_cell) =
-                        cells.next().expect("one pair of cells per credential");
-                    let key = identity(c);
-                    let shown = !mask || self.revealed.contains(&key);
-                    let secret = c.secret.clone();
-                    let copy = c.secret.clone();
-                    crate::ui::row()
-                        .items_center()
-                        .gap(size::S3)
-                        .h(px(30.))
-                        .px(size::S3)
-                        .border_b_1()
-                        .border_color(t.line)
-                        .hover(move |s| s.bg(t.card_2))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .mono()
-                                .text_color(t.ink)
-                                .child(focus_kit::ellipsis(c.user.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .ui()
-                                .text_color(t.ink_2)
-                                .child(focus_kit::ellipsis(c.domain.clone())),
-                        )
-                        .child(
-                            crate::ui::row()
-                                .flex_none()
-                                .w(px(84.))
-                                .child(mono_chip(&t, c.kind.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .mono()
-                                .text_color(if shown { t.ink } else { t.ink_3 })
-                                .child(focus_kit::ellipsis(if shown {
-                                    secret
-                                } else {
-                                    MASK.to_string()
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(20.))
-                                .overflow_hidden()
-                                .child(source_cell),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(20.))
-                                .overflow_hidden()
-                                .child(valid_cell),
-                        )
-                        .child(
-                            crate::ui::row()
-                                .flex_none()
-                                .w(px(92.))
-                                .child(
-                                    IconButton::new(
-                                        ("ops-credential-use", i),
-                                        Icon::CHECK_CIRCLE,
-                                        t_("ops-credentials-use"),
-                                    )
-                                    .dense(true)
-                                    .on_click({
-                                        let credential = c.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.use_credential(credential.clone(), cx)
-                                        })
-                                    }),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        ("ops-credential-reveal", i),
-                                        if shown { EYE_OFF } else { EYE },
-                                        t_(if shown {
-                                            "ops-credentials-hide"
-                                        } else {
-                                            "ops-credentials-reveal"
-                                        }),
-                                    )
-                                    .dense(true)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if !this.revealed.remove(&key) {
-                                                this.revealed.insert(key.clone());
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child({
-                                    let (face, label) = self.copied.face(
-                                        &format!("credential-{i}"),
-                                        Icon::COPY,
-                                        "ops-credentials-copy",
-                                    );
-                                    IconButton::new(("ops-credential-copy", i), face, label)
-                                        .dense(true)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            focus_kit::clipboard::copy_text(cx, copy.clone());
-                                            this.copied.mark(
-                                                format!("credential-{i}"),
-                                                |view: &mut CredentialsTable| &mut view.copied,
-                                                cx,
-                                            );
-                                        }))
-                                }),
-                        )
-                }))
-                .into_any_element()
+            uniform_list(
+                "ops-credential-rows",
+                active.credentials.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            this.credential_row(i, &active.credentials[i], &active.hosts, &t, cx)
+                        })
+                        .collect()
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .flex_shrink_1()
+            .min_h_0()
+            .track_scroll(&self.rows_scroll)
+            .into_any_element()
         };
 
         crate::ui::pageable(div().id("ops-credentials"), &self.focus, cx, Self::jump)
