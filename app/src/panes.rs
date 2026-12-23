@@ -8,6 +8,7 @@ use gpui::{
     MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
+use gpui_base::motion::TransitionState;
 
 mod mentions;
 mod queries;
@@ -181,6 +182,50 @@ pub(crate) fn handle(
         .child(line)
 }
 
+/// How far each panel is open, from 0 to 1, while it moves to its place.
+#[derive(Default)]
+pub struct Moving {
+    left: Share,
+    right: Share,
+    bottom: Share,
+}
+
+#[derive(Default)]
+struct Share(TransitionState<f32>);
+
+impl Share {
+    fn share(&self, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+        let target = if open { 1. } else { 0. };
+        let policy = focus_kit::fade::slide(cx);
+        self.0.sample(target, policy, window, cx).value
+    }
+}
+
+/// A panel of a given width or height, slid out past its edge of the window by what is not shown
+/// of it. It keeps its size as it moves, so only the note is laid out again.
+fn moved(panel: AnyElement, size: gpui::Pixels, shown: f32, edge: Edge) -> AnyElement {
+    if shown >= 1. {
+        return panel;
+    }
+    let inner = div().absolute().flex().child(panel);
+    let frame = div().relative().flex_none().overflow_hidden();
+    match edge {
+        Edge::Left => frame
+            .h_full()
+            .w(size * shown)
+            .child(inner.h_full().end_at(px(0.))),
+        Edge::Right | Edge::Split => frame
+            .h_full()
+            .w(size * shown)
+            .child(inner.h_full().start_at(px(0.))),
+        Edge::Bottom => frame
+            .w_full()
+            .h(size * shown)
+            .child(inner.flex_col().w_full().top_0()),
+    }
+    .into_any_element()
+}
+
 impl Shell {
     pub fn render_workspace(
         &mut self,
@@ -192,6 +237,10 @@ impl Shell {
         let layout = &self.layout;
         let (left_open, right_open) = (layout.left_open, layout.right_open);
         let (left_w, right_w) = (layout.left_w, layout.right_w);
+        let bottom_open = layout.bottom_open;
+        let left_shown = self.moving.left.share(left_open, window, cx);
+        let right_shown = self.moving.right.share(right_open, window, cx);
+        let bottom_shown = self.moving.bottom.share(bottom_open, window, cx);
         let dragging = self.drag.as_ref().map(|d| d.edge);
 
         let mut center = div()
@@ -201,9 +250,18 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .child(self.render_center(window, cx));
-        if self.layout.bottom_open {
-            let bottom_h = self.layout.bottom_h;
-            center = center.child(self.render_bottom(window, cx)).child(
+        if bottom_shown > 0. {
+            let panel = self.render_bottom(window, cx).into_any_element();
+            center = center.child(moved(
+                panel,
+                self.layout.bottom_h,
+                bottom_shown,
+                Edge::Bottom,
+            ));
+        }
+        if bottom_open {
+            let bottom_h = self.layout.bottom_h * bottom_shown;
+            center = center.child(
                 handle(&t, "handle-bottom", false, dragging == Some(Edge::Bottom))
                     .bottom(bottom_h - size::HANDLE / 2.)
                     .on_mouse_down(
@@ -221,17 +279,19 @@ impl Shell {
             .flow_row()
             .flex_1()
             .min_h_0()
-            .when(left_open, |this| {
-                this.child(self.render_left(left_w, window, cx))
+            .when(left_shown > 0., |this| {
+                let panel = self.render_left(left_w, window, cx).into_any_element();
+                this.child(moved(panel, left_w, left_shown, Edge::Left))
             })
             .child(center)
-            .when(right_open, |this| {
-                this.child(self.render_right(right_w, window, cx))
+            .when(right_shown > 0., |this| {
+                let panel = self.render_right(right_w, window, cx).into_any_element();
+                this.child(moved(panel, right_w, right_shown, Edge::Right))
             })
             .when(left_open, |this| {
                 this.child(
                     handle(&t, "handle-left", true, dragging == Some(Edge::Left))
-                        .start_at(left_w - size::HANDLE / 2. - px(0.5))
+                        .start_at(left_w * left_shown - size::HANDLE / 2. - px(0.5))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
@@ -244,7 +304,7 @@ impl Shell {
             .when(right_open, |this| {
                 this.child(
                     handle(&t, "handle-right", true, dragging == Some(Edge::Right))
-                        .end_at(right_w - size::HANDLE / 2. - px(0.5))
+                        .end_at(right_w * right_shown - size::HANDLE / 2. - px(0.5))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {

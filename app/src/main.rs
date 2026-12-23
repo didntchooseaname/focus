@@ -57,6 +57,7 @@ mod shell;
 mod slash;
 mod sync;
 mod tab_keys;
+mod tab_motion;
 mod tab_order;
 #[cfg(test)]
 mod tag_version;

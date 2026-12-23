@@ -661,7 +661,7 @@ impl Shell {
                 MenuEvent::Close => this.close_overlay(window, cx),
                 MenuEvent::Edit(action) => {
                     let action = action.boxed_clone();
-                    this.overlay = Overlay::None;
+                    this.drop_overlay(cx);
                     if let Some(field) = &field {
                         field.focus(window, cx);
                         window.dispatch_action(action, cx);
@@ -669,11 +669,11 @@ impl Shell {
                     cx.notify();
                 }
                 MenuEvent::Extract => {
-                    this.overlay = Overlay::None;
+                    this.drop_overlay(cx);
                     this.open_extract(window, cx);
                 }
                 MenuEvent::AskAi => {
-                    this.overlay = Overlay::None;
+                    this.drop_overlay(cx);
                     window.dispatch_action(Box::new(crate::actions::AskAi), cx);
                     cx.notify();
                 }
@@ -698,7 +698,7 @@ impl Shell {
                 if !matches!(self.overlay, Overlay::Transfer { .. }) {
                     return Err("no editor menu open".into());
                 }
-                self.overlay = Overlay::None;
+                self.drop_overlay(cx);
                 self.open_extract(window, cx);
                 true
             }
@@ -709,7 +709,7 @@ impl Shell {
                 if !self.prefs.read(cx).bool("ai.enabled") {
                     return Err("the AI functions are off: the menu has no Ask the AI".into());
                 }
-                self.overlay = Overlay::None;
+                self.drop_overlay(cx);
                 window.dispatch_action(Box::new(crate::actions::AskAi), cx);
                 true
             }

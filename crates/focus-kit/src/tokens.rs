@@ -200,6 +200,7 @@ pub mod motion {
     use super::*;
 
     pub const FADE: Duration = Duration::from_millis(100);
+    pub const SLIDE: Duration = Duration::from_millis(150);
     pub const TOAST: Duration = Duration::from_secs(4);
 }
 

@@ -130,6 +130,12 @@ pub enum Screen {
     Vaults,
 }
 
+/// An overlay just closed, drawn a moment longer while it fades out.
+struct Leaving {
+    overlay: Overlay,
+    since: std::time::Instant,
+}
+
 pub struct Drag {
     pub edge: Edge,
     pub origin: Pixels,
@@ -160,12 +166,15 @@ pub struct Shell {
     pub crumb_scroll: gpui::ScrollHandle,
     pub tab_scroll: [gpui::ScrollHandle; 2],
     pub tab_front: [Option<(usize, usize)>; 2],
+    pub strips: [crate::tab_motion::Strip; 2],
     pub crumb_starts: std::rc::Rc<std::cell::RefCell<Vec<Pixels>>>,
     pub modal: crate::modal::ModalFocus,
     pub screen: Screen,
     pub prefs: Entity<Prefs>,
     pub search: Entity<focus_view_search::SearchPanel>,
     pub drag: Option<Drag>,
+    pub moving: crate::panes::Moving,
+    leaving: Option<Leaving>,
     pub forced: HashMap<String, Forced>,
     pub facts: Facts,
     first_frame_seen: bool,
@@ -320,12 +329,15 @@ impl Shell {
             crumb_scroll: gpui::ScrollHandle::new(),
             tab_scroll: Default::default(),
             tab_front: [None; 2],
+            strips: Default::default(),
             crumb_starts: Default::default(),
             modal: crate::modal::ModalFocus::new(cx),
             screen: Screen::Workspace,
             prefs,
             search,
             drag: None,
+            moving: Default::default(),
+            leaving: None,
             forced: HashMap::new(),
             facts: Facts {
                 window_ms: Some(profile::elapsed_ms()),
@@ -716,6 +728,8 @@ impl Shell {
         self.vault_views = None;
         self.agent_server = None;
         self.overlay = Overlay::None;
+        self.leaving = None;
+        self.strips = Default::default();
         self.screen = Screen::Workspace;
         self.load_vault(root, window, cx);
     }
@@ -1674,8 +1688,17 @@ impl Shell {
         cx.notify();
     }
 
+    /// Takes the overlay down, leaving it to fade out.
+    pub fn drop_overlay(&mut self, cx: &gpui::App) {
+        let overlay = std::mem::replace(&mut self.overlay, Overlay::None);
+        if !matches!(overlay, Overlay::None) && focus_kit::fade::animates(cx) {
+            let since = cx.background_executor().now();
+            self.leaving = Some(Leaving { overlay, since });
+        }
+    }
+
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = Overlay::None;
+        self.drop_overlay(cx);
         self.give_focus_back(window, cx);
         cx.notify();
     }
@@ -2151,8 +2174,154 @@ impl Shell {
 }
 
 impl Shell {
-    fn render_zoom(
+    fn render_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let t = *cx.tokens();
+        match &self.overlay {
+            Overlay::None => None,
+            Overlay::Zoom(source) => Some(self.render_zoom(source.clone(), window, cx)),
+            Overlay::OpenAddress(target) => Some(self.render_open_address(&target.clone(), cx)),
+            Overlay::Crumbs(menu) => Some(self.render_crumb_menu(&menu.clone(), cx)),
+            Overlay::SwitchVault(switch) => Some(self.render_vault_switch(&switch.clone(), cx)),
+            Overlay::Trust => self.render_trust(cx),
+            Overlay::TabMenu(menu) => Some(self.render_tab_menu(*menu, cx)),
+            Overlay::ObsidianWrite(confirmation) => {
+                Some(self.render_obsidian_write(&confirmation.clone(), cx))
+            }
+            Overlay::Capture(dialog) => Some(self.render_capture(dialog.input.clone(), cx)),
+            Overlay::Palette { view, .. } => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(view.clone())
+                    .into_any_element(),
+            ),
+            Overlay::Transfer { view, .. } => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(view.clone())
+                    .into_any_element(),
+            ),
+            Overlay::Versions { view, .. } => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(view.clone())
+                    .into_any_element(),
+            ),
+            Overlay::OpsDialog(dialog) => Some(focus_kit::fade_in(
+                "fade-ops-dialog",
+                div()
+                    .id("ops-dialog-veil")
+                    .absolute()
+                    .inset_0()
+                    .flow_row()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.veil)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(dialog.clone()),
+                    ),
+                cx,
+            )),
+            Overlay::Settings { view, .. } => Some(focus_kit::fade_in(
+                "fade-settings",
+                div()
+                    .id("settings-veil")
+                    .absolute()
+                    .inset_0()
+                    .flow_row()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.veil)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(view.clone()),
+                    ),
+                cx,
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn overlay_drawn(&self) -> bool {
+        self.leaving.is_some() || !matches!(self.overlay, Overlay::None)
+    }
+
+    /// The overlay that is closing. It takes no input: what is pressed or scrolled over it takes
+    /// it away at once and goes to what lies under it.
+    fn render_leaving(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let mut leaving = self.leaving.take()?;
+        let elapsed = cx.background_executor().now() - leaving.since;
+        let left = 1. - elapsed.as_secs_f32() / focus_kit::motion::FADE.as_secs_f32();
+        if left <= 0. || !matches!(self.overlay, Overlay::None) {
+            return None;
+        }
+        std::mem::swap(&mut self.overlay, &mut leaving.overlay);
+        let drawn = self.render_overlay(window, cx);
+        std::mem::swap(&mut self.overlay, &mut leaving.overlay);
+        let drawn = drawn?;
+        self.leaving = Some(leaving);
+        window.request_animation_frame();
+        fn pass(
+            this: &mut Shell,
+            event: &(impl gpui::InputEvent + Clone),
+            window: &mut Window,
+            cx: &mut Context<Shell>,
+        ) {
+            let event = event.clone().to_platform_input();
+            cx.stop_propagation();
+            this.leaving = None;
+            cx.notify();
+            window.defer(cx, move |window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(event, cx);
+            });
+        }
+        let cover = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_any_mouse_down(
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    pass(this, event, window, cx)
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                pass(this, event, window, cx)
+            }));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(left)
+                .child(drawn)
+                .child(cover)
+                .into_any_element(),
+        )
+    }
+
+    fn render_zoom(
+        &self,
         source: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2392,82 +2561,8 @@ impl Render for Shell {
             }
             Screen::Vaults => self.render_vaults(cx),
         };
-        let overlay = match &self.overlay {
-            Overlay::None => None,
-            Overlay::Zoom(source) => Some(self.render_zoom(source.clone(), window, cx)),
-            Overlay::OpenAddress(target) => Some(self.render_open_address(&target.clone(), cx)),
-            Overlay::Crumbs(menu) => Some(self.render_crumb_menu(&menu.clone(), cx)),
-            Overlay::SwitchVault(switch) => Some(self.render_vault_switch(&switch.clone(), cx)),
-            Overlay::Trust => self.render_trust(cx),
-            Overlay::TabMenu(menu) => Some(self.render_tab_menu(*menu, cx)),
-            Overlay::ObsidianWrite(confirmation) => {
-                Some(self.render_obsidian_write(&confirmation.clone(), cx))
-            }
-            Overlay::Capture(dialog) => Some(self.render_capture(dialog.input.clone(), cx)),
-            Overlay::Palette { view, .. } => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(view.clone())
-                    .into_any_element(),
-            ),
-            Overlay::Transfer { view, .. } => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(view.clone())
-                    .into_any_element(),
-            ),
-            Overlay::Versions { view, .. } => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(view.clone())
-                    .into_any_element(),
-            ),
-            Overlay::OpsDialog(dialog) => Some(focus_kit::fade_in(
-                "fade-ops-dialog",
-                div()
-                    .id("ops-dialog-veil")
-                    .absolute()
-                    .inset_0()
-                    .flow_row()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.veil)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
-                    )
-                    .child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(dialog.clone()),
-                    ),
-                cx,
-            )),
-            Overlay::Settings { view, .. } => Some(focus_kit::fade_in(
-                "fade-settings",
-                div()
-                    .id("settings-veil")
-                    .absolute()
-                    .inset_0()
-                    .flow_row()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.veil)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
-                    )
-                    .child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(view.clone()),
-                    ),
-                cx,
-            )),
-        };
+        let leaving = self.render_leaving(window, cx);
+        let overlay = self.render_overlay(window, cx);
         let overlay = overlay.map(|overlay| self.scope_overlay(overlay));
         let root = div()
             .id("focus")
@@ -2495,6 +2590,7 @@ impl Render for Shell {
             .child(body)
             .child(self.pieces.statusbar())
             .children(self.render_loading(cx))
+            .children(leaving)
             .children(overlay)
             .children(self.render_preview(cx))
             .children(self.render_slash(window, cx))

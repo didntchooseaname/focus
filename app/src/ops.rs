@@ -250,7 +250,7 @@ impl Shell {
                     let dir = dir.clone();
                     ops.state.update(cx, |state, cx| state.set_active(dir, cx));
                 }
-                self.overlay = Overlay::None;
+                self.drop_overlay(cx);
                 self.guard_ai_engagements(window, cx);
                 self.show_ops(OpsScreen::Dashboard, window, cx);
             }

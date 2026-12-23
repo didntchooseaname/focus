@@ -14,6 +14,7 @@ use crate::process_state::Process;
 use crate::settings::schema::Value;
 use crate::shell::{BottomTab, LeftTab, RightTab, Shell};
 
+mod motion;
 mod typing;
 
 const SHORT: &str = "Bench/200 lines.md";

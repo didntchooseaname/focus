@@ -42,7 +42,7 @@ impl Render for Piece {
         let drawn = self.shell.update(cx, |shell, cx| match part {
             Part::Titlebar => shell.render_titlebar(window, cx),
             Part::Statusbar => shell.render_statusbar(cx),
-            Part::Tabs { second } => shell.render_tabs(second, cx),
+            Part::Tabs { second } => shell.render_tabs(second, window, cx),
             Part::Outline => shell.render_outline(cx),
             Part::Links => shell.render_links(cx),
             Part::Info => shell.render_info(cx),

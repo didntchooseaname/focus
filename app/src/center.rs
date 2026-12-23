@@ -12,6 +12,7 @@ use crate::editor::{Load, NoteEditor, ViewMode};
 use crate::groups::{DraggedTab, TabItem, TabMenu};
 use crate::pieces::kept;
 use crate::shell::{Edge, Pane, Shell};
+use crate::tab_motion::Drawn;
 
 fn sheet_message(t: &Tokens, text: String, danger: bool) -> AnyElement {
     div()
@@ -91,6 +92,7 @@ impl Shell {
         };
         let center_w = viewport.width - left - right;
         let Some(share) = self.split.as_ref().map(|split| split.share) else {
+            self.strips[1] = Default::default();
             let view = self.group_view(false);
             return div()
                 .flex()
@@ -418,7 +420,12 @@ impl Shell {
             .into_any_element()
     }
 
-    pub fn render_tabs(&mut self, second: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_tabs(
+        &mut self,
+        second: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = *cx.tokens();
         let view = &self.group_view(second);
         let focused = view.focused;
@@ -432,15 +439,30 @@ impl Shell {
                 .map(|tab| TabItem::Note(tab.entity_id())),
             (None, None) => None,
         };
-        let shown = front_item
-            .and_then(|item| view.order.position(item))
-            .map(|drawn| (drawn, view.tabs.len() + view.panes.len()));
-        if shown != self.tab_front[slot] {
+        let strip =
+            self.strips[slot].follow(view.order.items(), &self.tab_scroll[slot], window, cx);
+        let front_drawn = strip
+            .iter()
+            .enumerate()
+            .find_map(|(ix, drawn)| match drawn {
+                Drawn::Tab(item, share) if Some(*item) == front_item => Some((ix, *share)),
+                _ => None,
+            });
+        let shown = front_drawn.map(|(ix, _)| (ix, strip.len()));
+        let opening = front_drawn.is_some_and(|(_, share)| share < 1.);
+        if shown != self.tab_front[slot] || opening {
             self.tab_front[slot] = shown;
             if let Some((item, _)) = shown {
                 self.tab_scroll[slot].scroll_to_item(item);
             }
         }
+        let share_of = |item: TabItem| {
+            let share = strip.iter().find_map(|drawn| match drawn {
+                Drawn::Tab(tab, share) if *tab == item => Some(*share),
+                _ => None,
+            });
+            share.unwrap_or(1.)
+        };
         let carried = |item: TabItem, title: String| DraggedTab {
             second,
             item,
@@ -448,18 +470,28 @@ impl Shell {
         };
         let draggable = |id: (&'static str, usize), dragged: DraggedTab| {
             let target = dragged.item;
+            let share = share_of(target);
             div()
                 .id(id)
                 .flex()
                 .flex_shrink_1()
-                .min_w(size::TAB_MIN)
-                .max_w(size::TAB_MAX)
+                .min_w(size::TAB_MIN * share)
+                .max_w(size::TAB_MAX * share)
+                .when(share < 1., |this| this.overflow_hidden())
                 .on_drag(dragged, |dragged, _, _, cx| {
                     Shell::tab_ghost(dragged.title.clone(), cx)
                 })
                 .on_drop(cx.listener(move |this, dropped: &DraggedTab, window, cx| {
                     this.drop_on_tab(dropped, second, target, window, cx)
                 }))
+        };
+        // A tab that opens shows more and more of itself, without an ellipsis that moves.
+        let uncovered = |item: TabItem, tab: NoteTab| {
+            if share_of(item) < 1. {
+                div().flex_none().child(tab).into_any_element()
+            } else {
+                tab.into_any_element()
+            }
         };
         let unpin_label = focus_i18n::t("ui-tab-unpin");
         let unpin_keys = Some(crate::actions::shortcut("ui-cmd-pin-tab"))
@@ -576,7 +608,7 @@ impl Shell {
                             )
                         }),
                     )
-                    .child(tab)
+                    .child(uncovered(TabItem::Note(entity), tab))
                     .into_any_element(),
                 )
             })
@@ -641,23 +673,34 @@ impl Shell {
                             )
                         }),
                     )
-                    .child(tab)
+                    .child(uncovered(TabItem::Pane(pane), tab))
                     .into_any_element(),
                 )
             })
             .collect();
-        let drawn: Vec<AnyElement> = view
-            .order
-            .items()
-            .filter_map(|item| match item {
-                TabItem::Note(entity) => {
-                    let i = view.tabs.iter().position(|tab| tab.entity_id() == entity)?;
+        let drawn: Vec<AnyElement> = strip
+            .iter()
+            .filter_map(|drawn| match drawn {
+                Drawn::Tab(TabItem::Note(entity), _) => {
+                    let i = view
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.entity_id() == *entity)?;
                     notes.get_mut(i)?.take()
                 }
-                TabItem::Pane(pane) => {
-                    let i = view.panes.iter().position(|p| *p == pane)?;
+                Drawn::Tab(TabItem::Pane(pane), _) => {
+                    let i = view.panes.iter().position(|p| p == pane)?;
                     panes.get_mut(i)?.take()
                 }
+                Drawn::Gap(width) => Some(
+                    div()
+                        .flex_none()
+                        .w(*width)
+                        .h_full()
+                        .border_b_1()
+                        .border_color(t.line)
+                        .into_any_element(),
+                ),
             })
             .collect();
         bar.children(drawn)

@@ -1,4 +1,8 @@
+use std::time::Duration;
+
 use gpui::{Animation, AnimationExt as _, AnyElement, App, ElementId, Global, IntoElement, Styled};
+
+use gpui_base::motion::Transition;
 
 use crate::tokens::motion;
 
@@ -14,6 +18,15 @@ pub fn set_animate(animate: bool, cx: &mut App) {
 
 pub fn animates(cx: &App) -> bool {
     cx.try_global::<Motion>().is_some_and(|m| m.animate)
+}
+
+/// How a panel moves to its open or closed place, at once when nothing animates.
+pub fn slide(cx: &App) -> Transition {
+    Transition::new(if animates(cx) {
+        motion::SLIDE
+    } else {
+        Duration::ZERO
+    })
 }
 
 pub fn fade_in<E: IntoElement + Styled + 'static>(
