@@ -1,6 +1,7 @@
 use super::fsx::{is_markdown, parent_dir};
 use super::*;
-use notify::{RecursiveMode, Watcher as _};
+use notify::event::ModifyKind;
+use notify::{EventKind, RecursiveMode, Watcher as _};
 use std::sync::Weak;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
@@ -50,7 +51,6 @@ pub(crate) fn start(vault: &Arc<Vault>) -> Result<Watcher> {
     .map_err(|e| VaultError::Other(format!("disk watcher: {e}")))?;
     let weak = Arc::downgrade(vault);
     let root = vault.inner.root.clone();
-    let folders: Vec<Arc<Path>> = vault.inner.state.read().folders.iter().cloned().collect();
     let ready = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
     let ready_set = ready.clone();
     std::thread::Builder::new()
@@ -58,19 +58,13 @@ pub(crate) fn start(vault: &Arc<Vault>) -> Result<Watcher> {
         .spawn(move || {
             let _ = watcher.watch(&root, RecursiveMode::NonRecursive);
             let _ = watcher.watch(&root.join(CONFIG_DIR), RecursiveMode::NonRecursive);
-            for f in folders {
-                let _ = watcher.watch(&root.join(f), RecursiveMode::NonRecursive);
-            }
             if let Some(vault) = weak.upgrade() {
                 vault.inner.reload_property_types();
-                let (added, removed) = vault.inner.apply_batch(HashSet::new(), true);
-                drop(vault);
-                for d in removed {
-                    let _ = watcher.unwatch(&root.join(d));
-                }
-                for d in added {
-                    let _ = watcher.watch(&root.join(d), RecursiveMode::NonRecursive);
-                }
+                let everything = Batch {
+                    rescan: true,
+                    ..Batch::default()
+                };
+                follow(&mut watcher, &root, &vault.inner, everything);
             }
             *ready_set.0.lock() = true;
             ready_set.1.notify_all();
@@ -116,19 +110,30 @@ fn run(
         {
             vault.inner.reload_property_types();
         }
-        let (added, removed) = vault.inner.apply_batch(batch.paths, batch.rescan);
-        for d in removed {
-            let _ = watcher.unwatch(&root.join(d));
-        }
-        for d in added {
-            let _ = watcher.watch(&root.join(d), RecursiveMode::NonRecursive);
-        }
+        follow(&mut watcher, &root, &vault.inner, batch);
+    }
+}
+
+/// Takes in a batch and keeps the watches on the folders the vault has. A folder is watched
+/// before it is listed: what lands in it meanwhile is then listed, reported, or both.
+fn follow(watcher: &mut notify::RecommendedWatcher, root: &Path, vault: &Inner, batch: Batch) {
+    let watcher = Mutex::new(watcher);
+    let removed = vault.apply(batch, &|folder| {
+        let _ = watcher
+            .lock()
+            .watch(&root.join(folder), RecursiveMode::NonRecursive);
+    });
+    for folder in removed {
+        let _ = watcher.lock().unwatch(&root.join(folder));
     }
 }
 
 #[derive(Default)]
 struct Batch {
     paths: HashSet<PathBuf>,
+    /// The paths that appeared, left or moved. A folder among them is watched and listed even
+    /// when the vault knows it: Focus made it, or another took its place.
+    anew: HashSet<PathBuf>,
     rescan: bool,
 }
 
@@ -139,8 +144,17 @@ impl Batch {
                 if ev.need_rescan() {
                     self.rescan = true;
                 }
+                let anew = matches!(
+                    ev.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                );
                 for p in ev.paths {
                     if let Ok(rel) = p.strip_prefix(root) {
+                        if anew {
+                            self.anew.insert(rel.to_path_buf());
+                        }
                         self.paths.insert(rel.to_path_buf());
                     }
                 }
@@ -161,14 +175,19 @@ struct Observed {
 }
 
 impl Inner {
-    fn observe(&self, paths: HashSet<PathBuf>, rescan: bool) -> Observed {
+    fn observe(&self, batch: Batch, watch: &(dyn Fn(&Path) + Sync)) -> Observed {
+        let Batch {
+            paths,
+            anew,
+            rescan,
+        } = batch;
         let mut obs = Observed::default();
         let paths: Vec<PathBuf> = if rescan {
             vec![PathBuf::new()]
         } else {
             paths.into_iter().collect()
         };
-        let known_folder = |p: &Path| self.state.read().folders.contains(p);
+        let known_folder = |p: &Path| !anew.contains(p) && self.state.read().folders.contains(p);
         for rel in paths {
             if !rel.as_os_str().is_empty() && self.ignore.excluded(&rel) {
                 continue;
@@ -186,6 +205,7 @@ impl Inner {
                         &rel,
                         &self.ignore,
                         self.external == ExternalLinks::Follow,
+                        watch,
                     ) {
                         obs.skipped.extend(w.skipped);
                         if !rel.as_os_str().is_empty() {
@@ -227,13 +247,29 @@ impl Inner {
         obs
     }
 
-    pub(crate) fn apply_batch(
-        &self,
-        paths: HashSet<PathBuf>,
-        rescan: bool,
-    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    /// Takes in what is on the disk at these paths, without watching anything.
+    pub(crate) fn apply_paths(&self, paths: HashSet<PathBuf>) {
+        let batch = Batch {
+            paths,
+            ..Batch::default()
+        };
+        self.apply(batch, &|_| ());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rescan(&self) {
+        let batch = Batch {
+            rescan: true,
+            ..Batch::default()
+        };
+        self.apply(batch, &|_| ());
+    }
+
+    /// Takes in a batch, calling `watch` with each folder before it is listed. Returns the
+    /// folders that are gone.
+    fn apply(&self, batch: Batch, watch: &(dyn Fn(&Path) + Sync)) -> Vec<PathBuf> {
         let _ops = self.ops.lock();
-        let mut obs = self.observe(paths, rescan);
+        let mut obs = self.observe(batch, watch);
 
         struct Change {
             id: Option<NoteId>,
@@ -384,7 +420,7 @@ impl Inner {
                 .iter()
                 .any(|p| !self.state.read().not_followed.contains(p.as_path()));
         if !structural && parsed.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
 
         let mut events = Vec::new();
@@ -496,6 +532,6 @@ impl Inner {
         }
         self.emit(events);
         self.maybe_save_cache();
-        (folder_adds, folder_removals)
+        folder_removals
     }
 }

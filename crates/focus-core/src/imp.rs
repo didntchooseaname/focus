@@ -569,6 +569,7 @@ pub(crate) fn open(
                 Path::new(""),
                 &ignore,
                 external == ExternalLinks::Follow,
+                &|_| (),
             )
         },
     );

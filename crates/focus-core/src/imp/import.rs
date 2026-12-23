@@ -241,7 +241,7 @@ pub(crate) fn import(
         }
     }
     if !touched.is_empty() {
-        vault.inner.apply_batch(touched, false);
+        vault.inner.apply_paths(touched);
     }
     Ok(run.report)
 }

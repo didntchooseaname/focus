@@ -551,6 +551,34 @@ fn wait_for(
 }
 
 #[test]
+fn what_lands_in_a_folder_made_or_moved_by_the_vault_is_seen() {
+    let (dir, root) = sample("own-folders");
+    let v = Vault::open(&root, options(&dir, true)).unwrap();
+    let rx = v.subscribe();
+    assert!(
+        v.inner
+            .watcher
+            .lock()
+            .as_ref()
+            .is_some_and(|w| w.wait_ready(Duration::from_secs(60)))
+    );
+    let arrives = |path: &str| {
+        put(&root, path, "# From another program\n");
+        wait_for(
+            &rx,
+            |e| matches!(e, VaultEvent::NoteAdded(id) if &*v.note(*id).unwrap().path == Path::new(path)),
+        );
+    };
+    v.create_folder(Path::new("Made/Deep")).unwrap();
+    arrives("Made/One.md");
+    arrives("Made/Deep/Two.md");
+    v.rename(Path::new("Made"), Path::new("Moved"), true)
+        .unwrap();
+    arrives("Moved/Three.md");
+    arrives("Moved/Deep/Four.md");
+}
+
+#[test]
 fn watcher_applies_external_changes_in_batches() {
     let (dir, root) = sample("watch");
     let v = Vault::open(&root, options(&dir, true)).unwrap();
@@ -683,7 +711,7 @@ fn rescan_catches_up_with_unwatched_changes() {
     let rx = v.subscribe();
     put(&root, "Hors surveillance.md", "# Hors\n[[Kerberoasting]]\n");
     std::fs::remove_file(root.join("Labs/Box.md")).unwrap();
-    v.inner.apply_batch(HashSet::new(), true);
+    v.inner.rescan();
     assert!(v.note_by_path(Path::new("Hors surveillance.md")).is_some());
     assert!(v.note_by_path(Path::new("Labs/Box.md")).is_none());
     let evs: Vec<_> = rx.try_iter().collect();

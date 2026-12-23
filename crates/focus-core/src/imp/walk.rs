@@ -120,13 +120,16 @@ pub(crate) fn is_media(path: &Path) -> bool {
     )
 }
 
+/// Lists `start` and the folders below it. `enter` is called with each folder before it is read.
 pub(crate) fn walk(
     root: &Path,
     start: &Path,
     ignore: &Ignore,
     follow: bool,
+    enter: &(dyn Fn(&Path) + Sync),
 ) -> std::io::Result<Walk> {
     let dir = root.join(start);
+    enter(start);
     let entries = std::fs::read_dir(&dir)?;
     let mut here = Walk::default();
     let mut subdirs = Vec::new();
@@ -169,7 +172,7 @@ pub(crate) fn walk(
     here.folders.extend(subdirs.iter().cloned());
     let below = subdirs
         .into_par_iter()
-        .map(|d| walk(root, &d, ignore, follow).unwrap_or_default())
+        .map(|d| walk(root, &d, ignore, follow, enter).unwrap_or_default())
         .reduce(Walk::default, Walk::merge);
     Ok(here.merge(below))
 }
@@ -177,6 +180,23 @@ pub(crate) fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_entered_before_it_is_read() {
+        let root = super::super::test_dir("walk-enter");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let ignore = Ignore::new(&[]).unwrap();
+        let walked = walk(&root, Path::new(""), &ignore, false, &|folder| {
+            std::fs::write(root.join(folder).join("late.md"), "late").unwrap();
+        })
+        .unwrap();
+        let mut files: Vec<_> = walked.files.into_iter().map(|f| f.rel).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            ["a/b/late.md", "a/late.md", "late.md"].map(PathBuf::from)
+        );
+    }
 
     #[test]
     fn exclusions() {
