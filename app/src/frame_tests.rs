@@ -360,6 +360,14 @@ impl Bench {
             ..Default::default()
         });
     }
+
+    fn notch(&mut self, at: Point<Pixels>, lines: f32) {
+        self.send(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+    }
 }
 
 impl Bench {
@@ -469,6 +477,21 @@ fn frame_costs() {
             bench.cx.run_until_parked();
             bench.cx.executor().advance_clock(crate::editor::REPARSE);
         });
+        // As a note is read in the application: the caret in it and the wheel gliding.
+        bench.figure(&format!("scroll typed {label}"), 60, |bench, _| {
+            bench.wheel(middle, -40.)
+        });
+        bench.cx.update(|_, cx| cx.set_smooth_wheel_scrolling(true));
+        bench.figure(&format!("glide {label}"), 60, |bench, step| {
+            if step % 8 == 0 {
+                bench.notch(middle, -3.);
+            } else {
+                bench.cx.update(|window, cx| window.simulate_next_frame(cx));
+            }
+        });
+        bench
+            .cx
+            .update(|_, cx| cx.set_smooth_wheel_scrolling(false));
         bench.open(path, ViewMode::Source);
         bench.update(|shell, window, cx| shell.focus_content(window, cx));
         bench.figure(&format!("key source {label}"), 40, |bench, _| {
