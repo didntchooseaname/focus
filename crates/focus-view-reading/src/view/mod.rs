@@ -967,7 +967,7 @@ impl ReadingView {
         if self.caret_shown() && self.built.is_some() {
             let before = self.built.as_ref().map_or(0, |b| b.items.len()) as i64;
             let delta = built.items.len() as i64 - before;
-            self.built = Some(built);
+            self.replace_built(built, cx);
             self.decorated.borrow_mut().clear();
             self.tables.borrow_mut().clear();
             self.folded.retain(|i| {
@@ -989,7 +989,7 @@ impl ReadingView {
         {
             self.remote_allowed = false;
         }
-        self.built = Some(built);
+        self.replace_built(built, cx);
         self.decorated.borrow_mut().clear();
         self.tables.borrow_mut().clear();
         self.table_room.borrow_mut().clear();
@@ -1030,6 +1030,13 @@ impl ReadingView {
             }
         }
         cx.notify();
+    }
+
+    /// A long note is thousands of small blocks: the ones replaced are freed off this thread.
+    fn replace_built(&mut self, built: Arc<Built>, cx: &mut Context<Self>) {
+        if let Some(old) = self.built.replace(built) {
+            cx.background_spawn(async move { drop(old) }).detach();
+        }
     }
 
     fn recompute(&mut self) {

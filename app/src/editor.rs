@@ -17,7 +17,8 @@ use focus_view_reading::view::{ReadingEvent, ReadingView, Typesetting};
 
 mod conflict;
 
-const REPARSE: Duration = Duration::from_millis(150);
+pub(crate) const REPARSE: Duration = Duration::from_millis(150);
+pub(crate) const REPARSE_AT_MOST: Duration = Duration::from_secs(1);
 const SLOW_LOAD: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +140,8 @@ pub struct NoteEditor {
     disk_modified: Option<SystemTime>,
     pub autosave: Duration,
     save_task: Option<Task<()>>,
-    parse_task: Option<Task<()>>,
+    pub(crate) parse_task: Option<Task<()>>,
+    pub(crate) unread_since: Option<std::time::Instant>,
     opened: std::time::Instant,
     load_started: std::time::Instant,
     first_build: bool,
@@ -291,6 +293,7 @@ impl NoteEditor {
             autosave,
             save_task: None,
             parse_task: None,
+            unread_since: None,
             opened: std::time::Instant::now(),
             load_started: std::time::Instant::now(),
             first_build: true,
@@ -510,6 +513,7 @@ impl NoteEditor {
         self.parked = true;
         self.parked_top = self.reading.read(cx).top_item().filter(|item| *item > 0);
         self.parse_task = None;
+        self.unread_since = None;
         self.input
             .update(cx, |input, cx| set_field_value(input, "", window, cx));
         let typesetting = self.reading.read(cx).typesetting.clone();
@@ -620,6 +624,7 @@ impl NoteEditor {
     }
 
     pub fn schedule_parse(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.unread_since = None;
         let text = self.input.read(cx).text().clone();
         self.parsing = text.clone();
         let resolver = self.resolver();

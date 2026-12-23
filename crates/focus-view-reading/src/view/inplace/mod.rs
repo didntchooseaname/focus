@@ -295,23 +295,30 @@ impl ReadingView {
         self.editing.is_some() && self.field().is_some()
     }
 
-    pub fn text_changed(&mut self, cx: &mut Context<Self>) {
+    /// Draws the lines just edited. False when they need the whole note to be read again first.
+    pub fn text_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut rebuilt = false;
         if self.caret_shown()
             && let Some(field) = self.field().cloned()
         {
             let text = field.read(cx).text().clone();
             let folds = self.folds_after_move.take();
-            if !self.rebuild_edited(&text, cx) {
+            rebuilt = self.rebuild_edited(&text, cx);
+            if !rebuilt {
                 self.in_place_text = None;
-            } else if let Some(folds) = folds {
-                self.apply_folds(&folds);
-                self.refold(cx);
+            } else {
+                self.last_text = None;
+                if let Some(folds) = folds {
+                    self.apply_folds(&folds);
+                    self.refold(cx);
+                }
             }
         }
         if let Some(editing) = &mut self.editing {
             editing.reveal = true;
         }
         cx.notify();
+        rebuilt
     }
 
     pub fn remove_caret(&mut self, cx: &mut Context<Self>) {

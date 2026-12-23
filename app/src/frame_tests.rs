@@ -13,6 +13,8 @@ use crate::library::Library;
 use crate::settings::schema::Value;
 use crate::shell::{BottomTab, LeftTab, RightTab, Shell};
 
+mod typing;
+
 const SHORT: &str = "Bench/200 lines.md";
 const LONG: &str = "Bench/10000 lines.md";
 

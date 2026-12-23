@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui::{Bounds, Context, Focusable, Pixels, Subscription, Window};
 use gpui_component::input::Position;
 
-use crate::editor::{NoteEditor, ViewMode};
+use crate::editor::{NoteEditor, REPARSE, REPARSE_AT_MOST, ViewMode};
 use crate::live::TypingField;
 
 impl NoteEditor {
@@ -42,13 +42,33 @@ impl NoteEditor {
     }
 
     pub(crate) fn in_place_changed(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).text().to_string();
         self.parsing = self.input.read(cx).text().clone();
+        let drawn = self
+            .reading
+            .update(cx, |reading, cx| reading.text_changed(cx));
+        if !drawn {
+            self.read_in_place(cx);
+            return;
+        }
+        let now = cx.background_executor().now();
+        let since = *self.unread_since.get_or_insert(now);
+        let delay = REPARSE.min((since + REPARSE_AT_MOST).saturating_duration_since(now));
+        self.parse_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| this.read_in_place(cx));
+        }));
+    }
+
+    /// Reads the whole note again: a change can matter to lines far from it, such as a fence, a
+    /// footnote or the target of a link.
+    fn read_in_place(&mut self, cx: &mut Context<Self>) {
+        self.parse_task = None;
+        self.unread_since = None;
+        let text = self.input.read(cx).text().to_string();
         let meta = self.sheet_meta();
         let resolver = self.resolver();
         self.reading.update(cx, |reading, cx| {
-            reading.text_changed(cx);
-            reading.set_markdown(text, Some(meta), resolver, cx);
+            reading.set_markdown(text, Some(meta), resolver, cx)
         });
     }
 
