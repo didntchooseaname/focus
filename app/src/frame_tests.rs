@@ -289,13 +289,23 @@ impl Bench {
         })
     }
 
-    fn measure(&mut self, times: usize, mut gesture: impl FnMut(&mut Bench, usize)) -> Cost {
+    fn measure(&mut self, times: usize, gesture: impl FnMut(&mut Bench, usize)) -> Cost {
+        self.measure_after(times, |_| {}, gesture)
+    }
+
+    fn measure_after(
+        &mut self,
+        times: usize,
+        mut before: impl FnMut(&mut Bench),
+        mut gesture: impl FnMut(&mut Bench, usize),
+    ) -> Cost {
         self.settle();
         let mut cost = Cost::default();
         let counter = Instructions::count();
         let ran = || counter.as_ref().map_or(0, Instructions::now);
         focus_kit::draws::take();
         for step in 0..times {
+            before(self);
             let mut work = Work::default();
             let mut timed = |bench: &mut Bench, run: &mut dyn FnMut(&mut Bench) -> bool| {
                 let (allocated, ran_before) = (crate::profile::allocations(), ran());
@@ -325,13 +335,24 @@ impl Bench {
     /// Prints what a gesture costs. FOCUS_BENCH leaves out the gestures it does not name, and
     /// FOCUS_BENCH_TIMES repeats them more, for a profiler.
     fn figure(&mut self, label: &str, times: usize, gesture: impl FnMut(&mut Bench, usize)) {
+        self.figure_after(label, times, |_| {}, gesture);
+    }
+
+    /// The same for a gesture that needs another one first, which is not counted.
+    fn figure_after(
+        &mut self,
+        label: &str,
+        times: usize,
+        before: impl FnMut(&mut Bench),
+        gesture: impl FnMut(&mut Bench, usize),
+    ) {
         let wanted = std::env::var("FOCUS_BENCH").unwrap_or_default();
         if label.contains(&wanted) {
             let times = std::env::var("FOCUS_BENCH_TIMES")
                 .ok()
                 .and_then(|times| times.parse().ok())
                 .unwrap_or(times);
-            println!("{}", self.measure(times, gesture).line(label));
+            println!("{}", self.measure_after(times, before, gesture).line(label));
         }
     }
 
@@ -473,10 +494,16 @@ fn frame_costs() {
         bench.cx.simulate_click(at, Modifiers::default());
         bench.figure(&format!("key live {label}"), 40, |bench, _| bench.key("a"));
         // The clock stands still between keys: only a pause has the whole note read again.
-        bench.figure(&format!("key then pause {label}"), 20, |bench, _| {
+        // Advancing it by a length of time runs the background work too, so the wait is left out
+        // up to the last moment.
+        let almost = crate::editor::REPARSE - Duration::from_millis(1);
+        let typed = |bench: &mut Bench| {
             bench.key("a");
             bench.cx.run_until_parked();
-            bench.cx.executor().advance_clock(crate::editor::REPARSE);
+            bench.cx.executor().advance_clock(almost);
+        };
+        bench.figure_after(&format!("pause {label}"), 20, typed, |bench, _| {
+            bench.cx.dispatcher.advance_clock_to_next_timer();
         });
         // As a note is read in the application: the caret in it and the wheel gliding.
         bench.figure(&format!("scroll typed {label}"), 60, |bench, _| {
