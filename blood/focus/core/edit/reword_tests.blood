@@ -1,0 +1,119 @@
+namespace focus.core
+
+priv fn each(text: str, old: str, new: str) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), old) is .Some(from) {
+        at = from + old.len()
+        out.push(Edit { at: Span { from, to: at }, text: new[..].clone() })
+    }
+    out
+}
+
+priv fn reword(text: str, old: str, new: str) -> str {
+    let done = reworded("a.md", text, each(text, old, new))
+    "${with_edits(text, done.edits.clone())}|${done.kept}"
+}
+
+priv fn reword_prop(line: str, old: str, new: str) -> str {
+    let told = reword("---\n$line\n---\n", old, new)
+    told.replace("---\n", "").replace("\n|", "|")
+}
+
+test "the text of a note changes wherever the words are, code and links too, and the links are told" {
+    let text = "red `red` [[red|red]] [[blue#red]] [red](red.md)\n---\nred: 1\n---\n"
+    let done = reworded("a.md", text, each(text, "red", "green"))
+    assert with_edits(text, done.edits.clone()) == text.replace("red", "green") && done.kept == 0
+    assert done.links == [2u64, 4, 6]
+}
+
+test "a property changes in its value, and neither in its name nor in a comment" {
+    let cases: Vec<(str, str)> = [
+        ("red: a red one", "red: a blue one|1"), ("t: \"red\" # red", "t: \"blue\" # red|1"), ("t: 'red'", "t: 'blue'|0"), ("t: [red, 'red', a]", "t: [blue, 'blue', a]|0")
+        ("t:\n  - red\n  - x: red", "t:\n  - red\n  - x: red|2"), ("t:\n  - red\n  # red\n  - a red", "t:\n  - blue\n  # red\n  - a blue|1"), ("t: {red: red}", "t: {red: red}|2")
+        ("t: |\n  red", "t: |\n  red|1"), ("red", "red|1")
+    ]
+    for (line, new) in cases { assert reword_prop(line, "red", "blue") == new }
+}
+
+test "a number, a date and a yes or no are no text" {
+    for line in ["n: 2024", "d: 2024-05-01", "d: 2024-05-01T10:20", "d: \"2024-05-01\"", "l: [2024, 20245]"] { assert reword_prop(line, "2024", "2025").starts_with("$line|") }
+    assert reword_prop("b: true", "true", "false") == "b: true|1" && reword_prop("v: v2024", "2024", "2025") == "v: v2025|0"
+}
+
+test "a value gets the quotes that its new words need, and reads as they do" {
+    for new in ["a: b", "# x", "", "yes, [no]", "say \"hi\"", "it's", "- x", "12", "true", "*", "a\nb", "c:\\d"] {
+        for line in ["t: old", "t: \"old\"", "t: [old, x]", "t:\n  - old"] {
+            let text = "---\n$line\n---\nold"
+            let done = reworded("a.md", text, each(text, "old", new))
+            let meta = parse(with_edits(text, done.edits.clone()))
+            let value = meta.props[0].value
+            assert "$line, $new: ${if value is .List(items) { items[0] } else { value }}" == "$line, $new: ${PropValue.Text(new.clone())}"
+        }
+    }
+    assert reword_prop("t: 'old'", "old", "it's") == "t: 'it''s'|0" && reword_prop("t: 'old'", "old", "a\nb") == "t: 'old'|1"
+}
+
+test "what stands for one character is changed whole or not at all" {
+    assert reword_prop("t: \"a\\nb\"", "n", "x") == "t: \"a\\nb\"|1" && reword_prop("t: \"a\\nb\"", "\\n", " ") == "t: \"a b\"|0"
+    assert reword_prop("t: 'it''s'", "'s'", "x") == "t: 'it''s'|1" && reword_prop("t: 'it''s'", "''s", " is") == "t: 'it is'|0"
+}
+
+test "as many tags and aliases are left as there were" {
+    let cases: Vec<(str, str, str)> = [
+        ("tags: [red, a]", "blue", "tags: [blue, a]|0"), ("tags: red, a", "blue", "tags: blue, a|0"), ("tags: [red/x]", "b/c", "tags: [b/c/x]|0"), ("tags: \"#red\"", "blue", "tags: \"#blue\"|0")
+        ("tags: [red, a]", "two words", "tags: [red, a]|1"), ("tags: [red, a]", "", "tags: [red, a]|1"), ("tags: red", "12", "tags: red|1"), ("tags: [ared]", "", "tags: [a]|0")
+        ("aliases: red, a", "b, c", "aliases: red, a|1"), ("aliases: [red]", "b, c", "aliases: [\"b, c\"]|0"), ("aliases: red, a", "two words", "aliases: two words, a|0")
+    ]
+    for (line, new, told) in cases { assert reword_prop(line, "red", new) == told }
+}
+
+test "words that share a byte change once, and words that are the same already are none" {
+    let words: Vec<Edit> = [Edit { at: Span { from: 1, to: 3 }, text: "x" }, Edit { at: Span { from: 0, to: 1 }, text: "-" }, Edit { at: Span { from: 0, to: 2 }, text: "y" }, Edit { at: Span { from: 3, to: 4 }, text: "d" }]
+    let done = reworded("a.md", "abcd", words)
+    assert done == Reworded { edits: [Edit { at: Span { from: 0, to: 2 }, text: "y" }], kept: 0, links: [] }
+}
+
+test "a canvas changes in its cards and its names, and stays a canvas" {
+    let text = "{\"edges\":[{\"label\":\"red\",\"red\":1}], \"nodes\": [{\"type\":\"text\",\"text\":\"a red \\\"one\\\"\\nred\\u00e9\"}, {\"type\":\"file\",\"file\":\"red.md\"}, {\"type\":\"group\",\"label\":\"red\"}],\"text\":\"red\"}"
+    let done = reworded("a.canvas", text, each(text, "red", "\"b\"\n"))
+    let new = "\\\"b\\\"\\n"
+    assert done.kept == 3 && done.links.is_empty()
+    assert with_edits(text, done.edits.clone()) == text.replace("\"label\":\"red\"", "\"label\":\"$new\"").replace("a red ", "a $new ").replace("\\nred", "\\n$new")
+    assert canvas_of(with_edits(text, done.edits.clone())) is .Some(_)
+    assert reworded("a.canvas", text, each(text, "u00", "x")).kept == 1 && reworded("a.canvas", "{red", each("{red", "red", "x")).kept == 1
+}
+
+priv const PROP_LINES: [str; 14] = [
+    "a: ab", "ab: \"a\\\"b\"", "tags: [a, ab]", "tags: a, b", "aliases: ab", "- ab", "  - 'a''b'", "c: {a: b}", "d: 2024-01-02", "n: 12", "e: # a", "l: [a, 'b', \"ab\"]", "t: |", "  a: b"
+]
+priv const NEW_WORDS: [str; 8] = ["x", "", "a: b", "'", "\"", "#", "12", "a, b"]
+
+test "whatever is changed, each property keeps its name and its kind, and the text of the note has all the new words" {
+    verify.property(verify.TrialOptions { trials: 6000 }) { tape =>
+        let source = "---\n"
+        for _ in 0..tape.pick(6) { source.push("${PROP_LINES[tape.pick(PROP_LINES.len())]}\n") }
+        source.push("---\nab [[a]]\n")
+        let old = ["a", "b", "ab", "1", "\"", "'"][tape.pick(6)]
+        let new = NEW_WORDS[tape.pick(NEW_WORDS.len())]
+        let words = each(source, old, new)
+        let done = reworded("a.md", source, words)
+        let text = with_edits(source, done.edits.clone())
+        let (before, after) = (parse(source), parse(text))
+        let kinds = before.props.len() == after.props.len() && [i for i in 0..before.props.len()].all { i => before.props[i].name == after.props[i].name && is_alike(before.props[i].value, after.props[i].value) }
+        kinds && ends_changed(text, source, old, new)
+    }
+}
+
+priv fn ends_changed(text: str, source: str, old: str, new: str) -> bool {
+    let body = source[frontmatter_end(source) ?? 0..].clone()
+    text.ends_with(body.replace(old, new))
+}
+
+priv fn is_alike(a: PropValue, b: PropValue) -> bool {
+    match (a, b) {
+        (.Text(_), .Text(_)) => true
+        (.List(items), .List(others)) => items.len() == others.len() && [i for i in 0..items.len()].all { i => is_alike(items[i], others[i]) }
+        _ => a == b
+    }
+}

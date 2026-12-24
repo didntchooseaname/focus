@@ -1,0 +1,257 @@
+namespace focus.core
+
+priv fn quote_prefix(line: str) -> u64 {
+    let last: u64 = 0
+    loop {
+        let at = last
+        while at - last < 4 && byte_is(line, at, ' ') { at += 1 }
+        if !byte_is(line, at, '>') { return last }
+        last = if byte_is(line, at + 1, ' ') { at + 2 } else { at + 1 }
+    }
+}
+
+@derive(Copy)
+priv struct Fence {
+    priv mark: u8
+    priv len: u64
+    priv mermaid: bool
+    priv tabs: bool
+}
+
+priv fn fence_open(content: str, from: u64) -> Option<Fence> {
+    let start = skip_blanks(content, from)
+    if start == content.len() { return .None }
+    let mark = content.byte(start)
+    if mark != '`' && mark != '~' { return .None }
+    let len = run_of(content, start, mark)
+    if len < 3 { return .None }
+    let after = start + len
+    if mark == '`' && content.find_byte_in(after, content.len(), '`') < content.len() { return .None }
+    let info = skip_white(content, after, content.len())
+    let end = info
+    while end < content.len() && skip_white(content, end, end + char_len(content, end)) == end { end += char_len(content, end) }
+    let word: view str = content[info..end]
+    .Some(Fence { mark, len, mermaid: word.eq_ignore_ascii_case("mermaid"), tabs: word.eq_ignore_ascii_case("tabs") })
+}
+
+@inline
+priv fn char_len(s: str, at: u64) -> u64 { if s.byte(at) < 128 { 1 } else { s.decode_char(at).len } }
+
+priv fn fence_closes(f: Fence, content: str) -> bool {
+    let start = skip_blanks(content, 0)
+    let len = run_of(content, start, f.mark)
+    len >= f.len && skip_white(content, start + len, content.len()) == content.len()
+}
+
+priv fn after_list_marker(content: str) -> Option<u64> {
+    let at = skip_blanks(content, 0)
+    if at == content.len() { return .None }
+    let c = content.byte(at)
+    if c == '-' || c == '*' || c == '+' {
+        at += 1
+    } else {
+        let end = content.skip_bytes(at) { b => std.text.is_ascii_digit(b) }
+        if end == at || end - at > 9 || !(byte_is(content, end, '.') || byte_is(content, end, ')')) { return .None }
+        at = end + 1
+    }
+    let text = skip_blanks(content, at)
+    if text > at { .Some(text) } else { .None }
+}
+
+@derive(Copy)
+priv enum Html {
+    Until(HtmlEnd)
+    UntilBlank
+}
+
+@derive(Copy)
+priv enum HtmlEnd { Comment, Pre, Script, Style, Textarea }
+
+priv fn html_end_text(e: HtmlEnd) -> str {
+    match e {
+        .Comment => "-->"
+        .Pre => "</pre>"
+        .Script => "</script>"
+        .Style => "</style>"
+        .Textarea => "</textarea>"
+    }
+}
+
+priv fn is_block_tag(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "base" | "basefont" | "blockquote" | "body" | "caption" => true
+        "center" | "col" | "colgroup" | "dd" | "details" | "dialog" | "dir" | "div" | "dl" | "dt" => true
+        "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" => true
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hr" | "html" | "iframe" => true
+        "legend" | "li" | "link" | "main" | "menu" | "menuitem" | "nav" | "noframes" => true
+        "ol" | "optgroup" | "option" | "p" | "param" | "search" | "section" | "summary" => true
+        "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct TagStart {
+    priv open: u64
+    priv name: Span
+    priv closing: bool
+}
+
+priv fn tag_start(content: str) -> Option<TagStart> {
+    let open = run_of(content, 0, ' ')
+    if open > 3 || !byte_is(content, open, '<') { return .None }
+    let closing = byte_is(content, open + 1, '/')
+    let from = open + if closing { 2 } else { 1 }
+    let to = content.skip_bytes(from) { b => std.text.is_ascii_alnum(b) || b == '-' }
+    if to == from || !std.text.is_ascii_alpha(content.byte(from)) { return .None }
+    let ends_name = to == content.len() || blank_at(content, to) || byte_is(content, to, '>') || content.matches_at(to, "/>")
+    if ends_name { .Some(TagStart { open, name: Span { from, to }, closing }) } else { .None }
+}
+
+priv fn html_open(content: str) -> Option<Html> {
+    let start = run_of(content, 0, ' ')
+    if start <= 3 && content.matches_at(start, "<!--") { return .Some(.Until(.Comment)) }
+    let tag = tag_start(content)?
+    let written = content[tag.name.from..tag.name.to].clone()
+    let name = written.ascii_lower_str()
+    if !tag.closing {
+        match name {
+            "pre" => return .Some(.Until(.Pre))
+            "script" => return .Some(.Until(.Script))
+            "style" => return .Some(.Until(.Style))
+            "textarea" => return .Some(.Until(.Textarea))
+            _ => ()
+        }
+    }
+    if is_block_tag(name) { .Some(.UntilBlank) } else { .None }
+}
+
+priv fn is_lone_tag(content: str) -> bool {
+    let .Some(tag) = tag_start(content) else { return false }
+    let close = content.find_byte_in(tag.open, content.len(), '>')
+    close < content.len() && content.find_byte_in(tag.open + 1, close, '<') == close
+        && skip_white(content, close + 1, content.len()) == content.len()
+}
+
+priv fn find_any_case(s: str, from: u64, needle: str) -> Option<u64> {
+    let at = from
+    while at + needle.len() <= s.len() {
+        at = s.find_byte_in(at, s.len(), needle.byte(0))
+        if at + needle.len() > s.len() { return .None }
+        if same_any_case(s, at, needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn same_any_case(s: str, at: u64, needle: str) -> bool {
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn atx_heading(line: str) -> Option<(u8, Span)> {
+    let start = run_of(line, 0, ' ')
+    if start > 3 { return .None }
+    let level = run_of(line, start, '#')
+    let after = start + level
+    if level == 0 || level > 6 || (after < line.len() && !blank_at(line, after)) { return .None }
+    let from = skip_white(line, after, line.len())
+    let to = skip_white_back(line, from, line.len())
+    let end = to
+    while end > from && line.byte(end - 1) == '#' { end -= 1 }
+    if end < to && (end == from || is_blank_byte(line.byte(end - 1))) { to = skip_white_back(line, from, end) }
+    .Some((level.to_u8(), Span { from, to }))
+}
+
+@derive(Copy)
+priv struct TaskAt {
+    priv mark: u64
+    priv done: bool
+    priv text: Span
+}
+
+priv fn task_in(content: str) -> Option<TaskAt> {
+    let start = skip_blanks(content, 0)
+    let at = start
+    if byte_is(content, at, '-') || byte_is(content, at, '*') || byte_is(content, at, '+') {
+        at += 1
+    } else {
+        while at < content.len() && at - start < 9 && std.text.is_ascii_digit(content.byte(at)) { at += 1 }
+        if at == start || !(byte_is(content, at, '.') || byte_is(content, at, ')')) { return .None }
+        at += 1
+    }
+    if !blank_at(content, at) { return .None }
+    at = skip_blanks(content, at)
+    if !byte_is(content, at, '[') || !byte_is(content, at + 2, ']') { return .None }
+    let after = at + 3
+    if after < content.len() && !blank_at(content, after) { return .None }
+    let from = skip_white(content, after, content.len())
+    .Some(TaskAt {
+        mark: at + 1
+        done: content.byte(at + 1) != ' '
+        text: Span { from, to: skip_white_back(content, from, content.len()) }
+    })
+}
+
+priv fn task_mark(line: str) -> Option<(u64, bool)> {
+    let quote = quote_prefix(line)
+    let .Some(task) = task_in(line[quote..]) else { return .None }
+    .Some((quote + task.mark, task.done))
+}
+
+priv fn block_id(line: str) -> Option<Span> {
+    let to = skip_white_back(line, 0, line.len())
+    let from = to
+    while from > 0 && (std.text.is_ascii_alnum(line.byte(from - 1)) || line.byte(from - 1) == '-') { from -= 1 }
+    if from == to || from == 0 || line.byte(from - 1) != '^' { return .None }
+    if from > 1 && !is_blank_byte(line.byte(from - 2)) { return .None }
+    .Some(Span { from, to })
+}
+
+@inline
+priv fn is_tag_char(c: std.text.Char) -> bool { c == '_' || c == '-' || c == '/' || std.text.is_alphanumeric(c) }
+
+priv fn tag_end(s: str, from: u64, to: u64) -> Option<u64> {
+    let at = from
+    let named = false
+    while at < to {
+        let next = s.decode_char(at)
+        if !is_tag_char(std.text.Char(next.c)) { break }
+        named = named || !(next.c == '/' || (next.c >= '0' && next.c <= '9'))
+        at += next.len
+    }
+    while at > from && s.byte(at - 1) == '/' { at -= 1 }
+    if at > from && named { .Some(at) } else { .None }
+}
+
+priv fn tag_name(raw: str) -> Option<str> {
+    let from = skip_white(raw, 0, raw.len())
+    let to = skip_white_back(raw, from, raw.len())
+    from += run_of(raw, from, '#')
+    while to > from && raw.byte(to - 1) == '/' { to -= 1 }
+    if from >= to || tag_end(raw, from, to) != Option.Some(to) { return .None }
+    .Some(raw[from..to].clone())
+}
+
+priv fn count_words(s: str) -> u64 {
+    let count: u64 = 0
+    let inside = false
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        let word = false
+        if b < 128 {
+            word = std.text.is_ascii_alnum(b)
+            at += 1
+        } else {
+            let next = s.decode_char(at)
+            word = std.text.is_alphanumeric(std.text.Char(next.c))
+            at += next.len
+        }
+        if word && !inside { count += 1 }
+        inside = word
+    }
+    count
+}

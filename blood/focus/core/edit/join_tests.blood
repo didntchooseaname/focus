@@ -1,0 +1,80 @@
+namespace focus.core
+
+test "two texts are joined by one empty line, at the end or at the start" {
+    assert joined_notes("# D\n\ntext\n", "# S\nmore\n", .End).text == "# D\n\ntext\n\n# S\nmore\n"
+    assert joined_notes("---\na: 1\n---\nd\n", "s", .Start).text == "---\na: 1\n---\ns\n\nd\n"
+    assert joined_notes("", "---\nb: 2\n---\ns\n", .End).text == "---\nb: 2\n---\ns\n"
+    assert joined_notes("---\na: 1\n---", "s", .End).text == "---\na: 1\n---\ns\n"
+    assert joined_notes("d\r\n", "---\nb: 2\n---\n\ns\nt\n", .End).text == "---\r\nb: 2\r\n---\r\nd\r\n\r\ns\r\nt\r\n"
+    assert joined_notes("d  \n\n\n", "\n \n", .End).text == "d  \n\n\n"
+}
+
+test "a list that both notes have gets what it lacks, in the form it has" {
+    let cases = [
+        ("tags: [a, b] # mine", "tags: B c", "tags: [a, b, c] # mine")
+        ("tags: []", "tags: [a, b]", "tags: [a, b]"), ("tags:", "tags:\n  - a", "tags:\n  - a")
+        ("aliases:\n    - Dee # d", "aliases: [Ess, \"12\"]", "aliases:\n    - Dee # d\n    - Ess\n    - \"12\"")
+        ("tags: a b # mine", "tags: [c]", "tags: [a, b, c] # mine"), ("aliases: \"A B\"", "aliases: C, D", "aliases: [A B, C, D]")
+        ("related:\n- \"[[X]]\"", "related: [\"[[Y]]\", \"[[X]]\", 3, true]", "related:\n- \"[[X]]\"\n- \"[[Y]]\"\n- 3\n- true")
+        ("Tags: [a]", "tags: [a]", "Tags: [a]"), ("a: 1", "b: 2 # two\nc:\n  d: 3", "a: 1\nb: 2 # two\nc:\n  d: 3")
+        ("status:", "status: draft", "status: draft"), ("a: 1", "a:", "a: 1")
+    ]
+    for (mine, theirs, joined) in cases {
+        assert joined_notes("---\n$mine\n---\nd\n", "---\n$theirs\n---\n", .End) == Joined { text: "---\n$joined\n---\nd\n" }
+    }
+}
+
+test "a value that the note has another one for is told, and so is one that cannot join it" {
+    let cases = [("title: D", "title: S"), ("a: [x]", "a: y"), ("a: [[b]]", "a: [c]"), ("a: |\n  x", "a: z"), ("tags:\n  k: v", "tags: [a]")]
+    for (mine, theirs) in cases {
+        let joined = joined_notes("---\n$mine\n---\nd\n", "---\n$theirs\n---\n", .End)
+        assert joined.text == "---\n$mine\n---\nd\n" && joined.dropped == [mine[..mine.find_byte_in(0, mine.len(), ':')].clone()]
+    }
+}
+
+test "a text goes in at the caret, and its properties join those of the note" {
+    let note = "# Plan\n\nBefore.\nAfter.\n"
+    let at = note.find("After")?
+    let put = inserted(note, at, "Met.\n")
+    assert put.text == "# Plan\n\nBefore.\nMet.\nAfter.\n" && put.text[put.end..] == "After.\n"
+    let first = "---\ntags:\n  - work\nstatus: draft\ntopic:\n---\n# Plan\n"
+    let other = "---\ntags:\n  - meeting\n  - work\nstatus: ready\ntopic: \"Plan\"\n---\nAgenda\n"
+    let joined = "---\ntags:\n  - work\n  - meeting\nstatus: draft\ntopic: \"Plan\"\n---\n# Plan\nAgenda\n"
+    assert inserted(first, first.len(), other) == Inserted { end: joined.len(), text: joined, dropped: ["status"] }
+    assert inserted("Body\n", 5, "---\ntags: [a, \"b: c\"]\n---\nMore\n").text == "---\ntags: [a, \"b: c\"]\n---\nBody\nMore\n"
+}
+
+test "a place in the properties, past the end or in a letter is moved to one that exists" {
+    assert inserted("---\na: 1\n---\nBody\n", 5, "X\n").text == "---\na: 1\n---\nX\nBody\n"
+    assert inserted("---\na: 1\n---", 99, "X\n") == Inserted { text: "---\na: 1\n---\nX\n", end: 15, dropped: [] }
+    assert inserted("é", 1, "X") == Inserted { text: "éX", end: 3, dropped: [] } && inserted("a\r\nb", 3, "X\nY\n").text == "a\r\nX\r\nY\r\nb"
+}
+
+priv const FRONT_LINES: [str; 18] = [
+    "a: 1", "a: [x, y]", "a: x", "a:", "  - x", "  - \"y, z\"", "- z", "b: 'x' # c", "b: {k: v}", "b: |", "  k: v", "tags: [t, u/v]", "tags: t #x", "tag: w"
+    "aliases: A, B", "# note", "  # deep", "aliases: [C, [d]]"
+]
+
+priv fn drawn_front(mut tape: std.Tape) -> str {
+    let source = "---\n"
+    for _ in 0..tape.pick(6) {
+        let line = tape.pick(FRONT_LINES.len())
+        source.push("${FRONT_LINES[line]}\n")
+    }
+    source.push("---\n")
+    source
+}
+
+test "whatever the properties are, a merge loses none of the note and tells each that it does not take" {
+    verify.property(verify.TrialOptions { trials: 6000 }) { tape =>
+        let note = "${drawn_front(mut tape)}note\n"
+        let other = "${drawn_front(mut tape)}other\n"
+        let joined = joined_notes(note, other, .End)
+        let (now, mine, theirs) = (parse(joined.text), parse(note), parse(other))
+        let same = [i for i in 0..mine.props.len()].all { i => says_too(now.props[i], mine.props[i]) || (mine.props[i].value is .Null && now.props[i].name == mine.props[i].name) }
+        let told = theirs.props.all { prop =>
+            joined.dropped.contains(prop.name) || prop.value is .Null || now.props.any { held => says_too(held, prop) }
+        }
+        joined.text.ends_with("---\nnote\n\nother\n") && same && told && mine.tags.all { tag => now.tags.any { other => fold_name(other) == fold_name(tag) } }
+    }
+}

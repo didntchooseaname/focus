@@ -1,0 +1,220 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum LeftBehind { Link, Embed, Nothing }
+
+@derive(Copy, Eq, Show)
+pub struct ExtractStyle {
+    pub behind: LeftBehind = .Link
+    pub links: LinkStyle
+}
+
+@derive(Eq, Show)
+priv struct Extracted {
+    priv moved: str
+    priv edits: Vec<Edit>
+    priv parted: Parted
+}
+
+priv fn extracted(before: Listing, after: Listing, own: str, seen: str, part: Span, path: str, style: ExtractStyle) -> Option<Extracted> {
+    let cut = cut_of(seen, part)?
+    let taken = cut.at
+    let ends = line_ending(seen)
+    let names = exchange_of(seen, taken)
+    let body = without(seen, taken, names.out_of_taken)
+    if is_blank(body) { body = taken.of(seen).to_owned() }
+    let whole = with_definitions(without_indent(body, cut.indent), [at.of(seen).to_owned() for at in names.taken_along], ends)
+
+    let left = "${seen[..taken.from]}${seen[taken.to..]}"
+    let parted = Parted { from: own[..].clone(), to: path[..].clone(), lines: lines_of(seen, taken), seen: parse(seen), moved: parse(whole), left: parse(left) }
+    let was = origin_of(before, slot_at_path(before, own)?)
+    let (here, there) = (origin_of(after, slot_at_path(after, own)?), origin_of(after, slot_at_path(after, path)?))
+
+    let led = parted_links(before, was, after, there, parted, .Moved, whole, style.links).edits
+    let paths = redirected_links(before, was, after, there, Relocation {}, whole)
+    push_apart(mut led, std.mem.take(mut paths.edits))
+    push_apart(mut led, redirected_addresses(before, was, after, there, whole))
+
+    let edits: Vec<Edit> = [Edit { at: Span { from: cut.place, to: taken.to }, text: in_its_place(seen, taken, link_left(after, here, path, style)) }]
+    push_apart(mut edits, [Edit { at: gone, text: "" } for gone in with_blank_lines(seen, taken, names.out_of_rest)])
+    let own_links = parted_links(before, was, after, here, parted, .Left, seen, style.links)
+    push_apart(mut edits, std.mem.take(mut own_links.edits))
+    if !names.left_behind.is_empty() {
+        let mended: Vec<str> = []
+        for at in names.left_behind {
+            let text = at.of(seen).to_owned()
+            let links = parted_links(before, was, after, here, parted, .Left, text, style.links)
+            mended.push(with_edits(text, std.mem.take(mut links.edits)))
+        }
+        let last = if taken.to == seen.len() { "x" } else { seen[taken.to..].clone() }
+        edits.push(insertion(seen.len(), with_definitions(last, mended, ends)[last.len()..].clone()))
+    }
+    .Some(Extracted { moved: with_end(with_edits(whole, led), ends), edits, parted })
+}
+
+priv fn push_apart(mut edits: Vec<Edit>, move more: Vec<Edit>) {
+    edits.sort_by { a, b => a.at.from.cmp(b.at.from) }
+    let known = edits.len()
+    for edit in move more {
+        let next = std.slice.partition_point(edits[..known]) { other => other.at.to <= edit.at.from }
+        if next == known || edits[next].at.from >= edit.at.to { edits.push(edit) }
+    }
+}
+
+@derive(Copy)
+priv struct Cut {
+    priv at: Span
+    priv place: u64
+    priv indent: u64
+}
+
+priv fn cut_of(text: str, part: Span) -> Option<Cut> {
+    if part.from > part.to || part.to > text.len() || !text.is_char_boundary(part.from) || !text.is_char_boundary(part.to) { return .None }
+    let to = skip_white_back(text, part.from, part.to)
+    let from = skip_white(text, part.from, to)
+    if from == to { return .None }
+    let line = start_of_line(text, from)
+    if !is_blank(text[line..from]) { return .Some(Cut { at: Span { from, to: with_its_name(text, from, to) }, place: from, indent: 0 }) }
+    let place = line + (after_list_marker(text[line..std.num.min(to, line_end(text, line).to)]) ?? from - line)
+    .Some(Cut { at: Span { from: line, to: with_its_name(text, line, to) }, place, indent: from - line })
+}
+
+priv fn with_its_name(text: str, from: u64, to: u64) -> u64 {
+    if line_end(text, to).to != to { return to }
+    let next = skip_white(text, to, text.len())
+    if !byte_is(text, next, '^') { return to }
+    let line = line_end(text, next)
+    let id = block_id(text[next..line.to]) ?? return to
+    let name = "^${id.of(text[next..line.to])}"
+    let named = parse(text).anchor_line(name) ?? return to
+    if named < text[..from].count("\n") { to } else { skip_white_back(text, next, line.to) }
+}
+
+priv fn lines_of(text: str, at: Span) -> Span {
+    let first = text[..at.from].count("\n")
+    Span { from: if start_of_line(text, at.from) == at.from { first } else { first + 1 }, to: first + at.of(text).to_owned().count("\n") + 1 }
+}
+
+priv fn without(text: str, at: Span, gone: Vec<Span>) -> str {
+    let edits = [Edit { at: Span { from: one.from - at.from, to: one.to - at.from }, text: "" } for one in gone]
+    let left = with_edits(at.of(text).to_owned(), edits)
+    left[..skip_white_back(left, 0, left.len())].clone()
+}
+
+priv fn without_indent(text: str, width: u64) -> str {
+    let least = width
+    let (at, edits): (u64, Vec<Edit>) = (0, [])
+    while at < text.len() {
+        let line = line_end(text, at)
+        if !is_blank(text[at..line.to]) { least = std.num.min(least, skip_blanks(text, at) - at) }
+        at = line.next
+    }
+    if least == 0 { return text[..].clone() }
+    at = 0
+    while at < text.len() {
+        edits.push(Edit { at: Span { from: at, to: std.num.min(at + least, skip_blanks(text, at)) }, text: "" })
+        at = line_end(text, at).next
+    }
+    with_edits(text, edits)
+}
+
+priv fn with_definitions(text: str, given: Vec<str>, ends: str) -> str {
+    if given.is_empty() { return text[..].clone() }
+    let all = std.text.join([one[..one.rskip_bytes(one.len()) { b => is_line_break(b) }].clone() for one in given], ends)
+    let end = text.rskip_bytes(text.len()) { b => is_line_break(b) }
+    let breaks = text[end..].count("\n")
+    let wanted: u64 = if is_definition(text[start_of_line(text, end)..end]) { 1 } else { 2 }
+    "$text${if breaks < wanted { ends.repeat(wanted - breaks) } else { "" }}$all$ends"
+}
+
+priv fn with_blank_lines(text: str, taken: Span, gone: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for one in gone {
+        let n = out.len()
+        if n > 0 && out[n - 1].to == one.from { out[n - 1].to = one.to } else { out.push(one) }
+    }
+    for one in mut out {
+        if one.to < text.len() && !is_blank(text[one.to..line_end(text, one.to).to]) { continue }
+        let first = if one.from >= taken.to { taken.to } else { 0 }
+        let from = skip_white_back(text, first, one.from)
+        one.from = std.num.min(one.from, line_end(text, from).next)
+    }
+    out
+}
+
+priv fn link_left(l: Listing, from: Origin, path: str, style: ExtractStyle) -> str {
+    let link = link_text(l, from, path, stem(path).to_owned(), style.links)
+    match style.behind { .Link => link, .Embed => "!$link", .Nothing => "" }
+}
+
+priv fn in_its_place(text: str, taken: Span, link: str) -> str {
+    if is_in_table(tables_of(text), taken.from) { link.replace("|", "\\|") } else { link[..].clone() }
+}
+
+priv fn redirected_addresses(before: Listing, from: Origin, after: Listing, to: Origin, text: str) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    for one in labels_in(text).given {
+        if is_footnote(one) { continue }
+        let start = skip_white(text, one.says, one.at.to)
+        let is_angle = byte_is(text, start, '<')
+        let at = if is_angle { start + 1 } else { start }
+        let whole = at + text[at..one.at.to].skip_bytes(0) { b => if is_angle { b != '>' && b != '\n' } else { b > ' ' } }
+        let end = std.num.min(text.find_byte_in(at, whole, '#'), whole)
+        let target_range = Span { from: at, to: end }
+        let span = LinkSpan { kind: .Markdown, plain: false, line: 0, full: one.at, target_range, target: percent_decode(target_range.of(text).to_owned()), anchor: .None }
+        let Redirect { target, .. } = redirect_of(before, from, after, to, Relocation {}, text, span) ?? continue
+        if target is .Some(path) && path != target_range.of(text) { out.push(Edit { at: target_range, text: path }) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+priv struct Parted {
+    priv from: str
+    priv to: str
+    priv lines: Span
+    priv seen: ParsedMeta
+    priv moved: ParsedMeta
+    priv left: ParsedMeta
+}
+
+@derive(Copy, Eq, Show)
+priv enum Half { Moved, Left, Neither }
+
+priv fn Parted.half_with(p: Parted, anchor: str) -> Half {
+    let is_moved = p.moved.anchor_line(anchor) is .Some(_)
+    if p.left.anchor_line(anchor) is .None { return if is_moved { .Moved } else { .Neither } }
+    let line = p.seen.anchor_line(anchor) ?? return .Left
+    if is_moved && line >= p.lines.from && line < p.lines.to { .Moved } else { .Left }
+}
+
+priv fn parted_links(before: Listing, from: Origin, after: Listing, to: Origin, p: Parted, half: Half, text: str, style: LinkStyle) -> Redirected {
+    let out = Redirected {}
+    for span in link_spans(text) {
+        let .Some(anchor) = span.anchor else { continue }
+        let is_own = span.target.is_empty()
+        if is_own && half is .Neither { continue }
+        let was = resolve_link(before, from, span.target)
+        if !is_own && path_of_target(before, was.to) != .Some(p.from[..]) { continue }
+        let now = p.half_with(anchor)
+        if now is .Neither || (is_own && now == half) || (!is_own && now is .Left) { continue }
+        let path: view str = if now is .Moved { p.to } else { p.from }
+        let target: Option<str> = if is_own {
+            let name = target_to(after, to, path, if span.plain { .Wiki } else { .Markdown }, style.path)
+            if !span.plain { .Some(encode_link_path(name)) } else if can_hold(name, .Plain) { .Some(name) } else { .None }
+        } else {
+            written_as(after, to, span, form_of(text, span, was.via), text, path)
+        }
+        if target is .Some(written) { out.edits.push(Edit { at: span.target_range, text: written }) } else { out.lost += 1 }
+    }
+    out
+}
+
+priv fn parted_nodes(before: Listing, p: Parted, text: str) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for node in file_nodes(text) ?? [] {
+        if path_of_target(before, resolve_in_canvas(before, node.file)) != .Some(p.from[..]) { continue }
+        if node.part is .Some(anchor) && p.half_with(anchor) is .Moved { edits.push(Edit { at: node.at, text: std.json.encode(p.to) }) }
+    }
+    edits
+}

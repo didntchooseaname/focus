@@ -1,0 +1,584 @@
+namespace focus.history
+
+priv layer TestHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.os.Libc }
+priv layer SharedHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks }
+
+priv extern service TestUmask {
+    fn umask(mode: u32) -> u32 = "umask"
+}
+
+priv fn wait(time: std.time.Duration) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(time) }
+priv fn minutes(n: i64) -> std.time.Duration { std.time.seconds(60 * n) }
+priv fn days(n: i64) -> std.time.Duration { std.time.seconds(24 * 3600 * n) }
+
+priv fn new_store(temp: std.test.TempDir, config: Config) -> History
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    wait(days(100))
+    History.open(temp.join("store")?, config)?
+}
+
+priv fn keep_text(h: History, rel: str, kind: Kind, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    h.keep_bytes(rel, kind, text)? is .Some(_)
+}
+
+priv fn texts(h: History, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, VersionError } {
+    let out: Vec<str> = []
+    for version in h.list(rel)? { out.push(h.read(rel, version.id)?) }
+    out
+}
+
+priv fn kinds(h: History, rel: str) -> Vec<Kind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [version.kind for version in h.list(rel)?]
+}
+
+test "an edit is kept only after five minutes" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "one")?
+        wait(std.time.seconds(4 * 60 + 59))
+        assert !keep_text(h, "a.md", .Edit, "two")?
+        wait(std.time.seconds(1))
+        assert !keep_text(h, "a.md", .Edit, "two")?
+        wait(std.time.millis(1))
+        assert keep_text(h, "a.md", .Edit, "two")?
+        assert texts(h, "a.md")? == ["two", "one"]
+    }
+}
+
+test "versions kept in the same millisecond stay in order" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        for text in ["a longer first text", "second", "3"] { assert keep_text(h, "a.md", .Bulk, text)? }
+        assert texts(h, "a.md")? == ["3", "second", "a longer first text"]
+        assert !keep_text(h, "a.md", .Edit, "typed right after")?
+        wait(EDIT_INTERVAL)
+        wait(std.time.millis(3))
+        assert keep_text(h, "a.md", .Edit, "typed later")?
+    }
+}
+
+test "the content is read only when a version is stored" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "one")?
+        assert h.keep_file("a.md", .Edit, temp.path())? is .None
+        assert (try h.keep_file("a.md", .Bulk, temp.path())) is .Err(_)
+    }
+}
+
+test "notes that move in a row each keep their own versions, and two that change places leave them" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        for name in ["1.md", "2.md", "3.md", "a.md", "b.md"] { assert keep_text(h, name, .Bulk, "text of $name")? }
+        h.move_notes([("1.md", "2.md"), ("2.md", "3.md"), ("3.md", "4.md"), ("a.md", "b.md"), ("b.md", "a.md"), ("none.md", "5.md")])?
+        for (path, text) in [("2.md", "text of 1.md"), ("3.md", "text of 2.md"), ("4.md", "text of 3.md"), ("a.md", "text of a.md"), ("b.md", "text of b.md")] {
+            assert texts(h, path)? == [text.clone()]
+        }
+        assert texts(h, "1.md")?.is_empty()
+        assert texts(h, "5.md")?.is_empty()
+    }
+}
+
+test "bulk and restore ignore the interval" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "one")?
+        wait(std.time.seconds(1))
+        assert keep_text(h, "a.md", .Bulk, "two")?
+        wait(std.time.seconds(1))
+        assert keep_text(h, "a.md", .Restore, "three")?
+        assert kinds(h, "a.md")? == [Kind.Restore, Kind.Bulk, Kind.Edit]
+    }
+}
+
+test "both sides of an external change are kept whatever the interval" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "saved")?
+        wait(std.time.seconds(1))
+        assert keep_text(h, "a.md", .External, "from disk")?
+        wait(std.time.millis(1))
+        assert keep_text(h, "a.md", .Unsaved, "typed")?
+        assert kinds(h, "a.md")? == [Kind.Unsaved, Kind.External, Kind.Edit]
+        assert texts(h, "a.md")? == ["typed", "from disk", "saved"]
+    }
+}
+
+test "a reload waits for the interval as an edit does" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Reload, "shown")?
+        wait(minutes(4))
+        assert !keep_text(h, "a.md", .Reload, "shown later")?
+        assert !keep_text(h, "a.md", .Edit, "edited")?
+        wait(minutes(2))
+        assert keep_text(h, "a.md", .Reload, "shown later")?
+        assert h.list("a.md")?[0].kind == Kind.Reload
+    }
+}
+
+test "content equal to the last version is not kept again" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "one")?
+        wait(minutes(10))
+        assert !keep_text(h, "a.md", .Edit, "one")?
+        assert !keep_text(h, "a.md", .Bulk, "one")?
+        assert h.list("a.md")?.len() == 1
+    }
+}
+
+test "identical contents share one file" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "shared text")?
+        assert keep_text(h, "b.md", .Edit, "shared text")?
+        wait(minutes(10))
+        assert keep_text(h, "a.md", .Edit, "other")?
+        wait(minutes(10))
+        assert keep_text(h, "a.md", .Edit, "shared text")?
+        assert h.list("a.md")?.len() == 3
+        assert h.size()? == "shared text".len() + "other".len()
+    }
+}
+
+test "a disabled history keeps nothing and still reads" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Bulk, "old")?
+        h.config.enabled = false
+        assert !keep_text(h, "a.md", .Bulk, "newer")?
+        assert texts(h, "a.md")? == ["old"]
+    }
+}
+
+test "a missing note has nothing to keep" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert h.keep_file("a.md", .Bulk, temp.join("a.md")?)? is .None
+        assert (try h.keep_file("a.md", .Bulk, temp.path())) is .Err(_)
+        std.sys.Fs.write(temp.join("a.md")?, std.bytes.of_str("there"))?
+        assert h.keep_file("a.md", .Bulk, temp.join("a.md")?)? is .Some(_)
+        assert texts(h, "a.md")? == ["there"]
+    }
+}
+
+test "versions list newest first with size and date" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Edit, "é")?
+        wait(minutes(10))
+        assert keep_text(h, "a.md", .Edit, "second")?
+        let versions = h.list("a.md")?
+        assert [version.bytes for version in versions] == [6, 2]
+        assert versions[0].at.ns == days(100).ns + minutes(10).ns
+        assert h.list("none.md")?.is_empty()
+    }
+}
+
+test "invalid UTF-8 is stored as found and read with replacements" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        let content: Vec<u8> = ['a', 0xff, 'b']
+        let kept = h.keep_bytes("a.md", .Bulk, content)?
+        assert kept is .Some(id) && h.read("a.md", id)? == "a\u{fffd}b"
+        assert h.list("a.md")?[0].bytes == 3
+    }
+}
+
+test "equivalent spellings of a path name one note" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "dir/a.md", .Bulk, "one")?
+        assert h.list("./dir//a.md")?.len() == 1
+    }
+}
+
+test "a renamed note takes its versions" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Bulk, "one")?
+        h.move_note("a.md", "sub/b.md")?
+        assert h.list("a.md")?.is_empty()
+        assert texts(h, "sub/b.md")? == ["one"]
+        wait(minutes(10))
+        assert keep_text(h, "sub/b.md", .Edit, "two")?
+        assert texts(h, "sub/b.md")? == ["two", "one"]
+    }
+}
+
+test "a renamed folder takes every note below it, deleted ones included" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "dir/a.md", .Bulk, "a")?
+        assert keep_text(h, "dir/deep/b.md", .Bulk, "b")?
+        assert keep_text(h, "direct.md", .Bulk, "outside")?
+        assert keep_text(h, "dir2/c.md", .Bulk, "prefix of the name only")?
+        h.move_folder("dir", "renamed/dir")?
+        assert texts(h, "renamed/dir/a.md")? == ["a"]
+        assert texts(h, "renamed/dir/deep/b.md")? == ["b"]
+        assert texts(h, "direct.md")? == ["outside"]
+        assert texts(h, "dir2/c.md")? == ["prefix of the name only"]
+        assert h.list("dir/a.md")?.is_empty()
+    }
+}
+
+test "versions moved onto a name that already has some are merged" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "old.md", .Bulk, "from old")?
+        wait(minutes(1))
+        assert keep_text(h, "new.md", .Bulk, "from new")?
+        h.move_note("old.md", "new.md")?
+        assert texts(h, "new.md")? == ["from new", "from old"]
+    }
+}
+
+test "a note moved to the trash keeps its versions until they expire" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config { days: 14 })?
+        assert keep_text(h, "a.md", .Bulk, "one")?
+        h.move_note("a.md", ".trash/a.md")?
+        assert texts(h, ".trash/a.md")? == ["one"]
+        wait(days(13))
+        assert h.prune()? == PruneReport {}
+        assert texts(h, ".trash/a.md")? == ["one"]
+        wait(days(2))
+        assert h.prune()?.versions == 1
+        assert h.list(".trash/a.md")?.is_empty()
+    }
+}
+
+test "pruning drops versions older than the days and the contents only they had" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config { days: 7 })?
+        assert keep_text(h, "a.md", .Bulk, "ancient")?
+        assert keep_text(h, "b.md", .Bulk, "shared")?
+        wait(days(5))
+        assert keep_text(h, "c.md", .Bulk, "shared")?
+        assert keep_text(h, "a.md", .Bulk, "recent")?
+        wait(days(3))
+        assert h.prune()? == PruneReport { versions: 2, bytes: "ancient".len() }
+        assert texts(h, "a.md")? == ["recent"]
+        assert texts(h, "b.md")?.is_empty()
+        assert texts(h, "c.md")? == ["shared"]
+        assert !std.sys.Fs.exists(note_dir(h, "b.md"))?
+    }
+}
+
+test "pruning drops the oldest versions until the size fits" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config { max_bytes: 25 })?
+        for name in ["a", "b", "c", "d"] {
+            assert keep_text(h, "$name.md", .Bulk, "${name}xxxxxxxxx")?
+            wait(minutes(1))
+        }
+        assert h.prune()?.versions == 2
+        assert h.size()? == 20
+        assert texts(h, "a.md")?.is_empty()
+        assert texts(h, "b.md")?.is_empty()
+        assert texts(h, "d.md")?.len() == 1
+    }
+}
+
+test "a content shared with a surviving version is not dropped with the oldest" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config { max_bytes: 10 })?
+        assert keep_text(h, "a.md", .Bulk, "0123456789")?
+        wait(minutes(1))
+        assert keep_text(h, "b.md", .Bulk, "0123456789")?
+        assert h.prune()?.versions == 0
+        assert texts(h, "a.md")?.len() == 1
+        assert texts(h, "b.md")?.len() == 1
+    }
+}
+
+test "pruning removes orphan contents and abandoned temporaries only" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Bulk, "kept")?
+        let orphan = blob_path(h, "ab".repeat(32))
+        let shard = std.path.parent(orphan) ?? ""
+        let temporary = std.path.join(shard, ".tmp-1-1")
+        std.sys.Fs.make_dir_all(shard)?
+        std.sys.Fs.write(orphan, std.bytes.of_str("orphan"))?
+        std.sys.Fs.write(temporary, std.bytes.of_str("recent"))?
+        assert h.prune()?.bytes == 6
+        assert !std.sys.Fs.exists(orphan)?
+        assert std.sys.Fs.exists(temporary)?
+        wait(minutes(120))
+        std.sys.Fs.set_times(temporary, .Omit, .At { value: std.time.Timestamp { ns: days(100).ns } })?
+        assert h.prune()? == PruneReport {}
+        assert !std.sys.Fs.exists(temporary)?
+        assert texts(h, "a.md")? == ["kept"]
+    }
+}
+
+priv fn loose_entries(dir: str, mut count: u64, mut loose: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let folder = entry.kind is .Dir
+        count += 1
+        if std.sys.Fs.stat(path)?.mode & 0o777 != (if folder { 0o700 } else { 0o600 }) { loose.push(path.clone()) }
+        if folder { loose_entries(path, mut count, mut loose)? }
+    }
+}
+
+test "folders and files are for the owner only whatever the umask" {
+    provide { TestHost, TestUmask } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let before = TestUmask.umask(0)
+        defer { let _ = TestUmask.umask(before) }
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a/b.md", .Bulk, "secret")?
+        h.move_folder("a", "c")?
+        assert h.prune()?.versions == 0
+        assert keep_text(h, "c/b.md", .Bulk, "secret two")?
+        assert std.sys.Fs.stat(h.dir)?.mode & 0o777 == 0o700
+        let count: u64 = 0
+        let loose: Vec<str> = []
+        loose_entries(h.dir, mut count, mut loose)?
+        assert loose == []
+        assert count > 8
+    }
+}
+
+test "an existing loose store is made private when opened" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = temp.join("store")?
+        let blobs = std.path.join(store, "blobs")
+        std.sys.Fs.create_dir_mode(store, 0o755)?
+        std.sys.Fs.create_dir_mode(blobs, 0o755)?
+        assert std.sys.Fs.stat(blobs)?.mode & 0o777 != 0o700
+        let _ = History.open(store.clone(), Config {})?
+        assert std.sys.Fs.stat(store)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.stat(blobs)?.mode & 0o777 == 0o700
+    }
+}
+
+test "damage to entries loses no other content" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        for note in ["a.md", "b.md", "c.md"] { assert keep_text(h, note, .Bulk, "content of $note")? }
+        let a = note_dir(h, "a.md")
+        for name in ["garbage", "0000-zz-1-abc", "+1-b-1-${"ab".repeat(32)}"] {
+            std.sys.Fs.write(std.path.join(a, name), std.bytes.of_str("x"))?
+        }
+        assert texts(h, "a.md")?.len() == 1
+
+        std.sys.Fs.remove(blob_path(h, std.enc.hex_str(std.crypto.sha256("content of b.md"))))?
+        assert h.list("b.md")?.is_empty()
+
+        let c = h.list("c.md")?
+        let c_blob = blob_path(h, std.enc.hex_str(std.crypto.sha256("content of c.md")))
+        std.sys.Fs.write(c_blob, std.bytes.of_str("content of c.mX"))?
+        let damaged = try { h.read("c.md", c[0].id)? == "" } catch {
+            VersionError.Damaged(path) => path == c_blob
+            _ => ?
+        }
+        assert damaged
+        std.sys.Fs.write(c_blob, std.bytes.of_str("short"))?
+        assert h.list("c.md")?.is_empty()
+
+        assert h.prune()?.versions == 2
+        assert texts(h, "a.md")? == ["content of a.md"]
+    }
+}
+
+test "a lost path file is written again by the next version" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "dir/a.md", .Bulk, "one")?
+        wait(minutes(1))
+        std.sys.Fs.remove(std.path.join(note_dir(h, "dir/a.md"), "path"))?
+        h.move_folder("dir", "moved")?
+        assert texts(h, "dir/a.md")? == ["one"]
+        assert keep_text(h, "dir/a.md", .Bulk, "two")?
+        h.move_folder("dir", "moved")?
+        assert texts(h, "moved/a.md")? == ["two", "one"]
+    }
+}
+
+test "deleting the whole store between calls is survivable" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Bulk, "one")?
+        std.sys.Fs.remove_tree(std.path.join(h.dir, "notes"))?
+        std.sys.Fs.remove_tree(std.path.join(h.dir, "blobs"))?
+        assert h.list("a.md")?.is_empty()
+        assert (try h.prune()) is .Err(_)
+    }
+}
+
+priv fn write_versions(dir: str, writer: str, count: u64, notes: u64, prune_every: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let h = History.open(dir.clone(), Config {})?
+    for i in 0..count {
+        assert keep_text(h, "n${i % notes}.md", .Bulk, "$writer version $i")?
+        if prune_every > 0 && i % prune_every == 0 { assert h.prune()?.versions == 0 }
+    }
+}
+
+priv fn readable_versions(dir: str, notes: u64) -> u64
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, VersionError } {
+    let h = History.open(dir.clone(), Config {})?
+    let total: u64 = 0
+    for n in 0..notes { total += texts(h, "n$n.md")?.len() }
+    total
+}
+
+test "tasks writing and pruning together lose no version" {
+    provide { SharedHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = temp.join("store")?
+        let done = std.tasks.par_map(["0", "1", "2", "3"]) { writer => (try write_versions(store, "writer $writer", 40, 5, 2)).ok() }
+        assert done.count { result => result is .Some(_) } == 4
+        assert readable_versions(store, 5)? == 4 * 40
+    }
+}
+
+test "clearing empties the store and leaves it usable" {
+    provide { TestHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let config = Config { days: 9, max_bytes: 5_000_000 }
+        let h = new_store(temp, config)?
+        for note in ["a.md", "b/c.md"] {
+            assert keep_text(h, note, .Bulk, "one")?
+            wait(minutes(1))
+            assert keep_text(h, note, .Bulk, "two")?
+        }
+        assert keep_text(h, "a.md", .Bulk, "three")?
+        let orphan = blob_path(h, "cd".repeat(32))
+        std.sys.Fs.make_dir_all(std.path.parent(orphan) ?? "")?
+        std.sys.Fs.write(orphan, std.bytes.of_str("orphan"))?
+        assert h.clear()? == PruneReport { versions: 5, bytes: 3 + 3 + 5 + 6 }
+        assert h.size()? == 0
+        assert h.list("a.md")?.is_empty()
+        assert h.list("b/c.md")?.is_empty()
+        assert std.sys.Fs.list(std.path.join(h.dir, "notes"))?.is_empty()
+        assert h.config == config
+        assert h.clear()? == PruneReport {}
+        assert keep_text(h, "a.md", .Edit, "four")?
+        assert texts(h, "a.md")? == ["four"]
+    }
+}
+
+priv fn clear_often(dir: str, times: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let h = History.open(dir.clone(), Config {})?
+    for _ in 0..times { let _ = h.clear()? }
+}
+
+test "clearing while two writers keep versions leaves a consistent store" {
+    provide { SharedHost } {
+        let temp = std.test.TempDir.with_prefix("history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = temp.join("store")?
+        scope {
+            let first = fork { write_versions(store, "writer 0", 60, 4, 0)? }
+            let second = fork { write_versions(store, "writer 1", 60, 4, 0)? }
+            let clearer = fork { clear_often(store, 20)? }
+            assert std.tasks.Task.join(move first) is .Ok(_)
+            assert std.tasks.Task.join(move second) is .Ok(_)
+            assert std.tasks.Task.join(move clearer) is .Ok(_)
+        }
+        let _ = readable_versions(store, 4)?
+        let h = History.open(store.clone(), Config {})?
+        let _ = h.clear()?
+        assert h.size()? == 0
+        assert std.sys.Fs.list(std.path.join(store, "notes"))?.is_empty()
+        assert keep_text(h, "n0.md", .Bulk, "after")?
+    }
+}
+
+test "a version whose content was torn or lost is whole again once its text is kept" {
+    provide { TestHost } {
+        let temp = std.r#test.TempDir.with_prefix("focus-history")?
+        defer { let _ = try temp.close() }
+        let h = new_store(temp, Config {})?
+        assert keep_text(h, "a.md", .Bulk, "the text")?
+        let hash = std.enc.hex_str(std.crypto.sha256("the text"))
+        std.sys.Fs.write(blob_path(h, hash), b"the te\0\0".to_vec())?
+        assert !(keep_text(h, "a.md", .Bulk, "the text")?)
+        assert texts(h, "a.md")? == ["the text"]
+        std.sys.Fs.remove(blob_path(h, hash))?
+        assert !(keep_text(h, "a.md", .Bulk, "the text")?)
+        assert texts(h, "a.md")? == ["the text"]
+        std.sys.Fs.write(blob_path(h, hash), b"the te\0\0".to_vec())?
+        assert keep_text(h, "b.md", .Bulk, "the text")?
+        assert texts(h, "b.md")? == ["the text"]
+    }
+}
+
+test "many texts are kept at once, each once, and one that fails does not stop the others" {
+    provide { TestHost, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("focus-history")?
+        defer { let _ = try temp.close() }
+        let h = new_store(temp, Config {})?
+        let all = [Before { rel: "n$i.md", content: std.bytes.of_str("text ${i % 7}") } for i in 0..40]
+        std.sys.Fs.write(note_dir(h, "n3.md"), b"in the way".to_vec())?
+        for turn in 0..2 {
+            let told = h.keep_all(.Bulk, all)
+            assert [i for i in 0..told.len() if told[i] is .Err(_)] == [3u64]
+            assert [i for i in 0..told.len() if told[i] is .Ok(.Some(_))].len() == (if turn == 0 { 39 } else { 0 })
+        }
+        for i in 0..40 { if i != 3 { assert texts(h, "n$i.md")? == ["text ${i % 7}"] } }
+        assert h.keep_all(.Edit, [Before { rel: "n1.md", content: std.bytes.of_str("soon after") }])[0] is .Ok(.None)
+        assert texts(h, "n1.md")? == ["text 1"]
+    }
+}

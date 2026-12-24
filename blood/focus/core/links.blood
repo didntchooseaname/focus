@@ -1,0 +1,341 @@
+namespace focus.core
+
+priv struct LinkSpan {
+    priv kind: LinkKind
+    priv plain: bool
+    priv line: u64
+    priv full: Span
+    priv target_range: Span
+    priv target: str
+    priv anchor: Option<str>
+}
+
+priv const MOST_WASTED: u64 = 33_554_432
+
+priv const REF_OPEN: str = "{{#ref"
+priv const INCLUDE_OPEN: str = "{{#include"
+
+priv struct LinkScan {
+    priv spans: Vec<LinkSpan> = []
+    priv wasted: u64 = 0
+}
+
+@derive(Copy)
+priv struct Place {
+    priv base: u64
+    priv line: u64
+}
+
+@inline
+priv fn span_at(p: Place, from: u64, to: u64) -> Span { Span { from: p.base + from, to: p.base + to } }
+
+pub fn is_external(target: str) -> bool {
+    let colon = target.find_byte_in(0, target.len(), ':')
+    if colon < 2 || colon == target.len() { return false }
+    for i in 0..colon {
+        let c = target.byte(i)
+        let sign = c == '+' || c == '.' || c == '-' || std.text.is_ascii_digit(c)
+        if !(std.text.is_ascii_alpha(c) || (i > 0 && sign)) { return false }
+    }
+    true
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let lower = c | 32
+    if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}
+
+priv fn percent_decode(s: str) -> str {
+    if s.find_byte_in(0, s.len(), '%') == s.len() { return s[..].clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '%' && at + 2 < s.len() && hex_value(s.byte(at + 1)) is .Some(high)
+            && hex_value(s.byte(at + 2)) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            at += 3
+        } else {
+            out.push_byte(s.byte(at))
+            at += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+@derive(Eq, Show)
+pub struct Destination {
+    pub target: str
+    pub anchor: Option<str>
+}
+
+pub fn Destination.from_path(written: str) -> Destination {
+    let read = Destination.from_name(written)
+    if is_external(read.target) { return read }
+    Destination { target: percent_decode(read.target), anchor: if read.anchor is .Some(anchor) { .Some(percent_decode(anchor)) } else { .None } }
+}
+
+pub fn Destination.from_name(written: str) -> Destination {
+    let hash = if is_external(written) { written.len() } else { written.find_byte_in(0, written.len(), '#') }
+    Destination { target: written[..hash].clone(), anchor: if hash < written.len() { anchor_of(written[hash + 1..]) } else { .None } }
+}
+
+priv fn anchor_of(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text[..].clone()) } }
+
+priv fn find_either(s: str, from: u64, to: u64, a: u8, b: u8) -> u64 {
+    std.num.min(s.find_byte_in(from, to, a), s.find_byte_in(from, to, b))
+}
+
+priv fn push_wiki(mut l: LinkScan, line: str, to: u64, open: u64, place: Place, kind: LinkKind) -> Option<u64> {
+    let from = open + 2
+    if from > to || l.wasted > MOST_WASTED { return .None }
+    let .Some(close) = line.find_sub_in(from, to, "]]") else {
+        l.wasted += to - from
+        return .None
+    }
+    if close == from || line.find_sub_in(from, close, "[[") is .Some(_) {
+        l.wasted += close - from
+        return .None
+    }
+    let target_end = find_either(line, from, close, '|', '#')
+    if target_end > from && target_end < close && line.byte(target_end - 1) == '\\' { target_end -= 1 }
+    let anchor: Option<str> = .None
+    let hash = line.find_byte_in(from, close, '#')
+    if hash < close {
+        let end = line.find_byte_in(hash + 1, close, '|')
+        if end > hash + 1 && line.byte(end - 1) == '\\' { end -= 1 }
+        anchor = anchor_of(trimmed(line[hash + 1..end]))
+    }
+    l.spans.push(LinkSpan {
+        kind
+        plain: true
+        line: place.line
+        full: span_at(place, if kind is .Embed { open - 1 } else { open }, close + 2)
+        target_range: span_at(place, from, target_end)
+        target: trimmed(line[from..target_end]).to_owned()
+        anchor: move anchor
+    })
+    .Some(close + 2)
+}
+
+priv fn push_markdown(mut l: LinkScan, line: str, to: u64, open: u64, place: Place, kind: LinkKind) -> Option<u64> {
+    if l.wasted > MOST_WASTED { return .None }
+    let .Some(link) = markdown_link(line, to, open) else {
+        l.wasted += to - open
+        return .None
+    }
+    push_target(mut l, line, open, link, place, kind)
+    if !(kind is .Embed) { push_pictures(mut l, line, open + 1, link.from, place) }
+    .Some(link.end)
+}
+
+priv fn push_pictures(mut l: LinkScan, line: str, from: u64, to: u64, place: Place) {
+    let at = from
+    while line.find_sub_in(at, to, "![") is .Some(mark) {
+        let end = if byte_is(line, mark + 2, '[') { push_wiki(mut l, line, to, mark + 1, place, .Embed) } else { push_markdown(mut l, line, to, mark + 1, place, .Embed) }
+        at = end ?? mark + 2
+    }
+}
+
+priv fn push_target(mut l: LinkScan, line: str, open: u64, link: MarkdownLink, place: Place, kind: LinkKind) {
+    let dest: view str = line[link.from..link.to]
+    if dest.is_empty() || dest.starts_with(REF_OPEN) { return }
+    let external = is_external(dest)
+    let hash = if external { dest.len() } else { dest.find_byte_in(0, dest.len(), '#') }
+    let target: view str = dest[..hash]
+    l.spans.push(LinkSpan {
+        kind
+        plain: false
+        line: place.line
+        full: span_at(place, if kind is .Embed { open - 1 } else { open }, link.end)
+        target_range: span_at(place, link.from, link.from + hash)
+        target: if is_external(target) { target.to_owned() } else { percent_decode(target) }
+        anchor: if hash < dest.len() { anchor_of(percent_decode(dest[hash + 1..])) } else { .None }
+    })
+}
+
+@derive(Copy)
+priv struct MarkdownLink {
+    priv from: u64
+    priv to: u64
+    priv end: u64
+}
+
+priv fn markdown_link(s: str, to: u64, open: u64) -> Option<MarkdownLink> {
+    let depth: u64 = 0
+    let at = open
+    loop {
+        if at >= to { return .None }
+        let c = s.byte(at)
+        if c == '\\' { at += 1 }
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        at += 1
+    }
+    at += 1
+    if at >= to || s.byte(at) != '(' { return .None }
+    at = skip_spaces(s, at + 1, to)
+    let from = at
+    let end = at
+    if at < to && s.byte(at) == '<' {
+        from = at + 1
+        end = s.find_byte_in(from, to, '>')
+        if end == to { return .None }
+        at = end + 1
+    } else {
+        let parens: u64 = 0
+        while at < to {
+            let c = s.byte(at)
+            if c == ' ' || c == '\t' || (c == ')' && parens == 0) { break }
+            if c == '\\' { at += 1 }
+            if c == '(' { parens += 1 }
+            if c == ')' { parens -= 1 }
+            at += 1
+        }
+        end = std.num.min(at, to)
+    }
+    at = skip_spaces(s, at, to)
+    if at < to && (s.byte(at) == '"' || s.byte(at) == '\'') {
+        let close = s.find_byte_in(at + 1, to, s.byte(at))
+        if close == to { return .None }
+        at = skip_spaces(s, close + 1, to)
+    }
+    if at >= to || s.byte(at) != ')' { return .None }
+    .Some(MarkdownLink { from, to: end, end: at + 1 })
+}
+
+@inline
+priv fn skip_spaces(s: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && s.byte(at) == ' ' { at += 1 }
+    at
+}
+
+priv fn push_wikis(mut l: LinkScan, line: str, place: Place, kind: LinkKind) {
+    let at: u64 = 0
+    while line.find_sub_in(at, line.len(), "[[") is .Some(open) {
+        let before: u8 = if open > 0 { line.byte(open - 1) } else { ' ' }
+        let shape = kind is .Diagram && (std.text.is_ascii_alnum(before) || before == '_')
+        let end: Option<u64> = if shape { .None } else { push_wiki(mut l, line, line.len(), open, place, if before == '!' { .Embed } else { .Wiki }) }
+        if end is .Some(next) {
+            l.spans[l.spans.len() - 1].kind = kind
+            at = next
+        } else {
+            at = open + 2
+        }
+    }
+}
+
+priv fn push_mermaid_click(mut l: LinkScan, line: str, place: Place) {
+    let start = skip_white(line, 0, line.len())
+    let at = if line.matches_at(start, "click") {
+        start + 5
+    } else if line.matches_at(start, "link") {
+        start + 4
+    } else {
+        return
+    }
+    if !blank_at(line, at) { return }
+    let quote = line.find_byte_in(at, line.len(), '"')
+    if quote == line.len() { return }
+    let from = quote + 1
+    let to = line.find_byte_in(from, line.len(), '"')
+    if to == line.len() { return }
+    let value: view str = line[from..to]
+    if value.is_empty() || value.starts_with("[[") || is_external(value) { return }
+    let hash = value.find_byte_in(0, value.len(), '#')
+    l.spans.push(LinkSpan {
+        kind: .Diagram
+        plain: true
+        line: place.line
+        full: span_at(place, from, to)
+        target_range: span_at(place, from, from + hash)
+        target: trimmed(value[..hash]).to_owned()
+        anchor: if hash < value.len() { anchor_of(trimmed(value[hash + 1..])) } else { .None }
+    })
+}
+
+priv fn directive_in(s: str, from: u64, to: u64, name: str) -> Option<Span> {
+    let opening = "{{#$name"
+    let at = from
+    while s.find_sub_in(at, to, opening) is .Some(found) {
+        let after = skip_spaces(s, found + opening.len(), to)
+        if after + 2 <= to && s.matches_at(after, "}}") { return .Some(Span { from: found, to: after + 2 }) }
+        at = found + opening.len()
+    }
+    .None
+}
+
+priv fn is_directive(text: str, name: str) -> bool {
+    let opening = "{{#$name"
+    text.starts_with(opening) && text[skip_white(text, opening.len(), text.len())..] == "}}"
+}
+
+priv fn push_directives(mut l: LinkScan, line: str, from: u64, to: u64, place: Place) {
+    if line.find_sub_in(from, to, "{{#") is .None { return }
+    let at = from
+    while directive_in(line, at, to, "ref") is .Some(open) {
+        let .Some(close) = directive_in(line, open.to, to, "endref") else { break }
+        push_directive(mut l, line, .Markdown, Span { from: open.from, to: close.to }, Span { from: open.to, to: close.from }, place)
+        at = close.to
+    }
+    at = from
+    while line.find_sub_in(at, to, INCLUDE_OPEN) is .Some(open) {
+        let start = skip_white(line, open + INCLUDE_OPEN.len(), to)
+        let end = start
+        while end < to && line.byte(end) != '}' && skip_white(line, end, end + 1) == end { end += 1 }
+        let colon = line.find_byte_in(start, end, ':')
+        let path = Span { from: start, to: if colon > start { colon } else { end } }
+        let close = match line.find_sub_in(end, to, "}}") { .Some(found) => found + 2, .None => end }
+        if path.len() > 0 { push_directive(mut l, line, .Include, Span { from: open, to: close }, path, place) }
+        at = std.num.max(close, start)
+    }
+}
+
+priv fn push_directive(mut l: LinkScan, line: str, kind: LinkKind, full: Span, path: Span, place: Place) {
+    let from = skip_white(line, path.from, path.to)
+    let to = skip_white_back(line, from, path.to)
+    let raw: view str = line[from..to]
+    if raw.is_empty() || is_external(raw) { return }
+    let hash = line.find_byte_in(from, to, '#')
+    l.spans.push(LinkSpan {
+        kind
+        plain: true
+        line: place.line
+        full: span_at(place, full.from, full.to)
+        target_range: span_at(place, from, hash)
+        target: line[from..hash].clone()
+        anchor: if hash < to { anchor_of(line[hash + 1..to]) } else { .None }
+    })
+}
+
+priv struct RefBlock {
+    priv line: u64
+    priv parts: Vec<Span>
+}
+
+priv fn push_ref_block(mut l: LinkScan, source: str, block: RefBlock) {
+    if block.parts.is_empty() { return }
+    let joined = ""
+    for part in block.parts {
+        if !joined.is_empty() { joined.push(" ") }
+        joined.push(part.of(source))
+    }
+    if is_external(joined) { return }
+    let full = Span { from: block.parts[0].from, to: block.parts[block.parts.len() - 1].to }
+    let hash = joined.find_byte_in(0, joined.len(), '#')
+    let anchor: Option<str> = if hash < joined.len() { anchor_of(joined[hash + 1..]) } else { .None }
+    let target = joined[..hash].clone()
+    l.spans.push(LinkSpan {
+        kind: .Markdown
+        plain: true
+        line: block.line + 1
+        full
+        target_range: if block.parts.len() == 1 { Span { from: full.from, to: full.from + hash } } else { full }
+        target: move target
+        anchor: move anchor
+    })
+}

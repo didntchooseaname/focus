@@ -1,0 +1,61 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct MergeReport {
+    pub files: BulkReport
+    pub dropped: Vec<str> = []
+}
+
+priv struct MergePlan {
+    priv source: str
+    priv into: str
+    priv text: str
+    priv planned: Planned
+    priv dropped: Vec<str>
+}
+
+pub fn Vault.merge(mut v: Vault, source: NoteId, into: NoteId, placement: Placement, go_on: Steps -> bool) -> MergeReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    defer release_snapshot(held)
+    let outcome = held.with { s => try plan_merge(v.site, s, source, into, placement) }
+    let plan = (move outcome)?
+    if v.history is .Some(history) {
+        let told = history.keep_all(.Bulk, [focus.history.Before { rel: plan.into.clone(), content: std.bytes.of_str(plan.text) }])
+        if told[0] is .Err(error) { fail VaultError.Io(error.clone()) }
+    }
+    let what = BulkChange.Merge { source: plan.source.clone(), into: plan.into.clone() }
+    let gone: Vec<GoneFile> = [GoneFile { path: plan.source.clone(), hash: text_hash(plan.text) }]
+    let journal = begin(v.site, what, [], plan.planned, gone)?
+    let report = BulkReport {}
+    let touched: Vec<str> = []
+    let MergePlan { planned, dropped, .. } = move plan
+    write_in_order(v, what, planned, mut report, mut touched) { steps => go_on(steps) }
+    trash_gone(v, what, gone, mut report, mut touched)
+    end(journal, report)
+    look_again(mut v, touched, Map.new())
+    MergeReport { files: report, dropped }
+}
+
+priv fn plan_merge(site: Site, s: Snapshot, source: NoteId, into: NoteId, placement: Placement) -> MergePlan needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let from = owned_path(s, source) ?? fail VaultError.UnknownNote(source)
+    let to = owned_path(s, into) ?? fail VaultError.UnknownNote(into)
+    if source == into { fail VaultError.IntoItself(to) }
+    for path in [from.clone(), to.clone()] { if is_canvas(path) { fail VaultError.NoText(path.clone()) } }
+    let (text, seen) = (text_at_path(site, from)?, text_at_path(site, to)?)
+    let r = Relocation {}
+    r.replaced.insert(from.clone(), to.clone())
+    r.texts.insert(to.clone(), joined_notes(seen, text, placement).text.clone())
+    let after = after_moves(s, r)
+    defer after.release()
+    let there = origin_of(after.names, slot_of(after.names, into) ?? fail VaultError.UnknownNote(into))
+    let own = redirected_links(s.names, origin_of(s.names, slot_of(s.names, into) ?? fail VaultError.UnknownNote(into)), after.names, there, r, seen)
+    let moved = redirected_links(s.names, origin_of(s.names, slot_of(s.names, source) ?? fail VaultError.UnknownNote(source)), after.names, there, r, text)
+    let joined = joined_notes(with_edits(seen, own.edits.clone()), with_edits(text, moved.edits.clone()), placement)
+    let whole = Edit { at: Span { from: 0, to: seen.len() }, text: joined.text.clone() }
+    let merged = Rewrite { note: into, path: to.clone(), change: TextChange { seen, text: joined.text }, edits: [whole], changes: own.edits.len() + moved.edits.len(), lost: own.lost + moved.lost }
+    let others = rewrites(site, s, r, .BeforeMoves)
+    let planned = Planned { rewrites: [merged], failed: std.mem.take(mut others.failed) }
+    planned.rewrites.append_move(std.mem.take(mut others.rewrites))
+    MergePlan { source: from, into: to, text, planned, dropped: joined.dropped }
+}

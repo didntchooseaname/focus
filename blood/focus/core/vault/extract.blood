@@ -1,0 +1,127 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Extraction {
+    pub seen: str
+    pub part: Span
+    pub path: str
+    pub style: ExtractStyle
+}
+
+@derive(Eq, Show)
+pub struct ExtractReport {
+    pub note: NoteId
+    pub path: str
+    pub files: BulkReport
+}
+
+priv struct ExtractPlan {
+    priv source: str
+    priv path: str
+    priv moved: str
+    priv planned: Planned
+}
+
+pub fn Vault.extract(mut v: Vault, from: NoteId, what: Extraction, go_on: Steps -> bool) -> ExtractReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    defer release_snapshot(held)
+    let outcome = held.with { s => try plan_extract(v.site, s, from, what) }
+    let ExtractPlan { source, path, moved, planned } = (move outcome)?
+    let made = make_folder(v.site, parent_dir(path).to_owned())?
+    put_new(v.site, path, moved)?
+    let change = BulkChange.Extract { from: source.clone(), to: path.clone() }
+    let began = try begin(v.site, change, [], planned, [])
+    let backs = ways_back(planned)
+    let report = BulkReport {}
+    let touched: Vec<str> = [made ?? path.clone()]
+    let failed: Option<VaultError> = .None
+    match move began {
+        .Err(why) => failed = .Some(why)
+        .Ok(journal) => {
+            write_in_order(v, change, planned, mut report, mut touched) { steps => go_on(steps) }
+            if report.failed.find({ failure => failure.path == source }) is .Some(first) {
+                failed = .Some(first.why.clone())
+                report.left = []
+            }
+            end(journal, report)
+        }
+    }
+    if failed is .Some(why) {
+        let is_there = why is .Conflict { copy: .None, .. } || holds(std.path.join(v.site.root, source), what.seen)
+        let new = GoneFile { path: path.clone(), hash: text_hash(moved) }
+        if is_there && is_still(v.site, new) { std.sys.Fs.remove(std.path.join(v.site.root, path)) ?? () }
+        look_again(mut v, touched, Map.new())
+        fail why
+    }
+    look_again(mut v, touched, Map.new())
+    let note = id_in(v, path)?
+    report.undo = undo_of(backs, report, [MadeNote { note, path: path.clone(), text: moved }], [])
+    ExtractReport { note, path, files: report }
+}
+
+priv fn plan_extract(site: Site, s: Snapshot, from: NoteId, what: Extraction) -> ExtractPlan needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let source = owned_path(s, from) ?? fail VaultError.UnknownNote(from)
+    let path = path_inside(site, note_file(what.path), .File)?
+    for one in [source.clone(), path.clone()] { if is_canvas(one) { fail VaultError.NoText(one.clone()) } }
+    if is_taken(std.path.join(site.root, path)) { fail VaultError.Exists(path) }
+    let seen = text_at_path(site, source)?
+    if seen != what.seen { fail VaultError.Conflict { path: source, copy: .None } }
+    let after = with_note(s, path, seen)
+    defer after.release()
+    let split = extracted(s.names, after.names, source, seen, what.part, path, what.style) ?? fail VaultError.NoText(source)
+    let first = rewrite_of(from, source, seen, split.edits, 0)
+    let others = parted_notes(site, s, after, from, split.parted, what.style.links)
+    let planned = Planned { rewrites: [first], failed: std.mem.take(mut others.failed) }
+    planned.rewrites.append_move(std.mem.take(mut others.rewrites))
+    ExtractPlan { source, path, moved: split.moved, planned }
+}
+
+priv fn with_note(s: Snapshot, path: str, text: str) -> Snapshot needs { std.tasks.Tasks } {
+    let stamp = Stamp { size: text.len(), modified: std.time.Timestamp { ns: 0 } }
+    changed(s, Edits { read: [ReadNote { id: NoteId { raw: s.next_id }, text: read_text(path, text, stamp, false) }] }, s.freshness)
+}
+
+priv fn parted_notes(site: Site, s: Snapshot, after: Snapshot, from: NoteId, p: Parted, style: LinkStyle) -> Planned needs { std.sys.Fs, std.tasks.Tasks } {
+    let notes = [s.names.notes.at_view(slot).id for slot in affected(s, after, Relocation {})]
+    notes.append_move(s.linked_from(from))
+    notes.sort_unstable()
+    notes.dedup()
+    notes = notes.filter { note => note != from }
+    let paths = [owned_path(s, note) ?? "" for note in notes]
+    let read = std.tasks.par_map([i for i in 0..notes.len()]) { i => try parted_in(site, s, after, notes[i], paths[i], p, style) }
+    planned(paths, read)
+}
+
+priv fn parted_in(site: Site, s: Snapshot, after: Snapshot, note: NoteId, path: str, p: Parted, style: LinkStyle) -> Option<Rewrite> needs { std.sys.Fs } fails { VaultError } {
+    let seen = text_at_path(site, path)?
+    if is_canvas(path) {
+        let edits = parted_nodes(s.names, p, seen)
+        push_apart(mut edits, redirected_nodes(s.names, after.names, Relocation {}, seen))
+        return if edits.is_empty() { .None } else { .Some(rewrite_of(note, path, seen, edits, 0)) }
+    }
+    let was = origin_of(s.names, slot_of(s.names, note) ?? fail VaultError.UnknownNote(note))
+    let now = origin_of(after.names, slot_of(after.names, note) ?? fail VaultError.UnknownNote(note))
+    let Redirected { edits, lost } = parted_links(s.names, was, after.names, now, p, .Neither, seen, style)
+    let others = redirected_links(s.names, was, after.names, now, Relocation {}, seen)
+    push_apart(mut edits, std.mem.take(mut others.edits))
+    lost += others.lost
+    if edits.is_empty() && lost == 0 { .None } else { .Some(rewrite_of(note, path, seen, edits, lost)) }
+}
+
+@derive(Eq, Show)
+priv struct MadeNote {
+    priv note: NoteId
+    priv path: str
+    priv text: str
+}
+
+priv fn made_again(v: Vault, notes: Vec<MadeNote>) -> Vec<str> needs { std.sys.Fs } fails { VaultError } {
+    let made: Vec<str> = []
+    for one in notes {
+        let folder = make_folder(v.site, parent_dir(one.path).to_owned())?
+        put_new(v.site, one.path, one.text)?
+        made.push(folder ?? one.path.clone())
+    }
+    made
+}

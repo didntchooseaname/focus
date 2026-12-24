@@ -1,0 +1,265 @@
+namespace focus.core
+
+priv fn vault_of(files: Vec<(str, str)>) -> Vault needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    io(try std.sys.Fs.make_dir_all("/v"))?
+    io(try put_all(files))?
+    let v = Vault.open("/v", VaultOptions {})?
+    let _ = v.scan()
+    v
+}
+
+priv fn leads_of(v: Vault) -> Map<NoteId, Vec<str>> {
+    let r = v.reader()
+    defer r.release()
+    r.read { s =>
+        let out: Map<NoteId, Vec<str>> = Map.new()
+        for id in s.notes() {
+            let slot = slot_of(s.names, id) ?? continue
+            let to: Vec<str> = []
+            for link in row(s.links.out, slot.at.to_u64()) { to.push((path_of_target(s.names, link.to) ?? "-").to_owned()) }
+            out.insert(id, to)
+        }
+        out
+    }
+}
+
+priv fn note_id(v: Vault, path: str) -> NoteId { (try id_in(v, path)).ok() ?? NoteId { raw: 999 } }
+
+priv const HOME: str = "# Home\n\n- [Red](Red/Index.md)\n- [Kerb](Red/AD/Kerberoasting.md#Énumération)\n- [[Kerberoasting|alias]]\n"
+priv const INDEX: str = "---\ntags: [red, index]\nrelated: \"[[Kerberoasting]]\"\n---\n# Index\n\n[Home](../Home.md)\n[Kerb](AD/Kerberoasting.md)\n[[AD/Kerberoasting#Tools|tools]]\n"
+
+priv fn sample() -> Vault needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    vault_of([
+        ("Home.md", HOME), ("Red/Index.md", INDEX)
+        ("Red/AD/Kerberoasting.md", "---\naliases: [Roasting]\n---\n# Kerberoasting\n![shot](../../Labs/shared.png)\nSee [index](../Index.md) and [[Nowhere]].\n")
+        ("Labs/Box.md", "[[Roasting]] [k](../Red/AD/Kerberoasting.md) ![[shared.png]]\n"), ("Labs/shared.png", "PNG")
+    ])?
+}
+
+test "the links to a note that is renamed follow it, each in the form it had" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = sample()?
+        defer v.release()
+        let id = note_id(v, "Red/AD/Kerberoasting.md")
+        let report = v.rename("Red/AD/Kerberoasting.md", "Red/Kerberos/Roast SPN", .Follow) { _ => true }?
+        assert report.failed.is_empty() && report.rewritten.len() == 3 && note_id(v, "Red/Kerberos/Roast SPN.md") == id
+        assert read("/v/Home.md") == HOME.replace("Red/AD/Kerberoasting.md#", "Red/Kerberos/Roast%20SPN.md#").replace("[[Kerberoasting|", "[[Roast SPN|")
+        let index = INDEX.replace("(AD/Kerberoasting.md)", "(Kerberos/Roast%20SPN.md)").replace("[[Kerberoasting]]", "[[Roast SPN]]")
+        assert read("/v/Red/Index.md") == index.replace("[[AD/Kerberoasting#", "[[Kerberos/Roast SPN#")
+        assert read("/v/Labs/Box.md") == "[[Roasting]] [k](../Red/Kerberos/Roast%20SPN.md) ![[shared.png]]\n"
+        assert read("/v/Red/Kerberos/Roast SPN.md").contains("(../../Labs/shared.png)\nSee [index](../Index.md) and [[Nowhere]]")
+    }
+}
+
+test "a folder takes all that is in it along, and a file is followed as a note is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = sample()?
+        defer v.release()
+        let ids = [note_id(v, "Red/Index.md"), note_id(v, "Red/AD/Kerberoasting.md")]
+        let report = v.rename("Red", "Offensive/Red", .Follow) { _ => true }?
+        assert report.failed.is_empty() && ids == [note_id(v, "Offensive/Red/Index.md"), note_id(v, "Offensive/Red/AD/Kerberoasting.md")]
+        assert read("/v/Home.md") == HOME.replace("(Red/", "(Offensive/Red/")
+        assert read("/v/Offensive/Red/Index.md") == INDEX.replace("../Home.md", "../../Home.md")
+        let _ = v.rename("Labs/shared.png", "Labs/carte réseau.png", .Follow) { _ => true }?
+        assert read("/v/Labs/Box.md").ends_with("![[carte réseau.png]]\n")
+        assert read("/v/Offensive/Red/AD/Kerberoasting.md").contains("(../../../Labs/carte%20r")
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.broken_links() }.len() == 1
+    }
+}
+
+test "a canvas shows the file that moved, and no other byte of it changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let board = "{ \"nodes\" : [\n {\"id\":\"1\",\"type\":\"file\",\"file\":\"Notes\\/Target.md\",\"x\":1.50}, {\"type\":\"text\",\"text\":\"Notes/Target.md\"}],\"mine\":[ 1 ]}\n"
+        let broken = "{\"nodes\": [{\"type\":\"file\",\"file\":\"Notes/Target.md\"}"
+        let v = vault_of([("Board.canvas", board.clone()), ("Broken.canvas", broken.clone()), ("Notes/Target.md", "")])?
+        defer v.release()
+        let _ = v.rename("Notes/Target.md", "Notes/Said \"hi\" é.md", .Follow) { _ => true }?
+        assert read("/v/Board.canvas") == board.replace("\"Notes\\/Target.md\"", "\"Notes/Said \\\"hi\\\" é.md\"")
+        assert read("/v/Broken.canvas") == broken
+    }
+}
+
+test "a rename is refused before anything moves, and so is its preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = sample()?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let cases: Vec<(str, str, VaultError)> = [
+            ("Labs/Box.md", "Home", .Exists("Home.md")), ("../x.md", "y.md", .OutsideVault("../x.md")), ("Home.md", "../y.md", .OutsideVault("../y.md"))
+            ("Red", "Red/AD/Red", .IntoItself("Red/AD/Red")), ("Home.md", ".hidden/Home.md", .LeftOut(".hidden/Home.md")), ("Home.md", "", .LeftOut(".md"))
+        ]
+        for (from, to, why) in cases {
+            assert (try v.rename(from, to, .Follow) { _ => true }).err() == .Some(why.clone())
+            assert (try r.preview_rename(from, to)).err() == .Some(why.clone())
+        }
+        assert (try v.rename("Gone.md", "x.md", .Follow) { _ => true }) is .Err(.Io(_))
+        assert v.rename("Home.md", "Home.md", .Follow) { _ => true }? == BulkReport {}
+        assert names_there()? == "Home.md Labs Red"
+    }
+}
+
+test "a preview tells what the rename then does, and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = sample()?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        for (from, to) in [("Red/AD/Kerberoasting.md", "K.md"), ("Red", "Old/Red"), ("Labs/shared.png", "a#b.png")] {
+            let version = r.version()
+            let preview = r.preview_rename(from, to)?
+            assert r.version() == version && !preview.rewritten.is_empty() && preview == v.rename(from, to, .Follow) { _ => true }?
+        }
+    }
+}
+
+test "a link that cannot hold the new name is told and left as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "[[b]] [b](b.md)"), ("b.md", "")])?
+        defer v.release()
+        let report = v.rename("b.md", "C#.md", .Follow) { _ => true }?
+        assert report.rewritten == [Rewritten { note: note_id(v, "a.md"), path: "a.md", changes: 1, lost: 1 }]
+        assert read("/v/a.md") == "[[b]] [b](C%23.md)"
+    }
+}
+
+test "links are left alone when that is asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = sample()?
+        defer v.release()
+        assert v.rename("Red/AD/Kerberoasting.md", "K.md", .Leave) { _ => true }? == BulkReport {}
+        assert read("/v/Home.md") == HOME
+    }
+}
+
+test "notes with the same text keep their ids when their folder moves" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("in/a.md", "same"), ("in/b.md", "same"), ("in/c.md", "same")])?
+        defer v.release()
+        let ids = [note_id(v, "in/$name.md") for name in ["a", "b", "c"]]
+        let _ = v.rename("in", "z/out", .Follow) { _ => true }?
+        assert ids == [note_id(v, "z/out/$name.md") for name in ["a", "b", "c"]]
+    }
+}
+
+test "the text before a link was changed is in the history, under the new path of its note" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("in/a.md", "[b](../b.md)"), ("b.md", "")])?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let _ = v.rename("in", "new/in", .Follow) { _ => true }?
+        let versions = history.list("new/in/a.md")?
+        assert versions.len() == 1 && history.read("new/in/a.md", versions[0].id)? == "[b](../b.md)"
+        assert read("/v/new/in/a.md") == "[b](../../b.md)"
+    }
+}
+
+priv fn drawn_move(mut tape: std.Tape, files: Vec<(str, str)>) -> Option<(str, str)> {
+    if files.is_empty() { return .None }
+    if tape.pick(4) == 0 { return .Some(("in", ["out", "a/in", "a/b/in", "Été"][tape.pick(4)].clone())) }
+    let from = files[tape.pick(files.len())].0.clone()
+    let to: str = PATHS[tape.pick(PATHS.len())].clone()
+    .Some((from.clone(), of_same_kind(from, to)))
+}
+
+priv fn path_after(path: str, from: str, to: str) -> str {
+    if path == from { return to[..].clone() }
+    if path.starts_with("$from/") { "$to${path[from.len()..]}" } else { path[..].clone() }
+}
+
+priv fn strayed(files: Vec<(str, str)>, from: str, to: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = vault_of(files)?
+    defer v.release()
+    let before = leads_of(v)
+    let report = v.rename(from, to, .Follow) { _ => true }?
+    let after = leads_of(v)
+    let out = [failure.path.clone() for failure in report.failed]
+    for id in before.keys() {
+        let (.Some(was), .Some(now)) = (before.get_view(id), after.get_view(id)) else { out.push("note ${id.raw}"); continue }
+        if was.len() != now.len() { out.push("links of ${path_in(v, id)?}") }
+        for i in 0..std.num.min(was.len(), now.len()) {
+            if was[i] != "-" && now[i] != path_after(was[i], from, to) { out.push("${path_in(v, id)?}: ${was[i]} then ${now[i]}") }
+        }
+    }
+    out
+}
+
+test "whatever is renamed, every link leads to the file that it led to" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        verify.property(verify.TrialOptions { trials: 400 }) { tape =>
+            let files: Vec<(str, str)> = []
+            for path in PATHS { if tape.pick(2) == 0 { files.push((path.clone(), drawn_file(mut tape, path))) } }
+            let .Some(step) = drawn_move(mut tape, files) else { return true }
+            let outcome = provide { std.sys.MemFs } { try strayed(files, step.0, step.1) }
+            outcome is .Err(.Exists(_) | .Io(_)) || outcome == .Ok([])
+        }
+    }
+}
+
+test "a move changes the paths that HTML names, and nothing around them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "<p><img\r\n  alt='pics/a.png' src='pics/a%20b.png?w=2#x'></p>\r\n\r\n| <img src=\"/Red/pics/a%20b.png\"> | [b](pics/a%20b.png) | <a href=\"Other.md#Part\">o</a> |\r\n\r\n`<img src=\"pics/a%20b.png\">` <a href=\"https://example.org/pics/a%20b.png\">w</a>\r\n"
+        let v = vault_of([("Red/n.md", text.clone()), ("Red/Other.md", "x"), ("Red/pics/a b.png", "1")])?
+        defer v.release()
+        let report = v.rename("Red/pics/a b.png", "Red/pics/c&\"d'%.png", .Follow) { _ => true }?
+        assert [(note.changes, note.lost) for note in report.rewritten] == [(3u64, 0u64)]
+        let name = "c%26%22d%27%25.png"
+        let now = text.replace("src='pics/a%20b.png?w=2#x'", "src='pics/$name?w=2#x'").replace("\"/Red/pics/a%20b.png\"", "\"/Red/pics/$name\"").replace("[b](pics/a%20b.png)", "[b](pics/c&\"d'%25.png)")
+        assert read("/v/Red/n.md") == now
+        let _ = v.rename("Red/n.md", "Blue/n.md", .Follow) { _ => true }?
+        assert read("/v/Blue/n.md") == now.replace("src='pics/", "src='../Red/pics/").replace("(pics/", "(../Red/pics/").replace("\"Other.md#", "\"../Red/Other.md#")
+        let moved = read("/v/Blue/n.md")
+        let _ = v.rename("Red/Other.md", "Red/New.md", .Leave) { _ => true }?
+        assert read("/v/Blue/n.md") == moved
+    }
+}
+
+test "a path of HTML that is not certain is left as it is, and counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "<img src=a.png> <img src=\"a.png\n\n<img srcset=\"a.png 2x\"> <img src=\"&#97;.png\"> <img src=\"none.png\">"
+        let v = vault_of([("n.md", text.clone()), ("a.png", "1"), ("c.canvas", "{\"nodes\": [{\"type\": \"text\", \"text\": \"![[a.png]]\"}]}")])?
+        defer v.release()
+        let canvas = read("/v/c.canvas")
+        let report = v.rename("a.png", "b.png", .Follow) { _ => true }?
+        assert std.text.join(["${note.path} ${note.changes} ${note.lost}" for note in report.rewritten], " | ") == "c.canvas 0 1 | n.md 1 3"
+        assert read("/v/n.md") == text.replace("&#97;.png", "b.png") && read("/v/c.canvas") == canvas
+    }
+}
+
+test "a backslash in a name is a letter: the note is read, linked and renamed where it is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("focus-backslash")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        let names: Vec<str> = ["back\\slash", "ends\\", "a\\_b", "c\\\\d"]
+        for name in names {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            std.sys.Fs.write("$root/$name/N$name.md", std.bytes.of_str("# N\n"))?
+        }
+        std.sys.Fs.write("$root/Home.md", std.bytes.of_str("home\n"))?
+        let v = Vault.open(root, VaultOptions {})?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => [name.clone() for name in names if s.note_at("$name/N$name.md") is .Some(_)] } == names
+        let .Some(home) = r.read { s => s.note_at("Home.md") } else { fail VaultError.OutsideVault("Home.md") }
+        for markup in [LinkMarkup.Wiki, .Markdown] {
+            for path in [LinkPath.Shortest, .Relative, .Root] {
+                for name in names {
+                    let link = r.read { s => s.link_to(home, "$name/N$name.md", "", LinkStyle { markup, path }) }
+                    let _ = v.write(home, TextChange { seen: r.text(home)?, text: "$link\n" }, .Edit)?
+                    for (from, to) in [("N", "M"), ("M", "N")] {
+                        assert r.read { s => s.linked_to(home) == [s.note_at("$name/$from$name.md") ?? home] }
+                        let _ = v.rename("$name/$from$name.md", "$name/$to$name.md", .Follow) { _ => true }?
+                    }
+                    assert r.read { s => s.linked_to(home) == [s.note_at("$name/N$name.md") ?? home] }
+                }
+            }
+        }
+    }
+}

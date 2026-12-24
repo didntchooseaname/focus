@@ -1,0 +1,352 @@
+namespace focus.core
+
+priv fn put_all(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files { put(path, text)? }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole = "/v/$path"
+    std.sys.Fs.make_dir_all(parent_dir(whole))?
+    std.sys.Fs.write(whole, std.bytes.of_str(text))?
+}
+
+priv fn paths_of(r: Reader) -> str { r.read { s => std.text.join([(s.path(id) ?? "").to_owned() for id in s.notes()], " ") } }
+
+priv fn tree_paths(r: Reader) -> str { r.read { s => std.text.join([s.node_path(node).to_owned() for node in s.tree()], " ") } }
+
+priv fn words_of(r: Reader, id: u32) -> u64 { (r.read { s => s.parsed(NoteId { raw: id }) } ?? ParsedMeta {}).words }
+
+test "a scan finds the notes, the files and the folders, and leaves out what the rules say" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([
+            ("a.md", "# A\n[[b]]"), ("sub/b.md", "#tag"), ("sub/board.canvas", BOARD), ("pic.png", "x"), (".obsidian/x.md", "")
+            (".hidden.md", ""), ("sub/.git/c.md", ""), ("node_modules/d.md", ""), ("private/e.md", ""), ("sub/draft.tmp.md", ""), ("old/x/f.md", "")
+        ])?
+        let v = Vault.open("/v", VaultOptions { exclude: ["private/", "*.tmp.md", "old/x"] })?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        assert r.version() == 0 && r.read { s => s.freshness } is .Cached
+        let report = v.scan()
+        assert report == ScanReport { changed: 3, unreadable: [] }
+        assert paths_of(r) == "a.md sub/b.md sub/board.canvas"
+        assert tree_paths(r) == "old sub sub/b.md sub/board.canvas a.md pic.png"
+        assert r.read { s => s.freshness } is .Current
+        assert r.read { s => s.linked_from(NoteId { raw: 1 }) } == [NoteId { raw: 0 }]
+        assert r.text(NoteId { raw: 0 })? == "# A\n[[b]]"
+    }
+}
+
+test "a scan tells what was added, edited, moved and removed, and a note that moves keeps its id" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("b.md", "# B"), ("c.md", "[[b]]"), ("d.md", "gone soon")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let changes = v.changes()
+        defer changes.release()
+        let _ = v.scan()
+        put("a.md", "one more")?
+        std.sys.Fs.make_dir_all("/v/in")?
+        std.sys.Fs.rename("/v/b.md", "/v/in/b.md")?
+        std.sys.Fs.remove("/v/d.md")?
+        put("e.md", "new")?
+        let _ = v.scan()
+        let told: Vec<Change> = []
+        let _ = changes.drain(mut told)
+        assert [change.version for change in told] == [1u64, 2, 3, 4]
+        let ids = [NoteId { raw } for raw in 0u32..5]
+        assert told[3].notes == [NoteChange.Edited(ids[0]), .Added(ids[4]), .Moved(ids[1]), .Removed(ids[3])]
+        assert told[3].tree is .Changed
+        let r = v.reader()
+        defer r.release()
+        assert paths_of(r) == "a.md in/b.md c.md e.md"
+        assert r.read { s => s.linked_to(ids[2]) } == [ids[1]]
+    }
+}
+
+test "a scan that finds nothing new makes no new version" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("in/b.md", "two"), ("pic.png", "")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        let version = r.version()
+        assert v.refresh(["a.md", "in", "nowhere", "../out"]) == ScanReport { changed: 0, unreadable: [] }
+        assert r.version() == version
+    }
+}
+
+test "a refresh looks at its paths and at what is below them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("in/b.md", "two"), ("in/c.md", "three"), ("d.md", "four")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        std.sys.Fs.remove("/v/in/b.md")?
+        put("in/deep/e.md", "five")?
+        put("a.md", "one more")?
+        std.sys.Fs.remove("/v/d.md")?
+        let _ = v.refresh(["in"])
+        assert paths_of(r) == "a.md d.md in/c.md in/deep/e.md"
+        assert words_of(r, 0) == 1
+        std.sys.Fs.remove_tree("/v/in")?
+        let _ = v.refresh(["in", "d.md", "a.md"])
+        assert paths_of(r) == "a.md" && tree_paths(r) == "a.md"
+        assert words_of(r, 0) == 2
+    }
+}
+
+test "what changed while a scan ran is kept" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("b.md", "two"), ("c.md", "three"), ("pic.png", "")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        put("c.md", "three more words")?
+        let scan = v.start_scan()
+        errdefer scan.release()
+        scan.run()
+        put("a.md", "written after the scan saw it")?
+        std.sys.Fs.remove("/v/b.md")?
+        std.sys.Fs.remove("/v/pic.png")?
+        put("new/d.md", "created after the scan")?
+        let _ = v.refresh(["a.md", "b.md", "new", "pic.png"])
+        let _ = v.finish_scan(scan)
+        assert paths_of(r) == "a.md c.md new/d.md" && tree_paths(r) == "new new/d.md a.md c.md"
+        assert [words_of(r, id.raw) for id in r.read { s => s.notes() }] == [6u64, 3, 4]
+        assert r.read { s => s.freshness } is .Current
+    }
+}
+
+test "a link out of the vault is shown, and read only when the options say so" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "[[secret]] [[inner]]"), ("in/inner.md", "inside")])?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/secret.md", std.bytes.of_str("# Not yours"))?
+        std.sys.Fs.symlink("/out/secret.md", "/v/secret.md")?
+        std.sys.Fs.symlink("/v/in/inner.md", "/v/again.md")?
+        std.sys.Fs.symlink("/v", "/v/in/loop")?
+        std.sys.Fs.symlink("/nowhere", "/v/broken.md")?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        assert paths_of(r) == "a.md again.md in/inner.md" && tree_paths(r) == "in in/inner.md a.md again.md secret.md"
+        std.sys.Fs.remove("/v/a.md")?
+        std.sys.Fs.symlink("/out/secret.md", "/v/a.md")?
+        assert (try r.text(NoteId { raw: 0 })) is .Err(.OutsideVault(_))
+
+        let open = Vault.open("/v", VaultOptions { outside: .Follow })?
+        defer open.release()
+        let other = open.reader()
+        defer other.release()
+        let _ = open.scan()
+        assert paths_of(other) == "a.md again.md in/inner.md secret.md"
+        assert other.read { s => s.note(NoteId { raw: 3 }) } is .Some(note) && note.outside
+        assert other.text(NoteId { raw: 3 })? == "# Not yours"
+    }
+}
+
+test "a note that is no text or too long is listed, and asking for its text says why" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put("a.md", "fine")?
+        std.sys.Fs.write("/v/bytes.md", [35u8, 32, 255, 254, 10])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        assert (try r.text(NoteId { raw: 1 })) is .Err(.NotText(_))
+        assert (try r.text(NoteId { raw: 9 })) is .Err(.UnknownNote(_))
+        assert r.read { s => (s.title(NoteId { raw: 1 }) ?? "").to_owned() } == "\u{fffd}\u{fffd}"
+        std.sys.Fs.remove("/v/a.md")?
+        assert (try r.text(NoteId { raw: 0 })) is .Err(.Io(_))
+        let opened = try Vault.open("/v/bytes.md", VaultOptions {})
+        match move opened {
+            .Ok(vault) => {
+                vault.release()
+                assert false
+            }
+            .Err(error) => assert error is .NotAFolder(_)
+        }
+    }
+}
+
+test "a note that is only touched is not told as edited, and one that moves is known by its text" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "same"), ("b.md", "other"), ("c.md", ""), ("d.md", "")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let changes = v.changes()
+        defer changes.release()
+        let _ = v.scan()
+        put("a.md", "same")?
+        put("in/b.md", "other")?
+        for path in ["b.md", "c.md", "d.md"] { std.sys.Fs.remove("/v/$path")? }
+        put("e.md", "")?
+        let _ = v.scan()
+        let told: Vec<Change> = []
+        let _ = changes.drain(mut told)
+        assert told[3].notes == [NoteChange.Added(NoteId { raw: 4 }), .Moved(NoteId { raw: 1 }), .Removed(NoteId { raw: 2 }), .Removed(NoteId { raw: 3 })]
+    }
+}
+
+test "a refresh of paths that overlap takes each file once, and goes through no link and no hidden name" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("in/a.md", "one"), ("in/deep/b.md", "two"), ("in-x/c.md", "three"), (".trash/d.md", "four"), ("in/.e/f.md", "five")])?
+        std.sys.Fs.symlink("/v/in", "/v/again")?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.refresh(["in/deep/b.md", "in", "in-x", "in/deep", "in/deep/b.md", "again/a.md", ".trash/d.md", "in/.e/f.md", "in/.e"])
+        assert paths_of(r) == "in-x/c.md in/a.md in/deep/b.md"
+        assert r.read { s => s.freshness } is .Cached
+        assert v.refresh(["in", ""]).changed == 0
+        assert r.read { s => s.freshness } is .Current
+    }
+}
+
+test "other files are followed as they come, change and go" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "![[one.png]] ![[two.png]]"), ("one.png", "1"), ("pics/two.png", "2"), ("pics/three.png", "3")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        assert r.read { s => s.broken_links().len() } == 0
+        assert r.read { s => s.stats() }.bytes == 28
+        std.sys.Fs.remove("/v/one.png")?
+        put("pics/two.png", "2222")?
+        put("pics/four.png", "4")?
+        let _ = v.refresh(["one.png", "pics/two.png", "pics/four.png"])
+        assert tree_paths(r) == "pics pics/four.png pics/three.png pics/two.png a.md"
+        assert r.read { s => s.broken_links().len() } == 1
+        assert r.read { s => s.stats() }.attachments == 3
+        std.sys.Fs.remove_tree("/v/pics")?
+        let _ = v.scan()
+        assert tree_paths(r) == "a.md" && r.read { s => s.broken_links().len() } == 2
+    }
+}
+
+test "a listener that is too slow sees a gap in the versions, and one that left is forgotten" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put("a.md", "one")?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let slow = v.changes()
+        defer slow.release()
+        let left = v.changes()
+        left.release()
+        let _ = v.scan()
+        assert v.listeners.len() == 1
+        for turn in 0..WAITING_CHANGES {
+            put("a.md", "turn $turn")?
+            let _ = v.refresh(["a.md"])
+        }
+        let told: Vec<Change> = []
+        let _ = slow.drain(mut told)
+        put("a.md", "after")?
+        let _ = v.refresh(["a.md"])
+        let _ = slow.drain(mut told)
+        assert told.len() == WAITING_CHANGES + 1
+        assert told[WAITING_CHANGES].version > told[WAITING_CHANGES - 1].version + 1
+    }
+}
+
+test "a write that leaves the size and the time as they were is seen when its path is named" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put("a.md", "# Old")?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        put("a.md", "# New")?
+        assert v.scan().changed == 0
+        assert v.refresh(["a.md"]).changed == 1
+        assert r.read { s => (s.title(NoteId { raw: 0 }) ?? "").to_owned() } == "New"
+        let version = r.version()
+        assert v.refresh(["a.md"]).changed == 0 && r.version() == version
+    }
+}
+
+test "many threads read one reader while the vault changes, and each sees whole states only" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0..40 { put("n$i.md", "#t$i [[n${(i + 1) % 40}]]")? }
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let _ = v.scan()
+        let ids = r.read { s => s.notes() }
+        let read = std.tasks.par_map(ids) { id =>
+            let text = (try r.text(id)).ok() ?? ""
+            let tags = (r.read { s => s.parsed(id) } ?? ParsedMeta {}).tags.len()
+            text.len() + tags
+        }
+        assert read.len() == 40 && !read.contains(0)
+        let held = r.hold()
+        defer held.release()
+        put("n0.md", "nothing left")?
+        let _ = v.refresh(["n0.md"])
+        let seen = std.tasks.par_map(ids) { id => held.read { s => s.linked_from(id).len() } }
+        assert seen.len() == 40 && !seen.contains(0)
+        assert r.read { s => s.linked_from(ids[0]).len() } == 1 && r.read { s => s.broken_links().len() } == 0
+    }
+}
+
+priv shareable service Titles { fn title(id: NoteId) -> Option<str> }
+
+priv layer TitlesOf(reader: Reader): Titles {
+    fn title(id: NoteId) -> Option<str> { reader.read { s => owned_title(s, id) } }
+}
+
+priv fn owned_title(s: Snapshot, id: NoteId) -> Option<str> {
+    let title = s.title(id)?
+    .Some(title.to_owned())
+}
+
+test "a service over a reader serves many threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0..20 { put("n$i.md", "# Note $i")? }
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let _ = v.scan()
+        let ids = [NoteId { raw } for raw in 0u32..20]
+        let r = v.reader()
+        defer r.release()
+        provide { TitlesOf(r) } {
+            let titles = std.tasks.par_map(ids) { id => Titles.title(id) ?? "" }
+            assert titles.len() == 20 && titles.contains("Note 19") && !titles.contains("")
+        }
+    }
+}
+
+test "a file that is no note tells its size and which notes link to it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "![[pic.png]] [[pic.png]]"), ("in/b.md", "[p](../pics/pic.png)"), ("pics/pic.png", "12345"), ("data.csv", ""), ("c.canvas", "{}")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        let held = r.hold()
+        defer held.release()
+        assert [file.path.clone() for file in held.read { s => s.files() }] == ["data.csv", "pics/pic.png"]
+        let pic = held.read { s => s.file_at("pics/pic.png") } ?? FileRef { at: 99 }
+        assert held.read { s => s.file(pic) } is .Some(file) && file.size == 5 && !file.outside
+        assert held.read { s => s.file_linked_from(pic) } == [NoteId { raw: 0 }, NoteId { raw: 2 }]
+        assert held.read { s => s.file_at("a.md") } is .None && held.read { s => s.file_at("c.canvas") } is .None
+        assert held.read { s => s.file(FileRef { at: 99 }) } is .None
+    }
+}
+

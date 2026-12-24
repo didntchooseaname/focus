@@ -1,0 +1,285 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Note {
+    pub id: NoteId
+    pub path: str
+    pub title: str
+    pub aliases: Vec<str>
+    pub size: u64
+    pub modified: std.time.Timestamp
+    pub outside: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkTarget {
+    Note(NoteId)
+    File(FileRef)
+    External
+    Missing
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FileRef { priv at: u32 }
+
+@derive(Eq, Show)
+pub struct VaultFile {
+    pub file: FileRef
+    pub path: str
+    pub size: u64
+    pub modified: std.time.Timestamp
+    pub outside: bool
+}
+
+@derive(Eq, Show)
+pub struct Linked {
+    pub link: OutLink
+    pub to: LinkTarget
+}
+
+@derive(Eq, Show)
+pub struct TagCount {
+    pub tag: str
+    pub notes: u64
+}
+
+@derive(Copy, Eq)
+pub enum Tasks { Open, OpenAndDone }
+
+@derive(Eq, Show)
+pub struct TaskItem {
+    pub note: NoteId
+    pub task: TaskLine
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub notes: u64
+    pub folders: u64
+    pub attachments: u64
+    pub bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoteStamp {
+    pub id: NoteId
+    pub size: u64
+    pub modified: std.time.Timestamp
+}
+
+pub fn Snapshot.stamps(s: Snapshot) -> Vec<NoteStamp> {
+    [NoteStamp { id: note.id, size: note.stamp.size, modified: note.stamp.modified } for note in s.names.notes.values_view()]
+}
+
+pub fn Snapshot.notes(s: Snapshot) -> Vec<NoteId> { [note.id for note in s.names.notes.values_view()] }
+
+pub fn Snapshot.note_at(s: Snapshot, path: str) -> Option<NoteId> { id_at_path(s.names, path) }
+
+pub fn Snapshot.path(s: Snapshot, id: NoteId) -> Option<view str> from { s } {
+    let slot = slot_of(s.names, id)?
+    .Some(note_path(s.names, slot))
+}
+
+pub fn Snapshot.title(s: Snapshot, id: NoteId) -> Option<view str> from { s } {
+    let slot = slot_of(s.names, id)?
+    .Some(text_at(s.titles, slot.at.to_u64()))
+}
+
+pub fn Snapshot.note(s: Snapshot, id: NoteId) -> Option<Note> {
+    let slot = slot_of(s.names, id)?
+    .Some(whole_note(s, slot))
+}
+
+pub fn Snapshot.all_notes(s: Snapshot) -> Vec<Note> needs { std.tasks.Tasks } {
+    let slots = [slot for slot in s.names.notes.ids()]
+    std.tasks.par_map(slots) { slot => whole_note(s, slot) }
+}
+
+priv fn whole_note(s: Snapshot, slot: Slot) -> Note {
+    let entry = entry_at(s, slot)
+    Note {
+        id: entry.id, path: entry.path, title: entry.title, aliases: entry.brief.aliases
+        size: entry.stamp.size, modified: entry.stamp.modified, outside: entry.outside
+    }
+}
+
+pub fn Snapshot.parsed(s: Snapshot, id: NoteId) -> Option<ParsedMeta> {
+    let slot = slot_of(s.names, id)?
+    .Some(meta_at(s, slot))
+}
+
+priv fn meta_at(s: Snapshot, slot: Slot) -> ParsedMeta {
+    with_packed(s.blocks, s.names.notes.at_view(slot).packed) { bytes => (try unpack_meta(bytes)).ok() ?? ParsedMeta {} }
+}
+
+pub fn ParsedMeta.anchor_line(meta: ParsedMeta, anchor: str) -> Option<u64> {
+    if anchor.starts_with("^") {
+        for block in meta.blocks { if block.id.eq_ignore_ascii_case(anchor[1..]) { return .Some(block.line) } }
+        return .None
+    }
+    let last = anchor.rskip_bytes(anchor.len()) { b => b != '#' }
+    for name in [trimmed(anchor), trimmed(anchor[last..])] {
+        for heading in meta.headings { if trimmed(heading.text).eq_fold(name) { return .Some(heading.line) } }
+    }
+    let known = [heading_words(heading.text) for heading in meta.headings]
+    for words in [heading_words(anchor), heading_words(anchor[last..])] {
+        if words == "" { continue }
+        for i in 0..known.len() { if known[i].eq_fold(words) { return .Some(meta.headings[i].line) } }
+    }
+    .None
+}
+
+priv fn heading_words(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if c is '*' | '_' | '`' | '=' | '~' { continue }
+        if c is '#' | '|' | '^' | '[' | ']' | ':' | '\\' || std.text.is_whitespace(c) {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        } else { out.push_scalar(c) }
+    }
+    trimmed_end(out).to_owned()
+}
+
+pub fn Snapshot.links(s: Snapshot, id: NoteId) -> Vec<Linked> {
+    let slot = slot_of(s.names, id) ?? return []
+    let links = brief_at(s, slot).links
+    let rows = row(s.links.out, slot.at.to_u64())
+    [Linked { link: links[i].clone(), to: public_target(s, rows[i].to) } for i in 0..links.len()]
+}
+
+pub fn Snapshot.resolve(s: Snapshot, from: NoteId, target: str) -> LinkTarget {
+    let slot = slot_of(s.names, from) ?? return s.resolve_from_root(target)
+    public_target(s, resolve_link(s.names, origin_of(s.names, slot), target).to)
+}
+
+pub fn Snapshot.resolve_from_root(s: Snapshot, target: str) -> LinkTarget {
+    public_target(s, resolve_link(s.names, from_root(), target).to)
+}
+
+priv fn public_target(s: Snapshot, to: Target) -> LinkTarget {
+    match to {
+        .Note(slot) => .Note(s.names.notes.at_view(slot).id)
+        .File(slot) => .File(FileRef { at: slot.at })
+        .External => .External
+        .Missing => .Missing
+    }
+}
+
+pub fn Snapshot.file_path(s: Snapshot, file: FileRef) -> view str from { s } { path_of_file(s.names, FileSlot { at: file.at }) }
+
+pub fn Snapshot.files(s: Snapshot) -> Vec<VaultFile> {
+    [vault_file(s, slot) for slot in s.names.files.ids() if !is_canvas(path_of_file(s.names, slot))]
+}
+
+pub fn Snapshot.file(s: Snapshot, file: FileRef) -> Option<VaultFile> {
+    if file.at.to_u64() < s.names.files.len() { .Some(vault_file(s, FileSlot { at: file.at })) } else { .None }
+}
+
+pub fn Snapshot.file_at(s: Snapshot, path: str) -> Option<FileRef> {
+    if is_canvas(path) { return .None }
+    let slot = file_at_path(s.names, path)?
+    .Some(FileRef { at: slot.at })
+}
+
+priv fn vault_file(s: Snapshot, slot: FileSlot) -> VaultFile {
+    let entry = file_entry(s.names, slot)
+    VaultFile { file: FileRef { at: slot.at }, path: entry.path, size: entry.stamp.size, modified: entry.stamp.modified, outside: entry.outside }
+}
+
+pub fn Snapshot.file_linked_from(s: Snapshot, file: FileRef) -> Vec<NoteId> {
+    if file.at.to_u64() >= s.names.files.len() { return [] }
+    ids_of(s, row(s.links.to_files, file.at.to_u64()))
+}
+
+pub fn Snapshot.linked_from(s: Snapshot, id: NoteId) -> Vec<NoteId> {
+    let slot = slot_of(s.names, id) ?? return []
+    ids_of(s, row(s.links.to_notes, slot.at.to_u64()))
+}
+
+pub fn Snapshot.linked_to(s: Snapshot, id: NoteId) -> Vec<NoteId> {
+    let slot = slot_of(s.names, id) ?? return []
+    let found: Vec<NoteId> = []
+    for link in row(s.links.out, slot.at.to_u64()) {
+        if link.to is .Note(to) && to != slot { found.push(s.names.notes.at_view(to).id) }
+    }
+    found.sort_unstable()
+    found.dedup()
+    found
+}
+
+pub fn Snapshot.linking_lines(s: Snapshot, from: NoteId, id: NoteId) -> Vec<u64> {
+    let lines = [linked.link.line for linked in s.links(from) if linked.to == LinkTarget.Note(id)]
+    lines.sort_unstable()
+    lines.dedup()
+    lines
+}
+
+pub fn Snapshot.broken_links(s: Snapshot) -> Vec<(NoteId, OutLink)> {
+    let found: Vec<(NoteId, OutLink)> = []
+    for slot in s.names.notes.ids() {
+        let rows = row(s.links.out, slot.at.to_u64())
+        if !(rows.any { link => link.to is .Missing }) { continue }
+        let links = brief_at(s, slot).links
+        for i in 0..rows.len() {
+            if !(rows[i].to is .Missing) || links[i].kind is .Include { continue }
+            found.push((s.names.notes.at_view(slot).id, links[i].clone()))
+        }
+    }
+    found
+}
+
+pub fn Snapshot.tags(s: Snapshot) -> Vec<TagCount> {
+    [
+        TagCount { tag: piece_of(s.tags.texts, s.tags.rows[at].name).to_owned(), notes: row(s.tags.notes, at).len() }
+        for at in 0..s.tags.rows.len()
+    ]
+}
+
+pub fn Snapshot.tagged(s: Snapshot, tag: str) -> Vec<NoteId> { ids_of(s, notes_tagged(s.tags, tag)) }
+
+priv fn ids_of(s: Snapshot, slots: [u32]) -> Vec<NoteId> { [s.names.notes.at_view(Slot { at }).id for at in slots] }
+
+pub fn Snapshot.digests(s: Snapshot) -> Vec<(NoteId, u64)> { [(note.id, note.digest) for note in s.names.notes.values_view()] }
+
+pub fn Snapshot.tasks_in(s: Snapshot, notes: Vec<NoteId>) -> Vec<(NoteId, Vec<TaskLine>)> needs { std.tasks.Tasks } {
+    std.tasks.par_map(notes) { note => (note, if s.parsed(note) is .Some(meta) { meta.tasks } else { [] }) }
+}
+
+pub fn Snapshot.tasks(s: Snapshot, which: Tasks) -> Vec<TaskItem> needs { std.tasks.Tasks } {
+    let slots = [slot for slot in s.names.notes.ids()]
+    let found: Vec<TaskItem> = []
+    let lists = std.tasks.par_map(slots) { slot => meta_at(s, slot).tasks }
+    for at in 0..slots.len() {
+        for task in lists[at] {
+            if which is .Open && task.done { continue }
+            found.push(TaskItem { note: s.names.notes.at_view(slots[at]).id, task: task.clone() })
+        }
+    }
+    found
+}
+
+pub fn Snapshot.tree(s: Snapshot) -> [TreeNode] from { s } { s.tree.view_of() }
+
+pub fn Snapshot.node_path(s: Snapshot, node: TreeNode) -> view str from { s } { piece_of(s.names.texts, node.path) }
+
+pub fn Snapshot.stats(s: Snapshot) -> Stats {
+    let stats = Stats { notes: 0, folders: 0, attachments: 0, bytes: 0 }
+    for node in s.tree {
+        match node.kind {
+            .Note => { stats.notes += 1 }
+            .Folder => { stats.folders += 1 }
+            .Attachment => { stats.attachments += 1 }
+            .Other => {}
+        }
+    }
+    for file in s.names.files.values_view() { stats.bytes += file.stamp.size }
+    for note in s.names.notes.values_view() {
+        if !is_canvas(piece_of(s.names.texts, note.path)) { stats.bytes += note.stamp.size }
+    }
+    stats
+}
+
+priv fn owned_path(s: Snapshot, id: NoteId) -> Option<str> {
+    let slot = slot_of(s.names, id)?
+    .Some(note_path(s.names, slot).to_owned())
+}

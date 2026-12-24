@@ -1,0 +1,204 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Words {
+    pub note: NoteId
+    pub at: Span
+    pub text: str
+}
+
+pub fn Vault.link_words(mut v: Vault, to: NoteId, words: Vec<Words>, style: LinkStyle, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let path = path_in(v, to)?
+    let held = hold(v)
+    defer release_snapshot(held)
+    let planned = held.with { s => with_links(v.site, s, path, words, style) }
+    write_planned(mut v, .Links { to: path.clone() }, planned) { steps => go_on(steps) }?
+}
+
+pub fn Vault.point_links(mut v: Vault, key: str, to: str, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    defer release_snapshot(held)
+    if !(held.with { s => s.note_at(to) is .Some(_) || s.file_at(to) is .Some(_) }) { fail VaultError.Io(std.sys.io(.NotFound, to)) }
+    let planned = held.with { s => with_targets(v.site, s, key, to) }
+    write_planned(mut v, .Links { to: to[..].clone() }, planned) { steps => go_on(steps) }?
+}
+
+@derive(Eq, Show)
+pub struct Undo {
+    priv texts: Vec<WrittenText>
+    priv made: Vec<MadeNote> = []
+    priv gone: Vec<MadeNote> = []
+}
+
+pub fn Undo.len(u: Undo) -> u64 { u.texts.len() }
+
+@derive(Eq, Show)
+priv struct WrittenText {
+    priv note: NoteId
+    priv back: PlannedText
+}
+
+pub fn Vault.undo(mut v: Vault, undo: Undo, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    defer release_snapshot(held)
+    let texts = held.with { s => [PlannedText { path: owned_path(s, text.note) ?? text.back.path.clone(), ..text.back.clone() } for text in undo.texts] }
+    let made = held.with { s => [MadeNote { path: owned_path(s, one.note) ?? one.path.clone(), ..one.clone() } for one in undo.made] }
+    let planned = held.with { s => planned_again(v.site, s, texts) }
+    let files = [GoneFile { path: one.path.clone(), hash: text_hash(one.text) } for one in made]
+    let touched = made_again(v, undo.gone)?
+    let journal = begin(v.site, .Undo, [], planned, files)?
+    let backs = ways_back(planned)
+    let report = BulkReport {}
+    write_all(v, planned, mut report, mut touched) { steps => go_on(steps) }
+    trash_gone(v, .Undo, files, mut report, mut touched)
+    end(journal, report)
+    look_again(mut v, touched, Map.new())
+    let again = [MadeNote { note: id_in(v, one.path)?, ..one.clone() } for one in undo.gone]
+    if report.trashed.is_empty() { made.clear() }
+    report.undo = undo_of(backs, report, again, made)
+    report
+}
+
+priv fn write_planned(mut v: Vault, what: BulkChange, move planned: Planned, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let journal = begin(v.site, what, [], planned, [])?
+    let backs = ways_back(planned)
+    let report = BulkReport {}
+    let touched: Vec<str> = []
+    write_all(v, planned, mut report, mut touched) { steps => go_on(steps) }
+    end(journal, report)
+    look_again(mut v, touched, Map.new())
+    report.undo = undo_of(backs, report, [], [])
+    report
+}
+
+priv fn undo_of(backs: Vec<WrittenText>, report: BulkReport, move made: Vec<MadeNote>, move gone: Vec<MadeNote>) -> Option<Undo> {
+    let written: Set<NoteId> = Set.new()
+    for note in report.rewritten { let _ = written.insert(note.note) }
+    let texts = [text.clone() for text in backs if written.contains(text.note)]
+    if texts.is_empty() && made.is_empty() && gone.is_empty() { .None } else { .Some(Undo { texts, made, gone }) }
+}
+
+priv fn ways_back(p: Planned) -> Vec<WrittenText> { [WrittenText { note: w.note, back: way_back(w) } for w in p.rewrites] }
+
+priv fn way_back(w: Rewrite) -> PlannedText {
+    PlannedText { path: w.path.clone(), seen: text_hash(w.change.text), text: text_hash(w.change.seen), edits: turned_back(w.change.seen, w.edits) }
+}
+
+priv fn turned_back(text: str, edits: Vec<Edit>) -> Vec<Edit> {
+    let sorted = edits.clone()
+    sorted.sort_by { a, b => a.at.from.cmp(b.at.from) }
+    let out: Vec<Edit> = []
+    let (read, written): (u64, u64) = (0, 0)
+    for edit in sorted {
+        if edit.at.from < read { continue }
+        let from = written + (edit.at.from - read)
+        let to = from + edit.text.len()
+        out.push(Edit { at: Span { from, to }, text: edit.at.of(text).to_owned() })
+        read = edit.at.to
+        written = to
+    }
+    out
+}
+
+priv fn with_links(site: Site, s: Snapshot, path: str, words: Vec<Words>, style: LinkStyle) -> Planned needs { std.sys.Fs, std.tasks.Tasks } {
+    let notes: Vec<NoteId> = []
+    let places: Map<NoteId, Vec<Words>> = Map.new()
+    for one in words {
+        let there = places.get_cloned(one.note) ?? []
+        if there.is_empty() { notes.push(one.note) }
+        there.push(one.clone())
+        places.insert(one.note, there)
+    }
+    let paths = [owned_path(s, note) ?? "" for note in notes]
+    let read = std.tasks.par_map([i for i in 0..notes.len()]) { i => try link_in(site, s, notes[i], paths[i], path, places.get_cloned(notes[i]) ?? [], style) }
+    planned(paths, read)
+}
+
+priv fn link_in(site: Site, s: Snapshot, note: NoteId, path: str, to: str, words: Vec<Words>, style: LinkStyle) -> Option<Rewrite> needs { std.sys.Fs } fails { VaultError } {
+    if path.is_empty() { fail VaultError.UnknownNote(note) }
+    if is_canvas(path) { fail VaultError.NoText(path[..].clone()) }
+    let seen = text_at_path(site, path)?
+    let tables = tables_of(seen)
+    let edits: Vec<Edit> = []
+    for one in words {
+        if seen.get_view(one.at.from, one.at.to) != .Some(one.text[..]) { fail VaultError.Conflict { path: path[..].clone(), copy: .None } }
+        let link = s.link_to(note, to, one.text, style)
+        edits.push(Edit { at: one.at, text: if is_in_table(tables, one.at.from) { link.replace("|", "\\|") } else { link } })
+    }
+    .Some(rewrite_of(note, path, seen, edits, 0))
+}
+
+priv fn rewrite_of(note: NoteId, path: str, seen: str, edits: Vec<Edit>, lost: u64) -> Rewrite {
+    let text = with_edits(seen, edits.clone())
+    Rewrite { note, path: path[..].clone(), change: TextChange { seen: seen[..].clone(), text }, changes: edits.len(), edits: edits.clone(), lost }
+}
+
+priv fn is_in_table(spans: [Span], at: u64) -> bool {
+    let next = std.slice.partition_point(spans) { span => span.to <= at }
+    next < spans.len() && spans[next].from <= at
+}
+
+priv fn tables_of(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if !text.contains("|") { return out }
+    let open: Option<u64> = .None
+    let (at, before): (u64, Option<u64>) = (0, .None)
+    while at < text.len() {
+        let end = std.num.min(text.find_byte_in(at, text.len(), '\n') + 1, text.len())
+        let line: view str = text[at..end]
+        if open is .Some(from) && is_blank(line) {
+            out.push(Span { from, to: at })
+            open = .None
+        }
+        if open is .None && before is .Some(from) && is_table_rule(line) { open = .Some(from) }
+        before = if line.contains("|") { .Some(at) } else { .None }
+        at = end
+    }
+    if open is .Some(from) { out.push(Span { from, to: text.len() }) }
+    out
+}
+
+priv fn is_table_rule(line: str) -> bool {
+    line.contains("|") && line.contains("-") && line.skip_bytes(0) { b => b == '|' || b == '-' || b == ':' || b == ' ' || b == '\t' || b == '>' || b == '\r' || b == '\n' } == line.len()
+}
+
+priv fn with_targets(site: Site, s: Snapshot, key: str, to: str) -> Planned needs { std.sys.Fs, std.tasks.Tasks } {
+    let notes: Vec<NoteId> = []
+    for (note, link) in s.broken_links() {
+        if (notes.is_empty() || notes[notes.len() - 1] != note) && broken_key(parent_dir(s.path(note) ?? ""), link.target) == key { notes.push(note) }
+    }
+    let paths = [owned_path(s, note) ?? "" for note in notes]
+    let read = std.tasks.par_map([i for i in 0..notes.len()]) { i => try point_in(site, s, notes[i], paths[i], key, to) }
+    planned(paths, read)
+}
+
+priv fn point_in(site: Site, s: Snapshot, note: NoteId, path: str, key: str, to: str) -> Option<Rewrite> needs { std.sys.Fs } fails { VaultError } {
+    let seen = text_at_path(site, path)?
+    let folder = parent_dir(path)
+    if is_canvas(path) {
+        let nodes = file_nodes(seen) ?? []
+        let edits = [Edit { at: node.at, text: std.json.encode(to[..].clone()) } for node in nodes if resolve_in_canvas(s.names, node.file) is .Missing && broken_key(folder, node.file) == key]
+        return if edits.is_empty() { .None } else { .Some(rewrite_of(note, path, seen, edits, 0)) }
+    }
+    let from = origin_of(s.names, slot_of(s.names, note) ?? fail VaultError.UnknownNote(note))
+    let (edits, lost): (Vec<Edit>, u64) = ([], 0)
+    for span in link_spans(seen) {
+        if span.target.is_empty() || !(resolve_link(s.names, from, span.target).to is .Missing) || broken_key(folder, span.target) != key { continue }
+        if written_as(s.names, from, span, wished_form(seen, span), seen, to) is .Some(target) {
+            edits.push(Edit { at: span.target_range, text: target })
+        } else {
+            lost += 1
+        }
+    }
+    if edits.is_empty() { return if lost > 0 { fail VaultError.StillLinked(to[..].clone()) } else { .None } }
+    .Some(rewrite_of(note, path, seen, edits, lost))
+}
+
+priv fn wished_form(text: str, span: LinkSpan) -> WrittenForm {
+    let form = form_of(text, span, .Nothing)
+    if span.plain || form is .SlashRoot | .DotFolder { form } else { .FromFolder }
+}

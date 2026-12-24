@@ -1,0 +1,117 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub struct OddlyWritten {}
+
+pub fn property_edits(text: str, name: str, to: Option<PropValue>) -> Vec<Edit> fails { OddlyWritten } {
+    let before = parse(text).props
+    let wanted = before.clone()
+    let edits: Vec<Edit> = match (prop_named(before, name), to) {
+        (.None, .None) => return []
+        (.None, .Some(value)) => {
+            wanted.push(Property { name: name.clone(), value: value.clone() })
+            [added(text, name, value)?]
+        }
+        (.Some(at), _) => {
+            let props = written_props(text)
+            if props.len() != before.len() || props[at].name != before[at].name { fail OddlyWritten {} }
+            if to is .Some(value) {
+                wanted[at].value = value.clone()
+                value_edits(text, props[at], value)?
+            } else {
+                let _ = (try wanted.remove(at)).ok()
+                [removed(text, props[at])]
+            }
+        }
+    }
+    if parse(with_edits(text, edits.clone())).props != wanted { fail OddlyWritten {} }
+    edits
+}
+
+pub fn prop_named(props: [Property], name: str) -> Option<u64> from {} {
+    for at in 0..props.len() { if props[at].name == name { return .Some(at) } }
+    let folded = fold_name(name)
+    for at in 0..props.len() { if fold_name(props[at].name) == folded { return .Some(at) } }
+    .None
+}
+
+priv fn first_ending(text: str) -> str { if line_end(text, 0).next - line_end(text, 0).to == 2 { "\r\n" } else { "\n" } }
+
+priv fn value_lines(value: PropValue, deep: str, end: str) -> str fails { OddlyWritten } {
+    match value {
+        .Null => ""
+        .List(items) if !items.is_empty() => {
+            let lines = ""
+            for item in items { lines.push("$end$deep- ${plain_value(item)?}") }
+            lines
+        }
+        .List(_) => " []"
+        _ => " ${plain_value(value)?}"
+    }
+}
+
+priv fn plain_value(value: PropValue) -> str fails { OddlyWritten } {
+    match value {
+        .Bool(is_on) => if is_on { "true" } else { "false" }
+        .Number(n) => format_number(n)
+        .Text(text) => yaml_text(text)
+        .Null | .List(_) | .Map(_) => fail OddlyWritten {}
+    }
+}
+
+priv fn added(text: str, name: str, value: PropValue) -> Edit fails { OddlyWritten } {
+    let end = first_ending(text)
+    let line = "${yaml_text(name)}:${value_lines(value, "  ", end)?}$end"
+    if front_matter(text) is .Some(front) { return Edit { at: Span { from: front.to, to: front.to }, text: line } }
+    Edit { at: Span { from: 0, to: 0 }, text: "---$end$line---$end" }
+}
+
+priv fn said_end(text: str, prop: WrittenProp) -> LineEnd {
+    let last = line_end(text, prop.lines.from)
+    let at = last.next
+    while at < prop.lines.to {
+        let end = line_end(text, at)
+        if !is_blank_or_comment(text[at..end.to]) { last = end }
+        at = end.next
+    }
+    last
+}
+
+priv fn removed(text: str, prop: WrittenProp) -> Edit {
+    let gone = Span { from: prop.lines.from, to: said_end(text, prop).next }
+    if front_matter(text) is .Some(front) && trimmed(text[front.from..gone.from]).is_empty() && trimmed(text[gone.to..front.to]).is_empty() {
+        return Edit { at: Span { from: 0, to: front.after }, text: "" }
+    }
+    Edit { at: gone, text: "" }
+}
+
+priv fn value_edits(text: str, prop: WrittenProp, value: PropValue) -> Vec<Edit> fails { OddlyWritten } {
+    let first = line_end(text, prop.lines.from)
+    let colon = skip_white_back(text, prop.lines.from, prop.value)
+    let end = first_ending(text)
+    match (prop.form, value) {
+        (.Other, _) => fail OddlyWritten {}
+        (.Flow, .List(items)) => {
+            let words: Vec<str> = []
+            for item in items { words.push(plain_value(item)?) }
+            [Edit { at: uncommented(text, prop.value, first.to), text: "[${std.text.join(words, ", ")}]" }]
+        }
+        (.Block, .List(items)) if !items.is_empty() => {
+            let from = prop.items[0].lines.from
+            let deep = " ".repeat(indent_of(text[from..prop.items[0].lines.to]))
+            let lines = value_lines(value, deep, end)?
+            [Edit { at: Span { from, to: said_end(text, prop).next }, text: "${lines[end.len()..]}$end" }]
+        }
+        (.Block, _) => [Edit { at: Span { from: colon, to: said_end(text, prop).to }, text: value_lines(value, "  ", end)? }]
+        (.Empty, .List(items)) if !items.is_empty() => {
+            let lines = value_lines(value, "  ", end)?
+            [Edit { at: Span { from: first.to, to: first.to }, text: lines }]
+        }
+        (.Empty, _) => [Edit { at: Span { from: colon, to: colon }, text: value_lines(value, "  ", end)? }]
+        (.Line | .Flow, _) => {
+            let old = Span { from: colon, to: uncommented(text, prop.value, first.to).to }
+            let lines = value_lines(value, "  ", end)?
+            if value is .List(items) && !items.is_empty() { [Edit { at: old, text: "" }, Edit { at: Span { from: first.to, to: first.to }, text: lines }] } else { [Edit { at: old, text: lines }] }
+        }
+    }
+}

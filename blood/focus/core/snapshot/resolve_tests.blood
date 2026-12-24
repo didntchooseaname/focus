@@ -1,0 +1,115 @@
+namespace focus.core
+
+priv fn listed(paths: Vec<str>) -> Listing {
+    let notes: Vec<NoteEntry> = []
+    let files: Vec<FileEntry> = []
+    let stamp = Stamp { size: 0, modified: std.time.Timestamp { ns: 0 } }
+    for written in paths {
+        let open = written.find_byte_in(0, written.len(), '[')
+        let path = trimmed(written[..open]).to_owned()
+        let aliases: Vec<str> = []
+        if open < written.len() {
+            let names: str = written[open + 1..written.len() - 1].clone()
+            aliases = names.split(",")
+        }
+        if is_markdown(path) || is_canvas(path) {
+            notes.push(NoteEntry {
+                id: NoteId { raw: notes.len().to_u32() * 3 }
+                path: path.clone()
+                title: stem(path).to_owned()
+                stamp
+                digest: 0
+                outside: false
+                brief: Brief { aliases: move aliases }
+                packed: PackedAt { block: 0, from: 0, to: 0 }
+            })
+        }
+        if !is_markdown(path) { files.push(FileEntry { path: move path, stamp, outside: false }) }
+    }
+    listing_of(notes, files, [], [])
+}
+
+priv fn led(l: Listing, from: str, target: str) -> str {
+    let found = resolve_link(l, origin_of(l, slot_at_path(l, from) ?? Slot { at: 0 }), target)
+    let to: view str = match found.to {
+        .Note(slot) => note_path(l, slot)
+        .File(slot) => path_of_file(l, slot)
+        .External => "external"
+        .Missing => "missing"
+    }
+    "$to ${found.via}"
+}
+
+test "a link finds a path from its folder, then from the root, then a name, then an alias" {
+    let l = listed(["a/one.md", "a/two.md", "two.md", "b/deep/three.md [Trois,Third]", "img/pic.png", "a/pic2.png"])
+    assert led(l, "a/one.md", "two") == "a/two.md Via.FromFolder"
+    assert led(l, "a/one.md", "/two") == "two.md Via.FromRoot"
+    assert led(l, "a/one.md", "../two.md") == "two.md Via.FromFolder"
+    assert led(l, "a/one.md", "b/deep/three") == "b/deep/three.md Via.FromRoot"
+    assert led(l, "a/one.md", "THREE") == "b/deep/three.md Via.Name"
+    assert led(l, "a/one.md", "deep/three") == "b/deep/three.md Via.Name"
+    assert led(l, "a/one.md", "ree/three") == "missing Via.Nothing"
+    assert led(l, "a/one.md", "trois") == "b/deep/three.md Via.Alias"
+    assert led(l, "a/one.md", "pic.png") == "img/pic.png Via.Name"
+    assert led(l, "a/one.md", "pic2.png") == "a/pic2.png Via.FromFolder"
+    assert led(l, "a/one.md", "pic") == "missing Via.Nothing"
+    assert led(l, "a/one.md", "") == "a/one.md Via.Itself"
+    assert led(l, "a/one.md", "https://example.org/two") == "external Via.Nothing"
+    assert led(l, "a/one.md", "../../../two") == "missing Via.Nothing"
+}
+
+test "of several notes with one name, the closest is taken" {
+    let l = listed(["x/note.md", "x/y/note.md", "z/w/note.md", "note2.md", "z/q/r/from.md", "x/y/z/from.md"])
+    assert led(l, "x/y/z/from.md", "note") == "x/y/note.md Via.Name"
+    assert led(l, "z/q/r/from.md", "note") == "z/w/note.md Via.Name"
+    assert led(l, "note2.md", "note") == "x/note.md Via.Name"
+}
+
+test "a folder that starts like another one is not the same" {
+    let l = listed(["ab/note.md", "a/b/c/note.md", "a/from.md"])
+    assert shared_folders("a", "ab/note.md") == 0
+    assert shared_folders("a/b", "a/b/note.md") == 2
+    assert shared_folders("a/bc", "a/b/note.md") == 1
+    assert shared_folders("", "a/note.md") == 0
+    assert led(l, "a/from.md", "note") == "a/b/c/note.md Via.Name"
+}
+
+test "names are the same in any case and with any sigma" {
+    let l = listed(["Notes/Été.md", "ΛΌΓΟΣ.md", "from.md"])
+    assert led(l, "from.md", "ÉTÉ") == "Notes/Été.md Via.Name"
+    assert led(l, "from.md", "λόγος") == "ΛΌΓΟΣ.md Via.FromFolder"
+}
+
+test "a canvas is found as a file, and its nodes name files by their path alone" {
+    let l = listed(["maps/board.canvas", "a/one.md", "pic.png"])
+    assert led(l, "a/one.md", "board.canvas") == "maps/board.canvas Via.Name"
+    assert resolve_in_canvas(l, "a/one.md") is .Note(_)
+    assert resolve_in_canvas(l, "pic.png") is .File(_)
+    assert resolve_in_canvas(l, "one.md") is .Missing
+    assert resolve_in_canvas(l, "https://example.org") is .External
+}
+
+test "names that share their first eight bytes are told apart" {
+    let l = listed(["longname-a.md", "longname-b.md", "longname.md", "longnam.md", "from.md"])
+    for name in ["longname-a", "longname-b", "longname", "longnam"] {
+        assert led(l, "from.md", name) == "$name.md Via.FromFolder"
+    }
+    assert led(l, "from.md", "longname-") == "missing Via.Nothing"
+}
+
+test "of two files that differ by case alone, a link leads to the one it names" {
+    let l = listed(["in/Two.md", "in/two.md", "in/Pic.png", "in/pic.png", "in/from.md", "from.md"])
+    for name in ["Two", "two"] {
+        for link in [name.clone(), "$name.md", "/in/$name", "../in/./$name.md"] { assert led(l, "in/from.md", link).starts_with("in/$name.md ") }
+        assert led(l, "from.md", "in/$name") == "in/$name.md Via.FromFolder"
+    }
+    assert led(l, "from.md", "in/pic.png") == "in/pic.png Via.FromFolder" && led(l, "in/from.md", "Pic.png") == "in/Pic.png Via.FromFolder"
+    assert led(l, "from.md", "in/TWO") == "in/Two.md Via.FromFolder"
+}
+
+test "a file that is named whole is found before a note whose extension is left out" {
+    let l = listed(["pic.png", "pic.png.md", "a/board.canvas", "board.canvas.md", "README", "README.md", "v1.2.md", "from.md"])
+    assert led(l, "from.md", "pic.png") == "pic.png Via.FromFolder" && led(l, "from.md", "pic.png.md") == "pic.png.md Via.FromFolder"
+    assert led(l, "a/board.canvas", "board.canvas") == "a/board.canvas Via.FromFolder"
+    assert led(l, "from.md", "README") == "README.md Via.FromFolder" && led(l, "from.md", "v1.2") == "v1.2.md Via.FromFolder"
+}

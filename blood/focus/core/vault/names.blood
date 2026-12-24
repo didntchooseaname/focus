@@ -1,0 +1,100 @@
+namespace focus.core
+
+priv const TRASH: str = ".trash"
+
+priv fn path_inside(site: Site, path: str, kind: walk.EntryKind) -> str fails { VaultError } {
+    let inside = if path.starts_with("/") { inside_path(site, path) ?? "" } else { path[..].clone() }
+    let plain = normalize(inside) ?? ""
+    if plain.is_empty() { fail VaultError.OutsideVault(path[..].clone()) }
+    if leaves_out(site.rules, plain, kind) { fail VaultError.LeftOut(plain) }
+    plain
+}
+
+priv fn is_taken(whole: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(whole)) is .Ok(_) }
+
+priv fn is_real(site: Site, dir: str) -> bool needs { std.sys.Fs } {
+    let whole = std.path.join(site.root, dir)
+    dir.is_empty() || (try std.sys.Fs.resolve(whole)).ok() == .Some(whole)
+}
+
+priv fn is_free_for(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let .Ok(there) = try std.sys.Fs.stat(to) else { return true }
+    is_same_name(from, to) && (try std.sys.Fs.stat(from)) is .Ok(here) && here.file_id() is .Some(id) && there.file_id() == .Some(id)
+}
+
+priv fn is_same_name(a: str, b: str) -> bool { a != b && fold_name(a) == fold_name(b) }
+
+priv fn make_folder(site: Site, path: str) -> Option<str> needs { std.sys.Fs } fails { VaultError } {
+    let first: Option<str> = .None
+    let at = path[..].clone()
+    while !at.is_empty() && !is_taken(std.path.join(site.root, at)) {
+        first = .Some(at.clone())
+        at = parent_dir(at).to_owned()
+    }
+    if !is_real(site, at) { fail VaultError.OutsideVault(at) }
+    if first is .Some(made) {
+        io(try std.sys.Fs.make_dir_all(std.path.join(site.root, path)))?
+        let named = path[..].clone()
+        while named.len() >= made.len() {
+            io(try sync_folder_of(std.path.join(site.root, named)))?
+            named = parent_dir(named).to_owned()
+        }
+    }
+    first
+}
+
+priv fn give_name(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_same_name(from, to) && is_free_for(from, to) { return std.sys.Fs.rename(from, to)? }
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))
+    if linked is .Ok(_) {
+        sync_folder_of(to)?
+        return std.sys.Fs.remove(from)?
+    }
+    if is_taken(to) { fail std.sys.io(.Exists, to) }
+    std.sys.Fs.rename(from, to)?
+}
+
+priv struct Moved { priv kind: std.sys.FileKind, priv made: Option<str> }
+
+priv fn move_path(site: Site, from: str, to: str) -> Moved needs { std.sys.Fs } fails { VaultError } {
+    let old = std.path.join(site.root, from)
+    let new = std.path.join(site.root, to)
+    let stat = io(try std.sys.Fs.stat(old))?
+    if !is_real(site, parent_dir(from).to_owned()) { fail VaultError.OutsideVault(from[..].clone()) }
+    let made = make_folder(site, parent_dir(to).to_owned())?
+    if !is_free_for(old, new) { fail VaultError.Exists(to[..].clone()) }
+    io(if stat.kind is .Dir { try std.sys.Fs.rename(old, new) } else { try give_name(old, new) })?
+    io(try sync_folder_of(new))?
+    io(try sync_folder_of(old))?
+    Moved { kind: stat.kind, made }
+}
+
+@derive(Eq, Show)
+pub struct Trashed {
+    pub path: str
+    pub unfollowed: Option<std.sys.IoError>
+}
+
+priv fn trash_path(site: Site, history: Option<focus.history.History>, path: str) -> Trashed needs { std.sys.Fs } fails { VaultError } {
+    let to = free_path(site, TRASH, file_name(path).to_owned(), 0)
+    let moved = move_path(site, path, to)?
+    let followed = try follow_move(history, path, to, moved.kind)
+    Trashed { path: to, unfollowed: followed.err() }
+}
+
+priv fn follow_move(history: Option<focus.history.History>, from: str, to: str, kind: std.sys.FileKind) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(kept) = history else { return }
+    if kind is .Dir { kept.move_folder(from, to)? } else { kept.move_note(from, to)? }
+}
+
+priv fn free_path(site: Site, dir: str, name: str, start: u64) -> str needs { std.sys.Fs } {
+    let base = stem(name)
+    let extension = name[base.len()..]
+    let number = start
+    while true {
+        let path = join(dir, if number == 0 { name[..].clone() } else { "$base $number$extension" })
+        if !is_taken(std.path.join(site.root, path)) { return path }
+        number += 1
+    }
+    ""
+}

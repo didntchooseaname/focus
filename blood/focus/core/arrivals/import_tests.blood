@@ -1,0 +1,140 @@
+namespace focus.core
+
+priv fn imported(mut v: Vault, sources: Vec<str>, into: str, mode: ImportMode) -> ImportReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let r = v.reader()
+    defer r.release()
+    let import = r.start_import(sources, into, mode)?
+    import.run { _ => true }
+    v.finish_import(import) { _ => true }
+}
+
+priv fn put_out(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files {
+        let whole = "/out/$path"
+        std.sys.Fs.make_dir_all(parent_dir(whole))?
+        std.sys.Fs.write(whole, std.bytes.of_str(text))?
+    }
+}
+
+priv fn in_trash() -> u64 needs { std.sys.Fs } { ((try std.sys.Fs.list("/v/.trash")).ok() ?? []).len() }
+
+test "files and folders come whole, beside what has their names, and are known at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "# Box\n")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        put_out([("Box.md", "# Other\n"), ("Notes/a.md", "# A\n"), ("Notes/deep/b.md", "[[a]]"), ("Notes/.hidden", "h")])?
+        let report = imported(mut v, ["/out/Box.md", "/out/Notes"], "Labs", .Copy)?
+        assert report.brought == [Brought { from: "/out/Box.md", path: "Labs/Box 1.md" }, Brought { from: "/out/Notes", path: "Labs/Notes" }]
+        assert (report.files, report.bytes) == (4, 18) && report.skipped.is_empty() && report.left.is_empty() && in_trash() == 0
+        assert read("/v/Labs/Box.md") == "# Box\n" && read("/v/Labs/Box 1.md") == "# Other\n" && read("/out/Notes/a.md") == "# A\n"
+        assert r.read { s => s.linked_from(s.note_at("Labs/Notes/a.md") ?? NoteId { raw: 0 }).len() } == 1
+        assert imported(mut v, ["/out/Notes"], "Labs", .Copy)?.brought[0].path == "Labs/Notes 1"
+        assert imported(mut v, ["/v/Labs/Box.md"], "", .Copy)?.brought[0].path == "Box.md"
+        for (into, why) in [(".obsidian", VaultError.LeftOut(".obsidian")), ("../out", .OutsideVault("../out")), ("Labs/Box.md", .NotAFolder("/v/Labs/Box.md"))] {
+            assert (try imported(mut v, ["/out/Box.md"], into, .Copy)).err() == .Some(why.clone())
+        }
+    }
+}
+
+test "what moves is removed where it was, once it is in the vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "[s](../S.md)"), ("S.md", "[[Box]] [b](Labs/Box.md)"), ("Red/x.md", "")])?
+        defer v.release()
+        put_out([("Notes/a.md", "A"), ("Notes/deep/b.md", "B"), ("one.png", "1")])?
+        let report = imported(mut v, ["/out/Notes", "/out/one.png", "/v/Labs/Box.md", "/v/S.md"], "Red", .Move)?
+        assert [one.path.clone() for one in report.brought] == ["Red/Notes", "Red/one.png", "Red/Box.md", "Red/S.md"] && report.skipped.is_empty()
+        assert std.sys.Fs.list("/out")?.is_empty() && read("/v/Red/Notes/deep/b.md") == "B"
+        assert read("/v/Red/Box.md") == "[s](S.md)" && read("/v/Red/S.md") == "[[Box]] [b](Box.md)" && report.moved.len() == 2
+        assert imported(mut v, ["/v/Red/x.md"], "Red", .Move)? == ImportReport {}
+    }
+}
+
+test "a stopped import leaves nothing of what it had not finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "x")])?
+        defer v.release()
+        put_out([("many/n$i.md", "x") for i in 0..200])?
+        put_out([("first.md", "1"), ("last.md", "3")])?
+        let r = v.reader()
+        defer r.release()
+        for mode in [ImportMode.Copy, .Move] {
+            put_out([("first.md", "1")])?
+            let import = r.start_import(["/out/first.md", "/out/many", "/out/last.md"], "", mode)?
+            import.run { progress => progress.files < 100 }
+            let report = v.finish_import(import) { _ => true }
+            assert report.left == ["/out/many", "/out/last.md"] && (report.files, report.brought.len()) == (1, 1) && in_trash() == 0
+            assert std.sys.Fs.list("/out/many")?.len() == 200 && !std.sys.Fs.exists("/v/many")?
+        }
+    }
+}
+
+test "a folder cannot go into itself, and neither can one with the vault in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a/b/c.md", "x")])?
+        defer v.release()
+        for (source, into) in [("/v/a", "a/b"), ("/v/a", "a"), ("/v", ""), ("/", "a"), ("/v", "a")] {
+            for mode in [ImportMode.Copy, .Move] {
+                let report = imported(mut v, [source.clone()], into, mode)?
+                assert report.brought.is_empty() && report.skipped.len() == 1
+            }
+        }
+        let gone = imported(mut v, ["/nowhere.md"], "", .Copy)?
+        assert gone.skipped.len() == 1 && gone.skipped[0].why is .Failed(.Io(_))
+    }
+}
+
+test "an import follows no link out of what was given, and moves no more than that" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-import")?
+        defer { let _ = try folder.close() }
+        let root = std.sys.Fs.resolve(folder.path())?
+        for name in ["v", "given/in", "real"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        for (path, text) in [("secret.txt", "out of reach"), ("given/a.md", "A"), ("given/in/b.md", "B"), ("real/c.md", "C")] { std.sys.Fs.write("$root/$path", std.bytes.of_str(text))? }
+        for (target, link) in [("$root/secret.txt", "given/out.txt"), ("a.md", "given/again.md"), ("$root/given", "given/loop"), ("nowhere", "given/dangling"), ("$root/real", "shortcut")] {
+            std.sys.Fs.symlink(target, "$root/$link")?
+        }
+        let v = Vault.open("$root/v", VaultOptions {})?
+        defer v.release()
+        let report = imported(mut v, ["$root/given", "$root/shortcut"], "", .Move)?
+        let skipped = [(file_name(one.path).to_owned(), one.why.clone()) for one in report.skipped]
+        assert skipped == [("dangling", SkipReason.Link), ("loop", .Link), ("out.txt", .Link), ("given", .Stays)]
+        assert std.sys.Fs.read_text("$root/v/given/again.md")? == "A" && std.sys.Fs.read_text("$root/v/shortcut/c.md")? == "C"
+        assert [entry.name.clone() for entry in std.sys.Fs.list("$root/v/given")?].len() == 3
+        let left = [entry.name.clone() for entry in std.sys.Fs.list("$root/given")?]
+        left.sort()
+        assert left == ["dangling", "loop", "out.txt"] && std.sys.Fs.read_text("$root/secret.txt")? == "out of reach"
+        assert std.sys.Fs.read_text("$root/real/c.md")? == "C" && !std.sys.Fs.exists("$root/shortcut")?
+    }
+}
+
+priv layer CutImport: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        for folder in ["/v", "/out/n/deep"] { std.sys.Fs.make_dir_all(folder)? }
+        for (path, text) in [("a.md", "one"), ("deep/b.md", "two")] { std.sys.Fs.write_durable("/out/n/$path", text, .Stable)? }
+        for folder in ["/", "/v", "/out", "/out/n", "/out/n/deep"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try brought_in()).ok() != .Some(0) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        has_both(if std.sys.Fs.exists("/v/n")? { "/v/n" } else { "/out/n" })
+    }
+}
+
+priv fn has_both(at: str) -> bool needs { std.sys.Fs } { read("$at/a.md") == "one" && read("$at/deep/b.md") == "two" }
+
+priv fn brought_in() -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions {})?
+    defer v.release()
+    imported(mut v, ["/out/n"], "", .Move)?.skipped.len()
+}
+
+test "wherever a move into the vault is cut, the folder is whole in one of its places" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutImport } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.edges() > 10
+    assert sweep.first_bad() == (0, false) && sweep.passed()
+}

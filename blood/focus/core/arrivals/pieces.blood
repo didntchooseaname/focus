@@ -1,0 +1,58 @@
+namespace focus.core
+
+priv const PIECE: u64 = 8 << 20
+
+priv fn read_of<T: ?Discard>(move result: Result<T, std.sys.IoError>) -> T fails { SkipReason } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => fail SkipReason.Failed(.Io(error))
+    }
+}
+
+priv fn copied_by_pieces(from: str, to: str, most: u64, sum: ImportProgress, go_on: ImportProgress -> bool) -> Option<u64>
+    needs { std.sys.Fs } fails { SkipReason } {
+    let source = read_of(try std.sys.Fs.open(from, .ReadNonBlockNoFollow))?
+    defer std.sys.Fs.close_quiet(move source)
+    let stat = read_of(try std.sys.Fs.stat_fd(source))?
+    if !(stat.kind is .File) { fail SkipReason.Special }
+    if stat.len > most { fail SkipReason.TooLarge { size: stat.len, most } }
+    let copy = read_of(try create(to, stat.mode.to_u32() & RIGHTS | OWN_WRITE))?
+    defer std.sys.Fs.close_quiet(move copy)
+    let piece = std.bytes.Bytes.with_capacity(std.num.min(stat.len, PIECE))
+    let done: u64 = 0
+    loop {
+        piece.clear()
+        let got = read_of(try std.sys.Fs.read_at(source, done, PIECE, mut piece))?
+        if got == 0 { break }
+        done += got
+        if done > most { fail SkipReason.TooLarge { size: done, most } }
+        read_of(try std.sys.Fs.write_all(copy, piece.view_of()))?
+        if !go_on(ImportProgress { files: sum.files, bytes: sum.bytes + done }) { return .None }
+    }
+    read_of(try std.sys.Fs.sync(copy, .Stable))?
+    .Some(done)
+}
+
+priv const OWN_WRITE: u32 = 0o200
+
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } { (try same_bytes(a, b)).ok() == .Some(true) }
+
+priv fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let one = std.sys.Fs.open(a, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move one)
+    let other = std.sys.Fs.open(b, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move other)
+    let (here, there) = (std.sys.Fs.stat_fd(one)?, std.sys.Fs.stat_fd(other)?)
+    if !(here.kind is .File && there.kind is .File) || here.len != there.len { return false }
+    let (left, right) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let done: u64 = 0
+    loop {
+        left.clear()
+        right.clear()
+        let got = std.sys.Fs.read_at(one, done, PIECE, mut left)?
+        let _ = std.sys.Fs.read_at(other, done, PIECE, mut right)?
+        if left.view_of() != right.view_of() { return false }
+        if got == 0 { return true }
+        done += got
+    }
+}

@@ -1,0 +1,220 @@
+namespace focus.core
+
+@derive(Copy, Eq, Ord, std.arena.Ordinal)
+priv struct Slot { priv at: u32 }
+
+@derive(Copy, Eq, Ord, std.arena.Ordinal)
+priv struct FileSlot { priv at: u32 }
+
+@derive(Copy, Eq)
+priv struct Piece {
+    priv from: u32
+    priv to: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct Stamp {
+    priv size: u64
+    priv modified: std.time.Timestamp
+}
+
+priv struct NoteEntry {
+    priv id: NoteId
+    priv path: str
+    priv title: str
+    priv stamp: Stamp
+    priv digest: u64
+    priv outside: bool
+    priv brief: Brief
+    priv packed: PackedAt
+}
+
+@derive(Eq)
+priv struct FileEntry {
+    priv path: str
+    priv stamp: Stamp
+    priv outside: bool
+}
+
+@derive(Copy)
+priv struct NoteRow {
+    priv id: NoteId
+    priv path: Piece
+    priv stamp: Stamp
+    priv digest: u64
+    priv outside: bool
+    priv names_files: bool
+    priv packed: PackedAt
+}
+
+@derive(Copy)
+priv struct FileRow {
+    priv path: Piece
+    priv stamp: Stamp
+    priv outside: bool
+}
+
+@derive(Copy, Eq, Ord)
+priv enum KeyKind {
+    NotePath
+    NoteName
+    FilePath
+    FileName
+    Alias
+    CanvasPath
+}
+
+@derive(Copy)
+priv struct NameKey {
+    priv hash: u64
+    priv text: Piece
+    priv owner: u32
+    priv kind: KeyKind
+}
+
+priv struct Listing {
+    priv texts: str = ""
+    priv full: u64 = 0
+    priv notes: std.arena.Arena<Slot, NoteRow> = std.arena.Arena.new()
+    priv files: std.arena.Arena<FileSlot, FileRow> = std.arena.Arena.new()
+    priv folders: Vec<Piece> = []
+    priv not_followed: Vec<Piece> = []
+    priv keys: Rows<NameKey> = Rows {}
+}
+
+priv fn push_piece(mut texts: str, text: str) -> Piece {
+    if texts.len() + text.len() > std.u32.MAX_U64 { return Piece { from: 0, to: 0 } }
+    let from = texts.len().to_u32()
+    texts.push(text)
+    Piece { from, to: texts.len().to_u32() }
+}
+
+@inline
+priv fn piece_of(texts: str, piece: Piece) -> view str from { texts } { texts[piece.from.to_u64()..piece.to.to_u64()] }
+
+priv fn note_path(l: Listing, slot: Slot) -> view str from { l } { piece_of(l.texts, l.notes.at_view(slot).path) }
+priv fn path_of_file(l: Listing, slot: FileSlot) -> view str from { l } { piece_of(l.texts, l.files.at_view(slot).path) }
+
+priv fn listing_of(notes: Vec<NoteEntry>, files: Vec<FileEntry>, folders: Vec<str>, not_followed: Vec<str>) -> Listing {
+    let l = Listing {}
+    let keys: Vec<NameKey> = []
+    for note in notes {
+        let path = push_piece(mut l.texts, note.path)
+        let slot = l.notes.alloc(NoteRow { id: note.id, path, stamp: note.stamp, digest: note.digest, outside: note.outside, names_files: !note.brief.named.is_empty(), packed: note.packed })
+        push_note_keys(mut l.texts, mut keys, note.path, note.brief.aliases, slot)
+    }
+    let order = [i for i in 0..files.len()]
+    order.sort_by { a, b => files[a].path.cmp(files[b].path) }
+    for i in order {
+        let file = files[i]
+        let path = push_piece(mut l.texts, file.path)
+        let slot = l.files.alloc(FileRow { path, stamp: file.stamp, outside: file.outside })
+        push_path_keys(mut l.texts, mut keys, .FilePath, .FileName, file.path, slot.at)
+    }
+    l.folders = push_sorted(mut l.texts, folders)
+    l.not_followed = push_sorted(mut l.texts, not_followed)
+    l.keys = bucketed(l.texts, keys)
+    l.full = l.texts.len()
+    l
+}
+
+priv fn push_note_keys(mut texts: str, mut keys: Vec<NameKey>, path: str, aliases: Vec<str>, slot: Slot) {
+    for alias in aliases {
+        let folded = fold_name(alias)
+        keys.push(key_of(folded, push_piece(mut texts, folded), .Alias, slot.at))
+    }
+    if is_canvas(path) {
+        let folded = fold_name(path)
+        keys.push(key_of(folded, push_piece(mut texts, folded), .CanvasPath, slot.at))
+    } else {
+        push_path_keys(mut texts, mut keys, .NotePath, .NoteName, path, slot.at)
+    }
+}
+
+priv fn bucketed(texts: str, keys: Vec<NameKey>) -> Rows<NameKey> {
+    let count: u64 = 1
+    while count < keys.len() { count *= 2 }
+    let found = grouped(keys, count) { key => bucket_of(key.hash, count) }
+    sort_rows(mut found.items, found.ends) { a, b => key_order(texts, a, b) }
+    found
+}
+
+@inline
+priv fn bucket_of(hash: u64, count: u64) -> u64 { hash & (count - 1) }
+
+priv fn push_sorted(mut texts: str, paths: Vec<str>) -> Vec<Piece> {
+    let sorted = paths.clone()
+    sorted.sort_unstable()
+    [push_piece(mut texts, path) for path in sorted]
+}
+
+priv fn push_path_keys(mut texts: str, mut keys: Vec<NameKey>, whole: KeyKind, last: KeyKind, path: str, owner: u32) {
+    let folded = fold_name(path)
+    let text = push_piece(mut texts, folded)
+    keys.push(key_of(folded, text, whole, owner))
+    if text.from == text.to { return }
+    let name = if last is .NoteName { stem(folded) } else { file_name(folded) }
+    let from = text.from + (folded.len() - file_name(folded).len()).to_u32()
+    keys.push(key_of(name, Piece { from, to: from + name.len().to_u32() }, last, owner))
+}
+
+priv fn key_of(folded: str, text: Piece, kind: KeyKind, owner: u32) -> NameKey { NameKey { hash: hash_of(folded), text, owner, kind } }
+
+priv fn hash_of(folded: str) -> u64 { std.hash.wyhash(folded, 0) }
+
+priv fn key_order(texts: str, a: NameKey, b: NameKey) -> Ordering {
+    a.hash.cmp(b.hash).then(a.kind.cmp(b.kind))
+        .then(piece_of(texts, a.text).cmp(piece_of(texts, b.text)))
+        .then(a.owner.cmp(b.owner))
+}
+
+priv fn keys_named(l: Listing, kind: KeyKind, name: str) -> [NameKey] from { l } {
+    if l.keys.ends.is_empty() { return l.keys.items.view_of()[..0] }
+    let hash = hash_of(name)
+    let bucket = row(l.keys, bucket_of(hash, l.keys.ends.len()))
+    let texts: view str = l.texts
+    let from = bucket.partition_point { key =>
+        key.hash.cmp(hash).then(key.kind.cmp(kind)).then(piece_of(texts, key.text).cmp(name)) is .Less
+    }
+    let to = from
+    while to < bucket.len() {
+        let key = bucket[to]
+        if key.hash != hash || key.kind != kind || piece_of(texts, key.text) != name { break }
+        to += 1
+    }
+    bucket[from..to]
+}
+
+priv fn slot_of(l: Listing, id: NoteId) -> Option<Slot> {
+    let rows = l.notes.values_view()
+    let at = (try rows.binary_search_by { row => row.id.cmp(id) }).ok()?
+    .Some(Slot { at: at.to_u32() })
+}
+
+priv fn slot_at_path(l: Listing, path: str) -> Option<Slot> {
+    for key in keys_named(l, if is_canvas(path) { .CanvasPath } else { .NotePath }, fold_name(path)) {
+        if note_path(l, Slot { at: key.owner }) == path { return .Some(Slot { at: key.owner }) }
+    }
+    .None
+}
+
+priv fn id_at_path(l: Listing, path: str) -> Option<NoteId> {
+    let slot = slot_at_path(l, path)?
+    .Some(l.notes.at_view(slot).id)
+}
+
+priv fn file_at_path(l: Listing, path: str) -> Option<FileSlot> {
+    let rows = l.files.values_view()
+    let texts: view str = l.texts
+    let at = (try rows.binary_search_by { row => piece_of(texts, row.path).cmp(path) }).ok()?
+    .Some(FileSlot { at: at.to_u32() })
+}
+
+priv fn file_entry(l: Listing, slot: FileSlot) -> FileEntry {
+    let row = l.files.at_view(slot)
+    FileEntry { path: piece_of(l.texts, row.path).to_owned(), stamp: row.stamp, outside: row.outside }
+}
+
+priv fn has_piece(l: Listing, sorted: Vec<Piece>, path: str) -> bool {
+    (try sorted.view_of().binary_search_by { piece => piece_of(l.texts, piece).cmp(path) }) is .Ok(_)
+}

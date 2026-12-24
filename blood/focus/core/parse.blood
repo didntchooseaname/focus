@@ -1,0 +1,464 @@
+namespace focus.core
+
+pub fn parse(source: str) -> ParsedMeta {
+    let scan = NoteScan.of(source, .Everything)
+    let meta = move scan.meta
+    for tag in scan.tags { meta.tags.push(tag.of(source).to_owned()) }
+    let names = [name for raw in meta.tags if tag_name(raw) is .Some(name)]
+    let keys = [fold_name(name) for name in names]
+    meta.tags = first_of_each(move names, keys)
+    let named = [at.file.clone() for value in scan.named if named_at(source, value) is .Some(at)]
+    for property in meta.props { push_media(property.value, mut named) }
+    meta.named = named
+    meta.links = [OutLink { kind: span.kind, target: move span.target, anchor: move span.anchor, line: span.line } for span in move scan.links.spans]
+    meta
+}
+
+priv fn link_spans(source: str) -> Vec<LinkSpan> {
+    let scan = NoteScan.of(source, .LinksAndTags)
+    move scan.links.spans
+}
+
+priv fn named_in(source: str) -> Vec<NamedAt> {
+    let scan = NoteScan.of(source, .LinksAndTags)
+    [at for value in scan.named if named_at(source, value) is .Some(at)]
+}
+
+priv fn body_tag_spans(source: str) -> Vec<Span> {
+    let scan = NoteScan.of(source, .LinksAndTags)
+    move scan.tags
+}
+
+priv fn label_spans(source: str) -> Vec<LabelSpan> {
+    let scan = NoteScan.of(source, .Labels)
+    move scan.labels
+}
+
+@derive(Copy)
+priv struct LineEnd {
+    priv to: u64
+    priv next: u64
+}
+
+@inline
+priv fn line_end(source: str, from: u64) -> LineEnd {
+    let end = source.find_byte_in(from, source.len(), '\n')
+    LineEnd {
+        to: if end > from && source.byte(end - 1) == '\r' { end - 1 } else { end }
+        next: std.num.min(end + 1, source.len())
+    }
+}
+
+priv fn is_front_end(line: str) -> bool {
+    let end = skip_white_back(line, 0, line.len())
+    end == 3 && (line.starts_with("---") || line.starts_with("..."))
+}
+
+@derive(Copy)
+priv struct FrontMatter {
+    priv from: u64
+    priv to: u64
+    priv after: u64
+    priv after_line: u64
+}
+
+priv fn front_matter(source: str) -> Option<FrontMatter> {
+    if source.is_empty() { return .None }
+    let first = line_end(source, 0)
+    if trimmed_end(source[..first.to]) != "---" { return .None }
+    let at = first.next
+    let line: u64 = 1
+    while at < source.len() {
+        let end = line_end(source, at)
+        if is_front_end(source[at..end.to]) {
+            return .Some(FrontMatter { from: first.next, to: at, after: end.next, after_line: line + 1 })
+        }
+        at = end.next
+        line += 1
+    }
+    .None
+}
+
+priv fn frontmatter_end(source: str) -> Option<u64> {
+    let front = front_matter(source)?
+    .Some(front.after)
+}
+
+priv fn first_of_each(move all: Vec<str>, keys: Vec<str>) -> Vec<str> {
+    if all.len() < 2 { return all }
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => keys[a].cmp(keys[b]).then(a.cmp(b)) }
+    let kept = Vec.filled(all.len(), true)
+    for i in 1..order.len() { kept[order[i]] = keys[order[i]] != keys[order[i - 1]] }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for s in move all {
+        if kept[i] { out.push(move s) }
+        i += 1
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Separator { Comma, CommaOrSpace }
+
+priv fn push_names(mut out: Vec<str>, value: PropValue, separator: Separator) {
+    match value {
+        .Text(text) => push_names_of(mut out, text, separator)
+        .Number(n) => if separator is .Comma { out.push(format_number(n)) }
+        .List(items) => for item in items {
+            if separator is .Comma && item is .Text(text) {
+                if !is_blank(text) { out.push(trimmed(text).to_owned()) }
+            } else {
+                push_names(mut out, item, separator)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn push_names_of(mut out: Vec<str>, text: str, separator: Separator) {
+    for name in words_in(text, Span { from: 0, to: text.len() }, separator) { out.push(name.of(text).to_owned()) }
+}
+
+priv fn words_in(text: str, within: Span, separator: Separator) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from = within.from
+    while from < within.to {
+        let to = from
+        while to < within.to && text.byte(to) != ',' {
+            let next = to + char_len(text, to)
+            if separator is .CommaOrSpace && skip_white(text, to, next) > to { break }
+            to = next
+        }
+        let start = skip_white(text, from, to)
+        let name = Span { from: start, to: skip_white_back(text, start, to) }
+        if name.len() > 0 { out.push(name) }
+        from = if to < within.to { to + char_len(text, to) } else { to }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Wanted { Everything, LinksAndTags, Labels }
+
+priv struct NoteScan {
+    priv wanted: Wanted
+    priv meta: ParsedMeta = ParsedMeta {}
+    priv links: LinkScan = LinkScan {}
+    priv tags: Vec<Span> = []
+    priv labels: Vec<LabelSpan> = []
+    priv fence: Option<Fence> = .None
+    priv tabs: Vec<Fence> = []
+    priv reference: Option<RefBlock> = .None
+    priv html: Option<Html> = .None
+    priv named: Vec<Value> = []
+    priv tag_end: u64 = 0
+    priv lines_end: u64 = 0
+    priv in_comment: bool = false
+    priv after_blank: bool = true
+    priv block_start: Option<u64> = .None
+    priv previous_block: Option<u64> = .None
+    priv shown: Vec<Span> = []
+}
+
+priv fn NoteScan.of(source: str, wanted: Wanted) -> NoteScan {
+    let scan = NoteScan { wanted }
+    let at: u64 = 0
+    let line: u64 = 0
+    if front_matter(source) is .Some(front) {
+        scan.properties(source, front)
+        at = front.after
+        line = front.after_line
+    }
+    scan.meta.body_start_line = line
+    while at < source.len() {
+        let end = line_end(source, at)
+        scan.line(source, source[at..end.to], Place { base: at, line })
+        at = end.next
+        line += 1
+    }
+    scan
+}
+
+priv fn NoteScan.properties(mut s: NoteScan, source: str, front: FrontMatter) {
+    let lines: Vec<view str> = []
+    let at = front.from
+    while at < front.to {
+        let end = line_end(source, at)
+        let line: view str = source[at..end.to]
+        lines.push(line)
+        if !byte_is(line, skip_white(line, 0, line.len()), '#') {
+            push_wikis(mut s.links, line, Place { base: at, line: lines.len() }, .Property)
+        }
+        at = end.next
+    }
+    if s.wanted is .LinksAndTags { return }
+    let tags: Vec<str> = []
+    let aliases: Vec<str> = []
+    s.meta.props = parse_yaml(lines)
+    for property in s.meta.props {
+        let name = property.name.ascii_lower_str()
+        if name == "tags" || name == "tag" { push_names(mut tags, property.value, .CommaOrSpace) }
+        if name == "aliases" || name == "alias" { push_names(mut aliases, property.value, .Comma) }
+    }
+    s.meta.tags = move tags
+    let keys = aliases.clone()
+    s.meta.aliases = first_of_each(move aliases, keys)
+}
+
+priv fn NoteScan.count(mut s: NoteScan, line: str) { if s.wanted is .Everything { s.meta.words += count_words(line) } }
+
+priv fn NoteScan.line(mut s: NoteScan, source: str, line: str, place: Place) {
+    let blank = is_blank(line)
+    let after_blank = s.after_blank
+    s.after_blank = blank
+    if blank {
+        if s.block_start is .Some(_) { s.previous_block = s.block_start }
+        s.block_start = .None
+    } else if s.block_start is .None {
+        s.block_start = .Some(place.line)
+    }
+    let quote = quote_prefix(line)
+    let content: view str = line[quote..]
+    let inner = Place { base: place.base + quote, line: place.line }
+
+    if s.fence is .Some(fence) {
+        if fence_closes(fence, content) {
+            s.fence = .None
+        } else if fence.mermaid {
+            push_wikis(mut s.links, content, inner, .Diagram)
+            push_mermaid_click(mut s.links, content, inner)
+        }
+        s.count(line)
+        return
+    }
+    if s.html is .Some(.Until(end)) {
+        s.enclosed(source, content, 0, end, inner)
+        s.count(line)
+        return
+    }
+    if blank { s.html = .None }
+    let plain = !s.in_comment && s.html is .None
+    if plain && s.container(source, line, content, inner) { return }
+    if !s.in_comment && s.opens_fence(line, content) { return }
+    if plain && s.opens_html(source, content, after_blank, inner) {
+        s.count(line)
+        return
+    }
+    let raw_html = s.html is .Some(_)
+    let was_comment = s.in_comment
+    s.show_parts(line)
+    s.count(line)
+    if s.wanted is .Everything && !was_comment && !raw_html { s.block(line, content, quote, place.line) }
+    let shown = std.mem.take(mut s.shown)
+    for part in shown {
+        if s.wanted is .Labels {
+            if !raw_html { push_labels(mut s.labels, line, part, place) }
+            continue
+        }
+        s.inline(source, line, part, place)
+        if !raw_html { push_directives(mut s.links, line, part.from, part.to, place) }
+    }
+    s.shown = move shown
+}
+
+priv fn NoteScan.opens_fence(mut s: NoteScan, line: str, content: str) -> bool {
+    let open = fence_open(content, 0)
+    if open is .None && after_list_marker(content) is .Some(at) { open = fence_open(content, at) }
+    let .Some(fence) = open else { return false }
+    if fence.tabs {
+        s.tabs.push(fence)
+    } else {
+        s.fence = .Some(fence)
+        s.count(line)
+    }
+    true
+}
+
+priv fn NoteScan.opens_html(mut s: NoteScan, source: str, content: str, after_blank: bool, inner: Place) -> bool {
+    s.html = html_open(content)
+    if s.html is .None && after_blank && is_lone_tag(content) { s.html = .Some(.UntilBlank) }
+    let .Some(.Until(end)) = s.html else { return false }
+    let start = skip_white(content, 0, content.len())
+    let from = if end is .Comment { start + 4 } else { std.num.min(content.find_byte_in(start, content.len(), '>') + 1, content.len()) }
+    s.enclosed(source, content, from, end, inner)
+    true
+}
+
+priv fn NoteScan.container(mut s: NoteScan, source: str, line: str, content: str, place: Place) -> bool {
+    if !s.tabs.is_empty() {
+        if fence_closes(s.tabs[s.tabs.len() - 1], content) {
+            let _ = (try s.tabs.pop()).ok()
+            return true
+        }
+        if line.starts_with("tab:") || (line.starts_with("== ") && !is_blank(line[3..])) { return true }
+    }
+    let from = skip_white(content, 0, content.len())
+    let to = skip_white_back(content, from, content.len())
+    let text: view str = content[from..to]
+    if is_directive(text, "ref") {
+        s.reference = .Some(RefBlock { line: place.line, parts: [] })
+        return true
+    }
+    let ends = is_directive(text, "endref")
+    if move s.reference.take() is .Some(block) {
+        if ends {
+            push_ref_block(mut s.links, source, block)
+            return true
+        }
+        if !text.is_empty() {
+            block.parts.push(span_at(place, from, to))
+            s.reference = .Some(move block)
+            return true
+        }
+    }
+    ends
+}
+
+priv fn NoteScan.block(mut s: NoteScan, line: str, content: str, quote: u64, number: u64) {
+    if quote == 0 && atx_heading(line) is .Some((level, text)) {
+        if level == 1 && s.meta.title is .None { s.meta.title = .Some(line[text.from..text.to].clone()) }
+        s.meta.headings.push(Heading { level, text: line[text.from..text.to].clone(), line: number })
+    }
+    if block_id(line) is .Some(id) {
+        let alone = byte_is(line, skip_white(line, 0, line.len()), '^')
+        let start = s.block_start ?? number
+        let named = if !alone { number } else if start == number { s.previous_block ?? number } else { start }
+        s.meta.blocks.push(BlockId { id: line[id.from..id.to].clone(), line: named })
+    }
+    if task_in(content) is .Some(task) {
+        if task.done { s.meta.tasks_done += 1 } else { s.meta.tasks_open += 1 }
+        s.meta.tasks.push(TaskLine { line: number, text: content[task.text.from..task.text.to].clone(), done: task.done })
+    }
+}
+
+priv fn NoteScan.show_parts(mut s: NoteScan, line: str) {
+    s.shown.clear()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        if s.in_comment {
+            let .Some(end) = line.find_sub_in(at, line.len(), "%%") else { return }
+            s.in_comment = false
+            at = end + 2
+            from = at
+            continue
+        }
+        let c = line.byte(at)
+        if c == '`' {
+            let len = run_of(line, at, '`')
+            if s.code_end(line, at + len, len) is .Some(end) {
+                if at > from { s.shown.push(Span { from, to: at }) }
+                at = end
+                from = end
+            } else {
+                at += len
+            }
+        } else if c == '%' && byte_is(line, at + 1, '%') {
+            if at > from { s.shown.push(Span { from, to: at }) }
+            s.in_comment = true
+            at += 2
+        } else {
+            at += if c == '\\' { 2 } else { 1 }
+        }
+    }
+    if !s.in_comment && from < line.len() { s.shown.push(Span { from, to: line.len() }) }
+}
+
+priv fn NoteScan.code_end(mut s: NoteScan, line: str, from: u64, len: u64) -> Option<u64> {
+    if s.links.wasted > MOST_WASTED { return .None }
+    let at = from
+    while at < line.len() {
+        at = line.find_byte_in(at, line.len(), '`')
+        let run = run_of(line, at, '`')
+        at += run
+        if run == len { return .Some(at) }
+    }
+    s.links.wasted += line.len() - from
+    .None
+}
+
+priv fn NoteScan.enclosed(mut s: NoteScan, source: str, content: str, from: u64, end: HtmlEnd, place: Place) {
+    let close = find_any_case(content, from, html_end_text(end))
+    let inside = span_at(place, from, close ?? content.len())
+    match end {
+        .Pre => s.tags_in(source, inside)
+        .Style => push_urls(source, inside, mut s.named)
+        .Comment | .Script | .Textarea => {}
+    }
+    let .Some(at) = close else { return }
+    s.html = .None
+    s.tags_in(source, span_at(place, at + 1, content.len()))
+}
+
+priv fn NoteScan.tags_in(mut s: NoteScan, source: str, part: Span) {
+    let at = source.find_byte_in(part.from, part.to, '<')
+    while at < part.to {
+        s.tag(source, at)
+        at = source.find_byte_in(at + 1, part.to, '<')
+    }
+}
+
+priv fn NoteScan.tag(mut s: NoteScan, source: str, at: u64) {
+    if at < s.tag_end || at + 1 >= source.len() { return }
+    if at >= s.lines_end { s.lines_end = end_of_lines(source, at) }
+    if source.matches_at(at, "<!--") {
+        s.tag_end = if source.find_sub_in(at + 4, s.lines_end, "-->") is .Some(end) { end + 3 } else { at + 4 }
+    } else if std.text.is_ascii_alpha(source.byte(at + 1)) {
+        let tag = push_tag(source, at, s.lines_end, mut s.named)
+        s.tag_end = tag.end
+        let name = tag.name.of(source).to_owned()
+        let end = match name.ascii_lower_str() {
+            "script" => HtmlEnd.Script
+            "style" => HtmlEnd.Style
+            "textarea" => HtmlEnd.Textarea
+            _ => return
+        }
+        if find_any_case(source[..s.lines_end], tag.end, html_end_text(end)) is .Some(close) {
+            if end is .Style { push_urls(source, Span { from: tag.end, to: close }, mut s.named) }
+            s.tag_end = close
+        }
+    }
+}
+
+priv fn end_of_lines(source: str, at: u64) -> u64 {
+    let quoted = is_quoted(source, at)
+    let end = line_end(source, at)
+    while end.next < source.len() {
+        let next = line_end(source, end.next)
+        let line: view str = source[end.next..next.to]
+        if is_blank(line[if quoted { quote_prefix(line) } else { 0 }..]) { break }
+        end = next
+    }
+    end.to
+}
+
+priv fn NoteScan.inline(mut s: NoteScan, source: str, line: str, part: Span, place: Place) {
+    let at = part.from
+    let to = part.to
+    while at < to {
+        let c = line.byte(at)
+        let next: Option<u64> = .None
+        if c == '\\' {
+            at += 2
+            continue
+        }
+        if c == '[' || (c == '!' && byte_is(line, at + 1, '[')) {
+            let embed = c == '!'
+            let open = if embed { at + 1 } else { at }
+            next = if byte_is(line, open + 1, '[') {
+                push_wiki(mut s.links, line, to, open, place, if embed { .Embed } else { .Wiki })
+            } else {
+                push_markdown(mut s.links, line, to, open, place, if embed { .Embed } else { .Markdown })
+            }
+            if next is .Some(end) { s.tags_in(source, span_at(place, at, end)) }
+        } else if c == '<' {
+            s.tag(source, place.base + at)
+        } else if c == '#' && (at == 0 || white_before(line, at)) && tag_end(line, at + 1, to) is .Some(end) {
+            if s.html is .None { s.tags.push(span_at(place, at + 1, end)) }
+            next = .Some(end)
+        }
+        at = next ?? at + 1
+    }
+}

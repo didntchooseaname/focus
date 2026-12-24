@@ -1,0 +1,91 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum LinkUpdate { Follow, Leave }
+
+@derive(Eq, Show, bind.Pack)
+priv struct Move { priv from: str, priv to: str }
+
+@derive(Copy)
+priv enum Moment { BeforeMoves, AfterMoves }
+
+priv fn rewrites(site: Site, before: Snapshot, r: Relocation, moment: Moment) -> Planned needs { std.sys.Fs, std.tasks.Tasks } {
+    let after = after_moves(before, r)
+    defer after.release()
+    let slots = affected(before, after, r).filter { slot => !r.texts.contains(note_path(before.names, slot)) }
+    let read = std.tasks.par_map(slots) { slot => try rewrite_one(site, before, after, slot, r, moment) }
+    planned([new_path(r, note_path(before.names, slot).to_owned()) for slot in slots], read)
+}
+
+priv fn rewrite_one(site: Site, before: Snapshot, after: Snapshot, slot: Slot, r: Relocation, moment: Moment) -> Option<Rewrite>
+    needs { std.sys.Fs } fails { VaultError } {
+    let id = before.names.notes.at_view(slot).id
+    let there = slot_of(after.names, id) ?? return .None
+    let old: str = note_path(before.names, slot).to_owned()
+    let path: str = note_path(after.names, there).to_owned()
+    let seen = text_at_path(site, if moment is .BeforeMoves { old } else { path })?
+    let (from, to) = (origin_of(before.names, slot), origin_of(after.names, there))
+    let Redirected { edits, lost } = if is_canvas(old) {
+        Redirected { edits: redirected_nodes(before.names, after.names, r, seen), lost: lost_names(before.names, from, after.names, to, r, named_by(before, slot)) }
+    } else {
+        redirected_links(before.names, from, after.names, to, r, seen)
+    }
+    if edits.is_empty() && lost == 0 { return .None }
+    let changes = edits.len()
+    let text = with_edits(seen, edits.clone())
+    .Some(Rewrite { note: id, path, change: TextChange { seen, text }, edits, changes, lost })
+}
+
+priv fn files_moved(s: Snapshot, moves: Vec<Move>) -> Map<str, str> {
+    let moved: Map<str, str> = Map.new()
+    let paths = [note_path(s.names, slot).to_owned() for slot in s.names.notes.ids()]
+    for slot in s.names.files.ids() { paths.push(path_of_file(s.names, slot).to_owned()) }
+    for path in paths {
+        for step in moves {
+            if path == step.from {
+                moved.insert(path.clone(), step.to.clone())
+            } else if path.starts_with(step.from) && path.byte(step.from.len()) == '/' {
+                moved.insert(path.clone(), "${step.to}${path[step.from.len()..]}")
+            }
+        }
+    }
+    moved
+}
+
+priv fn relocate(mut v: Vault, what: BulkChange, moves: Vec<Move>, replaced: Map<str, str>, gone: Vec<GoneFile>, links: LinkUpdate, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    defer release_snapshot(held)
+    let all = Relocation { moved: held.with { s => files_moved(s, moves) }, replaced: replaced.clone() }
+    let planned = if links is .Follow { held.with { s => rewrites(v.site, s, all, .BeforeMoves) } } else { Planned {} }
+    let journal = begin(v.site, what, moves, planned, gone)?
+    let report = BulkReport {}
+    let done: Vec<Move> = []
+    let touched: Vec<str> = []
+    for step in moves {
+        let outcome = try move_path(v.site, step.from, step.to)
+        match move outcome {
+            .Ok(moved) => {
+                let followed = try follow_move(v.history, step.from, step.to, moved.kind)
+                if followed is .Err(error) { report.failed.push(Failure { path: step.from.clone(), why: .Io(error.clone()) }) }
+                touched.push(moved.made ?? step.to.clone())
+                touched.push(step.from.clone())
+                done.push(step.clone())
+            }
+            .Err(why) => {
+                if what is .Rename { .. } && done.is_empty() {
+                    end(journal, report)
+                    fail why
+                }
+                report.failed.push(Failure { path: step.from.clone(), why })
+            }
+        }
+    }
+    let r = Relocation { moved: held.with { s => files_moved(s, done) }, replaced: replaced.clone() }
+    if links is .Follow && done.len() < moves.len() { planned = held.with { s => rewrites(v.site, s, r, .AfterMoves) } }
+    write_all(v, planned, mut report, mut touched) { steps => go_on(steps) }
+    trash_gone(v, what, gone, mut report, mut touched)
+    end(journal, report)
+    look_again(mut v, touched, r.moved)
+    report
+}

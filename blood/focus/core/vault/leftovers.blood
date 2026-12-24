@@ -1,0 +1,107 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Leftover {
+    priv file: str
+    priv folder: str
+    priv name: TemporaryName
+}
+
+@derive(Eq, Show)
+pub enum KeptIn {
+    History
+    Copy(str)
+}
+
+@derive(Eq, Show)
+pub struct Recovered {
+    pub note: str
+    pub kept: KeptIn
+}
+
+priv const LONGEST_SAVE: std.time.Duration = std.time.seconds(60)
+
+priv fn leftover_at(site: Site, path: str) -> Option<Leftover> {
+    let name = temporary_name(file_name(path).to_owned())?
+    .Some(Leftover { file: std.path.join(site.root, path), folder: parent_dir(path).to_owned(), name })
+}
+
+priv fn leftovers_behind(site: Site, path: str) -> Vec<Leftover> needs { std.sys.Fs } {
+    let real = (try std.sys.Fs.resolve(std.path.join(site.root, path))).ok() ?? return []
+    let folder = dir_of(real)
+    let out: Vec<Leftover> = []
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? return []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let name = temporary_name(entry.name) ?? continue
+        if !is_name_of(name, file_name(real)) { continue }
+        out.push(Leftover { file: std.path.join(folder, entry.name), folder: parent_dir(path).to_owned(), name: TemporaryName { note: file_name(path).to_owned(), process: name.process } })
+    }
+    out
+}
+
+priv fn is_name_of(t: TemporaryName, name: view str) -> bool {
+    t.note == name || (t.note.len() + 4 > LONGEST_SHORT_NAME && name.starts_with(t.note))
+}
+
+pub fn Vault.recover(mut v: Vault, leftovers: Vec<Leftover>) -> Vec<Recovered>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<Recovered> = []
+    let copies: Vec<str> = []
+    for leftover in leftovers {
+        if is_in_use(leftover) { continue }
+        let .Some(found) = (try recover_one(v, leftover)).ok() ?? .None else { continue }
+        if found.kept is .Copy(path) { copies.push(path.clone()) }
+        out.push(found)
+    }
+    if !copies.is_empty() { let _ = v.refresh(copies) }
+    out
+}
+
+priv fn is_in_use(leftover: Leftover) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stat = (try std.sys.Fs.stat(leftover.file)).ok() ?? return true
+    let touched = std.time.Timestamp { ns: std.num.max(stat.modified.ns, stat.changed.ns) }
+    let age = std.time.between(touched, std.sys.Clock.wall())
+    if age.ns < 0 || age.ns > LONGEST_SAVE.ns { return false }
+    let processes = "/proc"
+    let lists = std.sys.Fs.exists("$processes/self") ?? false
+    if !lists { return true }
+    std.sys.Fs.exists("$processes/${leftover.name.process}") ?? true
+}
+
+priv fn recover_one(v: Vault, leftover: Leftover) -> Option<Recovered> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let bytes = io(try std.sys.Fs.read_regular_bounded_nofollow(leftover.file, LONGEST_NOTE))?
+    let note = note_left(v, leftover)
+    let place = if note is .Some(path) { (try file_of(v.site, path)).ok() } else { Option<NoteFile>.None }
+    let path = note ?? join(leftover.folder, leftover.name.note)
+    let known = bytes.is_empty() || (place is .Some(at) && has_bytes(at.real, bytes.view_of()))
+    if known {
+        io(try std.sys.Fs.remove(leftover.file))?
+        return .None
+    }
+    if place is .Some(_) && v.history is .Some(history) && history.config.enabled {
+        let told = history.keep_all(.Unsaved, [focus.history.Before { rel: path.clone(), content: bytes.view_of().to_vec() }])
+        if told[0] is .Err(error) { fail VaultError.Io(error.clone()) }
+        io(try std.sys.Fs.remove(leftover.file))?
+        return if told[0] is .Ok(.Some(_)) { .Some(Recovered { note: path, kept: .History }) } else { .None }
+    }
+    let real = if place is .Some(at) { at.real } else { std.path.join(dir_of(leftover.file), file_name(path).to_owned()) }
+    let copy = io(try keep_apart(leftover.file, real))?
+    .Some(Recovered { note: path, kept: .Copy(inside_path(v.site, copy) ?? copy) })
+}
+
+priv fn has_bytes(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let held = (try std.sys.Fs.read_regular_bounded_nofollow(path, LONGEST_NOTE)).ok() ?? return false
+    held.view_of() == bytes
+}
+
+priv fn note_left(v: Vault, leftover: Leftover) -> Option<str> needs { std.sys.Fs } {
+    let path = join(leftover.folder, leftover.name.note)
+    if std.sys.Fs.exists(std.path.join(v.site.root, path)) ?? false { return .Some(path) }
+    let whole: Vec<str> = []
+    let entries = (try std.sys.Fs.list(std.path.join(v.site.root, leftover.folder))).ok() ?? return .None
+    for entry in entries {
+        if is_name_of(leftover.name, entry.name) { whole.push(entry.name.clone()) }
+    }
+    if whole.len() == 1 { .Some(join(leftover.folder, whole[0])) } else { .None }
+}

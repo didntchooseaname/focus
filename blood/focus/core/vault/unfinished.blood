@@ -1,0 +1,239 @@
+namespace focus.core
+
+@derive(Eq, Show, bind.Pack)
+pub enum BulkChange {
+    Rename { from: str, to: str }
+    TagRename { from: str, to: str }
+    Merge { source: str, into: str }
+    Tidy { files: u64 }
+    Links { to: str }
+    Undo
+    Replace { words: str, with: str }
+    Extract { from: str, to: str }
+}
+
+@derive(Eq, Show)
+pub struct Unfinished {
+    pub what: BulkChange
+    pub left: Vec<str>
+    pub two_names: Vec<str>
+    pub unneeded: Vec<str>
+    priv plan: Plan
+    priv file: str
+}
+
+@derive(Eq, Show, bind.Pack)
+priv struct Plan {
+    priv root: str
+    priv what: BulkChange
+    priv moves: Vec<Move>
+    priv texts: Vec<PlannedText>
+    priv gone: Vec<GoneFile>
+}
+
+@derive(Eq, Show, bind.Pack)
+priv struct GoneFile {
+    priv path: str
+    priv hash: str
+}
+
+@derive(Eq, Show, bind.Pack)
+priv struct PlannedText {
+    priv path: str
+    priv seen: str
+    priv text: str
+    priv edits: Vec<Edit>
+}
+
+priv linear struct Journal {
+    priv file: str
+    priv lock: std.os.Fd
+}
+
+priv const PLAN_NAME: str = "unfinished-"
+priv const PLAN_MAGIC: str = "FCSU"
+priv const PLAN_VERSION: u8 = 1
+priv const PRIVATE_FILE: u32 = 0o600
+
+pub fn text_hash(text: str) -> str { bytes_hash(text) }
+
+priv fn bytes_hash(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn begin(site: Site, what: BulkChange, moves: Vec<Move>, planned: Planned, gone: Vec<GoneFile>) -> Option<Journal> needs { std.sys.Fs } fails { VaultError } {
+    let folder = site.cache.clone() ?? return .None
+    if moves.is_empty() && gone.is_empty() && planned.rewrites.len() < 2 { return .None }
+    let followed = planned.failed.is_empty() && !planned.rewrites.any { w => w.lost > 0 }
+    let texts = [PlannedText { path: w.path.clone(), seen: text_hash(w.change.seen), text: text_hash(w.change.text), edits: w.edits.clone() } for w in planned.rewrites]
+    let packed: buf<u8> = std.buf.new<u8>()
+    Plan { root: site.root.clone(), what: what.clone(), moves: moves.clone(), texts, gone: if followed { gone.clone() } else { [] } }.pack(mut packed)
+    .Some(io(try written_plan(folder, sealed(PLAN_MAGIC, PLAN_VERSION, packed)))?)
+}
+
+priv fn written_plan(folder: str, bytes: Vec<u8>) -> Journal needs { std.sys.Fs } fails { std.sys.IoError } {
+    focus.private.ensure_folder(folder)?
+    let (process, seed) = std.sys.Fs.temp_seed(folder)
+    let file = std.path.join(folder, "$PLAN_NAME$process.${std.u64.wrapping_add(seed, std.sync.next_unique_id())}")
+    let lock = create(file, PRIVATE_FILE)?
+    errdefer {
+        std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.remove(file) ?? ()
+    }
+    std.sys.Fs.lock(lock, .Exclusive)?
+    std.sys.Fs.write_all(lock, bytes)?
+    std.sys.Fs.sync(lock, .Stable)?
+    sync_folder(folder)?
+    Journal { file, lock }
+}
+
+priv fn end(move journal: Option<Journal>, report: BulkReport) needs { std.sys.Fs } {
+    let .Some(Journal { file, lock }) = move journal else { return }
+    if report.left.is_empty() { std.sys.Fs.remove(file) ?? () }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub fn Vault.unfinished(v: Vault) -> Vec<Unfinished> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let folder = v.site.cache.clone() ?? return []
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? return []
+    let names = [entry.name.clone() for entry in entries if entry.name.starts_with(PLAN_NAME)]
+    names.sort()
+    let out: Vec<Unfinished> = []
+    for name in names {
+        let journal = locked_plan(std.path.join(folder, name)) ?? continue
+        let read = plan_in(journal.file)
+        if read is .Some(plan) && plan.root == v.site.root {
+            let rest = try rest_of(v, plan, journal.file)
+            match move rest {
+                .Ok(.Some(work)) => out.push(work)
+                .Ok(.None) => std.sys.Fs.remove(journal.file) ?? ()
+                .Err(std.sys.IoError { .. }) => {}
+            }
+        } else if read is .None && !is_recent(journal.file) {
+            std.sys.Fs.remove(journal.file) ?? ()
+        }
+        let Journal { lock, .. } = move journal
+        std.sys.Fs.close_quiet(move lock)
+    }
+    out
+}
+
+priv fn locked_plan(file: str) -> Option<Journal> needs { std.sys.Fs } {
+    let lock = (try std.sys.Fs.open(file, .ReadWrite)).ok()?
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        std.sys.Fs.close_quiet(move lock)
+        return .None
+    }
+    .Some(Journal { file: file[..].clone(), lock })
+}
+
+priv fn plan_in(file: str) -> Option<Plan> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(file, LONGEST_CACHE)).ok()?
+    (try unsealed<Plan>(PLAN_MAGIC, PLAN_VERSION, bytes.view_of())).ok()
+}
+
+priv fn is_recent(file: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stat = (try std.sys.Fs.stat(file)).ok() ?? return true
+    std.time.between(stat.modified, std.sys.Clock.wall()).ns < LONGEST_SAVE.ns
+}
+
+@derive(Copy, Eq)
+priv enum MoveState {
+    NotBegun
+    TwoNames
+    Done
+    Overtaken
+}
+
+priv fn state_of(site: Site, step: Move) -> MoveState needs { std.sys.Fs } {
+    let (old, new) = (std.path.join(site.root, step.from), std.path.join(site.root, step.to))
+    let from = (try std.sys.Fs.stat(old)).ok()
+    let to = (try std.sys.Fs.stat(new)).ok()
+    let .Some(there) = to else { return .NotBegun }
+    let .Some(here) = from else { return .Done }
+    if here.file_id() is .None || here.file_id() != there.file_id() { return .Overtaken }
+    if !is_same_name(old, new) { return .TwoNames }
+    if is_listed(site, step.to) { .Done } else { .NotBegun }
+}
+
+priv fn rest_of(v: Vault, plan: Plan, file: str) -> Option<Unfinished> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if plan.what is .Extract { to, .. } && !is_taken(std.path.join(v.site.root, to)) { return .None }
+    let states = [state_of(v.site, step) for step in plan.moves]
+    if !states.is_empty() && (states.all { state => state is .NotBegun | .Overtaken }) { return .None }
+    for i in 0..states.len() { if states[i] is .Done { follow_versions(v, plan.moves[i])? } }
+    let now = std.tasks.par_map(plan.texts) { planned => if (try text_at_path(v.site, planned.path)).ok() is .Some(text) { text_hash(text) } else { "" } }
+    let left = [plan.texts[i].path.clone() for i in 0..now.len() if now[i] == plan.texts[i].seen]
+    let known = [i for i in 0..now.len()].all { i => now[i] == plan.texts[i].seen || now[i] == plan.texts[i].text }
+    let unneeded = [left_over.path.clone() for left_over in plan.gone if known && is_still(v.site, left_over)]
+    let two_names = [plan.moves[i].from.clone() for i in 0..states.len() if !(states[i] is .Done)]
+    if left.is_empty() && two_names.is_empty() && unneeded.is_empty() { return .None }
+    .Some(Unfinished { what: plan.what.clone(), left, two_names, unneeded, plan: plan.clone(), file: file[..].clone() })
+}
+
+priv fn is_still(site: Site, file: GoneFile) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(site.root, file.path), std.u64.MAX)).ok() is .Some(bytes) && bytes_hash(bytes.view_of()) == file.hash
+}
+
+priv fn follow_versions(v: Vault, step: Move) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_taken(std.path.join(v.site.root, step.from)) { return }
+    follow_move(v.history, step.from, step.to, std.sys.Fs.stat(std.path.join(v.site.root, step.to))?.kind)?
+}
+
+pub fn Vault.finish(mut v: Vault, work: Unfinished, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let journal = locked_plan(work.file) ?? fail VaultError.Io(std.sys.io(.NotFound, work.file))
+    let report = BulkReport {}
+    let touched: Vec<str> = []
+    for step in work.plan.moves {
+        let outcome = try finish_move(v, step)
+        if outcome is .Err(why) { report.failed.push(Failure { path: step.from.clone(), why: why.clone() }) }
+        touched.append_move([step.from.clone(), step.to.clone()])
+    }
+    if report.failed.is_empty() {
+        let held = hold(v)
+        let planned = held.with { s => planned_again(v.site, s, work.plan.texts) }
+        release_snapshot(held)
+        write_in_order(v, work.what, planned, mut report, mut touched) { steps => go_on(steps) }
+    } else {
+        report.left = work.left.clone()
+    }
+    trash_gone(v, work.what, work.plan.gone, mut report, mut touched)
+    end(.Some(journal), report)
+    look_again(mut v, touched, Map.new())
+    report
+}
+
+priv fn finish_move(v: Vault, step: Move) needs { std.sys.Fs } fails { VaultError } {
+    match state_of(v.site, step) {
+        .Done => {}
+        .Overtaken => fail VaultError.Exists(step.to.clone())
+        .NotBegun => { let _ = move_path(v.site, step.from, step.to)? }
+        .TwoNames => {
+            io(try sync_folder_of(std.path.join(v.site.root, step.to)))?
+            io(try std.sys.Fs.remove(std.path.join(v.site.root, step.from)))?
+            io(try sync_folder_of(std.path.join(v.site.root, step.from)))?
+        }
+    }
+    io(try follow_versions(v, step))?
+}
+
+priv fn planned_again(site: Site, s: Snapshot, texts: Vec<PlannedText>) -> Planned needs { std.sys.Fs, std.tasks.Tasks } {
+    let read = std.tasks.par_map(texts) { planned => try rewrite_again(site, s.note_at(planned.path), planned) }
+    planned([planned.path.clone() for planned in texts], read)
+}
+
+priv fn rewrite_again(site: Site, note: Option<NoteId>, planned: PlannedText) -> Option<Rewrite> needs { std.sys.Fs } fails { VaultError } {
+    let path = planned.path.clone()
+    let seen = text_at_path(site, path)?
+    if text_hash(seen) == planned.text { return .None }
+    if text_hash(seen) != planned.seen { fail VaultError.Conflict { path, copy: .None } }
+    let id = note ?? fail VaultError.Io(std.sys.io(.NotFound, path))
+    let edits = planned.edits.clone()
+    if !fits(seen, edits) { fail VaultError.Conflict { path, copy: .None } }
+    let text = with_edits(seen, edits.clone())
+    .Some(Rewrite { note: id, path, change: TextChange { seen, text }, changes: edits.len(), edits })
+}
+
+priv fn fits(text: str, edits: Vec<Edit>) -> bool {
+    edits.all { edit => edit.at.from <= edit.at.to && edit.at.to <= text.len() && text.is_char_boundary(edit.at.from) && text.is_char_boundary(edit.at.to) }
+}
+
+pub fn Vault.forget(_v: Vault, work: Unfinished) needs { std.sys.Fs } fails { VaultError } { io(try std.sys.Fs.remove(work.file))? }

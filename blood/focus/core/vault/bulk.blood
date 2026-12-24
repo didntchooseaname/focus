@@ -1,0 +1,126 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub struct Steps { pub done: u64, pub total: u64 }
+
+@derive(Eq, Show)
+pub struct BulkReport {
+    pub rewritten: Vec<Rewritten> = []
+    pub failed: Vec<Failure> = []
+    pub left: Vec<str> = []
+    pub trashed: Vec<Trashed> = []
+    pub undo: Option<Undo> = .None
+}
+
+@derive(Eq, Show)
+pub struct Rewritten {
+    pub note: NoteId
+    pub path: str
+    pub changes: u64
+    pub lost: u64
+}
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub path: str
+    pub why: VaultError
+}
+
+priv struct Rewrite {
+    priv note: NoteId
+    priv path: str
+    priv change: TextChange
+    priv edits: Vec<Edit>
+    priv changes: u64
+    priv lost: u64 = 0
+}
+
+priv struct Planned {
+    priv rewrites: Vec<Rewrite> = []
+    priv failed: Vec<Failure> = []
+}
+
+priv fn planned(paths: Vec<str>, move read: Vec<Result<Option<Rewrite>, VaultError>>) -> Planned {
+    let out = Planned {}
+    let at: u64 = 0
+    for outcome in move read {
+        match move outcome {
+            .Ok(.Some(rewrite)) => out.rewrites.push(rewrite)
+            .Ok(.None) => {}
+            .Err(why) => out.failed.push(Failure { path: paths[at].clone(), why })
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn report_of(p: Planned) -> BulkReport { BulkReport { rewritten: [rewritten(w) for w in p.rewrites], failed: p.failed.clone() } }
+
+priv fn rewritten(w: Rewrite) -> Rewritten { Rewritten { note: w.note, path: w.path.clone(), changes: w.changes, lost: w.lost } }
+
+priv const GROUP: u64 = 64
+
+priv fn write_all(v: Vault, move p: Planned, mut report: BulkReport, mut touched: Vec<str>, go_on: Steps -> bool)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    report.failed.append_move(std.mem.take(mut p.failed))
+    let from: u64 = 0
+    while from < p.rewrites.len() && go_on(Steps { done: from, total: p.rewrites.len() }) {
+        let group = p.rewrites[from..std.num.min(from + GROUP, p.rewrites.len())]
+        let told = save_all(v.site, v.history, .Bulk, [Save { path: w.path.clone(), change: w.change.clone() } for w in group])
+        for i in 0..group.len() {
+            if told[i] is .Err(why) {
+                report.failed.push(Failure { path: group[i].path.clone(), why: why.clone() })
+            } else {
+                touched.push(group[i].path.clone())
+                report.rewritten.push(rewritten(group[i]))
+            }
+        }
+        from += group.len()
+    }
+    for w in p.rewrites[from..] { report.left.push(w.path.clone()) }
+}
+
+priv fn write_in_order(v: Vault, what: BulkChange, move p: Planned, mut report: BulkReport, mut touched: Vec<str>, go_on: Steps -> bool)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if first_of(what) is .Some(into) {
+        let first = Planned { failed: std.mem.take(mut p.failed) }
+        let rest: Vec<Rewrite> = []
+        for w in move p.rewrites { if w.path == into { first.rewrites.push(move w) } else { rest.push(move w) } }
+        p.rewrites = rest
+        write_all(v, first, mut report, mut touched) { _ => true }
+        if (report.failed.any { failure => failure.path == into }) {
+            for w in p.rewrites { report.left.push(w.path.clone()) }
+            return
+        }
+    }
+    write_all(v, p, mut report, mut touched) { steps => go_on(steps) }
+}
+
+priv fn first_of(what: BulkChange) -> Option<str> {
+    match what {
+        .Merge { into, .. } => .Some(into.clone())
+        .Extract { from, .. } => .Some(from.clone())
+        _ => .None
+    }
+}
+
+priv fn trash_gone(v: Vault, what: BulkChange, gone: Vec<GoneFile>, mut report: BulkReport, mut touched: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if gone.is_empty() || !report.left.is_empty() { return }
+    let followed = report.failed.is_empty() && !report.rewritten.any { note => note.lost > 0 }
+    for file in gone {
+        if !is_taken(std.path.join(v.site.root, file.path)) { continue }
+        if !followed || !is_still(v.site, file) {
+            let why = if followed { VaultError.Conflict { path: file.path.clone(), copy: .None } } else { VaultError.StillLinked(file.path.clone()) }
+            report.failed.push(Failure { path: file.path.clone(), why })
+            continue
+        }
+        let outcome = if what is .Merge { .. } { try delete_path(v, file.path) } else { try trash_path(v.site, v.history, file.path) }
+        match move outcome {
+            .Ok(trashed) => {
+                touched.push(file.path.clone())
+                report.trashed.push(trashed)
+            }
+            .Err(why) => report.failed.push(Failure { path: file.path.clone(), why })
+        }
+    }
+}

@@ -1,0 +1,145 @@
+namespace focus.core
+
+priv fn words_at(v: Vault, path: str, word: str) -> Vec<Words> needs { std.sys.Fs } {
+    let text = read("/v/$path")
+    let found: Vec<Words> = []
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), word) is .Some(from) {
+        at = from + word.len()
+        found.push(Words { note: note_id(v, path), at: Span { from, to: at }, text: word[..].clone() })
+    }
+    found
+}
+
+test "words become links that read the same, and one undo gives every note its text back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let texts: Vec<(str, str)> = [("Red/Kerberos.md", "# Kerberos"), ("a.md", "KERBEROS and Kerberos.\r\n"), ("in/b.md", "x Kerberos"), ("c.md", "none")]
+        let v = vault_of(texts)?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let words = words_at(v, "a.md", "KERBEROS")
+        words.append_move(words_at(v, "a.md", "Kerberos"))
+        words.append_move(words_at(v, "in/b.md", "Kerberos"))
+        let report = v.link_words(note_id(v, "Red/Kerberos.md"), words, WIKI) { _ => true }?
+        assert [note.changes for note in report.rewritten] == [2u64, 1] && report.failed.is_empty()
+        assert read("/v/a.md") == "[[Kerberos|KERBEROS]] and [[Kerberos]].\r\n" && read("/v/in/b.md") == "x [[Kerberos]]"
+        assert r.read { s => s.linked_from(note_id(v, "Red/Kerberos.md")).len() } == 2
+        let undo = report.undo ?? Undo { texts: [] }
+        assert undo.len() == 2
+        let back = v.undo(undo) { _ => true }?
+        assert back.failed.is_empty()
+        for (path, text) in texts { assert read("/v/$path") == text }
+        let _ = v.undo(back.undo ?? Undo { texts: [] }) { _ => true }?
+        assert read("/v/a.md") == "[[Kerberos|KERBEROS]] and [[Kerberos]].\r\n"
+    }
+}
+
+test "a Markdown link to words is written so that every program reads it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Red/Plan (v2) 100%.md", ""), ("in/a.md", "see Plan (v2) 100% now")])?
+        defer v.release()
+        let _ = v.link_words(note_id(v, "Red/Plan (v2) 100%.md"), words_at(v, "in/a.md", "Plan (v2) 100%"), LinkStyle { markup: .Markdown, path: .Relative }) { _ => true }?
+        let text = read("/v/in/a.md")
+        assert text.starts_with("see [Plan (v2) 100%](../Red/Plan%20") && text.ends_with(") now") && text.contains("100%25.md")
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.broken_links().is_empty() && s.linked_from(note_id(v, "Red/Plan (v2) 100%.md")).len() == 1 }
+    }
+}
+
+test "in a table the bar of a link does not end the cell" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Kerberos.md", ""), ("a.md", "a | KERBEROS\n\n| KERBEROS | b |\n| --- | :-: |\n| x | KERBEROS |\n\nKERBEROS | b\n")])?
+        defer v.release()
+        let _ = v.link_words(note_id(v, "Kerberos.md"), words_at(v, "a.md", "KERBEROS"), WIKI) { _ => true }?
+        assert read("/v/a.md") == "a | [[Kerberos|KERBEROS]]\n\n| [[Kerberos\\|KERBEROS]] | b |\n| --- | :-: |\n| x | [[Kerberos\\|KERBEROS]] |\n\n[[Kerberos|KERBEROS]] | b\n"
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.links(note_id(v, "a.md")).len() == 4 && s.broken_links().is_empty() }
+    }
+}
+
+test "a note that changed since, a canvas and a note that is gone stay as they are and are told" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let canvas = "{\"nodes\":[{\"type\":\"file\",\"file\":\"Kerberos.md\"}]}"
+        let v = vault_of([("Kerberos.md", ""), ("a.md", "Kerberos"), ("b.md", "Kerberos"), ("c.canvas", canvas.clone())])?
+        defer v.release()
+        let words = words_at(v, "a.md", "Kerberos")
+        for path in ["b.md", "c.canvas"] { words.append_move(words_at(v, path, "Kerberos")) }
+        put("a.md", "now Kerberos")?
+        let report = v.link_words(note_id(v, "Kerberos.md"), words, WIKI) { _ => true }?
+        assert report.failed == [Failure { path: "a.md", why: .Conflict { path: "a.md", copy: .None } }, Failure { path: "c.canvas", why: .NoText("c.canvas") }]
+        assert read("/v/a.md") == "now Kerberos" && read("/v/b.md") == "[[Kerberos]]" && read("/v/c.canvas") == canvas
+        put("b.md", "[[Kerberos]] and more")?
+        let back = v.undo(report.undo ?? Undo { texts: [] }) { _ => true }?
+        assert back.failed == [Failure { path: "b.md", why: .Conflict { path: "b.md", copy: .None } }] && back.undo is .None
+        assert read("/v/b.md") == "[[Kerberos]] and more"
+        assert (try v.link_words(NoteId { raw: 999 }, [], WIKI) { _ => true }).err() == .Some(.UnknownNote(NoteId { raw: 999 }))
+    }
+}
+
+test "an undo follows a note that has another name since" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Kerberos.md", ""), ("a.md", "Kerberos")])?
+        defer v.release()
+        let report = v.link_words(note_id(v, "Kerberos.md"), words_at(v, "a.md", "Kerberos"), WIKI) { _ => true }?
+        let _ = v.rename("a.md", "in/z.md", .Follow) { _ => true }?
+        let back = v.undo(report.undo ?? Undo { texts: [] }) { _ => true }?
+        assert back.failed.is_empty() && read("/v/in/z.md") == "Kerberos"
+    }
+}
+
+test "the broken links are told by what they ask for, the most wanted first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([
+            ("a.md", "[[Kerberos Notes]] [[kerberos notes.md#Tools|x]] ![[pic.png]] [there](b.md)\n[k](sub/Deep%20one.md)")
+            ("b.md", "[[Kerberos Notes]] [[10.10.11.5]]"), ("in/c.md", "[up](../Up.md) {{#include gone.rs}} https://x.org/y"), ("templates/t.md", "[[Kerberos Notes]] [[Name]]")
+        ])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let targets = r.read { s => s.broken_targets("templates") }
+        assert [target.name.clone() for target in targets] == ["Kerberos Notes", "../Up.md", "10.10.11.5", "pic.png", "sub/Deep one.md"]
+        assert targets[0].places.len() == 3 && targets[0].places[1].anchor == .Some("Tools")
+        assert [target.new_note("inbox") ?? "-" for target in targets] == ["inbox/Kerberos Notes.md", "Up.md", "inbox/10.10.11.5.md", "-", "sub/Deep one.md"]
+        assert r.read { s => s.broken_targets("").len() } == 6 && r.read { s => s.broken_in(note_id(v, "b.md")).len() } == 2
+        for target in targets { if target.new_note("inbox") is .Some(path) { let _ = v.create(path, "")? } }
+        assert [target.name.clone() for target in r.read { s => s.broken_targets("templates") }] == ["pic.png"]
+    }
+}
+
+test "broken links are pointed to a note in the form they have" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let canvas = "{\"nodes\":[{\"type\":\"file\",\"file\":\"Kerberso\"},{\"type\":\"file\",\"file\":\"a.md\"}]}"
+        let v = vault_of([
+            ("Red/Kerberos.md", "# Tools"), ("a.md", "[[Kerberso]] ![[kerberso.md#Tools|the words]] [m](Kerberso.md) [[Other]] `[[Kerberso]]`\n")
+            ("Red/b.md", "[near](Kerberso)"), ("c.canvas", canvas.clone())
+        ])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let report = v.point_links("kerberso", "Red/Kerberos.md") { _ => true }?
+        assert [note.changes for note in report.rewritten] == [1u64, 3, 1] && report.failed.is_empty()
+        assert read("/v/a.md") == "[[Kerberos]] ![[Kerberos.md#Tools|the words]] [m](Red/Kerberos.md) [[Other]] `[[Kerberso]]`\n"
+        assert read("/v/Red/b.md") == "[near](Kerberos)" && read("/v/c.canvas") == canvas.replace("\"Kerberso\"", "\"Red/Kerberos.md\"")
+        assert [target.name.clone() for target in r.read { s => s.broken_targets("") }] == ["Other"]
+        let _ = v.undo(report.undo ?? Undo { texts: [] }) { _ => true }?
+        assert read("/v/c.canvas") == canvas && r.read { s => s.broken_links().len() } == 6
+        assert (try v.point_links("kerberso", "gone.md") { _ => true }).err() == .Some(.Io(std.sys.io(.NotFound, "gone.md")))
+    }
+}
+
+test "what takes edits back gives the text that was, whatever they are" {
+    verify.property(verify.TrialOptions { trials: 2000 }) { tape =>
+        let text = ""
+        for _ in 0..tape.pick(30) { text.push(["a", "é", "\r\n", "[[", " ", "漢"][tape.pick(6)]) }
+        let edits: Vec<Edit> = []
+        for _ in 0..tape.pick(6) {
+            let (from, to) = (char_start(text, tape.pick(text.len() + 1)), char_start(text, tape.pick(text.len() + 1)))
+            edits.push(Edit { at: Span { from: std.num.min(from, to), to: std.num.max(from, to) }, text: ["", "b", "ü", "long words"][tape.pick(4)].clone() })
+        }
+        let changed = with_edits(text, edits.clone())
+        with_edits(changed, turned_back(text, edits)) == text
+    }
+}

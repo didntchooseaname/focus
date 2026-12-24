@@ -1,0 +1,178 @@
+namespace focus.core
+
+priv fn leaving_out(patterns: [str]) -> VaultOptions { VaultOptions { exclude: [pattern.clone() for pattern in patterns] } }
+
+priv fn ids_of_paths(v: Vault) -> Map<str, NoteId> {
+    let r = v.reader()
+    defer r.release()
+    r.read { s =>
+        let out: Map<str, NoteId> = Map.new()
+        for id in s.notes() { out.insert((s.path(id) ?? "").to_owned(), id) }
+        out
+    }
+}
+
+priv fn paths_now(v: Vault) -> str {
+    let paths = ids_of_paths(v).keys()
+    paths.sort()
+    std.text.join(paths, " ")
+}
+
+test "a pattern takes notes away and gives them back, and no note changes its id" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "[[b]]"), ("private/b.md", "# B"), ("private/in/c.md", "c"), ("z.md", "[[c]]")])?
+        defer v.release()
+        let changes = v.changes()
+        defer changes.release()
+        let before = ids_of_paths(v)
+        let r = v.reader()
+        defer r.release()
+        let version = r.version()
+        assert v.follow(VaultOptions {}) == .Same && r.version() == version
+        assert v.follow(leaving_out(["private"])) == .ToScan && v.scan().changed == 2
+        assert paths_now(v) == "a.md z.md" && note_id(v, "z.md") == note_id_in(before, "z.md")
+        assert r.read { s => s.broken_links().len() } == 2
+        put("new.md", "one more")?
+        let _ = v.scan()
+        assert v.follow(leaving_out([])) == .ToScan && v.scan().changed == 2
+        let after = ids_of_paths(v)
+        for path in before.keys() { assert note_id_in(after, path) == note_id_in(before, path) }
+        assert after.len() == 5 && r.read { s => s.broken_links().is_empty() }
+        let told: Vec<Change> = []
+        let _ = changes.drain(mut told)
+        let (b, c) = (note_id_in(before, "private/b.md"), note_id_in(before, "private/in/c.md"))
+        let ends = [change.notes.clone() for change in told if change.notes.len() == 2]
+        assert ends == [[NoteChange.Removed(b), .Removed(c)], [NoteChange.Added(b), .Added(c)]]
+    }
+}
+
+priv fn note_id_in(ids: Map<str, NoteId>, path: str) -> NoteId { (try ids.get(path)).ok() ?? NoteId { raw: 999 } }
+
+test "a scan that began with other options brings nothing in" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "a"), ("private/b.md", "b")])?
+        defer v.release()
+        put("private/late.md", "late")?
+        let old = v.start_scan()
+        old.run()
+        assert v.awaits(old) && v.follow(leaving_out(["private"])) == .ToScan && !v.awaits(old)
+        let fresh = v.start_scan()
+        fresh.run()
+        assert v.finish_scan(fresh).changed == 1
+        assert v.finish_scan(old) == ScanReport { changed: 0, unreadable: [] }
+        assert paths_now(v) == "a.md"
+    }
+}
+
+test "a note is saved while its folder is left out, and once it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "a"), ("private/b.md", "one")])?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let id = note_id(v, "private/b.md")
+        assert v.follow(leaving_out(["private"])) == .ToScan
+        let _ = v.write(id, TextChange { seen: "one", text: "two" }, .Edit)?
+        assert read("/v/private/b.md") == "two" && paths_now(v) == "a.md"
+        let _ = v.scan()
+        let _ = v.write(id, TextChange { seen: "two", text: "three" }, .Edit)?
+        assert read("/v/private/b.md") == "three" && paths_now(v) == "a.md" && versions_of(history, "private/b.md").len() == 1
+        assert (try v.write(id, TextChange { seen: "two", text: "four" }, .Edit)) is .Err(.Conflict { .. }) && read("/v/private/b.md") == "three"
+        let _ = v.follow(leaving_out([]))
+        let _ = v.scan()
+        assert note_id(v, "private/b.md") == id
+        let _ = v.write(id, TextChange { seen: "three", text: "five" }, .Edit)?
+        assert read("/v/private/b.md") == "five"
+    }
+}
+
+test "a note that is left out is not taken for one that moved" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("private/a.md", "the same text")])?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let id = note_id(v, "private/a.md")
+        let _ = v.write(id, TextChange { seen: "the same text", text: "the same text now" }, .Edit)?
+        put("open/a.md", "the same text now")?
+        let _ = v.follow(leaving_out(["private"]))
+        let _ = v.scan()
+        assert note_id(v, "open/a.md") != id
+        assert versions_of(history, "private/a.md").len() == 1 && versions_of(history, "open/a.md").is_empty()
+    }
+}
+
+test "a reader follows links out of the vault as soon as the options say so, and no longer than that" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/far.md", std.bytes.of_str("far"))?
+        std.sys.Fs.symlink("/out/far.md", "/v/far.md")?
+        let v = vault_of([("a.md", "a")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        assert paths_now(v) == "a.md" && v.follow(VaultOptions { outside: .Follow }) == .ToScan
+        let _ = v.scan()
+        let id = note_id(v, "far.md")
+        assert r.text(id)? == "far"
+        let _ = v.follow(VaultOptions {})
+        assert (try r.text(id)) is .Err(.OutsideVault(_))
+        let _ = v.scan()
+        assert paths_now(v) == "a.md" && (try r.text(id)) is .Err(.UnknownNote(_))
+        let _ = v.follow(VaultOptions { outside: .Follow })
+        let _ = v.scan()
+        assert note_id(v, "far.md") == id
+    }
+}
+
+test "other rules for the attachments need no scan" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "a")])?
+        defer v.release()
+        let options = VaultOptions { attachments: AttachmentRules { folder: "files", layout: .Shared } }
+        assert v.follow(options) == .Taken && v.follow(options) == .Same
+        assert given(mut v, .Beside(Spot { note: note_id(v, "Labs/Box.md") }), [pasted("x")])?[0].starts_with("files/")
+    }
+}
+
+priv const OMITTED: [str; 5] = ["private", "*.tmp.md", "in/deep", "a.md", "in"]
+priv const DRAWN_NOTES: [str; 7] = ["a.md", "b.md", "x.tmp.md", "private/a.md", "in/a.md", "in/deep/c.md", "in/deep/d.tmp.md"]
+
+priv fn drifted(turns: Vec<(Vec<str>, u64)>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let v = vault_of([])?
+    defer v.release()
+    let ids: Map<str, NoteId> = Map.new()
+    let out: Vec<str> = []
+    for (patterns, note) in turns {
+        io(try put(DRAWN_NOTES[note], "text ${note % 3}"))?
+        if v.follow(leaving_out(patterns)) != .Same || note % 2 == 0 { let _ = v.scan() }
+        let now = ids_of_paths(v)
+        for path in now.keys() {
+            let id = note_id_in(now, path)
+            if ids.get_view(path) is .Some(before) && before.to_owned() != id { out.push("$path had another id") }
+            ids.insert(path.clone(), id)
+        }
+        let _ = v.scan()
+        let fresh = Vault.open("/v", leaving_out(patterns))?
+        let _ = fresh.scan()
+        if paths_now(fresh) != paths_now(v) { out.push("${paths_now(v)} and not ${paths_now(fresh)}") }
+        fresh.release()
+    }
+    out
+}
+
+test "after any options, the vault is as one opened with the last ones, and no path has two ids" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { trials: 200 }) { tape =>
+            let turns: Vec<(Vec<str>, u64)> = []
+            for _ in 0..=tape.pick(6) {
+                let patterns: Vec<str> = []
+                for pattern in OMITTED { if tape.pick(3) == 0 { patterns.push(pattern.clone()) } }
+                turns.push((patterns, tape.pick(DRAWN_NOTES.len())))
+            }
+            let outcome = provide { std.sys.MemFs } { try drifted(turns) }
+            outcome == .Ok([])
+        }
+    }
+}

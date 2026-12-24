@@ -1,0 +1,113 @@
+namespace focus.core
+
+priv fn finished() -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+    defer v.release()
+    let history = io(try history_at("/h"))?
+    v.keep_history(.Some(history.clone()))
+    let _ = v.recover(v.scan().leftovers)
+    for work in v.unfinished() {
+        let report = v.finish(work) { _ => true }?
+        if !report.failed.is_empty() { fail report.failed[0].why.clone() }
+    }
+    for work in v.unfinished() { fail VaultError.Exists(work.file.clone()) }
+    texts_in(v, history)?
+}
+
+priv fn ends_as(texts: Vec<str>, wanted: Vec<str>) -> bool {
+    texts.filter { text => !text.contains(".md~ ") } == wanted.filter { text => !text.contains(".md~ ") } && wanted.all { text => texts.contains(text) }
+}
+
+priv fn plans() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [entry.name.clone() for entry in std.sys.Fs.list("/c")? if entry.name.starts_with(PLAN_NAME)]
+}
+
+priv fn hub() -> Vault needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    io(try put_all([("n$i.md".clone(), "$i [h](Hub.md)") for i in 0..150]))?
+    io(try put_all([("Hub.md", "hub")]))?
+    let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+    let _ = v.scan()
+    v
+}
+
+test "a change of many notes tells how far it is, stops where it is asked to, and goes on later" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = hub()?
+        defer v.release()
+        let heard: Vec<Steps> = []
+        let report = v.rename("Hub.md", "in/Centre.md", .Follow) { steps =>
+            heard.push(steps)
+            steps.done < 100
+        }?
+        assert heard == [Steps { done: 0, total: 150 }, Steps { done: 64, total: 150 }, Steps { done: 128, total: 150 }]
+        assert report.rewritten.len() == 128 && report.left.len() == 22 && report.failed.is_empty()
+        let works = v.unfinished()
+        assert works.len() == 1 && works[0].what == .Rename { from: "Hub.md", to: "in/Centre.md" }
+        assert works[0].left == report.left && works[0].two_names.is_empty()
+        let rest = v.finish(works[0]) { _ => true }?
+        assert [note.path.clone() for note in rest.rewritten] == report.left && rest.left.is_empty()
+        for i in 0..150 { assert read("/v/n$i.md") == "$i [h](in/Centre.md)" }
+        assert v.unfinished().is_empty() && plans()?.is_empty()
+    }
+}
+
+test "a note that was changed since the cut keeps its text and is told" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = hub()?
+        defer v.release()
+        let _ = v.rename("Hub.md", "Centre.md", .Follow) { steps => steps.done < 1 }?
+        let work = v.unfinished()[0].clone()
+        assert work.left.len() == 86
+        std.sys.Fs.write("/v/${work.left[0]}", b"mine [h](Hub.md)".to_vec())?
+        let rest = v.finish(work) { _ => true }?
+        assert rest.failed == [Failure { path: work.left[0].clone(), why: .Conflict { path: work.left[0].clone(), copy: .None } }]
+        assert rest.rewritten.len() == 85 && read("/v/${work.left[0]}") == "mine [h](Hub.md)"
+        assert v.unfinished().is_empty()
+    }
+}
+
+test "a change that is left as it is is not told again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = hub()?
+        defer v.release()
+        let _ = v.rename_tag("none", "x") { _ => true }?
+        let _ = v.rename("Hub.md", "Centre.md", .Follow) { _ => false }?
+        let works = v.unfinished()
+        assert works.len() == 1 && works[0].left.len() == 150
+        v.forget(works[0])?
+        assert v.unfinished().is_empty() && read("/v/n0.md") == "0 [h](Hub.md)"
+    }
+}
+
+test "a plan is told only when nobody is at it, it is of this vault and it is whole" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = hub()?
+        defer v.release()
+        let _ = v.rename("Hub.md", "Centre.md", .Follow) { _ => false }?
+        let file = "/c/${plans()?[0]}"
+        let bytes = std.sys.Fs.read(file)?
+        let journal = locked_plan(file)
+        assert journal is .Some(_) && v.unfinished().is_empty()
+        end(journal, BulkReport { left: ["a"] })
+        assert v.unfinished().len() == 1
+        std.sys.Fs.make_dir_all("/other")?
+        let other = Vault.open("/other", VaultOptions { cache: .Some("/c") })?
+        defer other.release()
+        assert other.unfinished().is_empty() && plans()?.len() == 1
+        std.sys.Fs.write(file, bytes[..bytes.len() - 1].to_vec())?
+        assert v.unfinished().is_empty()
+    }
+}
+
+test "a plan with edits outside of a text changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "é")])?
+        defer v.release()
+        for at in [Span { from: 0, to: 9 }, Span { from: 1, to: 2 }, Span { from: 2, to: 0 }] {
+            let planned = PlannedText { path: "a.md", seen: text_hash("é"), text: text_hash("x"), edits: [Edit { at, text: "x" }] }
+            assert (try rewrite_again(v.site, .Some(NoteId { raw: 0 }), planned)) is .Err(.Conflict { .. })
+        }
+        let out = PlannedText { path: "../../secret.md", seen: text_hash(""), text: "", edits: [] }
+        assert (try rewrite_again(v.site, .Some(NoteId { raw: 0 }), out)) is .Err(_)
+    }
+}

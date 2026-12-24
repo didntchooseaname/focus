@@ -1,0 +1,46 @@
+namespace focus.core
+
+priv linear struct Staging {
+    priv path: str
+    priv whole: str
+    priv lock: std.os.Fd
+}
+
+priv const STAGING_NAME: str = "import-"
+priv const STAGING_LOCK: str = ".focus-copying"
+
+priv fn open_staging(site: Site) -> Staging needs { std.sys.Fs } fails { VaultError } {
+    let (process, seed) = std.sys.Fs.temp_seed(site.root)
+    let path = "$TRASH/$STAGING_NAME$process.${std.u64.wrapping_add(seed, std.sync.next_unique_id())}"
+    let whole = std.path.join(site.root, path)
+    let _ = make_folder(site, path)?
+    errdefer std.sys.Fs.remove_tree(whole) ?? ()
+    let lock = io(try create(std.path.join(whole, STAGING_LOCK), PRIVATE_FILE))?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    io(try std.sys.Fs.lock(lock, .Exclusive))?
+    Staging { path, whole, lock }
+}
+
+priv fn close_staging(move s: Staging) needs { std.sys.Fs } {
+    let Staging { whole, lock, .. } = move s
+    std.sys.Fs.remove_tree(whole) ?? ()
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub fn Vault.clear_cut_copies(v: Vault) needs { std.sys.Fs, std.sys.Clock } {
+    let trash = std.path.join(v.site.root, TRASH)
+    let entries = (try std.sys.Fs.list(trash)).ok() ?? return
+    for entry in entries {
+        if entry.kind is .Dir && entry.name.starts_with(STAGING_NAME) { clear_if_cut(std.path.join(trash, entry.name)) }
+    }
+}
+
+priv fn clear_if_cut(folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    match move (try std.sys.Fs.open(std.path.join(folder, STAGING_LOCK), .ReadWriteNoFollow)) {
+        .Ok(lock) => {
+            defer std.sys.Fs.close_quiet(move lock)
+            if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { std.sys.Fs.remove_tree(folder) ?? () }
+        }
+        .Err(_) => if !is_recent(folder) { std.sys.Fs.remove_os(std.path.OsPath.from_str(folder)) ?? () }
+    }
+}

@@ -1,0 +1,325 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub enum Handed {
+    Bytes { bytes: Vec<u8>, extension: str }
+    File(str)
+}
+
+@derive(Eq, Show)
+pub struct Spot {
+    pub note: NoteId
+    pub heading: Option<str> = .None
+    pub folder: Option<str> = .None
+    pub prefix: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Goal {
+    Beside(Spot)
+    Folder(str)
+}
+
+@derive(Eq, Show)
+pub enum Arrived {
+    Made { made: Made, files: u64, missing: Vec<Skipped> }
+    Here(str)
+    Refused(SkipReason)
+    Left
+}
+
+@derive(Eq, Show)
+pub struct Made {
+    pub path: str
+    priv folder: Option<str>
+    priv state: Option<str>
+}
+
+@derive(Default, Eq, Show)
+pub struct TakenBack {
+    pub gone: Vec<Trashed> = []
+    pub stays: Vec<Failure> = []
+}
+
+pub const LARGEST_ATTACHMENT: u64 = 1 << 30
+
+pub linear struct Delivery {
+    priv site: Site
+    priv goal: Goal
+    priv staging: Option<Staging> = .None
+    priv items: Vec<Item> = []
+    priv sum: ImportProgress = ImportProgress { files: 0, bytes: 0 }
+    priv most: u64 = LARGEST_ATTACHMENT
+}
+
+priv enum Item {
+    Copied(Copied)
+    Here(str)
+    Refused(SkipReason)
+    Left
+}
+
+priv struct Copied {
+    priv at: str
+    priv name: str
+    priv extension: str
+    priv files: u64 = 1
+    priv missing: Vec<Skipped> = []
+}
+
+pub fn Arrived.path(a: Arrived) -> Option<str> {
+    match a {
+        .Made { made, .. } => .Some(made.path.clone())
+        .Here(path) => .Some(path.clone())
+        .Refused(_) | .Left => .None
+    }
+}
+
+pub fn made_of(arrived: [Arrived]) -> Vec<Made> {
+    let out: Vec<Made> = []
+    for one in arrived { if one is .Made { made, .. } { out.push(made.clone()) } }
+    out
+}
+
+pub fn Reader.start_delivery(r: Reader, goal: Goal) -> Delivery needs { std.sys.Fs } fails { VaultError } {
+    let site = site_of(r)
+    match goal {
+        .Folder(into) => {
+            let folder = folder_for(site, into)?
+            Delivery { site, goal: .Folder(folder) }
+        }
+        .Beside(spot) => {
+            let _ = r.read { s => owned_path(s, spot.note) } ?? fail VaultError.UnknownNote(spot.note)
+            Delivery { site, goal: goal.clone() }
+        }
+    }
+}
+
+pub fn Delivery.release(move d: Delivery) needs { std.sys.Fs } {
+    let Delivery { staging, .. } = move d
+    if move staging is .Some(held) { close_staging(held) }
+}
+
+pub fn Delivery.run(mut d: Delivery, what: [Handed], go_on: ImportProgress -> bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    for one in what {
+        let item: Item = if !go_on(d.sum) { .Left } else {
+            match (try taken(mut d, one) { sum => go_on(sum) }) {
+                .Ok(item) => item
+                .Err(why) => .Refused(why)
+            }
+        }
+        let is_over = item is .Left
+        d.items.push(item)
+        if is_over { break }
+    }
+    while d.items.len() < what.len() { d.items.push(.Left) }
+}
+
+priv fn taken(mut d: Delivery, one: Handed, go_on: ImportProgress -> bool) -> Item needs { std.sys.Fs, std.tasks.Tasks } fails { SkipReason } {
+    match one {
+        .Bytes { bytes, extension } => {
+            let size = bytes.len()
+            if size > d.most { fail SkipReason.TooLarge { size, most: d.most } }
+            let at = d.room()?
+            read_of(try write_whole(std.path.join(d.site.root, at), bytes))?
+            d.count(size)
+            .Copied(Copied { at, name: "", extension: extension.clone() })
+        }
+        .File(path) => {
+            let stat = read_of(try std.sys.Fs.stat(path))?
+            match stat.kind { .Symlink => fail SkipReason.Link, .Other => fail SkipReason.Special, .Dir | .File => () }
+            let real = read_of(try std.sys.Fs.resolve(path))?
+            match d.goal {
+                .Beside(_) => if stat.kind is .Dir { fail SkipReason.Folder } else { file_taken(mut d, real) { sum => go_on(sum) }? }
+                .Folder(into) => tree_taken(mut d, real, into.clone()) { sum => go_on(sum) }?
+            }
+        }
+    }
+}
+
+priv fn Delivery.room(mut d: Delivery) -> str needs { std.sys.Fs } fails { SkipReason } {
+    if d.staging is .None {
+        let opened = room_of(try open_staging(d.site))?
+        if move std.mem.replace(mut d.staging, .Some(opened)) is .Some(before) { close_staging(before) }
+    }
+    let path = if d.staging is .Some(held) { held.path.clone() } else { "" }
+    let folder = std.path.join(path, "${d.items.len()}")
+    let _ = room_of(try make_folder(d.site, folder))?
+    std.path.join(folder, "copy")
+}
+
+priv fn room_of<T: ?Discard>(move result: Result<T, VaultError>) -> T fails { SkipReason } {
+    match move result {
+        .Ok(value) => value
+        .Err(why) => fail SkipReason.Failed(why)
+    }
+}
+
+priv fn Delivery.count(mut d: Delivery, bytes: u64) {
+    d.sum.files += 1
+    d.sum.bytes += bytes
+}
+
+priv fn write_whole(to: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = create(to, NEW_FILE)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn file_taken(mut d: Delivery, real: str, go_on: ImportProgress -> bool) -> Item needs { std.sys.Fs } fails { SkipReason } {
+    if inside_path(d.site, real) is .Some(path) && !leaves_out(d.site.rules, path, .File) { return .Here(path) }
+    let at = d.room()?
+    let copied = copied_by_pieces(real, std.path.join(d.site.root, at), d.most, d.sum) { sum => go_on(sum) }?
+    let .Some(bytes) = copied else { return .Left }
+    d.count(bytes)
+    let name: str = file_name(real).to_owned()
+    .Copied(Copied { at, extension: name[stem(name).len()..].clone(), name })
+}
+
+priv fn tree_taken(mut d: Delivery, real: str, into: str, go_on: ImportProgress -> bool) -> Item needs { std.sys.Fs, std.tasks.Tasks } fails { SkipReason } {
+    let name: str = file_name(real).to_owned()
+    if name.is_empty() { fail SkipReason.NoName }
+    let target = std.path.join(d.site.root, into)
+    if target == real || target.starts_with("$real/") { fail SkipReason.IntoItself }
+    let path = join(into, name)
+    let tree = room_of(try source_tree(real, real))?
+    if leaves_out(d.site.rules, path, if tree.folders.is_empty() { .File } else { .Dir }) { fail SkipReason.Failed(.LeftOut(path)) }
+    if inside_path(d.site, real) is .Some(there) && there == path { return .Here(path) }
+    let at = d.room()?
+    let sum = d.sum
+    let copied = room_of(try copied_files(d.site, mut sum, mut tree, at) { sum => go_on(sum) })?
+    let .Some(done) = copied else { return .Left }
+    if tree.folders.is_empty() && done.is_empty() { fail if tree.skipped.is_empty() { SkipReason.Special } else { tree.skipped[0].why.clone() } }
+    d.sum = sum
+    .Copied(Copied { at, name, extension: "", files: done.len(), missing: tree.skipped })
+}
+
+priv struct Berth {
+    priv dir: str
+    priv owner: Option<(str, Spot)>
+}
+
+pub fn Vault.finish_delivery(mut v: Vault, move d: Delivery) -> Vec<Arrived> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let Delivery { goal, staging, items, .. } = move d
+    let berth = try berth_for(v, goal)
+    let out: Vec<Arrived> = []
+    let (touched, fresh): (Vec<str>, Vec<str>) = ([], [])
+    for item in items {
+        let arrived: Arrived = match item {
+            .Copied(copy) => match move (try placed(v, berth, copy, fresh)) {
+                .Ok(there) => there
+                .Err(why) => .Refused(.Failed(why))
+            }
+            .Here(path) => .Here(path.clone())
+            .Refused(why) => .Refused(why.clone())
+            .Left => .Left
+        }
+        if arrived is .Made { made, .. } {
+            fresh.push(made.path.clone())
+            touched.push((made.folder ?? made.path).clone())
+        } else if arrived is .Here(path) {
+            touched.push(path.clone())
+        }
+        out.push(arrived)
+    }
+    if move staging is .Some(held) { close_staging(held) }
+    if !touched.is_empty() { look_again(mut v, touched, Map.new()) }
+    out
+}
+
+pub fn Vault.deliver(mut v: Vault, goal: Goal, what: [Handed], go_on: ImportProgress -> bool) -> Vec<Arrived>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let reader = v.reader()
+    defer reader.release()
+    let d = reader.start_delivery(goal)?
+    d.run(what) { sum => go_on(sum) }
+    v.finish_delivery(d)
+}
+
+priv fn berth_for(v: Vault, goal: Goal) -> Berth fails { VaultError } {
+    match goal {
+        .Folder(into) => Berth { dir: into.clone(), owner: .None }
+        .Beside(spot) => {
+            let owner = path_in(v, spot.note)?
+            let wanted = spot.folder ?? attachment_folder(v.site.attachments, owner)
+            let dir = if (normalize(wanted) ?? wanted).is_empty() { "" } else { path_inside(v.site, wanted, .Dir)? }
+            Berth { dir, owner: .Some((owner, spot.clone())) }
+        }
+    }
+}
+
+priv fn placed(v: Vault, found: Result<Berth, VaultError>, copy: Copied, fresh: Vec<str>) -> Arrived
+    needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    let berth = found.clone()?
+    let names: NamesFor = match berth.owner {
+        .Some((owner, spot)) => {
+            if v.site.attachments.copies is .Share && same_file(v, berth.dir, copy.at, fresh) is .Some(path) { return .Here(path) }
+            names_for(v.site.attachments, owner, spot, copy.name, copy.extension)
+        }
+        .None => names_in_folder(copy.name)
+    }
+    let ending = plain_extension(copy.extension)
+    let number: u64 = 0
+    loop {
+        let path = join(berth.dir, name_at(names, number, ending))
+        number += 1
+        if is_taken(std.path.join(v.site.root, path)) { continue }
+        let moved = try move_path(v.site, copy.at, path)
+        if moved is .Err(.Exists(_)) { continue }
+        let folder = moved?.made
+        return .Made { made: Made { state: state_at(v.site, path), folder, path }, files: copy.files, missing: [Skipped { path: one.path.clone(), why: one.why.clone() } for one in copy.missing] }
+    }
+}
+
+priv fn same_file(v: Vault, dir: str, at: str, fresh: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let copy = std.path.join(v.site.root, at)
+    let size = (try std.sys.Fs.stat(copy)).ok()?.len
+    let held = hold(v)
+    let alike = held.with { s => [file.path.clone() for file in s.files() if file.size == size && parent_dir(file.path) == dir] }
+    release_snapshot(held)
+    alike.append_move([path.clone() for path in fresh if parent_dir(path) == dir])
+    for path in alike { if is_reached(v.site, path) && is_same_file(std.path.join(v.site.root, path), copy) { return .Some(path.clone()) } }
+    .None
+}
+
+priv fn state_at(site: Site, path: str) -> Option<str> needs { std.sys.Fs } {
+    let whole = std.path.join(site.root, path)
+    let tree = (try source_tree(whole, whole)).ok()?
+    if !tree.skipped.is_empty() { return .None }
+    let text = ""
+    for folder in tree.folders { text.push("$folder/\0") }
+    for file in tree.files { text.push("${file.place}\0${file.stamp.size} ${file.stamp.modified.ns}\0") }
+    .Some(text_hash(text))
+}
+
+pub fn Vault.take_back(mut v: Vault, made: [Made]) -> TakenBack needs { std.sys.Fs, std.tasks.Tasks } {
+    let out = TakenBack {}
+    let touched: Vec<str> = []
+    for n in 0..made.len() {
+        let one = made[made.len() - 1 - n]
+        touched.push((one.folder ?? one.path).clone())
+        match (try taken_back(v, one)) {
+            .Ok(there) => out.gone.push(there)
+            .Err(why) => out.stays.push(Failure { path: one.path.clone(), why })
+        }
+    }
+    if !touched.is_empty() { look_again(mut v, touched, Map.new()) }
+    out
+}
+
+priv fn taken_back(v: Vault, one: Made) -> Trashed needs { std.sys.Fs } fails { VaultError } {
+    let _ = io(try std.sys.Fs.stat(std.path.join(v.site.root, one.path)))?
+    if one.state is .None || state_at(v.site, one.path) != one.state { fail VaultError.Conflict { path: one.path.clone(), copy: .None } }
+    let there = trash_path(v.site, v.history, one.path)?
+    if one.folder is .Some(first) { remove_empty(v.site, parent_dir(one.path).to_owned(), first) }
+    there
+}
+
+priv fn remove_empty(site: Site, path: str, first: str) needs { std.sys.Fs } {
+    let at = path[..].clone()
+    while at.len() >= first.len() {
+        if (try std.sys.Fs.remove_os(std.path.OsPath.from_str(std.path.join(site.root, at)))) is .Err(_) { return }
+        at = parent_dir(at).to_owned()
+    }
+}

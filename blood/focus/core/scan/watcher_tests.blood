@@ -1,0 +1,61 @@
+namespace focus.core
+
+priv fn told_until(mut w: Watcher, done: str) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { VaultError } {
+    let paths: Vec<str> = []
+    for _ in 0..20 {
+        if w.next(std.time.millis(100))? is .Paths(some) { for path in some { paths.push(path.clone()) } }
+        if paths.contains(done) { break }
+    }
+    paths
+}
+
+test "a watcher tells what another program does to a vault, and nothing of what the vault leaves out" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-watch")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        for name in ["in", ".hidden", "left out"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        std.sys.Fs.write("$root/in/a.md", std.bytes.of_str("one"))?
+        let v = Vault.open(root, VaultOptions { exclude: ["left out"] })?
+        defer v.release()
+        let w = v.watcher()?
+        defer w.close()
+        let _ = v.scan()
+        assert w.next(std.time.millis(0))? == .Nothing && w.unwatched() == 0
+
+        std.sys.Fs.write("$root/left out/x.md", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$root/.hidden/y.md", std.bytes.of_str("y"))?
+        std.sys.Fs.write("$root/in/a.md", std.bytes.of_str("one two"))?
+        std.sys.Fs.make_dir_all("$root/new/deep")?
+        std.sys.Fs.write("$root/new/deep/b.md", std.bytes.of_str("[[a]]"))?
+        let paths = told_until(mut w, "new/deep/b.md")?
+        assert paths.contains("in/a.md") && !(paths.any { path => path.contains("x.md") || path.contains("y.md") })
+
+        let _ = v.refresh(paths)
+        let r = v.reader()
+        defer r.release()
+        assert paths_of(r) == "in/a.md new/deep/b.md"
+        assert words_of(r, 0) == 2
+
+        std.sys.Fs.rename("$root/new", "$root/moved")?
+        let _ = v.refresh(told_until(mut w, "moved")?)
+        assert paths_of(r) == "in/a.md moved/deep/b.md"
+    }
+}
+
+test "what a watcher tells is looked at in part, whole or not at all" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("b.md", "two")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        for (touched, notes) in [(Touched.Nothing, 0u64), (.Paths(["b.md"]), 1), (.Everything, 2)] {
+            if move v.start_look(touched) is .Some(scan) {
+                scan.run()
+                let _ = v.finish_scan(scan)
+            }
+            let r = v.reader()
+            defer r.release()
+            assert r.read { s => s.notes().len() } == notes
+        }
+    }
+}

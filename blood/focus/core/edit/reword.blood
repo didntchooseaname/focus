@@ -1,0 +1,144 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Reworded {
+    pub edits: Vec<Edit> = []
+    pub kept: u64 = 0
+    pub links: Vec<u64> = []
+}
+
+pub fn reworded(path: str, text: str, move words: Vec<Edit>) -> Reworded {
+    words.sort_by { a, b => a.at.from.cmp(b.at.from).then(b.at.to.cmp(a.at.to)) }
+    let wanted: Vec<Edit> = []
+    let end: u64 = 0
+    for word in move words {
+        if word.at.from < end { continue }
+        end = word.at.to
+        if word.text != word.at.of(text) { wanted.push(word) }
+    }
+    let out = Reworded {}
+    if wanted.is_empty() { return out }
+    let free = if is_canvas(path) { text.len() } else { frontmatter_end(text) ?? 0 }
+    let holders: Vec<Holder> = if wanted[0].at.from >= free { [] } else if is_canvas(path) { texts_of_canvas(text) } else { texts_of_props(text) }
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < wanted.len() && wanted[at].at.from < free {
+        while next < holders.len() && holders[next].at.to <= wanted[at].at.from { next += 1 }
+        let first = at
+        at += 1
+        if next == holders.len() || !holders[next].holds(wanted[first].at) {
+            out.kept += 1
+            continue
+        }
+        while at < wanted.len() && holders[next].holds(wanted[at].at) { at += 1 }
+        match holders[next].reworded(text, wanted[first..at]) {
+            .Some(edits) => out.edits.append_move(edits)
+            .None => out.kept += at - first
+        }
+    }
+    out.edits.append_move(wanted[at..].to_vec())
+    if !is_canvas(path) { out.links = changed_targets(text, out.edits) }
+    out
+}
+
+@derive(Copy)
+priv struct Holder {
+    priv at: Span
+    priv quotes: Quotes
+    priv names: Option<Separator> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Quotes {
+    Bare
+    BareItem
+    Single
+    Double
+    Json
+}
+
+priv fn is_bare(quotes: Quotes) -> bool { quotes is .Bare | .BareItem }
+
+priv fn inside(h: Holder) -> Span { if is_bare(h.quotes) { h.at } else { Span { from: h.at.from + 1, to: h.at.to - 1 } } }
+
+priv fn Holder.holds(h: Holder, part: Span) -> bool { inside(h).from <= part.from && part.to <= inside(h).to }
+
+priv fn Holder.reworded(h: Holder, text: str, words: [Edit]) -> Option<Vec<Edit>> {
+    let within = inside(h)
+    let edits: Vec<Edit> = []
+    for word in words {
+        if !is_bare(h.quotes) && (cuts_escape(text, within, word.at.from, h.quotes) || cuts_escape(text, within, word.at.to, h.quotes)) { return .None }
+        edits.push(Edit { at: word.at, text: escaped(word.text, h.quotes)? })
+    }
+    if h.quotes == .Json { return .Some(edits) }
+    let old = h.at.of(text)
+    let new = with_edits(old, [Edit { at: Span { from: edit.at.from - h.at.from, to: edit.at.to - h.at.from }, text: edit.text.clone() } for edit in edits])
+    let written = match h.quotes { .Bare if stands_alone(new) => new.clone(), .Bare | .BareItem => yaml_text(new), .Single | .Double | .Json => new.clone() }
+    let (PropValue.Text(was), PropValue.Text(is)) = (scalar(old), scalar(written)) else { return .None }
+    if h.names is .Some(separator) && !holds_as_many(was, is, separator) { return .None }
+    if written == new { .Some(edits) } else { .Some([Edit { at: h.at, text: written }]) }
+}
+
+priv fn stands_alone(text: str) -> bool {
+    let reads_back = scalar(text) is .Text(read) && read == text
+    reads_back && !text.contains("\n") && split_key(text) is .None && !starts_oddly(text)
+}
+
+priv fn holds_as_many(was: str, is: str, separator: Separator) -> bool {
+    let (before, after): (Vec<str>, Vec<str>) = ([], [])
+    push_names_of(mut before, was, separator)
+    push_names_of(mut after, is, separator)
+    before.len() == after.len() && (separator is .Comma || after.all { name => is_tag(if name.starts_with("#") { name[1..] } else { name }) })
+}
+
+priv fn escaped(words: str, quotes: Quotes) -> Option<str> {
+    match quotes {
+        .Bare | .BareItem => .Some(words[..].clone())
+        .Single => if words.contains("\n") { .None } else { .Some(words.replace("'", "''")) }
+        .Double => .Some(words.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t"))
+        .Json => {
+            let quoted = std.json.encode(words)
+            .Some(quoted[1..quoted.len() - 1].clone())
+        }
+    }
+}
+
+priv fn cuts_escape(text: str, within: Span, at: u64, quotes: Quotes) -> bool {
+    let mark: u8 = if quotes == .Single { '\'' } else { '\\' }
+    let from = within.from
+    loop {
+        let special = text.find_byte_in(from, at, mark)
+        if special >= at { return false }
+        let length: u64 = if quotes == .Json && special + 1 < within.to && text.byte(special + 1) == 'u' { 6 } else { 2 }
+        if at < special + length { return at > special }
+        from = special + length
+    }
+}
+
+priv fn texts_of_props(text: str) -> Vec<Holder> {
+    let out: Vec<Holder> = []
+    for prop in written_props(text) {
+        let names = separator_of(prop.name)
+        if prop.form != .Line && names is .Some(.Comma) { names = .None }
+        for item in prop.items {
+            let value = scalar(item.at.of(text))
+            if !(value is .Text(_)) || PropertyType.of(value) != .Text { continue }
+            let bare: Quotes = if prop.form == .Flow { .BareItem } else { .Bare }
+            let quotes: Quotes = if unquoted(text, item.at.from, item.at.to) is .None { bare } else if text.byte(item.at.from) == '"' { .Double } else { .Single }
+            out.push(Holder { at: item.at, quotes, names })
+        }
+    }
+    out
+}
+
+priv fn changed_targets(text: str, edits: [Edit]) -> Vec<u64> {
+    let targets = [Span { from: link.target_range.from, to: link.target_range.to + if link.anchor is .Some(anchor) { anchor.len() + 1 } else { 0 } } for link in link_spans(text)]
+    targets.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..edits.len() {
+        while next < targets.len() && targets[next].to <= edits[i].at.from { next += 1 }
+        if next < targets.len() && targets[next].from < edits[i].at.to { out.push(i) }
+    }
+    out
+}

@@ -1,0 +1,149 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum TidyScope { Vault, Note(NoteId) }
+
+@derive(Eq, Show)
+pub struct FileMove { pub from: str, pub to: str }
+
+@derive(Eq, Show)
+pub struct Duplicate {
+    pub path: str
+    pub kept: str
+}
+
+@derive(Default, Eq, Show)
+pub struct TidyPlan {
+    pub moves: Vec<FileMove> = []
+    pub duplicates: Vec<Duplicate> = []
+    pub links: u64 = 0
+}
+
+priv struct OwnFile {
+    priv path: str
+    priv size: u64
+    priv heading: Option<str>
+    priv links: u64
+}
+
+pub fn Reader.plan_tidy(r: Reader, scope: TidyScope) -> TidyPlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let held = r.hold()
+    defer held.release()
+    let site = site_of(r)
+    held.snapshot.with { s =>
+        let plan = TidyPlan {}
+        let reserved: Set<str> = Set.new()
+        let notes: Vec<NoteId> = match scope { .Note(id) => [id], .Vault => s.notes() }
+        notes.sort_by { a, b => (s.path(a) ?? "").cmp(s.path(b) ?? "") }
+        let named = named_files(s)
+        for id in notes {
+            let own = own_files(s, id, named)
+            if own.is_empty() { continue }
+            let note: str = owned_path(s, id) ?? continue
+            tidy_note(mut plan, mut reserved, site, note, own)
+        }
+        plan
+    }
+}
+
+priv fn own_files(s: Snapshot, id: NoteId, named: Map<FileRef, Vec<NamedBy>>) -> Vec<OwnFile> {
+    let out: Vec<OwnFile> = []
+    let linked = s.links(id)
+    let own = [file for file in s.attachments_of(id) if s.file_linked_from(file).len() == 1]
+    if own.is_empty() { return out }
+    let headings = (s.parsed(id) ?? ParsedMeta {}).headings
+    for one in own {
+        let file = s.file(one) ?? continue
+        let by = named.get_cloned(one) ?? []
+        if file.outside || !is_media(file.path) || (by.any { it => it.note != id || !it.is_certain }) { continue }
+        let lines = [link.link.line for link in linked if link.to == LinkTarget.File(one)]
+        let above = headings.filter { heading => heading.line <= lines[0] }
+        out.push(OwnFile { path: file.path, size: file.size, heading: if above.is_empty() { .None } else { .Some(above[above.len() - 1].text.clone()) }, links: lines.len() + by.len() })
+    }
+    out
+}
+
+priv fn tidy_note(mut plan: TidyPlan, mut reserved: Set<str>, site: Site, note: str, own: Vec<OwnFile>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let dir = attachment_folder(site.attachments, note)
+    if !dir.is_empty() && leaves_out(site.rules, dir, .Dir) { return }
+    let kept = kept_ones(site, own)
+    let waiting: Vec<(str, str, str)> = []
+    for i in 0..own.len() {
+        let file = own[i]
+        if kept[i] != i {
+            plan.duplicates.push(Duplicate { path: file.path.clone(), kept: own[kept[i]].path.clone() })
+            plan.links += file.links
+            continue
+        }
+        let name: str = file_name(file.path).to_owned()
+        if site.attachments.names is .AsGiven {
+            let to = join(dir, name)
+            if to != file.path && !is_taken(std.path.join(site.root, to)) && reserved.insert(to.clone()) {
+                plan.moves.push(FileMove { from: file.path.clone(), to })
+                plan.links += file.links
+            }
+            continue
+        }
+        let base = attachment_base(note, file.heading, .None)
+        let extension = plain_extension(name[stem(name).len()..])
+        if parent_dir(file.path) == dir && is_numbered(name, base, extension) {
+            reserved.insert(file.path.clone())
+        } else {
+            waiting.push((file.path.clone(), base, extension))
+            plan.links += file.links
+        }
+    }
+    for (from, base, extension) in waiting {
+        let number: u64 = 1
+        while reserved.contains(join(dir, attachment_name(base, number, extension))) || is_taken(std.path.join(site.root, join(dir, attachment_name(base, number, extension)))) {
+            number += 1
+        }
+        let to = join(dir, attachment_name(base, number, extension))
+        reserved.insert(to.clone())
+        plan.moves.push(FileMove { from: from.clone(), to })
+    }
+}
+
+priv fn kept_ones(site: Site, own: Vec<OwnFile>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let sizes: Map<u64, u64> = Map.new()
+    for file in own { sizes.insert(file.size, (sizes.get(file.size) ?? 0) + 1) }
+    let hashes = std.tasks.par_map(own) { file =>
+        if (sizes.get(file.size) ?? 0) > 1 { (try file_hash(site, file.path)).ok() } else { Option<str>.None }
+    }
+    let first: Map<str, u64> = Map.new()
+    let kept: Vec<u64> = []
+    for i in 0..own.len() {
+        if hashes[i] is .Some(hash) {
+            if !first.contains(hash) { first.insert(hash.clone(), i) }
+            kept.push(first.get(hash) ?? i)
+        } else {
+            kept.push(i)
+        }
+    }
+    kept
+}
+
+priv fn file_hash(site: Site, path: str) -> str needs { std.sys.Fs } fails { VaultError } { bytes_hash(read_inside(site, path)?.view_of()) }
+
+pub fn Vault.tidy(mut v: Vault, plan: TidyPlan, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let moves = [Move { from: path_inside(v.site, step.from, .File)?, to: path_inside(v.site, step.to, .File)? } for step in plan.moves]
+    let replaced: Map<str, str> = Map.new()
+    let gone: Vec<GoneFile> = []
+    let failed: Vec<Failure> = []
+    for pair in plan.duplicates {
+        let (path, kept) = (path_inside(v.site, pair.path, .File)?, path_inside(v.site, pair.kept, .File)?)
+        let (hash, other) = (try file_hash(v.site, path), try file_hash(v.site, kept))
+        if hash is .Ok(own) && other is .Ok(its) && own == its && path != kept {
+            gone.push(GoneFile { path: path.clone(), hash: own.clone() })
+            replaced.insert(path, kept)
+        } else {
+            failed.push(Failure { path: path.clone(), why: .Conflict { path, copy: .None } })
+        }
+    }
+    let what = BulkChange.Tidy { files: moves.len() + gone.len() }
+    let report = if moves.is_empty() && gone.is_empty() { BulkReport {} } else { relocate(mut v, what, moves, replaced, gone, .Follow) { steps => go_on(steps) }? }
+    failed.append_move(std.mem.take(mut report.failed))
+    report.failed = failed
+    report
+}

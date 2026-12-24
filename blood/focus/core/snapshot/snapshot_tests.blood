@@ -1,0 +1,246 @@
+namespace focus.core
+
+@derive(Eq, Show)
+priv struct Placed {
+    priv id: u32
+    priv path: str
+    priv text: str
+}
+
+priv fn is_read(path: str) -> bool { is_markdown(path) || is_canvas(path) }
+
+priv fn stamp_for(text: str) -> Stamp { Stamp { size: text.len(), modified: std.time.Timestamp { ns: 0 } } }
+
+priv fn note_of(file: Placed) -> ReadNote { ReadNote { id: NoteId { raw: file.id }, text: read_text(file.path, file.text, stamp_for(file.text), false) } }
+
+priv fn entry_of(file: Placed) -> FileEntry { FileEntry { path: file.path.clone(), stamp: stamp_for(file.text), outside: false } }
+
+priv fn folders_of(files: Vec<Placed>) -> Vec<str> {
+    let found: Vec<str> = []
+    for file in files {
+        let folder: str = parent_dir(file.path).to_owned()
+        while !folder.is_empty() {
+            found.push(folder.clone())
+            folder = parent_dir(folder).to_owned()
+        }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
+priv fn edits_between(s: Snapshot, before: Vec<Placed>, after: Vec<Placed>) -> Edits {
+    let edits = Edits {}
+    for file in before {
+        if is_read(file.path) && !(after.any { it => it.id == file.id && is_read(it.path) }) { edits.gone.push(NoteId { raw: file.id }) }
+        if !is_markdown(file.path) && !(after.any { it => it.path == file.path && it.text == file.text }) {
+            edits.gone_files.push(file_at_path(s.names, file.path) ?? continue)
+        }
+    }
+    for file in after {
+        if before.contains(file) { continue }
+        if is_read(file.path) { edits.read.push(note_of(file)) }
+        if !is_markdown(file.path) && !(before.any { it => it.path == file.path && it.text == file.text }) { edits.files.push(entry_of(file)) }
+    }
+    edits.gone.sort()
+    edits.gone_files.sort()
+    edits.files.sort_by { a, b => a.path.cmp(b.path) }
+    let folders = folders_of(after)
+    if folders != folders_of(before) { edits.folders = .Some(folders) }
+    edits
+}
+
+priv fn vault_with(files: Vec<Placed>) -> Snapshot needs { std.tasks.Tasks } {
+    let nothing = empty_snapshot()
+    defer nothing.release()
+    rebuilt(nothing, edits_between(nothing, [], files), .Current)
+}
+
+priv fn snapshot_of(files: Vec<(str, str)>) -> Snapshot needs { std.tasks.Tasks } {
+    vault_with([Placed { id: i.to_u32(), path: files[i].0.clone(), text: files[i].1.clone() } for i in 0..files.len()])
+}
+
+priv fn edited(s: Snapshot, at: u64, path: str, text: str) -> Option<Snapshot> needs { std.tasks.Tasks } {
+    patched(s, Edits { read: [note_of(Placed { id: at.to_u32(), path: path[..].clone(), text: text[..].clone() })] }, .Current)
+}
+
+priv fn seen(s: Snapshot) -> str needs { std.tasks.Tasks } {
+    let out = "${s.stats()} ${s.tags()}\n"
+    for note in s.all_notes() {
+        out.push("$note ${s.parsed(note.id)} ${s.links(note.id)} from ${s.linked_from(note.id)} to ${s.linked_to(note.id)}\n")
+    }
+    for tag in s.tags() { out.push("${tag.tag} ${s.tagged(tag.tag)}\n") }
+    for node in s.tree() { out.push("${s.node_path(node)} ${node.kind} ${node.note} ${node.note_count} ${node.subtree_end}\n") }
+    for (note, link) in s.broken_links() { out.push("$note $link\n") }
+    for item in s.tasks(.OpenAndDone) { out.push("$item\n") }
+    out
+}
+
+priv const PATHS: [str; 15] = [
+    "one.md", "two.md", "in/two.md", "in/deep/three.md", "in/four.md", "Été.md", "a/b/two.md", "Two.MD", "in/pic.png", "pic.png", "board.canvas", "in/two.md.md"
+    "in.md", "pic.png.md", "in/board.canvas.md"
+]
+
+priv const LINES: [str; 18] = [
+    "[[two]]", "[[in/two|x]] ![[pic.png]]", "[a](two.md) [b](https://example.org)", "[[other name]]", "[[nowhere]]"
+    "#tag", "#Tag #tag/under", "#tag/under/more", "# A title", "- [ ] a task", "- [x] done", "[[#here]]", "[[one#a title]]", "words"
+    "[up](../two.md)", "[[..]] [[in/]]", "![[board.canvas]] [[deep/three]]", "[[two.md]]"
+]
+
+priv fn drawn_text(mut tape: std.Tape) -> str {
+    let text = if tape.pick(6) == 0 { "---\naliases: [other name]\n---\n" } else { "" }
+    for _ in 0..tape.pick(6) { text.push("${LINES[tape.pick(LINES.len())]}\n") }
+    text
+}
+
+priv fn drawn_file(mut tape: std.Tape, path: str) -> str {
+    if is_markdown(path) { return drawn_text(mut tape) }
+    if is_canvas(path) && tape.pick(2) == 0 { return "{\"nodes\": [{\"type\": \"file\", \"file\": \"${PATHS[tape.pick(PATHS.len())]}\"}]}" }
+    "x".repeat(tape.pick(3))
+}
+
+priv fn drawn_vaults(mut tape: std.Tape) -> Vec<Vec<Placed>> {
+    let files: Vec<Placed> = []
+    let next: u32 = 0
+    for path in PATHS {
+        if tape.pick(2) == 0 { continue }
+        files.push(Placed { id: next, path: path.clone(), text: drawn_file(mut tape, path) })
+        next += 1
+    }
+    let states = [files.clone()]
+    for _ in 0..1 + tape.pick(3) {
+        for _ in 0..1 + tape.pick(3) { next = drawn_change(mut tape, mut files, next) }
+        states.push(files.clone())
+    }
+    states
+}
+
+priv fn drawn_change(mut tape: std.Tape, mut files: Vec<Placed>, next: u32) -> u32 {
+    let path: str = PATHS[tape.pick(PATHS.len())].clone()
+    let text = drawn_file(mut tape, path)
+    let taken: Option<u64> = .None
+    for at in 0..files.len() { if files[at].path == path { taken = .Some(at) } }
+    if taken is .Some(at) {
+        if tape.pick(2) == 0 { let _ = (try files.remove(at)).ok() } else { files[at].text = text }
+        return next
+    }
+    let from = tape.pick(files.len() + 1)
+    let same_kind = from < files.len() && is_markdown(files[from].path) && is_markdown(path)
+    if same_kind && tape.pick(2) == 0 {
+        files[from].path = path
+        return next
+    }
+    files.push(Placed { id: next, path, text })
+    next + 1
+}
+
+test "changes one after another give the snapshot that reading every file gives" {
+    provide { std.tasks.PoolTasks } {
+        verify.compare(
+            verify.TrialOptions { trials: 1000 }
+            { tape => drawn_vaults(mut tape) }
+            { states =>
+                let s = vault_with(states[0])
+                for i in 1..states.len() {
+                    let next = changed(s, edits_between(s, states[i - 1], states[i]), .Current)
+                    let old = std.mem.replace(mut s, move next)
+                    old.release()
+                }
+                defer s.release()
+                seen(s)
+            }
+            { states =>
+                let s = vault_with(states[states.len() - 1])
+                defer s.release()
+                seen(s)
+            }
+        )
+    }
+}
+
+test "creating, removing or renaming a file takes the short way" {
+    provide { std.tasks.PoolTasks } {
+        let before: Vec<Placed> = [Placed { id: 0, path: "a.md", text: "[[b]] [[c]]" }, Placed { id: 1, path: "in/b.md", text: "#tag" }, Placed { id: 2, path: "in/pic.png", text: "" }]
+        let s = vault_with(before)
+        defer s.release()
+        let created = before.clone()
+        created.push(Placed { id: 3, path: "in/c.md", text: "[[a]]" })
+        let renamed = before.clone()
+        renamed[1].path = "in/c.md"
+        let moved = before.clone()
+        moved[1].path = "new/b.md"
+        for after in [created, renamed, moved, before[..1].to_vec(), before[..2].to_vec()] {
+            let .Some(next) = patched(s, edits_between(s, before, after), .Current) else { assert false; continue }
+            defer next.release()
+            let whole = vault_with(after)
+            defer whole.release()
+            assert seen(next) == seen(whole)
+        }
+    }
+}
+
+test "the stamps tell which note was written" {
+    provide { std.tasks.PoolTasks } {
+        let before: Vec<Placed> = [Placed { id: 0, path: "a.md", text: "one" }, Placed { id: 1, path: "b.canvas", text: "{}" }, Placed { id: 2, path: "c.png", text: "" }]
+        let s = vault_with(before)
+        defer s.release()
+        let after = before.clone()
+        after[0].text = "longer"
+        let .Some(next) = patched(s, edits_between(s, before, after), .Current) else { fail NotFound {} }
+        defer next.release()
+        assert [stamp.id for stamp in s.stamps()] == s.notes() && s.stamps().len() == 2
+        assert s.stamps()[0] != next.stamps()[0] && s.stamps()[1] == next.stamps()[1]
+        for stamp in s.stamps() { assert s.note(stamp.id) is .Some(note) && note.size == stamp.size && note.modified == stamp.modified }
+    }
+}
+
+test "what a snapshot says stays the same after a later one is made and released" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "# A\n[[b]] #tag"), ("b.md", "- [ ] task")]
+        let first = snapshot_of(files)
+        defer first.release()
+        let before = seen(first)
+        for i in 0..50 {
+            let .Some(later) = edited(first, 0, "a.md", "# Other $i\n#other") else { assert false; return }
+            later.release()
+        }
+        assert seen(first) == before
+    }
+}
+
+test "the text that edits leave behind is dropped after a while" {
+    provide { std.tasks.PoolTasks } {
+        let s = snapshot_of([("a.md", "# A"), ("b.md", "#kept [[a]]")])
+        let long = "- [ ] a long task to keep\n".repeat(4_000)
+        for i in 0..200 {
+            let .Some(next) = edited(s, 0, "a.md", "$long$i") else { assert false; break }
+            let old = std.mem.replace(mut s, move next)
+            old.release()
+        }
+        let held: u64 = 0
+        for block in s.blocks.view_linear() { held += block.with { it => it.bytes.len() } }
+        assert held < 2 * MOST_WASTE
+        assert s.tagged("kept") == [NoteId { raw: 1 }]
+        s.release()
+    }
+}
+
+test "a vault without a file has a snapshot" {
+    provide { std.tasks.PoolTasks } {
+        let s = snapshot_of([])
+        defer s.release()
+        assert s.stats() == Stats { notes: 0, folders: 0, attachments: 0, bytes: 0 }
+        assert s.tree().is_empty() && s.note_at("a.md") is .None && s.tagged("x").is_empty()
+        assert s.resolve_from_root("x") is .Missing
+    }
+}
+
+test "a heading is found by its words, and one that is written the same comes first" {
+    let meta = parse("# C# basics\n## a | b [c]\n## The *bold* `code` of ==this==\n## ~~Old~~   name: 2\n# B\n## Part\n### Smaller part\n## C basics\n## ***\n## snake_case\nx ^id\n")
+    let cases: [(str, Option<u64>); 17] = [
+        ("C# basics", .Some(0)), ("c basics", .Some(7)), ("a b c", .Some(1)), ("a | b [c]", .Some(1)), ("The bold code of this", .Some(2)), ("the *bold* `code` of this", .Some(2))
+        ("Old name 2", .Some(3)), ("~~old~~ name: 2", .Some(3)), ("Part#Smaller part", .Some(6)), ("#Part#Smaller  *part*", .Some(6)), ("A#B", .Some(4)), ("snake_case", .Some(9))
+        ("^ID", .Some(10)), ("^none", .None), ("", .None), ("*", .None), ("basics", .None)
+    ]
+    for (anchor, line) in cases { assert "$anchor: ${meta.anchor_line(anchor)}" == "$anchor: $line" }
+}

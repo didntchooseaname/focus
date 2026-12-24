@@ -1,0 +1,306 @@
+namespace focus.core
+
+priv fn text(s: str) -> PropValue { .Text(s[..].clone()) }
+
+priv fn value(meta: ParsedMeta, name: str) -> PropValue {
+    for property in meta.props {
+        if property.name == name { return property.value.clone() }
+    }
+    .Null
+}
+
+priv fn links_of(meta: ParsedMeta) -> Vec<str> {
+    let out: Vec<str> = []
+    for link in meta.links {
+        let kind = match link.kind {
+            .Wiki => "Wiki"
+            .Markdown => "Markdown"
+            .Embed => "Embed"
+            .Property => "Property"
+            .Diagram => "Diagram"
+            .Include => "Include"
+        }
+        out.push(match link.anchor {
+            .Some(anchor) => "$kind ${link.target}#$anchor"
+            .None => "$kind ${link.target}"
+        })
+    }
+    out
+}
+
+priv fn heading_texts(meta: ParsedMeta) -> Vec<str> { [heading.text.clone() for heading in meta.headings] }
+
+test "front matter keeps scalars, lists and their order" {
+    let m = parse("---\ntitle: \"Index Red Team\"\ntype: index\ncount: 3\ndraft: false\nempty:\nlast_verified: \"2026-08-24\"\ndate: 2024-01-02\ntags: [red-team, index]\n---\n# Corps\n")
+    assert [property.name.clone() for property in m.props] == ["title", "type", "count", "draft", "empty", "last_verified", "date", "tags"]
+    assert m.props[0].value == text("Index Red Team")
+    assert m.props[2].value == PropValue.Number(3.0)
+    assert m.props[3].value == PropValue.Bool(false)
+    assert m.props[4].value == PropValue.Null
+    assert m.props[6].value == text("2024-01-02")
+    assert m.tags == ["red-team", "index"]
+    assert m.title == Option.Some("Corps")
+    assert m.body_start_line == 10
+}
+
+test "front matter reads block lists, maps and texts" {
+    let m = parse("---\naliases:\n  - Kerberoast\n  - \"SPN roasting\"\ntags:\n- attack/T1558\n- '#ad'\nnested:\n  a: 1\n  b:\n    - x\nitems:\n  - name: one\n    v: 2\n  - name: two\ndesc: |\n  ligne 1\n  ligne 2\n---\n")
+    assert m.aliases == ["Kerberoast", "SPN roasting"]
+    assert m.tags == ["attack/T1558", "ad"]
+    assert value(m, "nested") == PropValue.Map([
+        Property { name: "a", value: .Number(1.0) }
+        Property { name: "b", value: .List([text("x")]) }
+    ])
+    assert value(m, "items") == PropValue.List([
+        PropValue.Map([Property { name: "name", value: text("one") }, Property { name: "v", value: .Number(2.0) }])
+        PropValue.Map([Property { name: "name", value: text("two") }])
+    ])
+    assert value(m, "desc") == text("ligne 1\nligne 2")
+}
+
+test "block texts keep their inner indent, folded ones their words" {
+    let m = parse("---\ncode: |\n\n  a\n    b\n\n  c\n\nfold: >\n  one\n  two\n\n  three\nnext: 1\n---\n")
+    assert value(m, "code") == text("\na\n  b\n\nc")
+    assert value(m, "fold") == text("one two  three")
+    assert value(m, "next") == PropValue.Number(1.0)
+}
+
+test "tags may be written as a text" {
+    assert parse("---\ntags: a, b/c\n---\n").tags == ["a", "b/c"]
+    assert parse("---\ntags: a b c # commentaire\n---\n").tags == ["a", "b", "c"]
+    assert parse("---\ntag: solo\n---\n").tags == ["solo"]
+    assert parse("---\naliases: Un, Deux\n---\n").aliases == ["Un", "Deux"]
+    assert parse("---\ntags: []\n---\n").tags.is_empty()
+}
+
+test "a front matter that is not closed is text" {
+    let m = parse("---\ntitle: x\n# Vrai titre\n")
+    assert m.props.is_empty()
+    assert m.body_start_line == 0
+    assert m.title == Option.Some("Vrai titre")
+}
+
+test "headings are read outside code" {
+    let m = parse("# Un\ntext\n```bash\n# commentaire\n```\n## Deux ##\n   ### Trois\n    # pas un titre\n#pas-titre\n####### sept\n> ## citation\n~~~\n# x\n~~~\n## Quatre")
+    assert ["${h.level} ${h.text} ${h.line}" for h in m.headings] == ["1 Un 0", "2 Deux 5", "3 Trois 6", "2 Quatre 14"]
+    assert m.tags == ["pas-titre"]
+}
+
+test "the title is the first heading of level 1" {
+    assert parse("---\ntitle: Depuis fm\n---\n## Pas h1\n# Le H1\n").title == Option.Some("Le H1")
+    assert parse("---\ntitle: Fm\n---\ntexte").title is .None
+}
+
+test "tags are read in the text" {
+    let m = parse("Un #tag et #a/b/c, pas#ici, ni #123 ni `#code`.\nhttps://x.com/#frag [lien](#ancre) #Tag #élévation #2024/q1 #x_y-z/ #/\n```\n#dans-code\n```\n%% #commentaire %% #après")
+    assert m.tags == ["tag", "a/b/c", "élévation", "2024/q1", "x_y-z", "après"]
+}
+
+test "a tag is kept once whatever its case" {
+    assert parse("#ΟΔΟΣ #οδος #Été #été #ab #AB #b").tags == ["ΟΔΟΣ", "Été", "ab", "b"]
+}
+
+test "a tabs fence is a container and its code stays code" {
+    let m = parse("````tabs\ntab: Linux\n## Depuis Linux\n- [ ] tester #linux [[Kerberoasting]]\n```bash\n#pas-un-tag [[pas un lien]]\ntab: pas un onglet\n```\nfin ^bloc-a\ntab: Windows\n> [!TIP]\n> voir [Rubeus](Rubeus.md)\n````\napres #apres\n")
+    assert m.tags == ["linux", "apres"]
+    assert links_of(m) == ["Wiki Kerberoasting", "Markdown Rubeus.md"]
+    assert heading_texts(m) == ["Depuis Linux"]
+    assert m.tasks_open == 1 && m.blocks.len() == 1
+}
+
+test "a short tabs fence closes on a bare fence and an open one loses nothing" {
+    assert parse("```tabs\ntab: A\n#un\n```\n#deux\n").tags == ["un", "deux"]
+    let open = parse("````tabs\ntab: A\ntexte #un [[Note]]\n")
+    assert open.tags == ["un"]
+    assert links_of(open) == ["Wiki Note"]
+}
+
+test "the tabs of mdBook are Markdown and their directives no tags" {
+    let m = parse("{{#tabs}}\n{{#tab name=\"Rust\"}}\n#rust [[Overflow]]\n{{#endtab }}\n{{#tab name=\"C\"}}\n- [x] fait\n{{#endtab}}\n{{#endtabs}}\n")
+    assert m.tags == ["rust"]
+    assert links_of(m) == ["Wiki Overflow"]
+    assert m.tasks_done == 1
+}
+
+test "titles of tabs and references on lines of their own" {
+    let m = parse("````tabs\n== Linux\n#linux\n== \n````\n{{#ref }}\n../a\nb.md\n{{#endref }}\n\n{{#ref}}\n\nc.md\n{{#endref}}\n\nvoir {{#ref }}e.md{{#endref }} ici\n\n{{#ref}}\nd.md\n")
+    assert m.tags == ["linux"]
+    assert links_of(m) == ["Markdown ../a b.md", "Markdown e.md"]
+}
+
+test "a picture that a link reads is an embed, and is found where it is" {
+    let source = "[![CI](pics/badge.png) ![[b.png]]](https://example.org/x.md) [a ![x](c.png)]() ![![y](no.png)](d.png)"
+    assert links_of(parse(source)) == ["Markdown https://example.org/x.md", "Embed pics/badge.png", "Embed b.png", "Embed c.png", "Embed d.png"]
+    assert std.text.join([span.target_range.of(source).to_owned() for span in link_spans(source)], " ") == "https://example.org/x.md pics/badge.png b.png c.png d.png"
+}
+
+test "a reference of mdBook is a link and an include an embed" {
+    let m = parse("{{#include ../../banners/hacktricks-training.md}}\n\n  {{#ref}}\n  ../ntlm/README.md\n  {{#endref}}\n\nvoir [fast bin]({{#ref}}fast-bin-attack.md{{#endref}}) et {{#include code.rs:main }}\n```\n{{#include dans-du-code.md}}\n```\n")
+    assert links_of(m) == [
+        "Include ../../banners/hacktricks-training.md"
+        "Markdown ../ntlm/README.md"
+        "Markdown fast-bin-attack.md"
+        "Include code.rs"
+    ]
+    let source = "x {{#ref}}a b.md{{#endref}}\n"
+    let spans = link_spans(source)
+    assert spans[0].target_range.of(source) == "a b.md"
+    assert spans[0].plain
+}
+
+test "no tag in a fence opened on a list item" {
+    assert parse("- Flags:\n\n  - ```c\n    #define BIT (2U)\n    ```\n* ```c\n  #include <stdio.h>\n  ```\n1. ```\n   #pragma once\n   ```\n- after #kept").tags == ["kept"]
+}
+
+test "no tag, heading or link in a pre block across blank lines" {
+    let m = parse("<pre class=\"language-bash\"><code># Execute\nrun # Take a shot\n\n# Screenshots\nadd sp, #0x20 [[Not a link]]\n</code></pre>\n\n# Real #kept")
+    assert m.tags == ["kept"]
+    assert heading_texts(m) == ["Real #kept"]
+    assert m.links.is_empty()
+}
+
+test "no tag in a style, a script or a comment" {
+    assert parse("<style>\n  .b { color: #cc0000; }\n\n  .c { color: #ff4d4d; }\n</style>\n<script setup>\nlet a = 1 // #Any\n</script>\n<!--\n#hidden\n-->\n<!-- one line #gone -->\n#kept").tags == ["kept"]
+}
+
+test "no tag in a block of HTML up to the blank line" {
+    assert parse("<table><tr><td>(lldb) disas #Disas</td></tr>\n<tr><td>#Breakpoint</td></tr></table>\n\n<div>\n#inside\n</div>\n\n#kept").tags == ["kept"]
+}
+
+test "HTML in a line and text like code keep their tags" {
+    assert parse("<b>bold</b> #first\n\n  - Syntax: add Xn1 | #imm\n\nmN = copy() #Independent copy\\\n\nhttps://x.com/#frag [a](#anchor) #10 #0x10").tags
+        == ["first", "imm", "Independent", "0x10"]
+}
+
+test "wiki links" {
+    let m = parse("[[Note]] [[dir/Note#Titre|alias]] ![[image.png|300]] [[#Local]] [[a\\|b]] [[Note#^bloc]]\n`[[pas un lien]]`")
+    assert links_of(m) == ["Wiki Note", "Wiki dir/Note#Titre", "Embed image.png", "Wiki #Local", "Wiki a", "Wiki Note#^bloc"]
+}
+
+test "Markdown links" {
+    let m = parse("[A](Red_Team/Windows%20notes.md) ![](./assets/Pasted%20image.png) [B](<dir/with space.md#Une section> \"titre\") [C](https://x.org/a#b) [D](#ancre%20x) [E](f(1).md)")
+    assert links_of(m) == [
+        "Markdown Red_Team/Windows notes.md"
+        "Embed ./assets/Pasted image.png"
+        "Markdown dir/with space.md#Une section"
+        "Markdown https://x.org/a#b"
+        "Markdown #ancre x"
+        "Markdown f(1).md"
+    ]
+}
+
+test "links say where their target is written" {
+    let source = "x [[dir/Note#T|a]] y [b](Mon%20fichier.md#s)\n![[img.png]]"
+    let spans = link_spans(source)
+    assert spans[0].target_range.of(source) == "dir/Note"
+    assert spans[0].full.of(source) == "[[dir/Note#T|a]]"
+    assert spans[1].target_range.of(source) == "Mon%20fichier.md"
+    assert spans[1].full.of(source) == "[b](Mon%20fichier.md#s)"
+    assert spans[2].full.of(source) == "![[img.png]]"
+    assert spans[2].line == 1
+}
+
+test "links are read in callouts and not in code" {
+    assert links_of(parse("> [!tip] Navigation\n> voir [[Cible]]\n> ```\n> [[Code]]\n> ```\n")) == ["Wiki Cible"]
+}
+
+test "links are read in the diagrams of Mermaid" {
+    let m = parse("```mermaid\ngraph TD\nA[[shape]] --> B\nB --> [[Note]]\nclick A \"dir/Other.md#part\"\nclick B \"https://x.org\"\n```\n")
+    assert links_of(m) == ["Diagram Note", "Diagram dir/Other.md#part"]
+}
+
+test "tasks and words" {
+    let m = parse("---\na: b c d\n---\n- [ ] faire ça\n- [x] fait\n* [/] en cours\n1. [ ] numéro\n- [] pas une tâche\n-[ ] non plus\n> - [ ] dans une citation\nl'élévation de privilèges")
+    assert m.tasks_open == 3
+    assert m.tasks_done == 2
+    assert m.tasks[0] == TaskLine { line: 3, text: "faire ça", done: false }
+    assert m.tasks[2].done
+    assert m.words == 20
+}
+
+test "marks of tasks" {
+    assert task_mark("- [ ] a") == Option.Some((3, false))
+    assert task_mark("> 1. [x] a") == Option.Some((6, true))
+    assert task_mark("- a [ ] b") is .None
+}
+
+test "CRLF line ends and an empty note" {
+    let m = parse("---\r\ntags: [a]\r\n---\r\n# T\r\n[[L]]\r\n")
+    assert m.tags == ["a"]
+    assert m.title == Option.Some("T")
+    assert m.links[0].line == 4
+    let empty = parse("")
+    assert empty.links.is_empty() && empty.headings.is_empty()
+}
+
+test "addresses are told from paths" {
+    assert is_external("https://a")
+    assert is_external("mailto:x@y")
+    assert !is_external("C:\\x")
+    assert !is_external("note.md")
+    assert !is_external("dir/a:b.md")
+}
+
+priv fn id_of(line: str) -> str { match block_id(line) { .Some(id) => line[id.from..id.to].clone(), .None => "" } }
+
+test "names of blocks end a line" {
+    assert id_of("Paragraph ^abc-1") == "abc-1"
+    assert id_of("^table-id  ") == "table-id"
+    assert id_of("x^2") == ""
+    assert id_of("text ^") == ""
+    assert id_of("text ^a_b") == ""
+    assert parse("# T\n```\ncode ^in-code\n```\n%% hidden ^in-comment %%\nline ^kept\n").blocks == [BlockId { id: "kept", line: 5 }]
+    assert parse("intro\n\n- a\n- b\n\n^list-id\n\n| x |\n| - |\n| 1 |\n^table-id\n").blocks
+        == [BlockId { id: "list-id", line: 2 }, BlockId { id: "table-id", line: 7 }]
+}
+
+test "numbers are written as a person does" {
+    assert [format_number(n) for n in [3.0f64, -2.5, 0.1, 1e21, 1.5e-7, -1.25e18, 1e15, 9007199254740992.0, -2251799813685248.5]]
+        == ["3", "-2.5", "0.1", "1000000000000000000000", "0.00000015", "-1250000000000000000", "1000000000000000", "9007199254740992", "-2251799813685248.5"]
+}
+
+test "no-break spaces are white space" {
+    let m = parse("# \u{a0}Titre\u{a0}\n- [ ] \u{a0}tâche\u{a0}\n\u{a0}\n[[\u{a0}Note\u{a0}]]\u{a0}#tag\u{a0}\n")
+    assert m.title == Option.Some("Titre")
+    assert m.tasks[0].text == "tâche"
+    assert links_of(m) == ["Wiki Note"]
+    assert m.tags == ["tag"]
+}
+
+test "texts made to be deep or slow are read all the same" {
+    let deep = parse("---\na: ${"[".repeat(5000)}x${"]".repeat(5000)}\nb: 1\n---\n")
+    assert value(deep, "b") == PropValue.Number(1.0)
+    let steps = "---\n"
+    for i in 0..3000 { steps.push("${" ".repeat(i)}k:\n") }
+    steps.push("---\n#end")
+    assert parse(steps).tags == ["end"]
+    for part in ["[", "[[", "[a](<", "![", "`a``", "{{#ref}}", "[a](\"", "%%", "#", "\\", "<!--", "é["] {
+        let many = part.repeat(40_000)
+        assert parse(many).headings.is_empty()
+        assert parse("---\n$many\n---\n$many").headings.is_empty()
+    }
+}
+
+test "a comment after a value is no part of it" {
+    let props = parse("---\na: [x, \"y # z\", w] # why\nb: \"one # two\" # why\nc: 'it''s' # why\nd: {k: 1} # why\ne: [link](https://h.org/#a) here\nf: \"a\" and \"b\"\ng: [x] y # why\n---\n").props
+    assert props[0].value == .List([.Text("x"), .Text("y # z"), .Text("w")])
+    assert props[1].value == .Text("one # two") && props[2].value == .Text("it's")
+    assert props[3].value == .Map([Property { name: "k", value: .Number(1.0) }])
+    assert props[4].value == .Text("[link](https://h.org/#a) here") && props[6].value == .Text("[x] y")
+    assert parse("---\ntags: [a, b, c] # mine\n---\n").tags == ["a", "b", "c"]
+}
+
+test "a quote inside a word of a list is a letter, and one before it holds commas" {
+    let cases: Vec<(str, [str; 2])> = [("[it's, b]", ["it's", "b"]), ("[\"a, \\\"b\\\"\", 'c''s, d']", ["a, \"b\"", "c's, d"]), ("[ 'a' , 5\" ]", ["a", "5\""]), ("['a, b]", ["'a", "b"])]
+    for (text, items) in cases { assert scalar(text) == .List([.Text(items[0].clone()), .Text(items[1].clone())]) }
+    assert scalar("[a, it's] # it's") == .List([.Text("a"), .Text("it's")]) && scalar("{a: 'b, c', d: it's}") == .Map([Property { name: "a", value: .Text("b, c") }, Property { name: "d", value: .Text("it's") }])
+}
+
+test "a link names its target and a part of it, decoded where Markdown encodes them" {
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("Alpha.md", "Alpha.md", .None), ("Alpha.md#Le%20plan", "Alpha.md", .Some("Le plan")), ("Id%C3%A9es%20neuves.md", "Idées neuves.md", .None),
+        ("a%23b.md#c", "a#b.md", .Some("c")), ("#Plan", "", .Some("Plan")), ("Alpha.md#", "Alpha.md", .None), ("https://a.example/x%20y#z", "https://a.example/x%20y#z", .None)
+    ]
+    for (written, target, anchor) in cases { assert Destination.from_path(written) == Destination { target: target.clone(), anchor: anchor.clone() } }
+    assert Destination.from_name("100%25#Plan#Suite") == Destination { target: "100%25", anchor: .Some("Plan#Suite") }
+}

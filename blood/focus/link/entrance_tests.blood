@@ -1,0 +1,99 @@
+namespace focus.link
+
+priv fn became(move entered: Result<Option<Listener>, Error>) -> str needs { std.sys.Fs, std.sys.Net } {
+    match move entered {
+        .Ok(.Some(listener)) => {
+            let _ = try listener.close()
+            "first"
+        }
+        .Ok(.None) => "handed"
+        .Err(why) => "alone: ${why.message()}"
+    }
+}
+
+test "the first launch listens, and the second one gives it what it has and ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/launch.sock")?
+        let .Some(l) = move enter(socket, Arrival {})? else { assert false; return }
+        defer { let _ = try l.close() }
+        let given = Arrival { paths: ["/v/a b.md"], addresses: ["obsidian://open?vault=v"], token: .Some("wayland-1") }
+        let asked: Vec<Request> = []
+        let second = ""
+        scope {
+            let launch = fork { provide { std.sys.Unix.Live } { became(try enter(socket, given)) } }
+            while asked.is_empty() {
+                let _ = try wait_for_any(l.descriptors())
+                asked.append_move(turn(mut l, .Done))
+            }
+            second = std.tasks.Task.join_ok(move launch)
+        }
+        assert second == "handed"
+        assert asked == [.Arrive(given)]
+    }
+}
+
+test "a launch that cannot reach the first one says why and goes on alone" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/launch.sock")?
+        assert became(try enter(socket, Arrival {})) == "first"
+        assert became(try enter(socket, Arrival {})) == "first"
+        std.sys.Fs.write_atomic(socket, "a file")?
+        assert became(try enter(socket, Arrival {})).starts_with("alone: ")
+        assert std.sys.Fs.read(socket)?.to_str()? == "a file"
+    }
+}
+
+test "a caller waits for its answer as long as the window needs, and one that says nothing does not" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/launch.sock")?
+        provide { std.sys.Clock.Test } {
+            let l = listen_at(socket, MAX_LAUNCH)?
+            defer { let _ = try l.close() }
+            let (caller, idler) = (dial(socket)?, dial(socket)?)
+            defer std.sys.Net.close_quiet(move caller)
+            defer std.sys.Net.close_quiet(move idler)
+            std.sys.Net.send(caller, "{\"request\":\"capture\",\"text\":\"milk\"}\n")?
+            let calls: Vec<Call> = Vec.new_linear()
+            for descriptor in l.descriptors() { for call in move l.ready(descriptor) { calls.push(move call) } }
+            assert calls.len() == 1
+            assert calls[0].request == .Capture("milk")
+            std.sys.Clock.Test.advance(std.time.seconds(8))
+            assert turn(mut l, .Done).is_empty()
+            assert l.descriptors().len() == 1
+            for call in move calls { assert l.answer(move call, .Written("Day.md")) is .None }
+            assert heard_by(caller) == r#"{"response":"written","path":"Day.md"}"#
+        }
+    }
+}
+
+test "a launch line is short" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/launch.sock")?
+        let l = listen_at(socket, 100)?
+        defer { let _ = try l.close() }
+        let caller = dial(socket)?
+        defer std.sys.Net.close_quiet(move caller)
+        std.sys.Net.send(caller, "x".repeat(200))?
+        assert turn(mut l, .Done).is_empty()
+        assert turn(mut l, .Done).is_empty()
+        assert l.descriptors().len() == 1
+    }
+}
+
+test "two folders have two sockets, and a link to a folder has the one of the folder" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run/me")])?) } {
+        std.sys.Fs.make_dir_all("/config/focus")?
+        let launches = socket_of_launches("/config/focus")
+        assert launches is .Some(path) && path.starts_with("/run/me/focus/launch-") && path.ends_with(".sock")
+        assert launches != socket_of("/config/focus")
+        assert launches != socket_of_launches("/config/other")
+    }
+}

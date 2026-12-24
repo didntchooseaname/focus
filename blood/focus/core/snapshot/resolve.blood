@@ -1,0 +1,172 @@
+namespace focus.core
+
+@derive(Copy, Eq)
+priv enum Target {
+    Note(Slot)
+    File(FileSlot)
+    External
+    Missing
+}
+
+@derive(Copy, Eq, Show)
+priv enum Via {
+    Itself
+    FromFolder
+    FromRoot
+    Name
+    Alias
+    Nothing
+}
+
+@derive(Copy)
+priv struct Resolution {
+    priv to: Target
+    priv via: Via
+}
+
+priv struct Origin {
+    priv note: Option<Slot>
+    priv folder: view str
+    priv folded: str
+}
+
+priv fn origin_of(l: Listing, slot: Slot) -> Origin from { l } {
+    let folder = parent_dir(note_path(l, slot))
+    Origin { note: .Some(slot), folder, folded: fold_name(folder) }
+}
+
+priv fn from_root() -> Origin { Origin { note: .None, folder: "", folded: "" } }
+
+priv fn resolve_link(l: Listing, from: Origin, target: str) -> Resolution {
+    let asked = trimmed(target)
+    if asked.is_empty() {
+        return match from.note {
+            .Some(slot) => Resolution { to: .Note(slot), via: .Itself }
+            .None => Resolution { to: .Missing, via: .Nothing }
+        }
+    }
+    if is_external(asked) { return Resolution { to: .External, via: .Nothing } }
+    let start = asked.skip_bytes(0) { b => b == '/' }
+    let path: str = asked[start..].clone()
+    let folded = fold_name(path)
+    if start == 0 && !from.folded.is_empty() && at_path(l, "${from.folded}/$folded", Asked { folder: from.folder, path }) is .Some(to) {
+        return Resolution { to, via: .FromFolder }
+    }
+    if at_path(l, folded, Asked { folder: "", path }) is .Some(to) {
+        return Resolution { to, via: if start == 0 && from.folded.is_empty() { .FromFolder } else { .FromRoot } }
+    }
+    let named: str = folded[without_dots(folded)..].clone()
+    if by_name(l, from.folder, named) is .Some(to) { return Resolution { to, via: .Name } }
+    if !named.contains("/") && closest(l, from.folder, .Alias, named, "") is .Some(owner) {
+        return Resolution { to: .Note(Slot { at: owner }), via: .Alias }
+    }
+    Resolution { to: .Missing, via: .Nothing }
+}
+
+priv fn resolve_in_canvas(l: Listing, target: str) -> Target {
+    let found = resolve_link(l, from_root(), target)
+    match found.via {
+        .FromFolder | .FromRoot => found.to
+        _ => if found.to is .External { .External } else { .Missing }
+    }
+}
+
+priv fn without_dots(path: str) -> u64 {
+    let at: u64 = 0
+    while path.matches_at(at, "./") { at += 2 }
+    at
+}
+
+@derive(Copy)
+priv struct Asked { priv folder: view str, priv path: view str }
+
+priv fn at_path(l: Listing, path: str, asked: Asked) -> Option<Target> {
+    if !is_plain(path) {
+        let plain = normalize(path)?
+        return if plain.is_empty() { .None } else { at_path(l, plain, asked) }
+    }
+    if path.ends_with(".md") && first_named(l, .NotePath, path, asked) is .Some(owner) { return .Some(.Note(Slot { at: owner })) }
+    let whole = extension_start(path) < path.len()
+    if whole && first_named(l, .FilePath, path, asked) is .Some(owner) { return .Some(.File(FileSlot { at: owner })) }
+    if first_named(l, .NotePath, "$path.md", asked) is .Some(owner) { return .Some(.Note(Slot { at: owner })) }
+    if whole { return .None }
+    .Some(.File(FileSlot { at: first_named(l, .FilePath, path, asked)? }))
+}
+
+priv fn is_plain(path: str) -> bool {
+    let start: u64 = 0
+    for at in 0..=path.len() {
+        if at < path.len() && path.byte(at) != '/' { continue }
+        let name: view str = path[start..at]
+        if name.is_empty() || name == "." || name == ".." { return false }
+        start = at + 1
+    }
+    true
+}
+
+priv fn first_named(l: Listing, kind: KeyKind, name: str, asked: Asked) -> Option<u32> {
+    let found = keys_named(l, kind, name)
+    if found.is_empty() { return .None }
+    if found.len() > 1 {
+        let exact = normalize("${asked.folder}/${asked.path}") ?? ""
+        for key in found {
+            let path = owner_path(l, kind, key.owner)
+            if path.starts_with(exact) && (path.len() == exact.len() || path[exact.len()..] == ".md") { return .Some(key.owner) }
+        }
+    }
+    .Some(found[0].owner)
+}
+
+priv fn by_name(l: Listing, folder: str, folded: str) -> Option<Target> {
+    let name = file_name(folded)
+    let bare: view str = if name.ends_with(".md") { name[..name.len() - 3] } else { name }
+    let path: view str = if folded.ends_with(".md") { folded[..folded.len() - 3] } else { folded }
+    let whole = extension_start(name) < name.len()
+    if whole && closest(l, folder, .FileName, name, folded) is .Some(owner) { return .Some(.File(FileSlot { at: owner })) }
+    if closest(l, folder, .NoteName, bare, path) is .Some(owner) { return .Some(.Note(Slot { at: owner })) }
+    if whole { return .None }
+    .Some(.File(FileSlot { at: closest(l, folder, .FileName, name, folded)? }))
+}
+
+priv fn closest(l: Listing, folder: str, kind: KeyKind, name: str, ending: str) -> Option<u32> {
+    let best: Option<u32> = .None
+    for key in keys_named(l, kind, name) {
+        let path = owner_path(l, kind, key.owner)
+        if ending.contains("/") && !ends_with_path(path, ending, kind) { continue }
+        if best is .Some(owner) && !is_closer(folder, path, owner_path(l, kind, owner)) { continue }
+        best = .Some(key.owner)
+    }
+    best
+}
+
+priv fn owner_path(l: Listing, kind: KeyKind, owner: u32) -> view str from { l } {
+    if kind is .FilePath | .FileName { path_of_file(l, FileSlot { at: owner }) } else { note_path(l, Slot { at: owner }) }
+}
+
+priv fn ends_with_path(path: str, ending: str, kind: KeyKind) -> bool {
+    let folded = fold_name(path)
+    let whole: view str = if kind is .NoteName && folded.ends_with(".md") { folded[..folded.len() - 3] } else { folded }
+    if !whole.ends_with(ending) { return false }
+    let start = whole.len() - ending.len()
+    start == 0 || whole.byte(start - 1) == '/'
+}
+
+priv fn is_closer(folder: str, path: str, than: str) -> bool {
+    let (shared, held) = (shared_folders(folder, path), shared_folders(folder, than))
+    if shared != held { return shared > held }
+    let (depth, other) = (depth_of(path), depth_of(than))
+    if depth != other { return depth < other }
+    path.cmp(than) is .Less
+}
+
+priv fn shared_folders(folder: str, path: str) -> u64 {
+    let parent = parent_dir(path)
+    let shared: u64 = 0
+    let at: u64 = 0
+    while at < parent.len() && at < folder.len() && parent.byte(at) == folder.byte(at) {
+        if parent.byte(at) == '/' { shared += 1 }
+        at += 1
+    }
+    let whole = (at == parent.len() || parent.byte(at) == '/') && (at == folder.len() || folder.byte(at) == '/')
+    if whole && at > 0 { shared + 1 } else { shared }
+}

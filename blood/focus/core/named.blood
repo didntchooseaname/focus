@@ -1,0 +1,247 @@
+namespace focus.core
+
+@derive(Eq, Show, bind.Pack)
+pub struct NamedFile {
+    pub path: str
+    pub is_certain: bool
+}
+
+priv struct NamedAt {
+    priv at: Span
+    priv file: NamedFile
+}
+
+@derive(Copy)
+priv struct Value {
+    priv at: Span
+    priv is_certain: bool
+}
+
+@derive(Copy)
+priv struct Tag { priv name: Span, priv end: u64 }
+
+priv fn push_tag(text: str, open: u64, to: u64, mut out: Vec<Value>) -> Tag {
+    let tag = Span { from: open + 1, to: name_end(text, open + 1, to) }
+    let first = out.len()
+    let is_whole = false
+    let is_plain = true
+    let at = tag.to
+    while at < to {
+        let c = text.byte(at)
+        if c == '>' {
+            is_whole = true
+            at += 1
+            break
+        }
+        if c == '/' || is_space_byte(c) {
+            at += 1
+            if c == '\n' && is_quoted(text, open) { at += quote_prefix(text[at..to]) }
+            continue
+        }
+        let name = Span { from: at, to: name_end(text, at + 1, to) }
+        is_plain = is_plain && is_attribute(name.of(text))
+        at = skip_space(text, name.to, to)
+        if at == to || text.byte(at) != '=' { continue }
+        let from = skip_space(text, at + 1, to)
+        let opens = from < to && is_quote(text.byte(from))
+        let close = if opens { text.find_byte_in(from + 1, to, text.byte(from)) } else { to }
+        let quoted = close < to
+        let value = if quoted { Span { from: from + 1, to: close } } else {
+            let start = if opens { from + 1 } else { from }
+            Span { from: start, to: value_end(text, start, to) }
+        }
+        at = if quoted { close + 1 } else { value.to }
+        let written = name.of(text).to_owned()
+        match written.ascii_lower_str() {
+            "src" | "href" => out.push(Value { at: value, is_certain: quoted })
+            "xlink:href" | "poster" | "data" | "data-src" | "background" => out.push(Value { at: value, is_certain: false })
+            "srcset" | "data-srcset" => push_candidates(text, value, mut out)
+            "style" => push_urls(text, value, mut out)
+            _ => {}
+        }
+    }
+    if !is_whole || !is_plain { for i in first..out.len() { out[i].is_certain = false } }
+    Tag { name: tag, end: at }
+}
+
+priv fn is_quoted(text: str, at: u64) -> bool {
+    let from = text.rskip_bytes(at) { b => b != '\n' }
+    quote_prefix(text[from..at]) > 0
+}
+
+priv fn is_attribute(name: str) -> bool {
+    !name.is_empty() && !std.text.is_ascii_digit(name.byte(0))
+        && name.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' || b == '.' } == name.len()
+}
+
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' }
+
+@inline
+priv fn is_space_byte(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn skip_space(text: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_space_byte(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn name_end(text: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && !(is_space_byte(text.byte(at)) || text.byte(at) == '/' || text.byte(at) == '>' || text.byte(at) == '=') { at += 1 }
+    at
+}
+
+priv fn value_end(text: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && !is_space_byte(text.byte(at)) && text.byte(at) != '>' { at += 1 }
+    at
+}
+
+priv fn push_candidates(text: str, value: Span, mut out: Vec<Value>) {
+    let at = value.from
+    while at < value.to {
+        while at < value.to && (is_space_byte(text.byte(at)) || text.byte(at) == ',') { at += 1 }
+        let from = at
+        while at < value.to && !is_space_byte(text.byte(at)) { at += 1 }
+        let end = at
+        while end > from && text.byte(end - 1) == ',' { end -= 1 }
+        if end > from { out.push(Value { at: Span { from, to: end }, is_certain: false }) }
+        if end == at { at = text.find_byte_in(at, value.to, ',') }
+    }
+}
+
+priv fn push_urls(text: str, style: Span, mut out: Vec<Value>) {
+    let at = style.from
+    while text.find_sub_in(at, style.to, "url(") is .Some(found) {
+        let from = found + 4
+        let close = text.find_byte_in(from, style.to, ')')
+        out.push(Value { at: Span { from, to: close }, is_certain: false })
+        at = close
+    }
+}
+
+priv fn named_at(text: str, value: Value) -> Option<NamedAt> {
+    let from = skip_white(text, value.at.from, value.at.to)
+    let to = from
+    while to < value.at.to && text.byte(to) != '?' && (text.byte(to) != '#' || (to > from && text.byte(to - 1) == '&')) { to += 1 }
+    let at = Span { from, to: skip_white_back(text, from, to) }
+    let file = file_named(at.of(text))?
+    file.is_certain = file.is_certain && value.is_certain
+    .Some(NamedAt { at, file })
+}
+
+priv fn file_named(raw: str) -> Option<NamedFile> {
+    let decoded = with_characters(raw)
+    let shown: view str = trimmed(decoded.text)
+    if shown.len() > 1 && is_quote(shown.byte(0)) && shown.byte(shown.len() - 1) == shown.byte(0) { shown = trimmed(shown[1..shown.len() - 1]) }
+    if is_external(shown) || shown.starts_with("//") { return .None }
+    let asked: view str = shown[..find_either(shown, 0, shown.len(), '?', '#')]
+    let path = percent_decode(asked).replace("\r", "").replace("\n", "").replace("\t", "")
+    if path.is_empty() { return .None }
+    let is_certain = decoded.left == 0 && asked.len() == decoded.text.len() && is_percent_encoded(asked) && !asked.contains("\\") && path == percent_decode(asked)
+    .Some(NamedFile { path: if asked.contains("\\") { path.replace("\\", "/") } else { path }, is_certain })
+}
+
+priv fn is_percent_encoded(s: str) -> bool {
+    let at = s.find_byte_in(0, s.len(), '%')
+    while at < s.len() {
+        if at + 2 >= s.len() || hex_value(s.byte(at + 1)) is .None || hex_value(s.byte(at + 2)) is .None { return false }
+        at = s.find_byte_in(at + 3, s.len(), '%')
+    }
+    !percent_decode(s).contains("\u{fffd}")
+}
+
+priv fn written_in_html(target: str) -> Option<str> {
+    let written = target.replace("\"", "%22").replace("'", "%27").replace("&", "%26").replace("?", "%3F").replace("\\", "%5C")
+    let read = file_named(written)?
+    if read.is_certain && read.path == percent_decode(target) { .Some(written) } else { .None }
+}
+
+priv struct Decoded { priv text: str, priv left: u64 }
+
+priv fn with_characters(s: str) -> Decoded {
+    let (out, left) = ("", 0u64)
+    let from: u64 = 0
+    let at = s.find_byte_in(0, s.len(), '&')
+    while at < s.len() {
+        let end = s.find_byte_in(at, std.num.min(at + LONGEST_ENTITY, s.len()), ';')
+        if byte_is(s, end, ';') && character_named(s[at + 1..end]) is .Some(c) {
+            out.push(s[from..at])
+            out.push_char(c)
+            from = end + 1
+        } else {
+            left += 1
+        }
+        at = s.find_byte_in(std.num.max(at + 1, from), s.len(), '&')
+    }
+    out.push(s[from..])
+    Decoded { text: out, left }
+}
+
+priv const LONGEST_ENTITY: u64 = 12
+
+priv fn character_named(name: str) -> Option<std.text.Char> {
+    if name.starts_with("#") {
+        let hex = byte_is(name, 1, 'x') || byte_is(name, 1, 'X')
+        let start: u64 = if hex { 2 } else { 1 }
+        let digits: view str = name[start..]
+        let number: u32 = 0
+        for at in 0..digits.len() {
+            let digit = hex_value(digits.byte(at))?
+            if !hex && digit > 9 { return .None }
+            number = number.saturating_mul(if hex { 16 } else { 10 }).saturating_add(digit.to_u32())
+        }
+        return if number == 0 { .None } else { std.text.Char.check(number) }
+    }
+    let code: u32 = match name {
+        "amp" => 38
+        "lt" => 60
+        "gt" => 62
+        "quot" => 34
+        "apos" => 39
+        _ => latin_named(name)?
+    }
+    std.text.Char.check(code)
+}
+
+priv fn latin_named(name: str) -> Option<u32> {
+    for at in 0..LATIN.len() { if LATIN[at] == name { return .Some(0xa0 + at.to_u32()) } }
+    .None
+}
+
+priv const LATIN: [str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr"
+    "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest"
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml"
+    "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig"
+    "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml"
+    "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml"
+]
+
+priv fn push_media(value: PropValue, mut out: Vec<NamedFile>) {
+    match value {
+        .Text(text) => { if is_media(text) && file_named(text) is .Some(file) { out.push(NamedFile { path: file.path, is_certain: false }) } }
+        .List(items) => { for item in items { push_media(item, mut out) } }
+        .Null | .Bool(_) | .Number(_) | .Map(_) => {}
+    }
+}
+
+priv fn named_files(s: Snapshot) -> Map<FileRef, Vec<NamedBy>> {
+    let found: Map<FileRef, Vec<NamedBy>> = Map.new()
+    for slot in s.names.notes.ids() {
+        let named = named_by(s, slot)
+        if named.is_empty() { continue }
+        let from = origin_of(s.names, slot)
+        let note = s.names.notes.at_view(slot).id
+        for file in named {
+            let .File(to) = resolve_link(s.names, from, file.path).to else { continue }
+            let by = found.get_cloned(FileRef { at: to.at }) ?? []
+            by.push(NamedBy { note, is_certain: file.is_certain })
+            found.insert(FileRef { at: to.at }, by)
+        }
+    }
+    found
+}
+
+@derive(Copy)
+priv struct NamedBy { priv note: NoteId, priv is_certain: bool }

@@ -1,0 +1,157 @@
+namespace focus.core
+
+priv fn to_part() -> Vec<(str, str)> {
+    [
+        ("Src.md", "---\naliases: [Source]\n---\n# Src\n\nSee [[#Part]].\n\n## Part\n\n![](img/a.png) ^p\n\n## Rest\n\nEnd\n")
+        ("Other.md", "[[Src#Part]], [[Source#Part|p]], ![[Src#^p]], [s](Src.md#Part), [[Src#Rest]] and [[Src]]\n")
+        ("Board.canvas", "{\"nodes\":[{\"id\":\"1\",\"type\":\"file\",\"file\":\"Src.md\",\"subpath\":\"#Part\"},{\"id\":\"2\",\"type\":\"file\",\"file\":\"Src.md\"}],\"edges\":[]}")
+        ("img/a.png", "png")
+    ]
+}
+
+priv fn part_of_note(v: Vault, at: str, part: str, path: str) -> Extraction needs { std.sys.Fs } {
+    let seen = read("/v/$at")
+    let from = seen.find_sub_in(0, seen.len(), part) ?? seen.len()
+    Extraction { seen, part: Span { from, to: from + part.len() }, path: path[..].clone(), style: ExtractStyle { links: WIKI } }
+}
+
+priv fn texts_there(v: Vault) -> str needs { std.sys.Fs } {
+    std.text.join(["$path: ${read("/v/$path")}" for path in paths_now(v).split(" ")], "\n---\n")
+}
+
+test "a part goes to a new note, all that leads to it follows, and one undo takes it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_part())?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let before = texts_there(v)
+        let what = part_of_note(v, "Src.md", "## Part\n\n![](img/a.png) ^p\n", "Deep/In/Part")
+        let report = v.extract(note_id(v, "Src.md"), what, { _ => true })?
+        assert report.path == "Deep/In/Part.md" && report.note == note_id(v, "Deep/In/Part.md") && report.files.failed.is_empty()
+        assert [note.path.clone() for note in report.files.rewritten] == ["Src.md", "Board.canvas", "Other.md"]
+        assert read("/v/Deep/In/Part.md") == "## Part\n\n![](../../img/a.png) ^p\n"
+        assert read("/v/Src.md") == "---\naliases: [Source]\n---\n# Src\n\nSee [[Part#Part]].\n\n[[Part]]\n\n## Rest\n\nEnd\n"
+        assert read("/v/Other.md") == "[[Part#Part]], [[Part#Part|p]], ![[Part#^p]], [s](Deep/In/Part.md#Part), [[Src#Rest]] and [[Src]]\n"
+        assert read("/v/Board.canvas").contains("\"file\":\"Deep/In/Part.md\",\"subpath\":\"#Part\"") && read("/v/Board.canvas").contains("\"file\":\"Src.md\"}")
+        assert history.list("Src.md")?.len() == 1
+
+        let after = texts_there(v)
+        let undo = report.files.undo ?? Undo { texts: [] }
+        assert undo.len() == 3
+        let back = v.undo(undo, { _ => true })?
+        assert back.failed.is_empty() && back.trashed.len() == 1 && texts_there(v) == before && read("/v/.trash/Part.md").starts_with("## Part")
+        let again = v.undo(back.undo ?? Undo { texts: [] }, { _ => true })?
+        assert again.failed.is_empty() && texts_there(v) == after
+        let _ = v.undo(again.undo ?? Undo { texts: [] }, { _ => true })?
+        assert texts_there(v) == before
+    }
+}
+
+test "what is asked before has a name, a free path, and the links that will follow" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_part())?
+        defer v.release()
+        let source = note_id(v, "Src.md")
+        let seen = read("/v/Src.md")
+        let caret = seen.find_sub_in(0, seen.len(), "![]") ?? 0
+        let habits = ExtractHabits { folder: "", unnamed: "Untitled", style: ExtractStyle { links: WIKI } }
+        let r = v.reader()
+        defer r.release()
+        let asked = r.read { s => s.to_extract(source, seen, Span { from: caret, to: caret }, habits) } ?? fail VaultError.UnknownNote(source)
+        assert asked.what.path == "Part.md" && asked.links == 5 && asked.what.part.of(seen) == "## Part\n\n![](img/a.png) ^p\n\n"
+        assert r.read { s => s.to_extract(source, seen, Span { from: 0, to: 0 }, habits) } is .None
+        let picture = r.read { s => s.to_extract(source, seen, Span { from: caret, to: caret + 17 }, ExtractHabits { folder: "Deep", ..habits.clone() }) }
+        assert picture is .Some(other) && other.what.path == "Deep/Untitled.md" && other.links == 1
+        let report = v.extract(source, asked.what, { _ => true })?
+        let followed: u64 = 0
+        for note in report.files.rewritten { if note.note != source { followed += note.changes } }
+        assert followed == asked.links
+    }
+}
+
+test "a new note that somebody wrote in stays when the rest is taken back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_part())?
+        defer v.release()
+        let report = v.extract(note_id(v, "Src.md"), part_of_note(v, "Src.md", "End", "End"), { _ => true })?
+        let undo = report.files.undo ?? Undo { texts: [] }
+        let _ = v.write(report.note, TextChange { seen: "End\n", text: "End, and more\n" }, .Edit)?
+        let back = v.undo(undo, { _ => true })?
+        assert [failure.why.clone() for failure in back.failed] == [VaultError.Conflict { path: "End.md", copy: .None }]
+        assert read("/v/End.md") == "End, and more\n" && read("/v/Src.md").ends_with("\nEnd\n")
+    }
+}
+
+test "what cannot be is refused, and nothing is changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_part())?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/w")?
+        let source = note_id(v, "Src.md")
+        let before = texts_there(v)
+        let what = part_of_note(v, "Src.md", "End", "Deep/End")
+        assert (try v.extract(source, Extraction { path: "Other", ..what.clone() }, { _ => true })).err() == .Some(.Exists("Other.md"))
+        assert (try v.extract(source, Extraction { path: "../End", ..what.clone() }, { _ => true })).err() == .Some(.OutsideVault("../End.md"))
+        assert (try v.extract(source, Extraction { path: "End.canvas", ..what.clone() }, { _ => true })).err() == .Some(.NoText("End.canvas"))
+        assert (try v.extract(note_id(v, "Board.canvas"), what, { _ => true })).err() == .Some(.NoText("Board.canvas"))
+        assert (try v.extract(source, Extraction { seen: "old", ..what.clone() }, { _ => true })).err() == .Some(.Conflict { path: "Src.md", copy: .None })
+        let failed = provide { IntrusionIn("/v/Src.md") } { try v.extract(source, what, { _ => true }) }
+        assert failed.err() == .Some(.Conflict { path: "Src.md", copy: .None })
+        assert !std.sys.Fs.exists("/v/Deep/End.md")? && note_id(v, "Deep/End.md").raw == 999
+        assert texts_there(v) == before.replace(what.seen, "theirs 1")
+    }
+}
+
+test "a new note does not take the links of another with its name" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "words"), ("x/b.md", "[[Part]]"), ("y/Part.md", "")])?
+        defer v.release()
+        let report = v.extract(note_id(v, "a.md"), part_of_note(v, "a.md", "words", "x/Part"), { _ => true })?
+        assert report.files.rewritten.len() == 2 && read("/v/x/b.md") == "[[y/Part]]" && read("/v/a.md") == "[[Part]]"
+    }
+}
+
+priv layer CutExtract: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        for (path, text) in [("a.md", "one\n# T\ntwo\n"), ("c.md", "[[a#T]]")] { std.sys.Fs.write_durable("/v/$path", text, .Stable)? }
+        let _ = history_at("/h")?
+        for folder in ["/", "/v", "/h", "/h/blobs", "/h/notes"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try notes_parted()).ok() != .Some(2) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (_, texts) = (try recovered()).ok() ?? return false
+        let _ = (try finished()).ok() ?? return false
+        let (first, new, other) = (read("/v/a.md"), read("/v/d.md"), read("/v/c.md"))
+        let is_whole = first == "one\n# T\ntwo\n" && other == "[[a#T]]"
+        let is_done = first == "one\n[[d]]\n" && new == "# T\ntwo\n" && other == "[[d#T]]"
+        !texts.is_empty() && (is_whole || is_done)
+    }
+}
+
+priv fn notes_parted() -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+    defer v.release()
+    v.keep_history(.Some(io(try history_at("/h"))?))
+    let _ = v.scan()
+    v.extract(note_id(v, "a.md"), part_of_note(v, "a.md", "# T\ntwo\n", "d"), { _ => true })?.files.rewritten.len()
+}
+
+test "wherever an extraction is cut, the text is there, and the rest can be done: steps 1, 5 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutExtract } { cut_at_each(0)? }) == ""
+}
+
+test "wherever an extraction is cut, the text is there, and the rest can be done: steps 2, 6 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutExtract } { cut_at_each(1)? }) == ""
+}
+
+test "wherever an extraction is cut, the text is there, and the rest can be done: steps 3, 7 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutExtract } { cut_at_each(2)? }) == ""
+}
+
+test "wherever an extraction is cut, the text is there, and the rest can be done: steps 4, 8 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutExtract } { cut_at_each(3)? }) == ""
+}

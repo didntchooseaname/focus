@@ -1,0 +1,600 @@
+namespace focus.history
+
+pub const EDIT_INTERVAL: std.time.Duration = std.time.seconds(5 * 60)
+
+priv const WAITS: u64 = 64
+priv const AHEAD_OF_CLOCK: std.time.Duration = std.time.seconds(1)
+priv const STALE_TEMPORARY: std.time.Duration = std.time.seconds(3600)
+priv const DAY: std.time.Duration = std.time.seconds(24 * 3600)
+priv const MILLISECOND: std.time.Duration = std.time.millis(1)
+priv const TEMPORARY: str = ".tmp-"
+priv const DIR_MODE: u32 = 0o700
+priv const FILE_MODE: u32 = 0o600
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Config {
+    pub enabled: bool = true
+    pub days: u32 = 14
+    pub max_bytes: u64 = 209_715_200
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind {
+    Edit
+    Bulk
+    Restore
+    External
+    Unsaved
+    Reload
+    Sync
+}
+
+priv fn Kind.letter(k: Kind) -> str {
+    match k {
+        .Edit => "e"
+        .Bulk => "b"
+        .Restore => "r"
+        .External => "x"
+        .Unsaved => "u"
+        .Reload => "l"
+        .Sync => "s"
+    }
+}
+
+priv fn Kind.from_letter(letter: str) -> Option<Kind> {
+    match letter {
+        "e" => .Some(.Edit)
+        "b" => .Some(.Bulk)
+        "r" => .Some(.Restore)
+        "x" => .Some(.External)
+        "u" => .Some(.Unsaved)
+        "l" => .Some(.Reload)
+        "s" => .Some(.Sync)
+        _ => .None
+    }
+}
+
+pub fn Kind.waits(k: Kind) -> bool { k is .Edit | .Reload }
+
+@derive(Eq, Hash, Show)
+pub struct VersionId { priv name: str }
+
+pub fn VersionId.as_str(id: VersionId) -> view str { id.name }
+
+pub fn VersionId.parse(name: str) -> Option<VersionId> { if read_entry(name) is .Some(entry) { .Some(VersionId { name: entry.name.clone() }) } else { .None } }
+
+@derive(Eq, Show)
+pub struct Version {
+    pub id: VersionId
+    pub at: std.time.Timestamp
+    pub bytes: u64
+    pub kind: Kind
+}
+
+@derive(Copy, Eq, Show)
+pub struct PruneReport {
+    pub versions: u64 = 0
+    pub bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum VersionError {
+    Unknown(str)
+    Damaged(str)
+}
+
+pub struct History {
+    pub dir: str
+    pub config: Config
+}
+
+priv struct Entry {
+    priv at: std.time.Timestamp
+    priv kind: Kind
+    priv bytes: u64
+    priv hash: str
+    priv name: str
+}
+
+priv fn read_entry(name: str) -> Option<Entry> {
+    let parts = name.splitn("-", 4)
+    if parts.len() != 4 || !is_hash(parts[3]) { return .None }
+    let ms = hex_number(parts[0])?
+    if ms > (std.i64.MAX / MILLISECOND.ns).to_u64() { return .None }
+    let kind = Kind.from_letter(parts[1])?
+    let bytes = hex_number(parts[2])?
+    let at = std.time.Timestamp { ns: ms.to_i64() * MILLISECOND.ns }
+    .Some(Entry { at, kind, bytes, hash: parts[3].clone(), name: name.clone() })
+}
+
+priv fn hex_number(text: str) -> Option<u64> {
+    if !is_hex(text) { return .None }
+    (try std.num.parse_u64_radix(text, 16)).ok()
+}
+
+priv fn is_hex(text: str) -> bool { text.skip_bytes(0) { b => std.text.is_ascii_hexdigit(b) } == text.len() }
+
+priv fn is_hash(text: str) -> bool { text.len() == 64 && is_hex(text) }
+
+priv fn entry_name(at: std.time.Timestamp, kind: Kind, bytes: u64, hash: str) -> str {
+    let ms = (at.ns / MILLISECOND.ns).to_u64()
+    "${std.text.fmt_hex_u64(ms, 16)}-${kind.letter()}-${std.text.fmt_hex_u64(bytes, 1)}-$hash"
+}
+
+pub fn History.open(move dir: str, config: Config) -> History
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for folder in [dir.clone(), std.path.join(dir, "blobs"), std.path.join(dir, "notes")] {
+        make_private_dirs(folder)?
+        restrict(folder)?
+    }
+    History { dir: move dir, config }
+}
+
+priv fn make_private_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !std.sys.Fs.exists(at)? {
+        missing.push(at.clone())
+        at = std.path.parent(at) ?? "."
+    }
+    while (try missing.pop()).ok() is .Some(dir) { let _ = ensure_dir(dir)? }
+}
+
+priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => false
+        _ => ?
+    }
+}
+
+priv fn restrict(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode.to_u32()
+    if mode == 0 || mode & 0o777 == DIR_MODE { return }
+    let folder = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move folder)
+    std.os.fchmod(folder.borrow().raw_fd(), DIR_MODE) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+}
+
+priv fn now() -> std.time.Timestamp needs { std.sys.Clock } {
+    let ns = std.num.max(std.sys.Clock.wall().ns, 0)
+    std.time.Timestamp { ns: ns - ns % MILLISECOND.ns }
+}
+
+priv fn History.lock(h: History) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(h.dir, "lock")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, FILE_MODE)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    move fd
+}
+
+priv fn notes_dir(h: History) -> str { std.path.join(h.dir, "notes") }
+priv fn blobs_dir(h: History) -> str { std.path.join(h.dir, "blobs") }
+priv fn note_dir(h: History, rel: str) -> str { std.path.join(notes_dir(h), note_key(rel)) }
+
+priv fn blob_path(h: History, hash: str) -> str {
+    let folder = hash[..2].clone()
+    std.path.join(std.path.join(blobs_dir(h), folder), hash)
+}
+
+priv fn canonical(rel: str) -> str {
+    let out = std.text.with_capacity(rel.len())
+    for name in rel.split_views("/") {
+        if name.is_empty() || name == "." || name == ".." { continue }
+        if !out.is_empty() { out.push("/") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn note_key(rel: str) -> str {
+    let hash = std.crypto.sha256(canonical(rel))
+    std.enc.hex_str(hash[..16])
+}
+
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    let (process, nonce) = std.sys.Fs.temp_seed(path)
+    let temporary = std.path.join(folder, "$TEMPORARY$process-$nonce-${std.sync.next_unique_id()}")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, FILE_MODE)?
+    errdefer std.sys.Fs.remove(temporary) ?? ()
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    std.sys.Fs.rename(temporary, path)?
+}
+
+priv fn remove_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => false
+        _ => ?
+    }
+}
+
+priv fn names_if_there(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { [move entry.name for entry in move std.sys.Fs.list(dir)?] } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => []
+        _ => ?
+    }
+}
+
+priv fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [std.path.join(dir, entry.name) for entry in std.sys.Fs.list(dir)? if entry.kind is .Dir]
+}
+
+priv fn entries(note: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for name in names_if_there(note)? {
+        if read_entry(name) is .Some(entry) { out.push(move entry) }
+    }
+    out
+}
+
+priv fn History.holds(h: History, entry: Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = stat_if_there(blob_path(h, entry.hash))?
+    stat is .Some(found) && found.len == entry.bytes
+}
+
+priv fn stat_if_there(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => .None
+        _ => ?
+    }
+}
+
+priv fn last_entry(note: str) -> Option<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last: Option<Entry> = .None
+    for entry in move entries(note)? {
+        if last is .Some(found) && found.at > entry.at { continue }
+        last = .Some(move entry)
+    }
+    move last
+}
+
+priv fn too_soon(kind: Kind, latest: Option<Entry>, now: std.time.Timestamp) -> bool {
+    let .Some(last) = latest else { return false }
+    let age = std.time.between(last.at, now).ns
+    kind.waits() && age >= -AHEAD_OF_CLOCK.ns && age <= EDIT_INTERVAL.ns
+}
+
+pub fn History.keep_file(h: History, rel: str, kind: Kind, path: str) -> Option<VersionId>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    h.keep<std.sys.IoError>(rel, kind) { => read_if_there(path)? }?
+}
+
+pub fn History.keep_bytes(h: History, rel: str, kind: Kind, content: [u8]) -> Option<VersionId>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    h.keep<std.sys.IoError>(rel, kind) { => .Some(content.to_vec()) }?
+}
+
+priv fn read_if_there(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .None
+        _ => ?
+    }
+}
+
+priv fn History.keep<E>(h: History, rel: str, kind: Kind, previous: () -> Option<Vec<u8>> fails E) -> Option<VersionId>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    if !h.config.enabled { return .None }
+    let note = note_dir(h, rel)
+    if too_soon(kind, last_entry(note)?, now()) { return .None }
+    let lock = h.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    if too_soon(kind, last_entry(note)?, now()) { return .None }
+    let .Some(bytes) = previous()? else { return .None }
+    let kept = keep_locked(h, rel, kind, bytes)?
+    if kept.is_new { .Some(VersionId { name: kept.name }) } else { .None }
+}
+
+priv struct Kept {
+    priv is_new: bool
+    priv name: str
+    priv blob: str
+    priv note: str
+}
+
+priv fn keep_locked(h: History, rel: str, kind: Kind, bytes: [u8]) -> Kept needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let note = note_dir(h, rel)
+    let hash = std.enc.hex_str(std.crypto.sha256(bytes))
+    let blob = blob_path(h, hash)
+    let at = now()
+    h.store_blob(hash, bytes)?
+    if last_entry(note)? is .Some(last) {
+        if last.hash == hash { return Kept { is_new: false, name: last.name.clone(), blob, note } }
+        at = std.num.max(at, std.time.Timestamp { ns: last.at.ns.saturating_add(MILLISECOND.ns) })
+    }
+    let _ = ensure_dir(note)?
+    write_note_path(note, canonical(rel))?
+    let name = entry_name(at, kind, bytes.len(), hash)
+    let _ = create_marker(std.path.join(note, name))?
+    Kept { is_new: true, name, blob, note }
+}
+
+pub struct Before {
+    pub rel: str
+    pub content: Vec<u8>
+}
+
+pub fn History.keep_all(h: History, kind: Kind, texts: Vec<Before>) -> Vec<Result<Option<VersionId>, std.sys.IoError>>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !h.config.enabled || texts.is_empty() { return [Result<Option<VersionId>, std.sys.IoError>.Ok(.None) for _ in texts] }
+    let locked = try h.lock()
+    let lock = match move locked { .Ok(fd) => fd, .Err(error) => return [Result<Option<VersionId>, std.sys.IoError>.Err(error.clone()) for _ in texts] }
+    defer std.sys.Fs.close_quiet(move lock)
+    let kept = std.tasks.par_map(texts) { item => try keep_wanted(h, kind, item) }
+    let files: Vec<str> = []
+    let folders: Vec<str> = []
+    for outcome in kept {
+        if outcome is .Ok(.Some(version)) {
+            files.append_move([version.blob.clone(), std.path.join(version.note, "path")])
+            folders.append_move([std.path.parent(version.blob) ?? ".", version.note.clone(), blobs_dir(h), notes_dir(h), h.dir.clone()])
+        }
+    }
+    folders.sort()
+    folders.dedup()
+    let synced = std.tasks.for_n_bounded(files.len(), WAITS) { i => try sync_file(files[i]) }
+    synced.append_move(std.tasks.for_n_bounded(folders.len(), WAITS) { i => try sync_folder(folders[i]) })
+    let broken: Option<std.sys.IoError> = .None
+    for done in synced { if done is .Err(error) { broken = .Some(error.clone()) } }
+    [answer_for(outcome, broken) for outcome in kept]
+}
+
+priv fn keep_wanted(h: History, kind: Kind, item: Before) -> Option<Kept> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if too_soon(kind, last_entry(note_dir(h, item.rel))?, now()) { return .None }
+    .Some(keep_locked(h, item.rel, kind, item.content)?)
+}
+
+priv fn answer_for(outcome: Result<Option<Kept>, std.sys.IoError>, broken: Option<std.sys.IoError>) -> Result<Option<VersionId>, std.sys.IoError> {
+    if outcome is .Err(error) { return .Err(error.clone()) }
+    let .Ok(.Some(version)) = outcome else { return .Ok(.None) }
+    if broken is .Some(error) { return .Err(error.clone()) }
+    .Ok(if version.is_new { .Some(VersionId { name: version.name.clone() }) } else { Option<VersionId>.None })
+}
+
+priv fn create_marker(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, FILE_MODE)?)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => false
+        _ => ?
+    }
+}
+
+priv fn note_path(note: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read_text(std.path.join(note, "path"))?) } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => .None
+        std.Malformed { .. } => .None
+        _ => ?
+    }
+}
+
+priv fn write_note_path(note: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if note_path(note)? is .Some(held) && held == rel { return }
+    write_private(std.path.join(note, "path"), rel)?
+}
+
+priv fn History.store_blob(h: History, hash: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = blob_path(h, hash)
+    let there = stat_if_there(path)?
+    if there is .Some(held) && held.len == bytes.len() && std.bytes.eq(std.sys.Fs.read(path)?, bytes) { return }
+    let _ = ensure_dir(std.path.parent(path) ?? ".")?
+    write_private(path, bytes)?
+}
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+pub fn History.list(h: History, rel: str) -> Vec<Version> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = entries(note_dir(h, rel))?
+    held.sort_by { a, b => b.at.cmp(a.at).then(b.name.cmp(a.name)) }
+    let out: Vec<Version> = []
+    for entry in move held {
+        if !h.holds(entry)? { continue }
+        out.push(Version { at: entry.at, bytes: entry.bytes, kind: entry.kind, id: VersionId { name: move entry.name } })
+    }
+    out
+}
+
+pub fn History.read(h: History, rel: str, id: VersionId) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, VersionError } {
+    let .Some(entry) = read_entry(id.name) else { fail .Unknown(id.name.clone()) }
+    if !std.sys.Fs.exists(std.path.join(note_dir(h, rel), id.name))? { fail .Unknown(id.name.clone()) }
+    let path = blob_path(h, entry.hash)
+    let bytes = std.sys.Fs.read(path)?
+    if std.enc.hex_str(std.crypto.sha256(bytes)) != entry.hash { fail .Damaged(move path) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn History.move_note(h: History, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if canonical(from) == canonical(to) { return }
+    let lock = h.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    h.relocate(from, to)?
+}
+
+pub fn History.move_notes(h: History, moves: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if moves.is_empty() { return }
+    let lock = h.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let failed: Option<std.sys.IoError> = .None
+    for at in in_order(moves) {
+        let told = try h.relocate(moves[at].0, moves[at].1)
+        if told is .Err(error) && failed is .None { failed = .Some(error.clone()) }
+    }
+    if failed is .Some(error) { fail error.clone() }
+}
+
+priv fn in_order(moves: Vec<(str, str)>) -> Vec<u64> {
+    let leaving: Map<str, u64> = Map.new()
+    for i in 0..moves.len() { leaving.insert(canonical(moves[i].0), i) }
+    let is_seen = Vec.filled(moves.len(), false)
+    let out: Vec<u64> = []
+    for start in 0..moves.len() {
+        let row: Vec<u64> = []
+        let next: Option<u64> = .Some(start)
+        while next is .Some(i) && !is_seen[i] {
+            is_seen[i] = true
+            row.push(i)
+            next = if leaving.get_view(canonical(moves[i].1)) is .Some(after) { .Some(after.to_owned()) } else { .None }
+        }
+        if next is .Some(i) && row.contains(i) { continue }
+        row.reverse()
+        for i in row { out.push(i) }
+    }
+    out
+}
+
+pub fn History.move_folder(h: History, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from_dir = canonical(from)
+    let to_dir = canonical(to)
+    if from_dir == to_dir { return }
+    let lock = h.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    for folder in folders_in(notes_dir(h))? {
+        let .Some(path) = note_path(folder)? else { continue }
+        if below(path, from_dir) is .Some(rest) { h.relocate(path, std.path.join(to_dir, rest))? }
+    }
+}
+
+priv fn below(path: str, dir: str) -> Option<str> {
+    if dir.is_empty() || path == dir { return .Some(if dir.is_empty() { path.clone() } else { "" }) }
+    if !path.starts_with(dir) || path.byte(dir.len()) != '/' { return .None }
+    .Some(path[dir.len() + 1..].clone())
+}
+
+priv fn History.relocate(h: History, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old_dir = note_dir(h, from)
+    let new_dir = note_dir(h, to)
+    if old_dir == new_dir || !std.sys.Fs.exists(old_dir)? { return }
+    if !std.sys.Fs.exists(new_dir)? {
+        std.sys.Fs.rename(old_dir, new_dir)?
+    } else {
+        for name in names_if_there(old_dir)? {
+            let source = std.path.join(old_dir, name)
+            let target = std.path.join(new_dir, name)
+            if name == "path" || std.sys.Fs.exists(target)? {
+                let _ = remove_file(source)?
+            } else {
+                std.sys.Fs.rename(source, target)?
+            }
+        }
+        std.sys.Fs.remove(old_dir)?
+    }
+    write_note_path(new_dir, canonical(to))?
+}
+
+pub fn History.prune(h: History) -> PruneReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    h.prune_to(h.config.days, h.config.max_bytes)?
+}
+
+pub fn History.clear(h: History) -> PruneReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    h.prune_to(0, 0)?
+}
+
+priv struct Held {
+    priv folder: str
+    priv entry: Entry
+}
+
+priv fn History.prune_to(h: History, days: u32, max_bytes: u64) -> PruneReport
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = h.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let start = now()
+    let horizon = start.ns.saturating_sub(DAY.ns.saturating_mul(days.to_i64()))
+    let report = PruneReport {}
+    let folders = folders_in(notes_dir(h))?
+    let held: Vec<Held> = []
+    for folder in folders {
+        for entry in move entries(folder)? {
+            if entry.at.ns < horizon || !h.holds(entry)? {
+                let _ = remove_file(std.path.join(folder, entry.name))?
+                report.versions += 1
+            } else {
+                held.push(Held { folder: folder.clone(), entry: move entry })
+            }
+        }
+    }
+
+    held.sort_by { a, b => a.entry.at.cmp(b.entry.at) }
+    let uses: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let total: u64 = 0
+    for one in held {
+        let count = uses.get_cloned(one.entry.hash) ?? 0
+        if count == 0 { total += one.entry.bytes }
+        uses.insert(one.entry.hash.clone(), count + 1)
+    }
+    for one in held {
+        if total <= max_bytes { break }
+        let _ = remove_file(std.path.join(one.folder, one.entry.name))?
+        report.versions += 1
+        let left = (uses.get_cloned(one.entry.hash) ?? 1) - 1
+        uses.insert(one.entry.hash.clone(), left)
+        if left == 0 { total -= one.entry.bytes }
+    }
+
+    report.bytes = h.collect_blobs(uses, start)?
+    for folder in folders {
+        if !entries(folder)?.is_empty() { continue }
+        let _ = remove_file(std.path.join(folder, "path"))?
+        let _ = remove_if_empty(folder)?
+    }
+    report
+}
+
+priv fn History.collect_blobs(h: History, uses: std.BTreeMap<str, u64>, start: std.time.Timestamp) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let freed: u64 = 0
+    for shard in folders_in(blobs_dir(h))? {
+        for name in names_if_there(shard)? {
+            let path = std.path.join(shard, name)
+            let .Some(stat) = stat_if_there(path)? else { continue }
+            if name.starts_with(TEMPORARY) {
+                if std.time.between(stat.modified, start) > STALE_TEMPORARY { let _ = remove_file(path)? }
+            } else if (uses.get_cloned(name) ?? 0) == 0 {
+                freed += stat.len
+                let _ = remove_file(path)?
+            }
+        }
+        let _ = remove_if_empty(shard)?
+    }
+    freed
+}
+
+priv fn remove_if_empty(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.remove(folder)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotEmpty | .Exists | .NotFound => false
+        _ => ?
+    }
+}
+
+pub fn History.size(h: History) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for shard in folders_in(blobs_dir(h))? {
+        for name in names_if_there(shard)? {
+            if stat_if_there(std.path.join(shard, name))? is .Some(stat) { total += stat.len }
+        }
+    }
+    total
+}

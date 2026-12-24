@@ -1,0 +1,161 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind { Folder, Note, Attachment, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Reach {
+    Inside
+    Outside
+    NotFollowed
+}
+
+@derive(Copy)
+pub struct TreeNode {
+    pub kind: NodeKind
+    pub reach: Reach
+    pub depth: u32
+    pub parent: Option<u32>
+    pub subtree_end: u32
+    pub note: Option<NoteId>
+    pub note_count: u32
+    priv path: Piece
+}
+
+@derive(Copy)
+priv struct TreeItem {
+    priv path: Piece
+    priv kind: NodeKind
+    priv reach: Reach
+    priv note: Option<NoteId>
+    priv folder: u32
+}
+
+priv fn kind_of(path: str) -> NodeKind {
+    let name = file_name(path)
+    let dot = name.rfind(".") ?? return .Other
+    let extension: str = name[dot + 1..].clone()
+    match extension.ascii_lower_str() {
+        "md" => .Note
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "tif" | "tiff" => .Attachment
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" | "mp4" | "webm" | "mov" | "mkv" => .Attachment
+        "pdf" | "canvas" | "base" | "excalidraw" => .Attachment
+        _ => .Other
+    }
+}
+
+priv struct Folders {
+    priv numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv paths: Vec<Piece> = []
+}
+
+priv fn folder_number(mut f: Folders, texts: str, path: Piece) -> u32 {
+    let text = piece_of(texts, path)
+    if text.is_empty() { return 0 }
+    if f.numbers.get_cloned(text) is .Some(number) { return number }
+    f.paths.push(path)
+    let number = f.paths.len().to_u32()
+    f.numbers.insert(text.to_owned(), number)
+    number
+}
+
+priv fn folder_of(texts: str, path: Piece) -> Piece {
+    Piece { from: path.from, to: path.from + parent_dir(piece_of(texts, path)).len().to_u32() }
+}
+
+priv fn tree_of(l: Listing) -> Vec<TreeNode> {
+    let texts: view str = l.texts
+    let folders = Folders {}
+    for path in l.folders { let _ = folder_number(mut folders, texts, path) }
+    let items: Vec<TreeItem> = Vec.with_capacity(l.notes.len() + l.files.len() + l.not_followed.len())
+    for path in l.not_followed {
+        items.push(TreeItem { path, kind: .Other, reach: .NotFollowed, note: .None, folder: folder_number(mut folders, texts, folder_of(texts, path)) })
+    }
+    for file in l.files.values_view() {
+        let path = piece_of(texts, file.path)
+        let id = if is_canvas(path) { id_at_path(l, path) } else { Option<NoteId>.None }
+        let folder = folder_number(mut folders, texts, folder_of(texts, file.path))
+        items.push(TreeItem { path: file.path, kind: kind_of(path), reach: reach_of(file.outside), note: id, folder })
+    }
+    for note in l.notes.values_view() {
+        if is_canvas(piece_of(texts, note.path)) { continue }
+        let folder = folder_number(mut folders, texts, folder_of(texts, note.path))
+        items.push(TreeItem { path: note.path, kind: .Note, reach: reach_of(note.outside), note: .Some(note.id), folder })
+    }
+    let at: u64 = 0
+    while at < folders.paths.len() {
+        let _ = folder_number(mut folders, texts, folder_of(texts, folders.paths[at]))
+        at += 1
+    }
+    nodes_of(l.texts, mut folders, files_of(l.texts, items, folders.paths.len() + 1))
+}
+
+priv fn reach_of(outside: bool) -> Reach { if outside { .Outside } else { .Inside } }
+
+priv fn files_of(texts: str, items: Vec<TreeItem>, count: u64) -> Rows<TreeItem> {
+    let files = grouped(items, count) { item => item.folder.to_u64() }
+    sort_rows(mut files.items, files.ends) { a, b =>
+        natural_order(file_name(piece_of(texts, a.path)), file_name(piece_of(texts, b.path)))
+    }
+    files
+}
+
+priv fn folder_order(a: str, b: str) -> Ordering {
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < a.len() && at < b.len() && a.byte(at) == b.byte(at) {
+        if a.byte(at) == '/' { start = at + 1 }
+        at += 1
+    }
+    if at == a.len() && at < b.len() && b.byte(at) == '/' { return .Less }
+    if at == b.len() && at < a.len() && a.byte(at) == '/' { return .Greater }
+    natural_order(a[start..a.find_byte_in(start, a.len(), '/')], b[start..b.find_byte_in(start, b.len(), '/')])
+}
+
+@derive(Copy)
+priv struct OpenFolder {
+    priv node: u32
+    priv number: u32
+}
+
+priv fn nodes_of(texts: str, mut folders: Folders, files: Rows<TreeItem>) -> Vec<TreeNode> {
+    let nodes: Vec<TreeNode> = Vec.with_capacity(files.items.len() + folders.paths.len())
+    let open: Vec<OpenFolder> = []
+    let order = folders.paths.clone()
+    order.sort_by { a, b => folder_order(piece_of(texts, a), piece_of(texts, b)) }
+    for path in order {
+        let above = folder_number(mut folders, texts, folder_of(texts, path))
+        while open.len() > 0 && open[open.len() - 1].number != above { close_folder(mut nodes, mut open, files) }
+        let node = nodes.len().to_u32()
+        push_node(mut nodes, open, TreeItem { path, kind: .Folder, reach: .Inside, note: .None, folder: above })
+        open.push(OpenFolder { node, number: folder_number(mut folders, texts, path) })
+    }
+    while open.len() > 0 { close_folder(mut nodes, mut open, files) }
+    for file in row(files, 0) { push_node(mut nodes, open, file) }
+    nodes
+}
+
+priv fn close_folder(mut nodes: Vec<TreeNode>, mut open: Vec<OpenFolder>, files: Rows<TreeItem>) {
+    let folder = open[open.len() - 1]
+    for file in row(files, folder.number.to_u64()) { push_node(mut nodes, open, file) }
+    let _ = (try open.pop()).ok()
+    let at = folder.node.to_u64()
+    nodes[at].subtree_end = nodes.len().to_u32()
+    let count = nodes[at].note_count
+    if nodes[at].parent is .Some(above) { nodes[above.to_u64()].note_count += count }
+}
+
+priv fn push_node(mut nodes: Vec<TreeNode>, open: Vec<OpenFolder>, item: TreeItem) {
+    let parent: Option<u32> = if open.is_empty() { .None } else { .Some(open[open.len() - 1].node) }
+    if item.kind is .Note && parent is .Some(folder) { nodes[folder.to_u64()].note_count += 1 }
+    nodes.push(TreeNode {
+        kind: item.kind
+        reach: item.reach
+        depth: open.len().to_u32()
+        parent
+        subtree_end: nodes.len().to_u32() + 1
+        note: item.note
+        note_count: 0
+        path: item.path
+    })
+}

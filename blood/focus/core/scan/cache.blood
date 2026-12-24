@@ -1,0 +1,149 @@
+namespace focus.core
+
+@derive(bind.Pack)
+priv struct CachedVault {
+    priv root: str
+    priv next_id: u32
+    priv notes: Vec<CachedNote>
+    priv files: Vec<CachedFile>
+    priv folders: Vec<str>
+    priv not_followed: Vec<str>
+    priv blocks: Vec<Vec<u8>>
+}
+
+@derive(bind.Pack)
+priv struct CachedNote {
+    priv id: u32
+    priv path: str
+    priv title: str
+    priv size: u64
+    priv modified: i64
+    priv digest: u64
+    priv outside: bool
+    priv packed: PackedAt
+}
+
+@derive(bind.Pack)
+priv struct CachedFile {
+    priv path: str
+    priv size: u64
+    priv modified: i64
+    priv outside: bool
+}
+
+priv const CACHE_FILE: str = "vault.bin"
+priv const CACHE_MAGIC: str = "FCSV"
+priv const CACHE_VERSION: u8 = 2
+priv const CACHE_START: u64 = 13
+priv const LONGEST_CACHE: u64 = 4_294_967_295
+
+pub fn Vault.restore(mut v: Vault) needs { std.sys.Fs, std.tasks.Tasks } {
+    if (v.version.with { it => it.load(.Acquire) }) > 0 { return }
+    let folder = v.site.cache.clone() ?? return
+    let bytes = (try std.sys.Fs.read_regular_bounded(std.path.join(folder, CACHE_FILE), LONGEST_CACHE)).ok() ?? return
+    let cached = (try unpack_cache(bytes.view_of())).ok() ?? return
+    if cached.root != v.site.root { return }
+    if move restored(cached) is .Some(snapshot) {
+        let notes = [NoteChange.Added(id) for id in snapshot.notes()]
+        publish(mut v, snapshot, notes, .Changed)
+    }
+}
+
+pub fn Reader.save_cache(r: Reader) needs { std.sys.Fs } fails { VaultError } {
+    let Site { cache, root, .. } = site_of(r)
+    let folder = cache ?? return
+    let bytes = r.read { s => pack_cache(cached_of(s, root)) }
+    io(try focus.private.write_file(std.path.join(folder, CACHE_FILE), bytes))?
+}
+
+priv fn cached_of(s: Snapshot, root: str) -> CachedVault {
+    let texts: view str = s.names.texts
+    CachedVault {
+        root: root[..].clone()
+        next_id: s.next_id
+        notes: [cached_note(s, slot) for slot in s.names.notes.ids()]
+        files: [
+            CachedFile { path: piece_of(texts, file.path).to_owned(), size: file.stamp.size, modified: file.stamp.modified.ns, outside: file.outside }
+            for file in s.names.files.values_view()
+        ]
+        folders: [piece_of(texts, path).to_owned() for path in s.names.folders]
+        not_followed: [piece_of(texts, path).to_owned() for path in s.names.not_followed]
+        blocks: [block.with { it => it.bytes.clone() } for block in s.blocks.view_linear()]
+    }
+}
+
+priv fn cached_note(s: Snapshot, slot: Slot) -> CachedNote {
+    let row = s.names.notes.at_view(slot)
+    CachedNote {
+        id: row.id.raw
+        path: note_path(s.names, slot).to_owned()
+        title: text_at(s.titles, slot.at.to_u64()).to_owned()
+        size: row.stamp.size
+        modified: row.stamp.modified.ns
+        digest: row.digest
+        outside: row.outside
+        packed: row.packed
+    }
+}
+
+priv fn pack_cache(cached: CachedVault) -> Vec<u8> {
+    let packed: buf<u8> = std.buf.new<u8>()
+    cached.pack(mut packed)
+    sealed(CACHE_MAGIC, CACHE_VERSION, packed)
+}
+
+priv fn sealed(magic: str, version: u8, packed: buf<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(magic)
+    out.push_byte(version)
+    out.push_u64_le(std.hash.wyhash(packed.view_of(), 0))
+    out.push_bytes(packed.view_of())
+    out.into_vec()
+}
+
+priv fn unpack_cache(bytes: [u8]) -> CachedVault fails { Malformed } { unsealed<CachedVault>(CACHE_MAGIC, CACHE_VERSION, bytes)? }
+
+priv fn unsealed<T: bind.Pack>(magic: str, version: u8, bytes: [u8]) -> T fails { Malformed } {
+    let reader = packed_reader(bytes)?
+    bind.expect_header(bytes, mut reader, magic, version)?
+    let sum = bind.get_le(bytes, mut reader, 8)?
+    if sum != std.hash.wyhash(bytes[CACHE_START..], 0) { fail Malformed { at: CACHE_START } }
+    let value: T = bind.Pack.unpack(bytes, mut reader)?
+    bind.finished(bytes, reader)?
+    value
+}
+
+priv fn restored(move cached: CachedVault) -> Option<Snapshot> needs { std.tasks.Tasks } {
+    if !is_sound(cached) { return .None }
+    let blocks = cached.blocks.clone()
+    let briefs = std.tasks.par_map(cached.notes) { note =>
+        let bytes = blocks[note.packed.block.to_u64()].view_of()[note.packed.from.to_u64()..note.packed.to.to_u64()]
+        (try unpack_brief(bytes)).ok()
+    }
+    let contents = Contents { next_id: cached.next_id, folders: cached.folders.clone(), not_followed: cached.not_followed.clone() }
+    for i in 0..cached.notes.len() {
+        let note = cached.notes[i].clone()
+        let brief = briefs[i].clone()?
+        contents.notes.push(NoteEntry {
+            id: NoteId { raw: note.id }, path: note.path, title: note.title, stamp: stamp_in(note.size, note.modified), digest: note.digest
+            outside: note.outside, brief, packed: note.packed
+        })
+    }
+    contents.files = [FileEntry { path: file.path.clone(), stamp: stamp_in(file.size, file.modified), outside: file.outside } for file in cached.files]
+    let shared = Vec.new_linear<Shared<Block>>()
+    for bytes in blocks { shared.push_linear(Shared.new(Block { bytes: bytes.clone() })) }
+    .Some(build(contents, shared, 1, .Cached))
+}
+
+priv fn stamp_in(size: u64, modified: i64) -> Stamp { Stamp { size, modified: std.time.Timestamp { ns: modified } } }
+
+priv fn is_sound(cached: CachedVault) -> bool {
+    let next: u32 = 0
+    for note in cached.notes {
+        if note.id < next || note.id >= cached.next_id || !is_plain(note.path) { return false }
+        next = note.id + 1
+        let block = note.packed.block.to_u64()
+        if block >= cached.blocks.len() || note.packed.from > note.packed.to || note.packed.to.to_u64() > cached.blocks[block].len() { return false }
+    }
+    !(cached.files.any { file => !is_plain(file.path) } || cached.folders.any { path => !is_plain(path) } || cached.not_followed.any { path => !is_plain(path) })
+}

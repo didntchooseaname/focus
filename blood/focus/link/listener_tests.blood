@@ -1,0 +1,142 @@
+namespace focus.link
+
+priv fn short_folder() -> std.test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } { std.test.TempDir.new_in("/tmp", "link")? }
+
+priv fn dial(socket: str) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let line = std.sys.Unix.connect(socket)?
+    errdefer std.sys.Net.close_quiet(move line)
+    std.sys.Net.set_nonblocking(line, true)?
+    line
+}
+
+priv fn heard_by(line: std.os.Fd) -> str needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    let heard = try hear(line, MAX_LINE, mut bytes)
+    match heard {
+        .Ok(.Line) => std.bytes.Bytes.into_str_lossy(move bytes)
+        .Ok(.Nothing) => "nothing"
+        .Ok(.End) => "end"
+        .Err(_) => "failed"
+    }
+}
+
+priv fn turn(mut l: Listener, answer: Answer) -> Vec<Request>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    let asked: Vec<Request> = []
+    for descriptor in l.descriptors() {
+        for call in move l.ready(descriptor) {
+            asked.push(call.request.clone())
+            let missed = l.answer(move call, answer)
+            if missed is .Some(error) { asked.push(.ShowSearch(error.message())) }
+        }
+    }
+    asked
+}
+
+test "a request that comes in pieces is answered once it is whole" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/v.sock")?
+        let l = Listener.open(socket)?
+        defer { let _ = try l.close() }
+        let caller = dial(socket)?
+        defer std.sys.Net.close_quiet(move caller)
+        assert l.descriptors().len() == 1
+        assert turn(mut l, .Done).is_empty()
+        assert l.descriptors().len() == 2
+        std.sys.Net.send(caller, r#"{"request":"show_"#)?
+        assert turn(mut l, .Done).is_empty()
+        assert heard_by(caller) == "nothing"
+        std.sys.Net.send(caller, "graph\"}\n")?
+        let asked = turn(mut l, .Done)
+        assert asked == [.ShowGraph(.None)]
+        assert heard_by(caller) == r#"{"response":"done"}"# && heard_by(caller) == "end"
+        assert l.descriptors().len() == 1
+    }
+}
+
+test "what is no request says why and what is too long is refused before the window sees it" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/v.sock")?
+        let l = Listener.open(socket)?
+        defer { let _ = try l.close() }
+        let query = "x".repeat(2_001)
+        for (line, reason) in [
+            ("not json", "unreadable request")
+            (r#"{"request":"quit"}"#, "unreadable request")
+            ("[".repeat(5_000), "unreadable request")
+            ("\u{0}", "unreadable request")
+            (std.json.encode(Request.ShowSearch(query)), "longer than 2000 characters")
+        ] {
+            let caller = dial(socket)?
+            defer std.sys.Net.close_quiet(move caller)
+            std.sys.Net.send(caller, "$line\n")?
+            assert turn(mut l, .Done).is_empty()
+            let answer = heard_by(caller)
+            assert answer.starts_with(r#"{"response":"failed","message":""#) && answer.contains(reason)
+        }
+        assert l.descriptors().len() == 1
+    }
+}
+
+test "a caller that leaves or that never asks takes no place for long" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/v.sock")?
+        provide { std.sys.Clock.Test } {
+            let l = Listener.open(socket)?
+            defer { let _ = try l.close() }
+            let gone = dial(socket)?
+            let _ = turn(mut l, .Done)
+            std.sys.Net.close(move gone)?
+            let _ = turn(mut l, .Done)
+            assert l.descriptors().len() == 1
+
+            let silent: Vec<std.os.Fd> = Vec.new_linear()
+            defer close_all(move silent)
+            for _ in 0..MAX_CALLERS { silent.push(dial(socket)?) }
+            let _ = turn(mut l, .Done)
+            assert l.descriptors().len() == 1 + MAX_CALLERS
+            let refused = dial(socket)?
+            defer std.sys.Net.close_quiet(move refused)
+            let _ = turn(mut l, .Done)
+            assert heard_by(refused).contains("busy")
+            assert l.descriptors().len() == 1 + MAX_CALLERS
+
+            std.sys.Clock.Test.advance(PATIENCE)
+            std.sys.Clock.Test.advance(PATIENCE)
+            let welcome = dial(socket)?
+            defer std.sys.Net.close_quiet(move welcome)
+            std.sys.Net.send(welcome, "{\"request\":\"reload\"}\n")?
+            assert turn(mut l, .Done) == [.Reload]
+            assert l.descriptors().len() == 1
+        }
+    }
+}
+
+test "the number of a connection that is over is not used again before a turn without it" {
+    provide { std.sys.Host } {
+        let temp = short_folder()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let socket = temp.join("focus/v.sock")?
+        let l = Listener.open(socket)?
+        defer { let _ = try l.close() }
+        let watched: Vec<i32> = []
+        let watched_before: Vec<i32> = []
+        for _ in 0..12 {
+            let caller = dial(socket)?
+            defer std.sys.Net.close_quiet(move caller)
+            let _ = turn(mut l, .Done)
+            watched = l.descriptors()
+            for descriptor in watched[1..] { assert !watched_before.contains(descriptor) }
+            std.sys.Net.send(caller, "{\"request\":\"reload\"}\n")?
+            assert turn(mut l, .Done).len() == 1
+            watched_before = watched
+        }
+    }
+}

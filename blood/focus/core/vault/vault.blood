@@ -1,0 +1,179 @@
+namespace focus.core
+
+pub struct VaultOptions {
+    pub exclude: Vec<str> = []
+    pub outside: OutsideLinks = .Skip
+    pub cache: Option<str> = .None
+    pub attachments: AttachmentRules = AttachmentRules {}
+    pub trash: Trash = .Vault
+    pub desktop: Option<Desktop> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trash {
+    Vault
+    System
+}
+
+pub linear struct Vault {
+    priv site: Site
+    priv board: Shared<Mutex<Board>>
+    priv version: Shared<Atomic<u64>>
+    priv listeners: Vec<std.sync.Sink<Change>>
+    priv history: Option<focus.history.History>
+    priv away: Map<str, NoteId>
+}
+
+@derive(Eq, Show)
+pub struct Change {
+    pub version: u64
+    pub notes: Vec<NoteChange>
+    pub tree: TreeChange
+}
+
+@derive(Copy, Eq, Show)
+pub enum TreeChange { Same, Changed }
+
+@derive(Eq, Show)
+pub struct ScanReport {
+    pub changed: u64
+    pub unreadable: Vec<str>
+    pub unfollowed: Option<std.sys.IoError> = .None
+    pub leftovers: Vec<Leftover> = []
+}
+
+priv const WAITING_CHANGES: u64 = 256
+
+pub fn Vault.open(root: str, options: VaultOptions) -> Vault needs { std.sys.Fs } fails { VaultError } {
+    let real = io(try std.sys.Fs.resolve(root))?
+    if !(io(try std.sys.Fs.stat(real))?.kind is .Dir) { fail VaultError.NotAFolder(real) }
+    let site = Site { root: real, rules: rules_of(options.exclude), links: options.outside, cache: options.cache.clone(), attachments: options.attachments.clone(), trash: options.trash, desktop: options.desktop.clone() }
+    Vault {
+        site: site.clone()
+        board: Shared.new_mutex(Board { snapshot: Shared.new(empty_snapshot()), site })
+        version: Shared.new(Atomic.new(0u64))
+        listeners: Vec.new_linear<std.sync.Sink<Change>>()
+        history: .None
+        away: Map.new()
+    }
+}
+
+pub fn Vault.release(move v: Vault) {
+    let Vault { board, version, listeners, .. } = move v
+    release_board(board)
+    version.release()
+    listeners.drain_with { move sink => sink.release() }
+}
+
+pub fn Vault.keep_history(mut v: Vault, move history: Option<focus.history.History>) { v.history = move history }
+
+pub fn Vault.root(v: Vault) -> view str from { v } { v.site.root }
+
+pub fn Vault.path_of(v: Vault, whole: str) -> Option<str> { inside_path(v.site, whole) }
+
+pub fn Vault.reader(v: Vault) -> Reader { Reader { board: v.board.share(), version: v.version.share() } }
+
+pub fn Vault.changes(mut v: Vault) -> std.sync.Channel<Change> {
+    let changes: std.sync.Channel<Change> = std.sync.Channel.new(WAITING_CHANGES)
+    v.listeners.push_linear(changes.sink())
+    changes
+}
+
+pub fn Vault.start_scan(mut v: Vault) -> Scan {
+    let held = hold(v)
+    let waiting = held.with { s => with_freshness(s, .Scanning) }
+    release_snapshot(held)
+    publish(mut v, waiting, [], .Same)
+    v.scan_of(.Everything, [])
+}
+
+pub fn Vault.start_refresh(v: Vault, paths: Vec<str>) -> Scan {
+    let named = paths_inside(paths)
+    v.scan_of(extent_of(named), named)
+}
+
+pub fn Vault.finish_scan(mut v: Vault, move scan: Scan) -> ScanReport needs { std.sys.Fs, std.tasks.Tasks } {
+    if !v.awaits(scan) {
+        scan.release()
+        return ScanReport { changed: 0, unreadable: [] }
+    }
+    let Scan { base, extent, moved, found, read, .. } = move scan
+    let whole = extent is .Everything
+    let leftovers = std.mem.take(mut found.leftovers)
+    let coverage = Coverage { extent, unreadable: found.unreadable.clone(), rules: v.site.rules.clone() }
+    coverage.unreadable.sort()
+    let held = hold(v)
+    let delta = held.with { now => base.with { before => merged(now, before, coverage, moved, v.away, std.mem.take(mut found), std.mem.take(mut read)) } }
+    if !v.away.is_empty() { for note in delta.edits.read { let _ = v.away.remove(note.text.path) } }
+    for (path, id) in delta.left_out { v.away.insert(path.clone(), id) }
+    let changes = delta.changes.clone()
+    let tree: TreeChange = if renames(delta) { .Changed } else { .Same }
+    let made = held.with { now => applied(now, delta, if whole { .Current } else { now.freshness }) }
+    let strays: Vec<(str, str)> = if made is .Some(next) { held.with { now => moved_by_others(now, next, changes, moved) } } else { [] }
+    release_snapshot(held)
+    release_snapshot(base)
+    let unfollowed: Option<std.sys.IoError> = if v.history is .Some(kept) { (try kept.move_notes(strays)).err() } else { .None }
+    let changed = changes.len()
+    if move made is .Some(next) { publish(mut v, next, changes, tree) }
+    ScanReport { changed, unreadable: coverage.unreadable, unfollowed, leftovers }
+}
+
+priv fn moved_by_others(before: Snapshot, after: Snapshot, changes: Vec<NoteChange>, ours: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for change in changes {
+        let .Moved(id) = change else { continue }
+        if before.path(id) is .Some(from) && after.path(id) is .Some(to) && !ours.contains(to) { out.push((from.to_owned(), to.to_owned())) }
+    }
+    out
+}
+
+pub fn Vault.scan(mut v: Vault) -> ScanReport needs { std.sys.Fs, std.tasks.Tasks } {
+    let scan = v.start_scan()
+    scan.run()
+    v.finish_scan(scan)
+}
+
+pub fn Vault.refresh(mut v: Vault, paths: Vec<str>) -> ScanReport needs { std.sys.Fs, std.tasks.Tasks } {
+    let scan = v.start_refresh(paths)
+    scan.run()
+    v.finish_scan(scan)
+}
+
+priv fn Vault.scan_of(v: Vault, move extent: Extent, move named: Vec<str>) -> Scan {
+    Scan { site: v.site.clone(), base: hold(v), extent, named, moved: Map.new(), found: Found {}, read: [] }
+}
+
+priv fn hold(v: Vault) -> Shared<Snapshot> { v.board.with_mutex { board => board.snapshot.share() } }
+
+priv fn look_again(mut v: Vault, paths: Vec<str>, moved: Map<str, str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let scan = v.start_refresh(paths)
+    for i in 0..moved.len() { scan.moved.insert(moved.values_view()[i].clone(), moved.keys_view()[i].clone()) }
+    scan.run()
+    let _ = v.finish_scan(scan)
+}
+
+priv fn id_in(v: Vault, path: str) -> NoteId fails { VaultError } {
+    let held = hold(v)
+    let id = held.with { s => s.note_at(path) }
+    release_snapshot(held)
+    id ?? fail VaultError.Io(std.sys.io(.NotFound, path))
+}
+
+priv fn path_in(v: Vault, id: NoteId) -> str fails { VaultError } {
+    let held = hold(v)
+    let path = held.with { s => owned_path(s, id) }
+    release_snapshot(held)
+    path ?? fail VaultError.UnknownNote(id)
+}
+
+priv fn publish(mut v: Vault, move next: Snapshot, notes: Vec<NoteChange>, tree: TreeChange) {
+    let version = next.version
+    let fresh = Shared.new(next)
+    let old = v.board.with_mutex { mut board => std.mem.replace(mut board.snapshot, move fresh) }
+    release_snapshot(old)
+    v.version.with { it => it.store(version, .Release) }
+    let listeners = std.mem.replace(mut v.listeners, Vec.new_linear<std.sync.Sink<Change>>())
+    listeners.drain_with { move sink =>
+        if sink.try_send(Change { version, notes: notes.clone(), tree }) is .Err(.Closed { .. }) { sink.release() } else { v.listeners.push_linear(sink) }
+    }
+}

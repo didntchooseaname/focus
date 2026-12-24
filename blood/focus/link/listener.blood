@@ -1,0 +1,200 @@
+namespace focus.link
+
+pub const MAX_CALLERS: u64 = 8
+priv const ANSWER_PATIENCE: u64 = 100_000_000
+
+pub linear struct Listener {
+    priv socket: str
+    priv inode: u64
+    priv longest: u64
+    priv door: std.os.Fd
+    priv callers: Vec<Caller>
+    priv next: u64 = 0
+    priv over: Vec<std.os.Fd>
+    priv over_before: Vec<std.os.Fd>
+}
+
+priv linear struct Caller {
+    priv number: u64
+    priv came: u64
+    priv socket: std.os.Fd
+    priv line: Option<std.bytes.Bytes>
+}
+
+pub linear struct Call {
+    pub request: Request
+    priv caller: u64
+}
+
+pub fn Listener.open(socket: str) -> Listener
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { Error }
+{
+    listen_at(socket, MAX_LINE)?
+}
+
+priv fn listen_at(socket: str, longest: u64) -> Listener
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { Error }
+{
+    take_folder(socket)?
+    if (try std.sys.Fs.lstat(socket)).ok() is .Some(entry) {
+        if !is_socket(entry) { fail .InTheWay { path: socket.clone() } }
+        if move (try std.sys.Unix.connect(socket)).ok() is .Some(living) {
+            std.sys.Net.close_quiet(move living)
+            fail .AlreadyOpen
+        }
+        system(try std.sys.Fs.remove(socket))?
+    }
+    let door = system(try std.sys.Unix.listen_with_mode(socket, 16, 0o600))?
+    errdefer std.sys.Net.close_quiet(move door)
+    system(try std.sys.Net.set_nonblocking(door, true))?
+    let inode = system(try std.sys.Fs.lstat(socket))?.inode
+    Listener {
+        socket: socket.clone(), inode, longest, door
+        callers: Vec.new_linear(), over: Vec.new_linear(), over_before: Vec.new_linear()
+    }
+}
+
+pub fn Listener.descriptors(l: Listener) -> Vec<i32> {
+    let open = [l.door.borrow().raw_fd()]
+    for caller in l.callers {
+        if caller.line is .Some { open.push(caller.socket.borrow().raw_fd()) }
+    }
+    open
+}
+
+pub fn Listener.ready(mut l: Listener, descriptor: i32) -> Vec<Call>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    let calls: Vec<Call> = Vec.new_linear()
+    let now = std.sys.Clock.now()
+    if descriptor == l.door.borrow().raw_fd() {
+        l.close_what_is_over()
+        l.part_with_the_late(now)
+        for _ in 0..MAX_CALLERS {
+            let .Some(number) = l.let_in(now) else { break }
+            if move l.listen_to(number) is .Some(call) { calls.push(move call) }
+        }
+    } else if l.caller_on(descriptor) is .Some(number) {
+        if move l.listen_to(number) is .Some(call) { calls.push(move call) }
+    }
+    calls
+}
+
+pub fn Listener.answer(mut l: Listener, move call: Call, answer: Answer) -> Option<Error>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    let Call { caller, .. } = move call
+    l.reply(caller, answer)
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    let Listener { socket, inode, door, callers, over, over_before, .. } = move l
+    std.sys.Net.close_quiet(move door)
+    for caller in move callers {
+        let Caller { socket: line, .. } = move caller
+        std.sys.Net.close_quiet(move line)
+    }
+    close_all(move over)
+    close_all(move over_before)
+    if (try std.sys.Fs.lstat(socket)).ok() is .Some(entry) && entry.inode == inode {
+        system(try std.sys.Fs.remove(socket))?
+    }
+}
+
+priv fn close_all(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for socket in move sockets { std.sys.Net.close_quiet(move socket) }
+}
+
+priv fn Listener.caller_on(l: Listener, descriptor: i32) -> Option<u64> {
+    let at = l.callers.find_index { caller => caller.socket.borrow().raw_fd() == descriptor }
+    .Some(l.callers[at ?? return .None].number)
+}
+
+priv fn Listener.place_of(l: Listener, number: u64) -> Option<u64> {
+    l.callers.find_index { caller => caller.number == number }
+}
+
+priv fn Listener.let_in(mut l: Listener, now: u64) -> Option<u64>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    let .Ok(socket) = move (try std.sys.Unix.accept(l.door)) else { return .None }
+    let number = l.next
+    l.next += 1
+    let welcome = try {
+        expect_same_user(socket)?
+        system(try std.sys.Net.set_nonblocking(socket, true))?
+        if l.callers.len() >= MAX_CALLERS {
+            say(socket, std.json.encode(Answer.Failed { message: "the application is busy" }), now)?
+            fail Error.HungUp
+        }
+    }
+    match welcome {
+        .Ok(_) => l.callers.push(move Caller { number, came: now, socket, line: .Some(std.bytes.Bytes.new()) })
+        .Err(_) => std.sys.Net.close_quiet(move socket)
+    }
+    .Some(number)
+}
+
+priv fn Listener.listen_to(mut l: Listener, number: u64) -> Option<Call>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    let at = l.place_of(number) ?? return .None
+    let line = l.callers[at].line.take() ?? return .None
+    let heard = try hear(l.callers[at].socket, l.longest, mut line)
+    match heard {
+        .Ok(.Nothing) => {
+            l.callers[at].line = .Some(move line)
+            return .None
+        }
+        .Ok(.Line) => ()
+        .Ok(.End) | .Err(_) => {
+            l.part_with(at)
+            return .None
+        }
+    }
+    let request = std.json.decode_bytes<Request>(line.view_of()) catch {
+        bad => {
+            let _ = l.reply(number, .Failed { message: "unreadable request: ${fault_of(bad)}" })
+            return .None
+        }
+    }
+    match request.within_limits() {
+        .Ok(request) => .Some(Call { request, caller: number })
+        .Err(message) => {
+            let _ = l.reply(number, .Failed { message })
+            .None
+        }
+    }
+}
+
+priv fn Listener.reply(mut l: Listener, number: u64, answer: Answer) -> Option<Error>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    let at = l.place_of(number) ?? return .Some(.HungUp)
+    let line = std.json.encode(answer)
+    let deadline = std.sys.Clock.now() + ANSWER_PATIENCE
+    let told = try say(l.callers[at].socket, line, deadline)
+    l.part_with(at)
+    told.err()
+}
+
+priv fn Listener.part_with(mut l: Listener, at: u64) {
+    let .Ok(caller) = move (try l.callers.swap_remove(at)) else { return }
+    let Caller { socket, .. } = move caller
+    l.over.push(move socket)
+}
+
+priv fn Listener.part_with_the_late(mut l: Listener, now: u64) {
+    let at: u64 = 0
+    while at < l.callers.len() {
+        let is_late = l.callers[at].line is .Some && now - l.callers[at].came > PATIENCE.ns.to_u64()
+        if is_late { l.part_with(at) } else { at += 1 }
+    }
+}
+
+priv fn Listener.close_what_is_over(mut l: Listener) needs { std.sys.Net } {
+    let recent = std.mem.replace(mut l.over, Vec.new_linear())
+    close_all(move std.mem.replace(mut l.over_before, move recent))
+}

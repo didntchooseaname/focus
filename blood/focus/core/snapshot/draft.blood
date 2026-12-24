@@ -1,0 +1,148 @@
+namespace focus.core
+
+priv const MOST_OLD_NAMES: u64 = 262_144
+
+priv struct Draft {
+    priv names: Listing
+    priv titles: Texts
+    priv links: Links
+    priv tags: Tags
+    priv tree: Vec<TreeNode>
+    priv lost: Vec<str> = []
+    priv marks: Vec<u32> = []
+}
+
+priv fn keeps_names(s: Snapshot, edits: Edits, old: Vec<Option<NoteEntry>>) -> bool {
+    if edits.gone.len() > 0 || edits.folders is .Some(_) || edits.not_followed is .Some(_) || edits.files.len() != edits.gone_files.len() { return false }
+    for i in 0..old.len() {
+        let text = edits.read[i].text.clone()
+        if !(old[i] is .Some(note) && note.path == text.path && note.outside == text.outside && note.brief.aliases == text.brief.aliases) { return false }
+    }
+    for i in 0..edits.files.len() {
+        let held = file_entry(s.names, edits.gone_files[i])
+        if held.path != edits.files[i].path || held.outside != edits.files[i].outside { return false }
+    }
+    true
+}
+
+priv fn draft_of(s: Snapshot, edits: Edits) -> Draft {
+    let names = s.names.clone()
+    for i in 0..edits.files.len() {
+        let slot = edits.gone_files[i]
+        names.files.set_at(slot, FileRow { path: names.files.at_view(slot).path, stamp: edits.files[i].stamp, outside: edits.files[i].outside })
+    }
+    Draft { names, titles: s.titles.clone(), links: s.links.clone(), tags: s.tags.clone(), tree: s.tree.clone() }
+}
+
+priv fn moved_draft(s: Snapshot, edits: Edits, old: Vec<Option<NoteEntry>>) -> Option<Draft> {
+    let l = s.names
+    if l.keys.ends.is_empty() || l.texts.len() > 2 * l.full + MOST_OLD_NAMES { return .None }
+    let texts = l.texts.clone()
+    let added = [i for i in 0..old.len() if old[i] is .None]
+    let places = note_places(l, edits.gone, added.len())
+    let files = files_after(l, mut texts, edits.gone_files, edits.files)
+    let change = NameChange {}
+    let lost: Vec<str> = []
+    for id in edits.gone {
+        let slot = slot_of(l, id) ?? continue
+        let note = entry_at(s, slot)
+        note_leaves(mut change, note, l.notes.at_view(slot).path)
+        for tag in note.brief.tags { lost.push(tag.clone()) }
+    }
+    let notes = moved_notes(l, edits, old, places, mut texts, mut change)
+    files_change(mut change, l, edits, files, mut texts)
+    if edits.folders is .Some(_) || edits.not_followed is .Some(_) { change.tree = .Changed }
+    change.marks.sort_unstable()
+    let folders = if edits.folders is .Some(paths) { push_sorted(mut texts, paths) } else { l.folders.clone() }
+    let not_followed = if edits.not_followed is .Some(paths) { push_sorted(mut texts, paths) } else { l.not_followed.clone() }
+    let keeping = places.clone()
+    for slot in change.renamed { keeping.to[slot.at.to_u64()] = .None }
+    let keys = keys_after(texts, l.keys, change.keys) { kind, owner => if kind is .FilePath | .FileName { files.places.to[owner] } else { keeping.to[owner] } }
+    let file_rows: std.arena.Arena<FileSlot, FileRow> = std.arena.Arena.new()
+    for row in files.rows { let _ = file_rows.alloc(row) }
+    let names = Listing { texts, full: l.full, notes, files: file_rows, folders, not_followed, keys }
+    let titles = kept_texts(s.titles, places)
+    for i in added { push_text(mut titles, edits.read[i].text.title) }
+    let same = if change.tree is .Same { tree_after(names, s.tree, change.gone, change.fresh) } else { Option<Vec<TreeNode>>.None }
+    let tree = same ?? tree_of(names)
+    .Some(Draft { links: moved_links(s.links, places, files.places), tags: moved_tags(s.tags, places), names, titles, tree, lost, marks: change.marks })
+}
+
+priv struct NameChange {
+    priv marks: Vec<u32> = []
+    priv keys: Vec<NameKey> = []
+    priv renamed: Vec<Slot> = []
+    priv gone: Vec<Piece> = []
+    priv fresh: Vec<TreeItem> = []
+    priv tree: TreeChange = .Same
+}
+
+priv fn note_leaves(mut change: NameChange, note: NoteEntry, path: Piece) {
+    change.marks.push(mark_of(note.path))
+    for alias in note.brief.aliases { change.marks.push(mark_of(alias)) }
+    if is_canvas(note.path) { change.tree = .Changed } else { change.gone.push(path) }
+}
+
+priv fn moved_notes(l: Listing, edits: Edits, old: Vec<Option<NoteEntry>>, places: Places, mut texts: str, mut change: NameChange) -> std.arena.Arena<Slot, NoteRow> {
+    let notes: std.arena.Arena<Slot, NoteRow> = std.arena.Arena.new()
+    for held in l.notes.values_view() {
+        let row: NoteRow = held
+        if (try edits.gone.binary_search(row.id)) is .Err(_) { let _ = notes.alloc(row) }
+    }
+    for i in 0..old.len() {
+        let (id, text) = (edits.read[i].id, edits.read[i].text.clone())
+        let place = slot_of(l, id)
+        if old[i] is .Some(note) && note.path == text.path && note.outside == text.outside && note.brief.aliases == text.brief.aliases { continue }
+        let path = push_piece(mut texts, text.path)
+        let row = NoteRow { id, path, stamp: text.stamp, digest: text.digest, outside: text.outside, names_files: !text.brief.named.is_empty(), packed: PackedAt { block: 0, from: 0, to: 0 } }
+        let slot = if place is .Some(before) && old[i] is .Some(note) {
+            note_leaves(mut change, note, l.notes.at_view(before).path)
+            change.renamed.push(before)
+            let now = Slot { at: places.to[before.at.to_u64()] ?? continue }
+            notes.set_at(now, row)
+            now
+        } else {
+            notes.alloc(row)
+        }
+        push_note_keys(mut texts, mut change.keys, text.path, text.brief.aliases, slot)
+        change.marks.push(mark_of(text.path))
+        for alias in text.brief.aliases { change.marks.push(mark_of(alias)) }
+        if is_canvas(text.path) { change.tree = .Changed }
+        change.fresh.push(TreeItem { path, kind: .Note, reach: reach_of(text.outside), note: .Some(id), folder: 0 })
+    }
+    notes
+}
+
+priv fn files_change(mut change: NameChange, l: Listing, edits: Edits, files: FilesAfter, mut texts: str) {
+    for slot in edits.gone_files {
+        let held = file_entry(l, slot)
+        if files.places.to[slot.at.to_u64()] is .Some(at) {
+            if files.rows[at.to_u64()].outside != held.outside { change.tree = .Changed }
+            continue
+        }
+        change.marks.push(mark_of(held.path))
+        if is_canvas(held.path) { change.tree = .Changed }
+        change.gone.push(l.files.at_view(slot).path)
+    }
+    for (which, slot) in files.added {
+        let file = edits.files[which]
+        push_path_keys(mut texts, mut change.keys, .FilePath, .FileName, file.path, slot.at)
+        change.marks.push(mark_of(file.path))
+        if is_canvas(file.path) { change.tree = .Changed }
+        change.fresh.push(TreeItem { path: files.rows[slot.at.to_u64()].path, kind: kind_of(file.path), reach: reach_of(file.outside), note: .None, folder: 0 })
+    }
+}
+
+priv fn asked_again(s: Snapshot, draft: Draft, known: Vec<(Slot, Vec<LinkTo>)>) -> Vec<(Slot, Vec<LinkTo>)> needs { std.tasks.Tasks } {
+    if draft.marks.is_empty() { return [] }
+    let asking = asking_for(draft.links, draft.marks).filter { slot => !(known.any { it => it.0 == slot }) }
+    std.tasks.par_map(asking) { slot =>
+        let before = slot_of(s.names, draft.names.notes.at_view(slot).id)
+        let links = if before is .Some(held) { brief_at(s, held).links } else { [] }
+        (slot, targets_of(draft.names, slot, links))
+    }
+}
+
+priv fn empty_entry(id: NoteId) -> NoteEntry {
+    NoteEntry { id, path: "", title: "", stamp: Stamp { size: 0, modified: std.time.Timestamp { ns: 0 } }, digest: 0, outside: false, brief: Brief {}, packed: PackedAt { block: 0, from: 0, to: 0 } }
+}

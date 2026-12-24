@@ -1,0 +1,163 @@
+namespace focus.core
+
+priv fn recovered() -> (Vec<Recovered>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions {})?
+    defer v.release()
+    let history = io(try history_at("/h"))?
+    v.keep_history(.Some(history.clone()))
+    let told = v.recover(v.scan().leftovers)
+    (told, texts_in(v, history)?)
+}
+
+priv fn texts_in(v: Vault, history: focus.history.History) -> Vec<str> needs { std.sys.Fs } fails { VaultError } {
+    let r = v.reader()
+    defer r.release()
+    let texts: Vec<str> = []
+    let ids = r.read { s => s.notes() }
+    for id in ids {
+        let path = r.read { s => owned_path(s, id) } ?? ""
+        texts.push("$path: ${r.text(id)?}")
+        for version in io(try history.list(path))? { texts.push("$path~ ${history.read(path, version.id) ?? "damaged"}") }
+    }
+    texts.sort()
+    texts
+}
+
+priv fn copy_told(told: Vec<Recovered>) -> str {
+    if told.len() == 1 && told[0].kept is .Copy(path) { path.clone() } else { "no copy" }
+}
+
+test "a text that a save left goes to the history of its note, and is told once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("a.md", "now"), (".a.md.12.0.focus-tmp", "left")])?
+        let (told, texts) = recovered()?
+        assert told == [Recovered { note: "a.md", kept: .History }]
+        assert texts == ["a.md: now", "a.md~ left"] && names_there()? == "a.md"
+        let (again, _) = recovered()?
+        assert again.is_empty()
+    }
+}
+
+test "a leftover without its note becomes a note, and one with nothing new goes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("a.md", "now"), ("in/.gone.md.12.0.focus-tmp", "left"), (".a.md.12.1.focus-tmp", "now"), (".a.md.12.2.focus-tmp", "")])?
+        let (told, texts) = recovered()?
+        let copy = copy_told(told)
+        assert told[0].note == "in/gone.md"
+        assert copy.starts_with("in/gone (Sync conflict ") && texts == ["a.md: now", "$copy: left"]
+        assert names_there()? == "a.md in"
+    }
+}
+
+test "without a history a text that was left becomes a copy beside its note" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("a.md", "now"), (".a.md.12.0.focus-tmp", "left")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let told = v.recover(v.scan().leftovers)
+        assert read("/v/${copy_told(told)}") == "left"
+    }
+}
+
+test "a leftover that is a link is not read, and its target goes nowhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "now")?
+        std.sys.Fs.write("/secret", b"secret".to_vec())?
+        std.sys.Fs.symlink("/secret", "/v/.a.md.12.0.focus-tmp")?
+        let (told, texts) = recovered()?
+        assert told.is_empty() && texts == ["a.md: now"]
+    }
+}
+
+test "a long name finds its note by its start, unless two notes have it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let long = "n".repeat(230)
+        let left = ".${"n".repeat(200)}.12.0.focus-tmp"
+        put_all([("$long.md", "now"), (left.clone(), "left")])?
+        let (told, _) = recovered()?
+        assert told == [Recovered { note: "$long.md", kept: .History }]
+        put_all([("${long}2.md", "other"), (left, "left again")])?
+        let (unsure, _) = recovered()?
+        assert unsure.len() == 1 && unsure[0].kept is .Copy(_)
+    }
+}
+
+@derive(Copy)
+priv enum Company { Alone, Once, Twice }
+
+priv layer CutSave(company: Company): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write_durable("/v/a.md", "old", .Stable)?
+        let _ = history_at("/h")?
+        for folder in ["/", "/v", "/w", "/h", "/h/blobs", "/h/notes"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        let done = match company {
+            .Alone => outcome("old", "mine")
+            .Once => provide { OneIntrusion } { outcome("old", "mine") }
+            .Twice => provide { Intruder } { outcome("old", "mine") }
+        }
+        if done != (if company is .Alone { "saved" } else { "conflict" }) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let marks = [mark.clone() for mark in ["1", "2"] if std.sys.Fs.exists("/w/$mark")?]
+        let (_, texts) = (try recovered()).ok() ?? return false
+        let names = names_there()?
+        let whole = texts.any { text => text == "a.md: old" || text == "a.md: mine" || text.starts_with("a.md: theirs ") }
+        let all = texts.any { text => text.ends_with(" old") } && !(marks.any { mark => !(texts.any { text => text.ends_with(" theirs $mark") }) })
+        whole && all && !names.contains(TEMPORARY_END)
+    }
+}
+
+test "wherever a save is cut, no text that was on the disk is lost: steps 1, 5 and on" {
+    for company in [Company.Alone, .Once, .Twice] {
+        assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutSave(company) } { cut_at_each(0)? }) == ""
+    }
+}
+
+test "wherever a save is cut, no text that was on the disk is lost: steps 2, 6 and on" {
+    for company in [Company.Alone, .Once, .Twice] {
+        assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutSave(company) } { cut_at_each(1)? }) == ""
+    }
+}
+
+test "wherever a save is cut, no text that was on the disk is lost: steps 3, 7 and on" {
+    for company in [Company.Alone, .Once, .Twice] {
+        assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutSave(company) } { cut_at_each(2)? }) == ""
+    }
+}
+
+test "wherever a save is cut, no text that was on the disk is lost: steps 4, 8 and on" {
+    for company in [Company.Alone, .Once, .Twice] {
+        assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutSave(company) } { cut_at_each(3)? }) == ""
+    }
+}
+
+priv layer CutRecovery(note: Option<str>): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        if note is .Some(text) { std.sys.Fs.write_durable("/v/a.md", text, .Stable)? }
+        std.sys.Fs.write_durable("/v/.a.md.12.0.focus-tmp", "left", .Stable)?
+        let _ = history_at("/h")?
+        for folder in ["/", "/v", "/h", "/h/blobs", "/h/notes"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        let done = (try recovered()).ok()
+        if !(done is .Some(found) && found.0.len() == 1) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (_, texts) = (try recovered()).ok() ?? return false
+        texts.any { text => text.ends_with(" left") }
+    }
+}
+
+test "wherever a recovery is cut, the text that it was for is still there" {
+    for note in [Option.Some("now"), .None] {
+        let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRecovery(note) } {
+            std.sim.sim_fs_cut_sweep()?
+        }
+        assert sweep.baseline() && sweep.first_bad() == (0, false) && sweep.passed()
+    }
+}

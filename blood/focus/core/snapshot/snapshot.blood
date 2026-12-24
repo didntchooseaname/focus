@@ -1,0 +1,100 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum Freshness {
+    Cached
+    Scanning
+    Current
+}
+
+pub struct Snapshot {
+    pub version: u64
+    pub freshness: Freshness
+    priv names: Listing
+    priv titles: Texts
+    priv links: Links
+    priv tags: Tags
+    priv tree: Vec<TreeNode>
+    priv blocks: Vec<std.sync.Shared<Block>>
+    priv next_id: u32
+}
+
+pub fn Snapshot.release(move s: Snapshot) {
+    let Snapshot { blocks, .. } = move s
+    release_blocks(blocks)
+}
+
+priv struct Contents {
+    priv notes: Vec<NoteEntry> = []
+    priv files: Vec<FileEntry> = []
+    priv folders: Vec<str> = []
+    priv not_followed: Vec<str> = []
+    priv next_id: u32 = 0
+}
+
+priv fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        version: 0, freshness: .Cached, names: Listing {}, titles: Texts {}, links: Links {}, tags: Tags {}, tree: []
+        blocks: Vec.new_linear<std.sync.Shared<Block>>(), next_id: 0
+    }
+}
+
+priv fn build(contents: Contents, move blocks: Vec<std.sync.Shared<Block>>, version: u64, freshness: Freshness) -> Snapshot needs { std.tasks.Tasks } {
+    let names = listing_of(contents.notes, contents.files, contents.folders, contents.not_followed)
+    let titles = Texts {}
+    for note in contents.notes { push_text(mut titles, note.title) }
+    let (links, tags, tree) = all {
+        all_links(names, contents.notes),
+        tags_of([note.brief.clone() for note in contents.notes]),
+        tree_of(names)
+    }
+    Snapshot { version, freshness, names, titles, links, tags, tree, blocks: move blocks, next_id: contents.next_id }
+}
+
+priv fn all_links(names: Listing, notes: Vec<NoteEntry>) -> Links needs { std.tasks.Tasks } {
+    let slots = [Slot { at: at.to_u32() } for at in 0..notes.len()]
+    joined_links(names, std.tasks.par_map(slots) { slot => targets_of(names, slot, notes[slot.at.to_u64()].brief.links) })
+}
+
+priv fn brief_at(s: Snapshot, slot: Slot) -> Brief {
+    with_packed(s.blocks, s.names.notes.at_view(slot).packed) { bytes => (try unpack_brief(bytes)).ok() ?? Brief {} }
+}
+
+priv fn named_by(s: Snapshot, slot: Slot) -> Vec<NamedFile> {
+    if s.names.notes.at_view(slot).names_files { brief_at(s, slot).named } else { [] }
+}
+
+priv fn contents_of(s: Snapshot) -> Contents needs { std.tasks.Tasks } {
+    let slots = [slot for slot in s.names.notes.ids()]
+    let texts: view str = s.names.texts
+    Contents {
+        notes: std.tasks.par_map(slots) { slot => entry_at(s, slot) }
+        files: [FileEntry { path: piece_of(texts, file.path).to_owned(), stamp: file.stamp, outside: file.outside } for file in s.names.files.values_view()]
+        folders: [piece_of(texts, path).to_owned() for path in s.names.folders]
+        not_followed: [piece_of(texts, path).to_owned() for path in s.names.not_followed]
+        next_id: s.next_id
+    }
+}
+
+priv fn entry_at(s: Snapshot, slot: Slot) -> NoteEntry {
+    let note = s.names.notes.at_view(slot)
+    NoteEntry {
+        id: note.id
+        path: note_path(s.names, slot).to_owned()
+        title: text_at(s.titles, slot.at.to_u64()).to_owned()
+        stamp: note.stamp
+        digest: note.digest
+        outside: note.outside
+        brief: brief_at(s, slot)
+        packed: note.packed
+    }
+}
+
+priv fn with_freshness(s: Snapshot, freshness: Freshness) -> Snapshot {
+    let blocks = Vec.new_linear<Shared<Block>>()
+    for block in s.blocks.view_linear() { blocks.push_linear(block.share()) }
+    Snapshot {
+        version: s.version + 1, freshness, names: s.names.clone(), titles: s.titles.clone(), links: s.links.clone()
+        tags: s.tags.clone(), tree: s.tree.clone(), blocks, next_id: s.next_id
+    }
+}

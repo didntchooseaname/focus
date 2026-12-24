@@ -1,0 +1,64 @@
+namespace focus.link
+
+pub const PATIENCE: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+pub const MAX_LINE: u64 = 4_194_304
+priv const MAX_LAUNCH: u64 = 262_144
+priv const READ_AT_ONCE: u64 = 65_536
+
+@derive(Copy)
+priv enum Heard { Nothing, Line, End }
+
+priv fn hear(socket: std.os.Fd, longest: u64, mut line: std.bytes.Bytes) -> Heard
+    needs { std.sys.Net }
+    fails { Error }
+{
+    loop {
+        let before = line.len()
+        let read = try std.sys.Net.recv_upto(socket, mut line, READ_AT_ONCE)
+        let came = match read {
+            .Ok(count) => count
+            .Err(error) if error.kind is .WouldBlock => return .Nothing
+            .Err(_) => return .End
+        }
+        if came == 0 { return .End }
+        if std.bytes.find_byte_opt(line.view_of()[before..], '\n') is .Some(end) {
+            line.truncate(before + end)
+            return .Line
+        }
+        if line.len() > longest { fail .TooLong }
+    }
+}
+
+priv fn say(socket: std.os.Fd, text: str, deadline: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Error }
+{
+    if text.len() > MAX_LINE { fail .TooLong }
+    let bytes = std.bytes.Bytes.with_capacity(text.len() + 1)
+    bytes.push_str(text)
+    bytes.push_byte('\n')
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let written = try std.sys.Net.send_from(socket, bytes, sent)
+        match written {
+            .Ok(count) => { sent += count }
+            .Err(error) if error.kind is .WouldBlock => wait_until(socket, .Writable, deadline)?
+            .Err(_) => fail .HungUp
+        }
+    }
+    system(try std.sys.Net.shutdown_write(socket))?
+}
+
+priv fn wait_until(socket: std.os.Fd, ready: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Clock, std.sys.Poll }
+    fails { Error }
+{
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Silent }
+    let queue = system(try std.sys.Poll.open())?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    let interest = std.sys.Interest.of(ready)
+    system(try std.sys.Poll.register_fd(mut queue, socket.borrow(), std.sys.Token { raw: 0 }, interest))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = system(try std.sys.Poll.wait(mut queue, mut events, .Some(deadline - now)))?
+}

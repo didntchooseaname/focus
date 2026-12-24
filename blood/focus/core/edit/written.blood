@@ -1,0 +1,127 @@
+namespace focus.core
+
+priv struct WrittenProp {
+    priv name: str
+    priv lines: Span
+    priv value: u64
+    priv form: PropForm
+    priv items: Vec<WrittenItem> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum PropForm {
+    Empty
+    Line
+    Flow
+    Block
+    Other
+}
+
+@derive(Copy, Eq, Show)
+priv struct WrittenItem {
+    priv at: Span
+    priv lines: Span
+}
+
+priv fn written_props(source: str) -> Vec<WrittenProp> {
+    let front = front_matter(source) ?? return []
+    let out: Vec<WrittenProp> = []
+    let at = front.from
+    while at < front.to {
+        let end = line_end(source, at)
+        if indent_of(source[at..end.to]) > 0 || !starts_prop(source, at, end.to) {
+            at = end.next
+            continue
+        }
+        let next = end.next
+        while next < front.to && !starts_prop(source, next, line_end(source, next).to) { next = line_end(source, next).next }
+        if written_prop(source, Span { from: at, to: next }) is .Some(prop) { out.push(prop) }
+        at = next
+    }
+    out
+}
+
+priv fn starts_prop(source: str, from: u64, to: u64) -> bool {
+    let line: view str = source[from..to]
+    !is_blank_or_comment(line) && indent_of(line) == 0 && !starts_item(line) && split_key(line) is .Some(_)
+}
+
+priv fn written_prop(source: str, lines: Span) -> Option<WrittenProp> {
+    let end = line_end(source, lines.from)
+    let key = key_in(source, lines.from, end.to)?
+    let value = Span { from: key.rest, to: skip_white_back(source, key.rest, end.to) }
+    let prop = WrittenProp { name: move key.name, lines, value: value.from, form: .Other }
+    if value.len() == 0 || source.byte(value.from) == '#' {
+        let body = Span { from: end.next, to: lines.to }
+        if first_said(source, body) == body.to {
+            prop.form = .Empty
+        } else if block_items(source, body) is .Some(items) {
+            prop.form = .Block
+            prop.items = items
+        }
+        return .Some(prop)
+    }
+    match source.byte(value.from) {
+        '|' | '>' | '{' => {}
+        '[' => {
+            let close = uncommented(source, value.from, value.to)
+            if close.len() >= 2 && source.byte(close.to - 1) == ']' {
+                prop.form = .Flow
+                prop.items = [WrittenItem { at: part, lines: part } for part in split_flow(source, close.from + 1, close.to - 1)]
+            }
+        }
+        _ => {
+            prop.form = .Line
+            let at = uncommented(source, value.from, value.to)
+            prop.items = [WrittenItem { at, lines: at }]
+        }
+    }
+    .Some(prop)
+}
+
+priv fn first_said(source: str, part: Span) -> u64 {
+    let at = part.from
+    while at < part.to {
+        let end = line_end(source, at)
+        if !is_blank_or_comment(source[at..end.to]) { return at }
+        at = end.next
+    }
+    part.to
+}
+
+priv fn block_items(source: str, body: Span) -> Option<Vec<WrittenItem>> {
+    let items: Vec<WrittenItem> = []
+    let indent: Option<u64> = .None
+    let at = body.from
+    while at < body.to {
+        let end = line_end(source, at)
+        let line: view str = source[at..end.to]
+        if !is_blank_or_comment(line) {
+            let deep = indent_of(line)
+            if !starts_item(trimmed(line)) || deep != (indent ?? deep) { return .None }
+            indent = .Some(deep)
+            let from = skip_white(source, at + deep + 1, end.to)
+            let value = uncommented(source, from, skip_white_back(source, from, end.to))
+            let nested = value.len() > 0 && (source.byte(value.from) == '[' || source.byte(value.from) == '{' || is_map_entry(source, value))
+            if nested || value.len() == 0 { return .None }
+            items.push(WrittenItem { at: value, lines: Span { from: at, to: end.next } })
+        }
+        at = end.next
+    }
+    .Some(items)
+}
+
+priv fn is_map_entry(source: str, value: Span) -> bool {
+    let quoted = source.byte(value.from) == '"' || source.byte(value.from) == '\''
+    !quoted && key_in(source, value.from, value.to) is .Some(_)
+}
+
+priv fn starts_oddly(text: str) -> bool { !text.is_empty() && "-?&*!|>'\"%@`#,[]{}".contains(text[..char_len(text, 0)]) }
+
+priv fn yaml_text(text: str) -> str {
+    let alone = value_in("[$text]", 0, text.len() + 2, 0)
+    let plain = alone is .List(items) && items.len() == 1 && items[0] is .Text(read) && read == text
+        && !text.contains("\n") && split_key(text) is .None && !starts_oddly(text)
+    if plain { return text[..].clone() }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")}\""
+}

@@ -1,0 +1,73 @@
+namespace focus.link
+
+test "the lines are those that the other versions of the two programs write" {
+    let said: Vec<(Request, str)> = [
+        (.CurrentNote, r#"{"request":"current_note"}"#)
+        (.OpenNote { path: "a.md", line: .None, tab: .Current }, r#"{"request":"open_note","path":"a.md","line":null,"new_tab":false}"#)
+        (.OpenNote { path: "a.md", line: .Some(3), tab: .New }, r#"{"request":"open_note","path":"a.md","line":3,"new_tab":true}"#)
+        (.ShowSearch("tag:x"), r#"{"request":"show_search","query":"tag:x"}"#)
+        (.ShowGraph(.None), r#"{"request":"show_graph","note":null}"#)
+        (.InsertAtCursor("a\nb"), r#"{"request":"insert_at_cursor","text":"a\nb"}"#)
+        (.Notify { text: "done", level: .Warning }, r#"{"request":"notify","text":"done","level":"warning"}"#)
+        (.Reload, r#"{"request":"reload"}"#)
+        (.Arrive(Arrival { paths: ["/v/a.md"], addresses: [], token: .None }), r#"{"request":"arrive","what":{"paths":["/v/a.md"],"addresses":[],"token":null}}"#)
+        (.Capture("milk"), r#"{"request":"capture","text":"milk"}"#)
+    ]
+    for (request, line) in said {
+        assert std.json.encode(request) == line
+        assert std.json.decode<Request>(line)? == request
+    }
+    let answers: Vec<(Answer, str)> = [
+        (.Done, r#"{"response":"done"}"#)
+        (.CurrentNote { path: .Some("n.md"), selection: "", line: 1, column: 2 }, r#"{"response":"current_note","path":"n.md","selection":"","line":1,"column":2}"#)
+        (.Written("Day.md"), r#"{"response":"written","path":"Day.md"}"#)
+        (.NoVault, r#"{"response":"no_vault"}"#)
+        (.Failed("no"), r#"{"response":"failed","message":"no"}"#)
+    ]
+    for (answer, line) in answers {
+        assert std.json.encode(answer) == line
+        assert std.json.decode<Answer>(line)? == answer
+    }
+}
+
+test "what a line leaves out has its usual value" {
+    let opened: Request = .OpenNote { path: "a.md", line: .None, tab: .Current }
+    assert std.json.decode<Request>(r#"{"request":"open_note","path":"a.md"}"#)? == opened
+    let notice: Request = .Notify { text: "x", level: .Info }
+    assert std.json.decode<Request>(r#"{"request":"notify","text":"x"}"#)? == notice
+    let answer: Answer = .CurrentNote { path: .None, selection: "", line: 4, column: 1 }
+    assert std.json.decode<Answer>(r#"{"response":"current_note","line":4,"column":1}"#)? == answer
+    for wrong in [
+        "", "{", "[]", "null", r#"{"request":"quit"}"#, r#"{"request":"open_note"}"#
+        r#"{"request":"notify","text":"x","level":"loud"}"#, r#"{"request":"open_note","path":"a","line":-1}"#
+        r#"{"request":"open_note","path":"a","line":99999999999}"#
+    ] {
+        assert (try std.json.decode<Request>(wrong)) is .Err(_)
+    }
+}
+
+test "a long request is refused or cut at a whole character" {
+    let cut: str = "é".repeat(500)
+    assert (Request.Notify { text: "é".repeat(500), level: .Info }).within_limits() == .Ok(.Notify { text: cut.clone(), level: .Info })
+    assert (Request.Notify { text: "é".repeat(501), level: .Error }).within_limits() == .Ok(.Notify { text: "${cut}...", level: .Error })
+    assert (Request.ShowSearch("é".repeat(2_000))).within_limits() is .Ok(_)
+    assert (Request.ShowSearch("é".repeat(2_001))).within_limits() == .Err("the query is longer than 2000 characters")
+    assert (Request.InsertAtCursor("a".repeat(1_000_000))).within_limits() is .Ok(_)
+    assert (Request.InsertAtCursor("a".repeat(1_000_001))).within_limits() is .Err(_)
+}
+
+test "what a launch brings has its limits, and a token that is none does not keep a file from opening" {
+    let fine = Arrival { paths: ["/a.md"], addresses: ["obsidian://daily"], token: .Some("a-1") }
+    assert (Request.Arrive(fine.clone())).within_limits() == .Ok(.Arrive(fine))
+    let refused: [Arrival; 5] = [
+        Arrival { paths: ["a.md"] }, Arrival { paths: ["/a\u{0}.md"] }, Arrival { paths: ["/a".repeat(3_000)] }
+        Arrival { paths: ["/a" for _ in 0..257] }, Arrival { addresses: ["obsidian://${"x".repeat(65_536)}"] }
+    ]
+    for arrival in refused { assert (Request.Arrive(arrival.clone())).within_limits() is .Err(_) }
+    assert (Request.Arrive(Arrival { addresses: ["obsidian://daily" for _ in 0..17] })).within_limits() is .Err(_)
+    for token in ["", "a b", "a\nb", "é", "x".repeat(513)] {
+        assert (Request.Arrive(Arrival { token: .Some(token.clone()) })).within_limits() == .Ok(.Arrive(Arrival {}))
+    }
+    assert (Request.Capture("x".repeat(65_536))).within_limits() is .Ok(_)
+    assert (Request.Capture("x".repeat(65_537))).within_limits() is .Err(_)
+}

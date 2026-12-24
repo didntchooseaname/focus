@@ -1,0 +1,221 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct TextChange {
+    pub seen: str
+    pub text: str
+}
+
+priv struct NoteFile {
+    priv path: str
+    priv real: str
+    priv size: u64
+    priv mode: u32
+}
+
+priv linear struct Staged { priv beside: str }
+
+priv struct Swapped { priv beside: Option<str> }
+
+priv struct Save {
+    priv path: str
+    priv change: TextChange
+}
+
+@derive(Eq, Show)
+pub struct Saved {
+    pub unkept: Option<std.sys.IoError>
+}
+
+priv const NEW_FILE: u32 = 0o666
+priv const RIGHTS: u32 = 0o777
+priv const WAITS: u64 = 64
+
+priv fn file_of(site: Site, path: str) -> NoteFile needs { std.sys.Fs } fails { VaultError } {
+    let real = io(try std.sys.Fs.resolve(std.path.join(site.root, path)))?
+    if !is_inside(site, real) && site.links is .Skip { fail VaultError.OutsideVault(path[..].clone()) }
+    let stat = io(try std.sys.Fs.stat(real))?
+    NoteFile { path: path[..].clone(), real, size: stat.len, mode: stat.mode.to_u32() & RIGHTS }
+}
+
+priv fn save_all(site: Site, history: Option<focus.history.History>, kind: focus.history.Kind, saves: Vec<Save>) -> Vec<Result<Saved, VaultError>>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let all = [i for i in 0..saves.len()]
+    let places = std.tasks.par_map(saves) { save => try place_for(site, save) }
+    let unkept = keep_versions(history, kind, saves, places)
+    let swapped = std.tasks.for_n_bounded(all.len(), WAITS) { i => try swap_in(places[i], saves[i].change, kind, unkept[i]) }
+    let folders: Vec<str> = []
+    for i in all { if swapped[i] is .Ok(.Some(_)) && places[i] is .Ok(.Some(place)) { folders.push(dir_of(place.real)) } }
+    folders.sort()
+    folders.dedup()
+    let synced = std.tasks.for_n_bounded(folders.len(), WAITS) { i => try sync_folder(folders[i]) }
+    std.tasks.par_map(all) { i =>
+        if swapped[i] is .Ok(.Some(turn)) && places[i] is .Ok(.Some(place)) {
+            let at = (try folders.binary_search(dir_of(place.real))).ok() ?? 0
+            try settled(site, place, saves[i].change, turn, synced[at], unkept[i])
+        } else if swapped[i] is .Err(why) {
+            Result<Saved, VaultError>.Err(why.clone())
+        } else {
+            Result<Saved, VaultError>.Ok(Saved { unkept: .None })
+        }
+    }
+}
+
+priv fn place_for(site: Site, save: Save) -> Option<NoteFile> needs { std.sys.Fs } fails { VaultError } {
+    let place = file_of(site, save.path)?
+    if holds(place.real, save.change.text) { return .None }
+    if !holds(place.real, save.change.seen) { fail conflict(place) }
+    .Some(place)
+}
+
+priv fn keep_versions(history: Option<focus.history.History>, kind: focus.history.Kind, saves: Vec<Save>, places: Vec<Result<Option<NoteFile>, VaultError>>)
+    -> Vec<Option<std.sys.IoError>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let unkept: Vec<Option<std.sys.IoError>> = Vec.filled(saves.len(), .None)
+    let .Some(kept) = history else { return unkept }
+    let losing = [i for i in 0..saves.len() if places[i] is .Ok(.Some(_))]
+    let told = kept.keep_all(kind, [focus.history.Before { rel: saves[i].path.clone(), content: std.bytes.of_str(saves[i].change.seen) } for i in losing])
+    for at in 0..losing.len() { if told[at] is .Err(error) { unkept[losing[at]] = .Some(error.clone()) } }
+    unkept
+}
+
+priv fn swap_in(found: Result<Option<NoteFile>, VaultError>, change: TextChange, kind: focus.history.Kind, unkept: Option<std.sys.IoError>) -> Option<Swapped>
+    needs { std.sys.Fs } fails { VaultError } {
+    if found is .Err(why) { fail why.clone() }
+    let .Ok(.Some(place)) = found else { return .None }
+    if unkept is .Some(error) && !(kind is .Edit) { fail VaultError.Io(error.clone()) }
+    let staged = io(try stage(place.real, place.mode, change.text))?
+    .Some(staged.swap(place, change)?)
+}
+
+priv fn stage(real: str, mode: u32, bytes: [u8]) -> Staged needs { std.sys.Fs } fails { std.sys.IoError } {
+    let beside = temporary_path(real)
+    let file = create(beside, if mode == 0 { NEW_FILE } else { mode })?
+    errdefer std.sys.Fs.remove(beside) ?? ()
+    {
+        defer std.sys.Fs.close_quiet(move file)
+        let given = std.sys.Fs.stat_fd(file)?.mode.to_u32() & RIGHTS
+        if mode == 0 || given == mode {
+            std.sys.Fs.write_all(file, bytes)?
+            std.sys.Fs.sync(file, .Stable)?
+            return Staged { beside }
+        }
+    }
+    std.sys.Fs.remove(beside)?
+    let _ = std.sys.Fs.copy_file_with(real, beside, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+    let copy = std.sys.Fs.open(beside, .Truncate)?
+    defer std.sys.Fs.close_quiet(move copy)
+    std.sys.Fs.write_all(copy, bytes)?
+    std.sys.Fs.sync(copy, .Stable)?
+    Staged { beside }
+}
+
+priv fn create(path: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+}
+
+priv fn Staged.swap(move s: Staged, place: NoteFile, change: TextChange) -> Swapped needs { std.sys.Fs } fails { VaultError } {
+    let Staged { beside } = move s
+    let .Err(error) = try std.sys.Fs.exchange(beside, place.real) else { return Swapped { beside: .Some(beside) } }
+    errdefer std.sys.Fs.remove(beside) ?? ()
+    if !has_no_exchange(error) { fail if error.kind is .NotFound { conflict(place) } else { VaultError.Io(error) } }
+    if !holds(place.real, change.seen) { fail conflict(place) }
+    io(try std.sys.Fs.rename(beside, place.real))?
+    Swapped { beside: .None }
+}
+
+priv fn has_no_exchange(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Invalid => true
+        .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS
+        _ => false
+    }
+}
+
+priv fn settled(site: Site, place: NoteFile, change: TextChange, turn: Swapped, synced: Result<(), std.sys.IoError>, unkept: Option<std.sys.IoError>) -> Saved
+    needs { std.sys.Fs } fails { VaultError } {
+    let saved = Saved { unkept: unkept.clone() }
+    let old: str = if turn.beside is .Some(path) { path.clone() } else { "" }
+    if old.is_empty() || holds(old, change.seen) {
+        if synced is .Err(error) { fail VaultError.Io(error.clone()) }
+        if !old.is_empty() { std.sys.Fs.remove(old) ?? () }
+        return saved
+    }
+    let given_back = try {
+        std.sys.Fs.exchange(old, place.real)?
+        sync_folder_of(place.real)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if given_back && holds(old, change.text) {
+        std.sys.Fs.remove(old) ?? ()
+        fail conflict(place)
+    }
+    let copy = (try keep_apart(old, place.real)).ok() ?? old
+    fail VaultError.Conflict { path: place.path.clone(), copy: .Some(inside_path(site, copy) ?? copy) }
+}
+
+priv fn conflict(place: NoteFile) -> VaultError { VaultError.Conflict { path: place.path.clone(), copy: .None } }
+
+priv fn holds(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, LONGEST_NOTE)).ok() ?? return false
+    std.bytes.eq(bytes.view_of(), text)
+}
+
+priv fn sync_folder_of(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { sync_folder(dir_of(path))? }
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+priv fn dir_of(whole: str) -> str { std.path.parent(whole) ?? "/" }
+
+priv const COPY_NAMES: i64 = 100
+
+priv fn keep_apart(beside: str, real: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = std.sys.Fs.stat(beside)?.modified
+    for second in 0..COPY_NAMES {
+        let at = std.time.Timestamp { ns: written.ns.saturating_add(second * 1_000_000_000) }
+        let copy = std.path.join(dir_of(real), focus.history.copy_name(file_name(real), at))
+        if std.sys.Fs.exists(copy)? { continue }
+        let _ = std.sys.Fs.copy_file_with(beside, copy, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+        sync_file(copy)?
+        sync_folder_of(copy)?
+        std.sys.Fs.remove(beside)?
+        return copy
+    }
+    fail std.sys.io(.Exists, real)
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv const TEMPORARY_END: str = ".focus-tmp"
+priv const LONGEST_SHORT_NAME: u64 = 200
+
+priv fn temporary_path(real: str) -> str needs { std.sys.Fs } {
+    let name = file_name(real)
+    let short = name[..name.floor_char_boundary(std.num.min(name.len(), LONGEST_SHORT_NAME))]
+    let (process, seed) = std.sys.Fs.temp_seed(name.to_owned())
+    let number = std.u64.wrapping_add(seed, std.sync.next_unique_id())
+    std.path.join(dir_of(real), ".$short.$process.$number$TEMPORARY_END")
+}
+
+@derive(Eq, Show)
+priv struct TemporaryName {
+    priv note: str
+    priv process: str
+}
+
+priv fn temporary_name(name: str) -> Option<TemporaryName> {
+    if !name.starts_with(".") || !name.ends_with(TEMPORARY_END) || name.len() <= 1 + TEMPORARY_END.len() { return .None }
+    let whole: view str = name[1..name.len() - TEMPORARY_END.len()]
+    let number = (try whole.rfind(".")).ok()?
+    let rest: view str = whole[..number]
+    let process = (try rest.rfind(".")).ok()?
+    if process == 0 || !is_number(whole[number + 1..]) || !is_number(rest[process + 1..]) { return .None }
+    .Some(TemporaryName { note: rest[..process].clone(), process: rest[process + 1..].clone() })
+}
+
+priv fn is_number(text: view str) -> bool {
+    !text.is_empty() && text.skip_bytes(0) { b => std.text.is_ascii_digit(b) } == text.len()
+}

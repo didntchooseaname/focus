@@ -1,0 +1,204 @@
+namespace focus.core
+
+@derive(Default)
+priv struct Relocation {
+    priv moved: Map<str, str> = Map.new()
+    priv replaced: Map<str, str> = Map.new()
+    priv texts: Map<str, str> = Map.new()
+}
+
+priv fn new_path(r: Relocation, path: str) -> str {
+    let kept = if r.replaced.get_view(path) is .Some(other) { other.to_owned() } else { path[..].clone() }
+    if r.moved.get_view(kept) is .Some(to) { to.to_owned() } else { kept }
+}
+
+priv fn after_moves(s: Snapshot, r: Relocation) -> Snapshot needs { std.tasks.Tasks } {
+    let edits = Edits {}
+    for slot in s.names.notes.ids() {
+        let entry = entry_at(s, slot)
+        if r.replaced.contains(entry.path) {
+            edits.gone.push(entry.id)
+        } else if r.texts.get_view(entry.path) is .Some(text) {
+            edits.read.push(ReadNote { id: entry.id, text: read_text(new_path(r, entry.path), text, entry.stamp, entry.outside) })
+        } else if r.moved.get_view(entry.path) is .Some(to) {
+            let path = to.to_owned()
+            edits.read.push(ReadNote { id: entry.id, text: ReadText { path, title: entry.title, stamp: entry.stamp, digest: entry.digest, outside: entry.outside, brief: entry.brief, packed: [] } })
+        }
+    }
+    let fresh = s.next_id
+    for slot in s.names.files.ids() {
+        let file = file_entry(s.names, slot)
+        let to = r.moved.get_view(file.path)
+        if to is .None && !r.replaced.contains(file.path) { continue }
+        edits.gone_files.push(slot)
+        let .Some(path) = to else { continue }
+        if !is_markdown(path) { edits.files.push(FileEntry { path: path.to_owned(), stamp: file.stamp, outside: file.outside }) }
+        if (is_markdown(path) || is_canvas(path)) && !is_canvas(file.path) {
+            edits.read.push(ReadNote { id: NoteId { raw: fresh }, text: read_text(path, "", file.stamp, file.outside) })
+            fresh += 1
+        }
+    }
+    edits.files.sort_by { a, b => a.path.cmp(b.path) }
+    changed(s, edits, s.freshness)
+}
+
+priv fn path_of_target(l: Listing, to: Target) -> Option<view str> from { l } {
+    match to {
+        .Note(slot) => .Some(note_path(l, slot))
+        .File(slot) => .Some(path_of_file(l, slot))
+        .External | .Missing => .None
+    }
+}
+
+priv fn affected(before: Snapshot, after: Snapshot, r: Relocation) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for slot in before.names.notes.ids() {
+        let id = before.names.notes.at_view(slot).id
+        let there = slot_of(after.names, id) ?? continue
+        let links = row(before.links.out, slot.at.to_u64())
+        let leaves = parent_dir(note_path(before.names, slot)) != parent_dir(note_path(after.names, there))
+        let now = row(after.links.out, there.at.to_u64())
+        let is_touched = [i for i in 0..links.len()].any { i => strays(before.names, links[i].to, after.names, now[i].to, r, leaves) }
+        if !is_touched {
+            let (from, to) = (origin_of(before.names, slot), origin_of(after.names, there))
+            is_touched = named_by(before, slot).any { file =>
+                strays(before.names, resolve_link(before.names, from, file.path).to, after.names, resolve_link(after.names, to, file.path).to, r, leaves)
+            }
+        }
+        if is_touched { out.push(slot) }
+    }
+    out
+}
+
+priv fn strays(before: Listing, was: Target, after: Listing, now: Target, r: Relocation, leaves: bool) -> bool {
+    let .Some(path) = path_of_target(before, was) else { return false }
+    let wanted = new_path(r, path)
+    leaves || path != wanted || path_of_target(after, now) != .Some(wanted)
+}
+
+priv struct Redirected { priv edits: Vec<Edit> = [], priv lost: u64 = 0 }
+
+priv fn redirected_links(before: Listing, from: Origin, after: Listing, to: Origin, r: Relocation, text: str) -> Redirected {
+    let out = Redirected {}
+    for span in link_spans(text) {
+        let Redirect { target, leads } = redirect_of(before, from, after, to, r, text, span) ?? continue
+        if target is .Some(written) {
+            if written != span.target_range.of(text) { out.edits.push(Edit { at: span.target_range, text: written }) }
+        } else if !leads {
+            out.lost += 1
+        }
+    }
+    out.edits.sort_by { a, b => a.at.from.cmp(b.at.from) }
+    let links = out.edits.len()
+    for named in named_in(text) {
+        let at = named.at
+        let span = LinkSpan { kind: .Markdown, plain: false, line: 0, full: at, target_range: at, target: named.file.path.clone(), anchor: .None }
+        let Redirect { target, leads } = redirect_of(before, from, after, to, r, text, span) ?? continue
+        let written: Option<str> = if named.file.is_certain && target is .Some(link) { written_in_html(link) } else { .None }
+        let next = std.slice.partition_point(out.edits[..links]) { edit => edit.at.to <= at.from }
+        let is_free = next == links || out.edits[next].at.from >= at.to
+        if written is .Some(path) && is_free {
+            if path != at.of(text) { out.edits.push(Edit { at, text: path }) }
+        } else if !leads {
+            out.lost += 1
+        }
+    }
+    out
+}
+
+priv struct Redirect {
+    priv target: Option<str>
+    priv leads: bool
+}
+
+priv fn redirect_of(before: Listing, from: Origin, after: Listing, to: Origin, r: Relocation, text: str, span: LinkSpan) -> Option<Redirect> {
+    if span.target.is_empty() || is_external(span.target) { return .None }
+    let was = resolve_link(before, from, span.target)
+    let wanted = new_path(r, path_of_target(before, was.to)?)
+    let form = form_of(text, span, was.via)
+    let now = resolve_link(after, to, span.target)
+    let leads = path_of_target(after, now.to) == .Some(wanted)
+    if leads && (form is .Name | .Alias | .FromRoot || now.via is .FromFolder) { return .None }
+    .Some(Redirect { target: written_as(after, to, span, form, text, wanted), leads })
+}
+
+priv fn lost_names(before: Listing, from: Origin, after: Listing, to: Origin, r: Relocation, named: Vec<NamedFile>) -> u64 {
+    let lost: u64 = 0
+    for file in named {
+        let path = path_of_target(before, resolve_link(before, from, file.path).to) ?? continue
+        if path_of_target(after, resolve_link(after, to, file.path).to) != .Some(new_path(r, path)) { lost += 1 }
+    }
+    lost
+}
+
+@derive(Copy)
+priv enum WrittenForm {
+    FromFolder
+    DotFolder
+    FromRoot
+    SlashRoot
+    Name
+    Alias
+}
+
+priv fn form_of(text: str, span: LinkSpan, via: Via) -> WrittenForm {
+    let target = span.target
+    if target.starts_with("/") { return .SlashRoot }
+    if via is .Alias { return .Alias }
+    if target.starts_with("./") { return .DotFolder }
+    let wiki = text.matches_at(span.full.from, "[[") || text.matches_at(span.full.from, "![[")
+    let name = !target.contains("/")
+    match via {
+        .FromFolder => if wiki && name { .Name } else { .FromFolder }
+        .FromRoot => if wiki && name { .Name } else { .FromRoot }
+        _ => if name { .Name } else { .FromRoot }
+    }
+}
+
+priv fn written_as(l: Listing, from: Origin, span: LinkSpan, form: WrittenForm, text: str, path: str) -> Option<str> {
+    let bare = if is_markdown(path) && !has_extension(span.target, "md") { path[..path.len() - 3].clone() } else { path[..].clone() }
+    let near = relative_path(from.folder.to_owned(), bare)
+    if form is .DotFolder && !near.starts_with("../") { near = "./$near" }
+    let slash = "/$bare"
+    let forms: Vec<str> = match form {
+        .FromFolder | .DotFolder => [near, bare.clone(), slash]
+        .FromRoot => [bare.clone(), slash]
+        .SlashRoot => [slash]
+        .Name | .Alias => [file_name(bare).to_owned(), bare.clone(), slash]
+    }
+    if bare.len() != path.len() { forms.append_move([path[..].clone(), "/$path"]) }
+    let angle = !span.plain && span.target_range.from > 0 && text.byte(span.target_range.from - 1) == '<'
+    for target in forms {
+        if !leads_to(l, from, target, path) { continue }
+        if span.plain || angle {
+            if !can_hold(target, if angle { .Angle } else { .Plain }) { continue }
+            return .Some(target.clone())
+        }
+        return .Some(encode_link_path(target))
+    }
+    .None
+}
+
+priv fn leads_to(l: Listing, from: Origin, target: str, path: str) -> bool { path_of_target(l, resolve_link(l, from, target).to) == .Some(path) }
+
+@derive(Copy)
+priv enum Brackets { Plain, Angle }
+
+priv fn can_hold(target: str, brackets: Brackets) -> bool {
+    let ends = match brackets {
+        .Plain => "#|[]{}\""
+        .Angle => "#<>"
+    }
+    target.skip_bytes(0) { b => ends.find_byte_in(0, ends.len(), b) == ends.len() } == target.len()
+}
+
+priv fn redirected_nodes(before: Listing, after: Listing, r: Relocation, text: str) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for node in file_nodes(text) ?? [] {
+        let path: str = (path_of_target(before, resolve_in_canvas(before, node.file)) ?? continue).to_owned()
+        let wanted = new_path(r, path)
+        if path_of_target(after, resolve_in_canvas(after, node.file)) == .Some(wanted) { continue }
+        edits.push(Edit { at: node.at, text: std.json.encode(wanted) })
+    }
+    edits
+}

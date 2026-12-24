@@ -1,0 +1,58 @@
+namespace focus.core
+
+priv struct Board { priv snapshot: Shared<Snapshot>, priv site: Site }
+
+pub struct Reader {
+    priv board: Shared<Mutex<Board>>
+    priv version: Shared<Atomic<u64>>
+}
+
+pub struct Held { priv snapshot: Shared<Snapshot> }
+
+pub fn Reader.share(r: Reader) -> Reader {
+    Reader { board: r.board.share(), version: r.version.share() }
+}
+
+pub fn Reader.release(move r: Reader) {
+    let Reader { board, version, .. } = move r
+    release_board(board)
+    version.release()
+}
+
+priv fn release_board(move board: Shared<Mutex<Board>>) {
+    board.release_mutex_with { move last =>
+        let Board { snapshot, .. } = move last
+        release_snapshot(snapshot)
+    }
+}
+
+priv fn release_snapshot(move snapshot: Shared<Snapshot>) { snapshot.release_with { move last => last.release() } }
+
+pub fn Reader.version(r: Reader) -> u64 { r.version.with { it => it.load(.Acquire) } }
+
+pub fn Reader.hold(r: Reader) -> Held { Held { snapshot: r.board.with_mutex { board => board.snapshot.share() } } }
+
+priv fn site_of(r: Reader) -> Site { r.board.with_mutex { board => board.site.clone() } }
+
+pub fn Reader.read<R>(r: Reader, read: Snapshot -> R from {}) -> R {
+    let held = r.hold()
+    defer held.release()
+    held.read { s => read(s) }
+}
+
+pub fn Held.read<R>(h: Held, read: Snapshot -> R from {}) -> R { h.snapshot.with { s => read(s) } }
+
+pub fn Held.release(move h: Held) {
+    let Held { snapshot } = move h
+    release_snapshot(snapshot)
+}
+
+pub fn Reader.text(r: Reader, id: NoteId) -> str needs { std.sys.Fs } fails { VaultError } {
+    let path = r.read { s => owned_path(s, id) } ?? fail VaultError.UnknownNote(id)
+    text_at_path(site_of(r), path)?
+}
+
+priv fn text_at_path(site: Site, path: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let bytes = read_inside(site, path)?
+    std.text.from_utf8_slice(bytes.view_of()) catch { Malformed { .. } => fail VaultError.NotText(path[..].clone()) }
+}

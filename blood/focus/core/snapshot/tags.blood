@@ -1,0 +1,135 @@
+namespace focus.core
+
+@derive(Copy)
+priv struct TagRow {
+    priv name: Piece
+    priv folded: Piece
+}
+
+priv struct Tags {
+    priv texts: str = ""
+    priv rows: Vec<TagRow> = []
+    priv of_notes: Rows<u32> = Rows {}
+    priv notes: Rows<u32> = Rows {}
+}
+
+priv struct TagNames {
+    priv numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv written: Vec<str> = []
+}
+
+priv fn number_of(mut names: TagNames, tag: str) -> u32 {
+    let folded = fold_name(tag)
+    if names.numbers.get_cloned(folded) is .Some(number) { return number }
+    let number = names.written.len().to_u32()
+    names.numbers.insert(folded, number)
+    names.written.push(tag[..].clone())
+    number
+}
+
+priv const TAG_LEVELS: u64 = 32
+
+priv fn level_ends(tag: str) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    for at in 1..tag.len() {
+        if ends.len() + 1 == TAG_LEVELS { break }
+        if tag.byte(at) == '/' && tag.byte(at - 1) != '/' { ends.push(at) }
+    }
+    if !tag.is_empty() { ends.push(tag.len()) }
+    ends.reverse()
+    ends
+}
+
+priv fn numbers_of(mut names: TagNames, tags: Vec<str>) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for tag in tags {
+        for end in level_ends(tag) { found.push(number_of(mut names, tag[..end])) }
+    }
+    found.sort_unstable()
+    found.dedup()
+    found
+}
+
+priv fn tags_of(briefs: Vec<Brief>) -> Tags {
+    let names = TagNames {}
+    let of_notes: Rows<u32> = Rows {}
+    for brief in briefs {
+        of_notes.items.append_move(numbers_of(mut names, brief.tags))
+        end_row(mut of_notes)
+    }
+    ordered(names, of_notes)
+}
+
+priv fn ordered(names: TagNames, move of_notes: Rows<u32>) -> Tags {
+    let used: Vec<bool> = Vec.filled(names.written.len(), false)
+    for number in of_notes.items { used[number.to_u64()] = true }
+    let tags = Tags {}
+    let places: Vec<u32> = Vec.filled(names.written.len(), 0)
+    names.numbers.for_each { folded, number =>
+        let at = number.to_u64()
+        if used[at] {
+            places[at] = tags.rows.len().to_u32()
+            tags.rows.push(TagRow { name: push_piece(mut tags.texts, names.written[at]), folded: push_piece(mut tags.texts, folded) })
+        }
+    }
+    for number in mut of_notes.items { number = places[number.to_u64()] }
+    tags.notes = inverse(of_notes, tags.rows.len()) { _, tag => .Some(tag.to_u64()) }
+    tags.of_notes = move of_notes
+    tags
+}
+
+priv const FEW_TAGS: u64 = 64
+
+priv fn moved_tags(tags: Tags, notes: Places) -> Tags {
+    let everywhere = Places { to: [.Some(at.to_u32()) for at in 0..tags.rows.len()], count: tags.rows.len() }
+    let to = [slot for slot in notes.to]
+    Tags {
+        texts: tags.texts.clone()
+        rows: tags.rows.clone()
+        of_notes: renumbered(tags.of_notes, notes) { tag => .Some(tag) }
+        notes: renumbered(tags.notes, everywhere) { slot => to[slot.to_u64()] }
+    }
+}
+
+priv fn retagged(tags: Tags, edited: Vec<(Slot, Vec<str>)>, lost: Vec<str>, brief: Slot -> Brief from {}) -> Tags {
+    let names = TagNames {}
+    for tag in tags.rows { let _ = number_of(mut names, piece_of(tags.texts, tag.name)) }
+    let of_notes = tags.of_notes.clone()
+    let touched: Vec<str> = []
+    for number in numbers_of(mut names, lost) { touched.push(fold_name(names.written[number.to_u64()])) }
+    for (slot, written) in edited {
+        for old in row(of_notes, slot.at.to_u64()) { touched.push(fold_name(names.written[old.to_u64()])) }
+        let numbers = numbers_of(mut names, written)
+        for number in numbers { touched.push(fold_name(names.written[number.to_u64()])) }
+        if touched.len() > FEW_TAGS { return tags_of([brief(Slot { at: at.to_u32() }) for at in 0..of_notes.ends.len()]) }
+        set_row(mut of_notes, slot.at.to_u64(), numbers)
+    }
+    let made = ordered(names, of_notes)
+    for folded in touched {
+        let at = tag_at(made, folded) ?? continue
+        let first = brief(Slot { at: row(made.notes, at)[0] })
+        if spelling(first, folded) is .Some(name) { made.rows[at].name = push_piece(mut made.texts, name) }
+    }
+    made
+}
+
+priv fn spelling(brief: Brief, folded: str) -> Option<str> {
+    for tag in brief.tags {
+        for end in level_ends(tag) {
+            let name: str = tag[..end].clone()
+            if fold_name(name) == folded { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn tag_at(tags: Tags, folded: str) -> Option<u64> {
+    let texts: view str = tags.texts
+    (try tags.rows.view_of().binary_search_by { row => piece_of(texts, row.folded).cmp(folded) }).ok()
+}
+
+priv fn notes_tagged(tags: Tags, tag: str) -> [u32] from { tags } {
+    let start = tag.skip_bytes(0) { b => b == '#' }
+    let at = tag_at(tags, fold_name(tag[start..])) ?? return tags.notes.items.view_of()[..0]
+    row(tags.notes, at)
+}

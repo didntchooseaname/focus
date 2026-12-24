@@ -1,0 +1,132 @@
+namespace focus.core
+
+priv fn kept() -> VaultOptions { VaultOptions { cache: .Some("/cache/abc") } }
+
+priv fn run_once() needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", kept())?
+    defer v.release()
+    v.restore()
+    let _ = v.scan()
+    let r = v.reader()
+    defer r.release()
+    r.save_cache()?
+}
+
+priv fn seen_from_cache() -> str needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", kept())?
+    defer v.release()
+    v.restore()
+    let r = v.reader()
+    defer r.release()
+    let held = r.hold()
+    defer held.release()
+    held.snapshot.with { s => seen(s) }
+}
+
+test "a vault opened again shows what it was, then what changed meanwhile" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "# A\n[[b]] #tag"), ("in/b.md", "- [ ] task"), ("c.md", "last"), ("pic.png", "1")])?
+        run_once()?
+        std.sys.Fs.remove("/v/c.md")?
+        put("d.md", "[[a]] and more")?
+        let v = Vault.open("/v", kept())?
+        defer v.release()
+        let changes = v.changes()
+        defer changes.release()
+        v.restore()
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.freshness } is .Cached
+        assert paths_of(r) == "a.md c.md in/b.md"
+        assert r.read { s => s.linked_from(NoteId { raw: 2 }) } == [NoteId { raw: 0 }]
+        let told: Vec<Change> = []
+        let _ = changes.drain(mut told)
+        assert told.len() == 1 && told[0].notes.len() == 3
+        assert v.scan().changed == 2
+        assert r.read { s => s.note_at("d.md") } == .Some(NoteId { raw: 3 })
+        let version = r.version()
+        v.restore()
+        assert r.version() == version
+    }
+}
+
+test "the id of a note that is gone is not used after the next opening either" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "a"), ("b.md", "b")])?
+        run_once()?
+        std.sys.Fs.remove("/v/b.md")?
+        run_once()?
+        put("c.md", "c")?
+        let again = Vault.open("/v", kept())?
+        defer again.release()
+        again.restore()
+        let _ = again.scan()
+        let reader = again.reader()
+        defer reader.release()
+        assert reader.read { s => s.note_at("c.md") } == .Some(NoteId { raw: 2 })
+    }
+}
+
+test "a cache that is damaged, cut or of another vault is left aside" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "# A\n[[b]] #tag"), ("in/b.md", "- [ ] task"), ("pic.png", "1")])?
+        let empty = seen_from_cache()?
+        run_once()?
+        assert seen_from_cache()? != empty
+        let whole = std.sys.Fs.read("/cache/abc/vault.bin")?.view_of().to_vec()
+        for at in 0..whole.len() {
+            let damaged = whole.clone()
+            damaged[at] ^= 0x10
+            std.sys.Fs.write("/cache/abc/vault.bin", damaged)?
+            assert seen_from_cache()? == empty
+        }
+        std.sys.Fs.write("/cache/abc/vault.bin", whole[..whole.len() / 2].to_vec())?
+        assert seen_from_cache()? == empty
+        let other = (try unpack_cache(whole)).ok() ?? { assert false; return }
+        other.root = "/w"
+        std.sys.Fs.write("/cache/abc/vault.bin", pack_cache(other))?
+        assert seen_from_cache()? == empty
+    }
+}
+
+test "no cache whose checksum is right makes a vault that breaks" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_all([("a.md", "---\naliases: [z]\n---\n# A\n[[b]] #tag/x"), ("in/b.md", "- [ ] task [[z]]"), ("pic.png", "1"), ("c.canvas", BOARD)])?
+        run_once()?
+        let whole = std.sys.Fs.read("/cache/abc/vault.bin")?.view_of().to_vec()
+        verify.property(verify.TrialOptions { trials: 2000 }) { tape =>
+            let packed = whole[CACHE_START..].to_vec()
+            for _ in 0..1 + tape.pick(3) { packed[tape.pick(packed.len())] = tape.pick(256).to_u8() }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(whole[..5])
+            out.push_u64_le(std.hash.wyhash(packed, 0))
+            out.push_bytes(packed)
+            let cached = (try unpack_cache(out.view_of())).ok() ?? return true
+            if move restored(cached) is .Some(s) {
+                let shown = seen(s)
+                s.release()
+                return !shown.is_empty()
+            }
+            true
+        }
+    }
+}
+
+test "what the cache holds of the notes is for their owner only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("cache")?
+        defer temp.close_quiet()
+        let (root, cache) = (temp.join("vault")?, temp.join("caches/abc")?)
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/a.md", b"# A".to_vec())?
+        let v = Vault.open(root, VaultOptions { cache: .Some(cache.clone()) })?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        r.save_cache()?
+        for (path, mode) in [("$cache/$CACHE_FILE", 0o600u32), (std.path.parent(cache)?, 0o700), (cache, 0o700)] {
+            assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == mode
+        }
+    }
+}

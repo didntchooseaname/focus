@@ -1,0 +1,115 @@
+namespace focus.core
+
+priv struct Links {
+    priv out: Rows<LinkTo> = Rows {}
+    priv to_notes: Rows<u32> = Rows {}
+    priv to_files: Rows<u32> = Rows {}
+}
+
+@derive(Copy)
+priv struct LinkTo {
+    priv to: Target
+    priv mark: u32
+}
+
+priv const ANY_NAME: u32 = 0
+
+priv fn mark_of(path: str) -> u32 {
+    let name: str = file_name(trimmed(path)).to_owned()
+    if name.is_empty() || name == "." || name == ".." { return ANY_NAME }
+    let folded = fold_name(name)
+    let end = folded.len()
+    while folded[..end].ends_with(".md") { end -= 3 }
+    (hash_of(folded[..end]) >> 32).to_u32()
+}
+
+priv fn targets_of(l: Listing, slot: Slot, links: Vec<OutLink>) -> Vec<LinkTo> {
+    if is_canvas(note_path(l, slot)) { return [LinkTo { to: resolve_in_canvas(l, link.target), mark: mark_of(link.target) } for link in links] }
+    let from = origin_of(l, slot)
+    [LinkTo { to: resolve_link(l, from, link.target).to, mark: mark_of(link.target) } for link in links]
+}
+
+priv fn joined_links(l: Listing, lists: Vec<Vec<LinkTo>>) -> Links {
+    let out: Rows<LinkTo> = Rows {}
+    for list in lists {
+        for link in list { out.items.push(link) }
+        end_row(mut out)
+    }
+    with_backlinks(l, out)
+}
+
+priv fn with_backlinks(l: Listing, move out: Rows<LinkTo>) -> Links {
+    let to_notes = inverse(out, l.notes.len()) { from, link =>
+        if link.to is .Note(slot) && slot.at.to_u64() != from { .Some(slot.at.to_u64()) } else { .None }
+    }
+    let to_files = inverse(out, l.files.len()) { _, link =>
+        if link.to is .File(slot) { .Some(slot.at.to_u64()) } else { .None }
+    }
+    Links { out: move out, to_notes, to_files }
+}
+
+priv fn moved_links(links: Links, notes: Places, files: Places) -> Links {
+    let to_note = [slot for slot in notes.to]
+    Links {
+        out: renumbered(links.out, notes) { link => .Some(LinkTo { to: moved_target(link.to, notes, files), mark: link.mark }) }
+        to_notes: renumbered(links.to_notes, notes) { from => to_note[from.to_u64()] }
+        to_files: renumbered(links.to_files, files) { from => to_note[from.to_u64()] }
+    }
+}
+
+priv fn moved_target(to: Target, notes: Places, files: Places) -> Target {
+    match to {
+        .Note(slot) => if notes.to[slot.at.to_u64()] is .Some(at) { .Note(Slot { at }) } else { .Missing }
+        .File(slot) => if files.to[slot.at.to_u64()] is .Some(at) { .File(FileSlot { at }) } else { .Missing }
+        .External | .Missing => to
+    }
+}
+
+priv fn asking_for(links: Links, marks: Vec<u32>) -> Vec<Slot> {
+    let found: Vec<Slot> = []
+    for at in 0..links.out.ends.len() {
+        for link in row(links.out, at) {
+            if link.mark != ANY_NAME && (try marks.binary_search(link.mark)) is .Err(_) { continue }
+            found.push(Slot { at: at.to_u32() })
+            break
+        }
+    }
+    found
+}
+
+priv const FEW_LINKS: u64 = 64
+
+priv fn relinked(l: Listing, links: Links, edited: Vec<(Slot, Vec<LinkTo>)>) -> Links {
+    let touched: u64 = 0
+    for (slot, targets) in edited { touched += row(links.out, slot.at.to_u64()).len() + targets.len() }
+    let out = links.out.clone()
+    if touched > FEW_LINKS {
+        for (slot, targets) in edited { set_row(mut out, slot.at.to_u64(), targets) }
+        return with_backlinks(l, out)
+    }
+    let made = Links { out, to_notes: links.to_notes.clone(), to_files: links.to_files.clone() }
+    for (slot, targets) in edited {
+        for list in [row(links.out, slot.at.to_u64()).to_vec(), targets.clone()] {
+            for link in list {
+                let leads = targets.any { it => it.to == link.to }
+                match link.to {
+                    .Note(to) => if to != slot { set_source(mut made.to_notes, to.at.to_u64(), slot.at, leads) }
+                    .File(to) => set_source(mut made.to_files, to.at.to_u64(), slot.at, leads)
+                    .External | .Missing => {}
+                }
+            }
+        }
+        set_row(mut made.out, slot.at.to_u64(), targets)
+    }
+    made
+}
+
+priv fn set_source(mut back: Rows<u32>, at: u64, source: u32, leads: bool) {
+    let held = row(back, at)
+    let place = held.partition_point { it => it < source }
+    let listed = place < held.len() && held[place] == source
+    if listed == leads { return }
+    let sources = held.to_vec()
+    if leads { sources.insert_copy(place, source) ?? () } else { let _ = (try sources.remove_copy(place)).ok() }
+    set_row(mut back, at, sources)
+}

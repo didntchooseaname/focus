@@ -1,0 +1,85 @@
+namespace focus.core
+
+priv fn with_value(text: str, name: str, to: Option<PropValue>) -> str {
+    match (try property_edits(text, name, to)) {
+        .Ok(edits) => with_edits(text, edits)
+        .Err(_) => "refused"
+    }
+}
+
+priv fn texts(items: [str]) -> Option<PropValue> { .Some(.List([.Text(item.clone()) for item in items])) }
+
+test "a value changes on its line, with the comment after it" {
+    let text = "---\ntitle: Host   # short\nstatus: draft\ndone: false\n---\nBody\n"
+    assert with_value(text, "status", .Some(.Text("ready"))) == text.replace("draft", "ready")
+    assert with_value(text, "Title", .Some(.Text("a: b"))) == text.replace("Host", "\"a: b\"")
+    assert with_value(text, "title", .Some(.Null)) == text.replace(" Host", "")
+    assert with_value(text, "done", .Some(.Bool(true))) == text.replace("false", "true")
+    assert with_value(text, "done", .Some(.Number(2.5))) == text.replace("false", "2.5")
+    assert with_value(text, "status", .Some(.Text("3"))) == text.replace("draft", "\"3\"")
+    assert with_value(text, "status", .None) == text.replace("status: draft\n", "")
+}
+
+test "a list keeps its form, and a new one has a line for each item" {
+    let block = "---\ntags:\n    - red\n    - blue\n# about it\nnext: 1\n---\n"
+    assert with_value(block, "tags", texts(["red", "a, b"])) == block.replace("    - blue\n", "    - \"a, b\"\n")
+    assert with_value(block, "tags", texts([])) == block.replace(":\n    - red\n    - blue\n", ": []\n")
+    assert with_value(block, "tags", .None) == "---\n# about it\nnext: 1\n---\n"
+    let flow = "---\ntags: [red, blue] # two\n---\n"
+    assert with_value(flow, "tags", texts(["red"])) == flow.replace("red, blue", "red")
+    assert with_value(flow, "tags", .Some(.Text("red"))) == flow.replace("[red, blue]", "red")
+    assert with_value("---\ntags: red # one\n---\n", "tags", texts(["red", "blue"])) == "---\ntags: # one\n  - red\n  - blue\n---\n"
+    assert with_value("---\ntags:\nnext: 1\n---\n", "tags", texts(["red"])) == "---\ntags:\n  - red\nnext: 1\n---\n"
+}
+
+test "a property that is not there comes last, with what holds the properties when there is none" {
+    assert with_value("# Title\n", "status", .Some(.Text("new"))) == "---\nstatus: new\n---\n# Title\n"
+    assert with_value("", "status", .Some(.Null)) == "---\nstatus:\n---\n"
+    assert with_value("---\n---\nBody", "due", .Some(.Text("2025-06-20"))) == "---\ndue: 2025-06-20\n---\nBody"
+    assert with_value("---\na: 1\n---\n", "it is: odd", .Some(.Number(1.0))) == "---\na: 1\n\"it is: odd\": 1\n---\n"
+    assert with_value("---\r\na: 1\r\n---\r\n", "tags", texts(["x"])) == "---\r\na: 1\r\ntags:\r\n  - x\r\n---\r\n"
+    assert with_value("# Title\n", "status", .None) == "# Title\n"
+}
+
+test "the only property takes its two lines of dashes along" {
+    assert with_value("---\nstatus: new\n---\n# Title\n", "status", .None) == "# Title\n"
+    assert with_value("---\n# mine\nstatus: new\n---\n", "status", .None) == "---\n# mine\n---\n"
+}
+
+test "a map and a text of several lines are left alone" {
+    for text in ["---\na:\n  b: 1\n---\n", "---\na: {b: 1}\n---\n", "---\na: |\n  one\n  two\n---\n"] {
+        assert with_value(text, "a", .Some(.Number(1.0))) == "refused"
+        assert with_value(text, "c", .Some(.Number(1.0))) != "refused"
+    }
+    assert with_value("---\na: 1\n---\n", "a", .Some(.Map([]))) == "refused"
+    assert with_value("---\na: 1\n---\n", "a", .Some(.List([.List([])]))) == "refused"
+}
+
+test "whatever is written, the property reads back and the rest is the same" {
+    let sources = [
+        "", "# Title\n\nText", "---\n---\n", "---\na: 1\n---\n", "---\r\na: x\r\nb:\r\n- 1\r\n- 2\r\n\r\n# c\r\nc: [p, q]\r\n---\r\nBody\r\n"
+        "---\n\n# first\na: 'it''s'\n\n\nb: \"x # y\" # z\nc:\n  - one # 1\n  # between\n  - two\n---\n---\n", "---\na: one\na: two\nB: 3\n---\n"
+        "---\n\"a\": 1\n'b': 2\nc:   \n---\nend", "---\na: 1\n...\nBody"
+    ]
+    let values: Vec<PropValue> = [
+        .Null, .Bool(true), .Number(-3.0), .Number(0.25), .Text("plain"), .Text("2025-06-20T10:00"), .Text("[[Link|with, it]]"), .Text("#tag"), .Text("- x"), .Text("null"), .Text("it's \"so\"\nand on")
+        .Text("é: ß"), .Text(" "), .List([]), .List([.Text("a")]), .List([.Text("a, b"), .Number(2.0), .Text("[x]"), .Text("c # d")])
+    ]
+    for source in sources {
+        for name in ["a", "b", "c", "new", "ünï"] {
+            for value in values {
+                let edits = property_edits(source, name, .Some(value.clone()))?
+                let text = with_edits(source, edits.clone())
+                let (before, after) = (parse(source).props, parse(text).props)
+                let at = prop_named(after, name) ?? 99
+                assert after[at].value == value
+                let old = prop_named(before, name)
+                let others = [before[i].clone() for i in 0..before.len() if old != .Some(i)]
+                assert [after[i].clone() for i in 0..after.len() if i != at] == others
+                assert text[frontmatter_end(text) ?? 0..] == source[frontmatter_end(source) ?? 0..]
+                let back = property_edits(text, name, if old is .Some(i) { .Some(before[i].value.clone()) } else { .None })?
+                assert parse(with_edits(text, back)).props == before
+            }
+        }
+    }
+}

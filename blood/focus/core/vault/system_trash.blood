@@ -1,0 +1,93 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct Desktop {
+    pub data_home: str
+    pub user: u32
+}
+
+pub fn Desktop.current(data_home: Option<str>) -> Option<Desktop> { .Some(Desktop { data_home: data_home.clone()?, user: std.os.current_euid()? }) }
+
+priv struct TrashFolder {
+    priv root: str
+    priv recorded: str
+}
+
+priv const PRIVATE_FOLDER: u32 = 0o700
+priv const STICKY: u32 = 0o1000
+
+priv fn delete_path(v: Vault, path: str) -> Trashed needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    match v.site.trash {
+        .Vault => trash_path(v.site, v.history, path)?
+        .System => Trashed { path: give_to_desktop(v.site, path)?, unfollowed: .None }
+    }
+}
+
+priv fn give_to_desktop(site: Site, path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    let whole = std.path.join(site.root, path)
+    let _ = io(try std.sys.Fs.stat(whole))?
+    if !is_real(site, parent_dir(path).to_owned()) { fail VaultError.OutsideVault(path[..].clone()) }
+    let desktop = site.desktop ?? fail VaultError.NotTrashed { path: path[..].clone(), why: std.sys.io(.NotFound, "Trash") }
+    thrown_away(whole, desktop) catch { why => fail VaultError.NotTrashed { path: path[..].clone(), why } }
+}
+
+priv fn thrown_away(whole: str, desktop: Desktop) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let kind = std.sys.Fs.stat(whole)?.kind
+    let trash = trash_for(whole, desktop)?
+    let (files, notes) = (std.path.join(trash.root, "files"), std.path.join(trash.root, "info"))
+    for folder in [trash.root.clone(), files.clone(), notes.clone()] { private_folder(folder)? }
+    let now = std.sys.Clock.wall()
+    let deleted = std.time.format_civil((try std.time.local(now)).ok() ?? std.time.utc(now), "%Y-%m-%dT%H:%M:%S")
+    let recorded = ""
+    std.enc.push_percent(mut recorded, trash.recorded, .Path)
+    let text = "[Trash Info]\nPath=$recorded\nDeletionDate=$deleted\n"
+    let name = file_name(whole)
+    let base = stem(whole)
+    let number: u64 = 1
+    loop {
+        let free = if number == 1 { name.to_owned() } else { "$base $number${name[base.len()..]}" }
+        number += 1
+        let (target, note) = (std.path.join(files, free), std.path.join(notes, "$free.trashinfo"))
+        if is_taken(target) { continue }
+        let written = try write_note(note, text)
+        if written is .Err(error) && error.kind is .Exists { continue }
+        written?
+        errdefer std.sys.Fs.remove(note) ?? ()
+        if kind is .Dir { std.sys.Fs.rename(whole, target)? } else { give_name(whole, target)? }
+        sync_folder(files) ?? ()
+        sync_folder_of(whole) ?? ()
+        return target
+    }
+}
+
+priv fn write_note(note: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = create(note, PRIVATE_FILE)?
+    errdefer std.sys.Fs.remove(note) ?? ()
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+    std.sys.Fs.sync(file, .Stable)?
+    sync_folder_of(note)?
+}
+
+priv fn private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = try std.sys.Fs.create_dir_mode(path, PRIVATE_FOLDER)
+    if made is .Err(error) && !(error.kind is .Exists) { fail error.clone() }
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+}
+
+priv fn trash_for(whole: str, desktop: Desktop) -> TrashFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let disk = std.sys.Fs.stat(whole)?.dev
+    std.sys.Fs.make_dir_all(desktop.data_home)?
+    let home = std.sys.Fs.resolve(desktop.data_home)?
+    if std.sys.Fs.stat(home)?.dev == disk { return TrashFolder { root: std.path.join(home, "Trash"), recorded: whole[..].clone() } }
+    let top = dir_of(whole)
+    while top != "/" && std.sys.Fs.stat(dir_of(top))?.dev == disk { top = dir_of(top) }
+    let start = if top == "/" { 1 } else { top.len() + 1 }
+    TrashFolder { root: trash_of_disk(top, desktop.user), recorded: whole[start..].clone() }
+}
+
+priv fn trash_of_disk(top: str, user: u32) -> str needs { std.sys.Fs } {
+    let shared = std.path.join(top, ".Trash")
+    let is_safe = (try std.sys.Fs.stat(shared)) is .Ok(stat) && stat.kind is .Dir && stat.mode.to_u32() & STICKY != 0
+    if is_safe { std.path.join(shared, "$user") } else { std.path.join(top, ".Trash-$user") }
+}

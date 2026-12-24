@@ -1,0 +1,114 @@
+namespace focus.core
+
+priv const ON_DESKTOP: VaultOptions = VaultOptions { trash: .System, desktop: .Some(Desktop { data_home: "/data", user: 7 }) }
+
+priv fn trash_note(name: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines = [line.to_owned() for line in read("/data/Trash/info/$name.trashinfo").split_views("\n")]
+    if lines.len() == 4 && lines[2].starts_with("DeletionDate=2") && lines[2].len() == "DeletionDate=2026-12-23T17:14:46".len() { lines[..2].to_vec() } else { ["odd"] }
+}
+
+test "what goes to the trash of the desktop has a note there, and a second one another name" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Red Team/Plan é.v1.md", "a"), ("Red Team/b.md", "b")])?
+        defer v.release()
+        assert v.follow(ON_DESKTOP) == .Taken && v.follow(ON_DESKTOP) == .Same
+        let r = v.reader()
+        defer r.release()
+        assert v.trash("Red Team/Plan é.v1.md")?.path == "/data/Trash/files/Plan é.v1.md"
+        assert trash_note("Plan é.v1.md") == ["[Trash Info]", "Path=/v/Red%20Team/Plan%20%C3%A9.v1.md"]
+        assert r.read { s => s.note_at("Red Team/Plan é.v1.md") } is .None
+        put("Red Team/Plan é.v1.md", "again")?
+        let _ = v.scan()
+        assert v.trash("Red Team/Plan é.v1.md")?.path == "/data/Trash/files/Plan é.v1 2.md"
+        assert read("/data/Trash/files/Plan é.v1.md") == "a" && read("/data/Trash/files/Plan é.v1 2.md") == "again"
+        std.sys.Fs.write("/data/Trash/info/Red Team.trashinfo", std.bytes.of_str("x"))?
+        assert v.trash("Red Team")?.path == "/data/Trash/files/Red Team 2" && read("/data/Trash/files/Red Team 2/b.md") == "b"
+        assert (try v.trash("Red Team")) is .Err(.Io(_))
+        assert (try v.trash("../x")) is .Err(.OutsideVault(_))
+        assert std.sys.Fs.list("/data/Trash/info")?.len() == 4
+    }
+}
+
+priv layer TwoDisks: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat(path)?
+        stat.dev = if path == "/m/disk" || path.starts_with("/m/disk/") { 7 } else { 1 }
+        if path == "/m/disk/.Trash" { stat.mode = 0o1777 }
+        stat
+    }
+    ..
+}
+
+test "what is on another disk goes to the trash of that disk, by its path there" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/m/disk/in/v")?
+        for name in ["a.md", "b.md"] { std.sys.Fs.write("/m/disk/in/v/$name", std.bytes.of_str(name))? }
+        let v = Vault.open("/m/disk/in/v", ON_DESKTOP)?
+        defer v.release()
+        let _ = v.scan()
+        provide { TwoDisks } {
+            assert v.trash("a.md")?.path == "/m/disk/.Trash-7/files/a.md"
+            assert read("/m/disk/.Trash-7/info/a.md.trashinfo").starts_with("[Trash Info]\nPath=in/v/a.md\n")
+            std.sys.Fs.make_dir_all("/m/disk/.Trash")?
+            assert v.trash("b.md")?.path == "/m/disk/.Trash/7/files/b.md"
+        }
+    }
+}
+
+test "what the trash of the desktop does not take stays in the vault, and no other trash has it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/Trash", std.bytes.of_str("x"))?
+        for desktop in [ON_DESKTOP.desktop.clone(), .None] {
+            let v = vault_of([("a.md", "a")])?
+            defer v.release()
+            let _ = v.follow(VaultOptions { trash: .System, desktop: desktop.clone() })
+            assert (try v.trash("a.md")) is .Err(.NotTrashed { path: "a.md", .. })
+            assert read("/v/a.md") == "a"
+            assert !std.sys.Fs.exists("/v/.trash")?
+        }
+    }
+}
+
+test "a note that was merged goes to the trash of the desktop, and stays when that one does not take it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_merge())?
+        defer v.release()
+        let _ = v.follow(VaultOptions { trash: .System })
+        let r = v.reader()
+        defer r.release()
+        let (source, into) = (id_at(r, "Notes/Src.md"), id_at(r, "Dest.md"))
+        let first = v.merge(source, into, .End) { _ => true }?
+        assert first.files.failed[0].why is .NotTrashed { path: "Notes/Src.md", .. }
+        assert std.sys.Fs.exists("/v/Notes/Src.md")?
+        let _ = v.follow(ON_DESKTOP)
+        let second = v.merge(source, into, .End) { _ => true }?
+        assert second.files.trashed == [Trashed { path: "/data/Trash/files/Src.md", unfollowed: .None }]
+        assert !std.sys.Fs.exists("/v/Notes/Src.md")?
+    }
+}
+
+test "the duplicates that a tidy finds go to the trash of the vault in any case" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "![[one.png]] ![[two.png]]"), ("one.png", "same"), ("two.png", "same")])?
+        defer v.release()
+        let _ = v.follow(ON_DESKTOP)
+        let r = v.reader()
+        defer r.release()
+        let report = v.tidy(r.plan_tidy(.Vault)) { _ => true }?
+        assert [gone.path.starts_with(".trash/") for gone in report.trashed] == [true]
+        assert !std.sys.Fs.exists("/data")?
+    }
+}
+
+test "a note that an undo takes back goes to the trash of the vault in any case" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_part())?
+        defer v.release()
+        let _ = v.follow(ON_DESKTOP)
+        let report = v.extract(note_id(v, "Src.md"), part_of_note(v, "Src.md", "## Part\n\n![](img/a.png) ^p\n", "Part"), { _ => true })?
+        let back = v.undo(report.files.undo ?? fail VaultError.Exists("nothing to undo"), { _ => true })?
+        assert [gone.path.starts_with(".trash/") for gone in back.trashed] == [true]
+        assert !std.sys.Fs.exists("/data")?
+    }
+}

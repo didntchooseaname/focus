@@ -1,0 +1,174 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show, std.Enum)
+pub enum PropertyType { Text, Multitext, Number, Checkbox, Date, Datetime, Tags, Aliases }
+
+@derive(Copy, Eq, Show)
+pub enum TypeOrigin {
+    Focus
+    Obsidian
+    Default
+    Value
+}
+
+@derive(Copy, Eq, Show)
+pub struct PropertyKind {
+    pub kind: PropertyType
+    pub origin: TypeOrigin
+    pub obsidian: Option<PropertyType>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueError {
+    NotNumber
+    DateForm
+    DatetimeForm
+    NoSuchDay
+    NoSuchTime
+}
+
+@derive(Copy, Eq, Show)
+pub struct WrittenTime {
+    pub hour: u8
+    pub minute: u8
+    pub second: Option<u8> = .None
+}
+
+@derive(Copy)
+pub struct PropertyDate {
+    pub date: std.time.Date
+    pub time: Option<WrittenTime> = .None
+}
+
+pub fn property_kind(name: str, value: PropValue, chosen: Option<PropertyType>, obsidian: Option<PropertyType>) -> PropertyKind {
+    let known = allowed(name, obsidian)
+    let (kind, origin) = if own_type(name) is .Some(own) {
+        (own, TypeOrigin.Default)
+    } else if allowed(name, chosen) is .Some(kind) {
+        (kind, TypeOrigin.Focus)
+    } else if known is .Some(kind) {
+        (kind, TypeOrigin.Obsidian)
+    } else if name == "cssclasses" {
+        (PropertyType.Multitext, TypeOrigin.Default)
+    } else {
+        (PropertyType.of(value), TypeOrigin.Value)
+    }
+    PropertyKind { kind, origin, obsidian: known }
+}
+
+priv fn own_type(name: str) -> Option<PropertyType> {
+    match name {
+        "tags" => .Some(.Tags)
+        "aliases" => .Some(.Aliases)
+        _ => .None
+    }
+}
+
+priv fn allowed(name: str, kind: Option<PropertyType>) -> Option<PropertyType> {
+    if (kind is .Some(.Tags) || kind is .Some(.Aliases)) && kind != own_type(name) { .None } else { kind }
+}
+
+pub fn type_named(types: Map<str, PropertyType>, name: str) -> Option<PropertyType> {
+    if (try types.get(name)).ok() is .Some(kind) { return .Some(kind) }
+    let folded = fold_name(name)
+    for (other, kind) in types.entries() { if fold_name(other) == folded { return .Some(kind) } }
+    .None
+}
+
+pub fn PropertyType.of(value: PropValue) -> PropertyType {
+    match value {
+        .Bool(_) => .Checkbox
+        .Number(_) => .Number
+        .List(_) => .Multitext
+        .Text(text) => if (try property_date(text)) is .Ok(date) { if date.time is .Some(_) { .Datetime } else { .Date } } else { .Text }
+        .Null | .Map(_) => .Text
+    }
+}
+
+pub fn PropertyType.fits(kind: PropertyType, value: PropValue) -> bool {
+    if value is .Null { return true }
+    match kind {
+        .Text => is_single(value)
+        .Multitext | .Tags | .Aliases => value is .List(items) && items.all { item => is_single(item) }
+        .Number | .Checkbox | .Date | .Datetime => PropertyType.of(value) == kind
+    }
+}
+
+priv fn is_single(value: PropValue) -> bool { !(value is .List(_) || value is .Map(_)) }
+
+pub fn PropertyType.check(kind: PropertyType, text: str) fails { ValueError } {
+    let value = trimmed(text)
+    if value.is_empty() { return }
+    match kind {
+        .Number => if !(number_in(value) is .Whole) || !std.f64.is_finite((try std.num.parse_f64(value)).ok() ?? std.f64.INFINITY) { fail ValueError.NotNumber }
+        .Date => { let _ = date_in(value)? }
+        .Datetime => { let _ = datetime_in(value)? }
+        .Text | .Multitext | .Checkbox | .Tags | .Aliases => {}
+    }
+}
+
+pub fn PropertyType.accepts_typing(kind: PropertyType, text: str) -> bool {
+    match kind {
+        .Number => !(number_in(text) is .No)
+        .Date => has_form(text, DATE_FORM)
+        .Datetime => has_form(text, DATETIME_FORM)
+        .Text | .Multitext | .Checkbox | .Tags | .Aliases => true
+    }
+}
+
+@derive(Copy)
+priv enum NumberPart { Whole, Start, No }
+
+priv fn number_in(text: str) -> NumberPart {
+    let at = skip_sign(text, 0)
+    let whole = skip_digits(text, at)
+    let digits = whole - at
+    at = whole
+    if byte_is(text, at, '.') {
+        let end = skip_digits(text, at + 1)
+        digits += end - (at + 1)
+        at = end
+    }
+    let is_whole = digits > 0
+    if is_whole && (byte_is(text, at, 'e') || byte_is(text, at, 'E')) {
+        let from = skip_sign(text, at + 1)
+        at = skip_digits(text, from)
+        is_whole = at > from
+    }
+    if at < text.len() { .No } else if is_whole { .Whole } else { .Start }
+}
+
+priv fn skip_sign(text: str, at: u64) -> u64 { if byte_is(text, at, '+') || byte_is(text, at, '-') { at + 1 } else { at } }
+priv fn skip_digits(text: str, from: u64) -> u64 { text.skip_bytes(from) { b => std.text.is_ascii_digit(b) } }
+
+priv const DATE_FORM: str = "dddd-dd-dd"
+priv const DATETIME_FORM: str = "dddd-dd-ddTdd:dd:dd"
+
+priv fn has_form(text: str, form: str) -> bool {
+    text.len() <= form.len() && [i for i in 0..text.len()].all { i => if form.byte(i) == 'd' { std.text.is_ascii_digit(text.byte(i)) } else { text.byte(i) == form.byte(i) } }
+}
+
+pub fn property_date(text: str) -> PropertyDate fails { ValueError } {
+    if text.len() > DATE_FORM.len() { datetime_in(text)? } else { PropertyDate { date: date_in(text)? } }
+}
+
+priv fn date_in(text: str) -> std.time.Date fails { ValueError } {
+    if text.len() != DATE_FORM.len() || !has_form(text, DATE_FORM) { fail ValueError.DateForm }
+    std.time.parse_date(text) catch { Malformed { .. } => fail ValueError.NoSuchDay }
+}
+
+priv fn datetime_in(text: str) -> PropertyDate fails { ValueError } {
+    let has_seconds = text.len() == DATETIME_FORM.len()
+    if !(has_seconds || text.len() + ":dd".len() == DATETIME_FORM.len()) || !has_form(text, DATETIME_FORM) { fail ValueError.DatetimeForm }
+    let date = date_in(text[..DATE_FORM.len()])?
+    let time = WrittenTime { hour: two_digits(text, 11), minute: two_digits(text, 14), second: if has_seconds { .Some(two_digits(text, 17)) } else { .None } }
+    if time.hour > 23 || time.minute > 59 || (time.second ?? 0) > 59 { fail ValueError.NoSuchTime }
+    PropertyDate { date, time: .Some(time) }
+}
+
+priv fn two_digits(text: str, at: u64) -> u8 { (text.byte(at) - '0') * 10 + (text.byte(at + 1) - '0') }
+
+pub fn PropertyDate.unix_seconds(d: PropertyDate) -> i64 {
+    let time = d.time ?? WrittenTime { hour: 0, minute: 0 }
+    std.time.days_from_civil(d.date) * 86_400 + time.hour.to_i64() * 3600 + time.minute.to_i64() * 60 + (time.second ?? 0).to_i64()
+}

@@ -1,0 +1,115 @@
+namespace focus.core
+
+priv const WIKI: LinkStyle = LinkStyle { markup: .Wiki, path: .Shortest }
+
+priv fn parted(v: Vault, at: str, part: str, path: str, behind: LeftBehind, links: LinkStyle) -> Option<(str, str)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let text = read("/v/$at")
+    let from = text.find_sub_in(0, text.len(), part)?
+    parted_at(v, at, text, Span { from, to: from + part.len() }, path, ExtractStyle { behind, links })
+}
+
+priv fn parted_at(v: Vault, at: str, text: str, part: Span, path: str, style: ExtractStyle) -> Option<(str, str)> needs { std.tasks.Tasks } {
+    let r = v.reader()
+    defer r.release()
+    r.read { s =>
+        let after = with_note(s, path, text)
+        defer after.release()
+        let split = extracted(s.names, after.names, at, text, part, path, style)
+        if split is .Some(halves) { Option<(str, str)>.Some((halves.moved.clone(), with_edits(text, halves.edits.clone()))) } else { Option<(str, str)>.None }
+    }
+}
+
+priv fn halves(text: str, part: str) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let v = vault_of([("a.md", text[..].clone())])?
+    defer v.release()
+    parted(v, "a.md", part, "b.md", .Link, WIKI) ?? ("", "")
+}
+
+test "a part of a note becomes a note, with links that lead where they did and one in its place" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Notes/Src.md", "# Src\n[[#Part]] [p](#Part) [[#Src]]\n## Part\nSee [up](../Other.md), [[#Src]] and [[#Part]].\n\nEnd\n"), ("Other.md", "x")])?
+        defer v.release()
+        let part = "## Part\nSee [up](../Other.md), [[#Src]] and [[#Part]].\n"
+        assert parted(v, "Notes/Src.md", part, "Part.md", .Link, WIKI) == .Some((
+            "## Part\nSee [up](Other.md), [[Src#Src]] and [[#Part]].\n",
+            "# Src\n[[Part#Part]] [p](Part.md#Part) [[#Src]]\n[[Part]]\n\nEnd\n"
+        ))
+        let markdown = LinkStyle { markup: .Markdown, path: .Relative }
+        assert (parted(v, "Notes/Src.md", "End", "Deep/The end.md", .Embed, markdown) ?? ("", "")).1.ends_with("\n![The end](../Deep/The%20end.md)\n")
+        assert parted(v, "Notes/Src.md", "End", "End.md", .Nothing, WIKI) == .Some(("End\n", read("/v/Notes/Src.md").replace("End", "")))
+    }
+}
+
+test "a part that is not of the text gives nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "é\n")])?
+        defer v.release()
+        for part in [Span { from: 0, to: 9 }, Span { from: 1, to: 2 }, Span { from: 2, to: 1 }, Span { from: 0, to: 0 }, Span { from: 2, to: 3 }] {
+            assert parted_at(v, "a.md", "é\n", part, "b.md", ExtractStyle { links: WIKI }) is .None
+        }
+        assert parted_at(v, "no.md", "text", Span { from: 0, to: 1 }, "b.md", ExtractStyle { links: WIKI }) is .None
+    }
+}
+
+test "a footnote goes with the text that refers to it, stays with the other, or is in both" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let own = "One.\n\nTwo[^a].\n\nThree.\n\n[^a]: A, see[^b].\n    More.\n\n    And more.\n[^b]: B.\n"
+        assert halves(own, "Two[^a].")? == ("Two[^a].\n\n[^a]: A, see[^b].\n    More.\n\n    And more.\n[^b]: B.\n", "One.\n\n[[b]]\n\nThree.\n")
+        let shared = "One[^a].\n\nTwo[^A].\n\n[^a]: A.\n"
+        assert halves(shared, "Two[^A].")? == ("Two[^A].\n\n[^a]: A.\n", "One[^a].\n\n[[b]]\n\n[^a]: A.\n")
+        assert halves("One[^a].\n\nTwo.\n\n[^a]: A.\n\nEnd.\n", "Two.\n\n[^a]: A.\n")? == ("Two.\n", "One[^a].\n\n[[b]]\n\nEnd.\n\n[^a]: A.\n")
+        assert halves("One[^a].\n\nTwo[^a].\n\n[^a]: A.\n", "Two[^a].\n\n[^a]: A.\n")? == ("Two[^a].\n\n[^a]: A.\n", "One[^a].\n\n[[b]]\n\n[^a]: A.\n")
+        assert halves("`[^a]` Two.\n\nEnd.\n\n[^a]: A.\n", "`[^a]` Two.")? == ("`[^a]` Two.\n", "[[b]]\n\nEnd.\n\n[^a]: A.\n")
+    }
+}
+
+test "a link with a name takes its address along, which leads where it did" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "![The plan][plan] and [site].\n\nThe [plan][] again.\n\n[plan]: <img/the plan.png> \"Plan\"\n[site]: https://example.org/a#b\n"
+        let v = vault_of([("Notes/a.md", text), ("Notes/img/the plan.png", "png")])?
+        defer v.release()
+        assert parted(v, "Notes/a.md", "![The plan][plan] and [site].", "b.md", .Link, WIKI) == .Some((
+            "![The plan][plan] and [site].\n\n[plan]: <Notes/img/the plan.png> \"Plan\"\n[site]: https://example.org/a#b\n",
+            "[[b]]\n\nThe [plan][] again.\n\n[plan]: <img/the plan.png> \"Plan\"\n"
+        ))
+    }
+}
+
+test "a block keeps its name, and what refers to it follows" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "See [[#^t]], ![[a#^p]] and [[#^stays]].\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n^t\n\nWords. ^p\n\nHere [[#^t]]. ^stays\n"
+        assert halves(text, "| a | b |\n| - | - |\n| 1 | 2 |\n")? == (
+            "| a | b |\n| - | - |\n| 1 | 2 |\n\n^t\n",
+            "See [[b#^t]], ![[a#^p]] and [[#^stays]].\n\n[[b]]\n\nWords. ^p\n\nHere [[b#^t]]. ^stays\n"
+        )
+        assert halves(text, "Words. ^p\n\nHere [[#^t]]. ^stays")? == (
+            "Words. ^p\n\nHere [[a#^t]]. ^stays\n",
+            "See [[#^t]], ![[b#^p]] and [[b#^stays]].\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n^t\n\n[[b]]\n"
+        )
+    }
+}
+
+test "of two headings with one name, a link follows the one it led to" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "[[#Log]]\n\n# Log\n\none\n\n# Log\n\ntwo\n"
+        assert halves(text, "# Log\n\none\n")? == ("# Log\n\none\n", "[[b#Log]]\n\n[[b]]\n\n# Log\n\ntwo\n")
+        assert halves(text, "# Log\n\ntwo\n")? == ("# Log\n\ntwo\n", "[[#Log]]\n\n# Log\n\none\n\n[[b]]\n")
+    }
+}
+
+test "items of a list come to the start of the line, and the list keeps one in their place" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert halves("- one\n    - two\n        - three\n\n    - four\n- five\n", "    - two\n        - three\n\n    - four\n")? == ("- two\n    - three\n\n- four\n", "- one\n    - [[b]]\n- five\n")
+        assert halves("1. one\r\n2. two\r\n", "2. two")? == ("2. two\r\n", "1. one\r\n2. [[b]]\r\n")
+        assert halves("Some words here.", " words ")? == ("words\n", "Some [[b]] here.")
+    }
+}
+
+test "in a table the link does not end its cell" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "| a | b |\n| - | - |\n| long words | 2 |\n"), ("x/Long.md", "")])?
+        defer v.release()
+        let root = LinkStyle { markup: .Wiki, path: .Root }
+        assert (parted(v, "a.md", "long words", "y/Long.md", .Link, root) ?? ("", "")).1 == "| a | b |\n| - | - |\n| [[y/Long\\|Long]] | 2 |\n"
+    }
+}

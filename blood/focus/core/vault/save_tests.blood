@@ -1,0 +1,235 @@
+namespace focus.core
+
+priv layer NoExchange: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    ..
+}
+
+priv layer Intruder: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let turn = if std.sys.Fs.exists("/w/1")? { "2" } else { "1" }
+        std.sys.Fs.write_durable(to, "theirs $turn", .Stable)?
+        std.sys.Fs.write_durable("/w/$turn", "written", .Stable)?
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+priv layer OneIntrusion: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { provide { IntrusionIn(to) } { std.sys.Fs.exchange(from, to)? } }
+    ..
+}
+
+priv layer IntrusionIn(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if to == path && !std.sys.Fs.exists("/w/1")? {
+            std.sys.Fs.write_durable(to, "theirs 1", .Stable)?
+            std.sys.Fs.write_durable("/w/1", "written", .Stable)?
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+priv fn history_at(dir: str) -> focus.history.History needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["blobs", "notes"] { std.sys.Fs.make_dir_all(std.path.join(dir, folder))? }
+    focus.history.History { dir: dir.clone(), config: focus.history.Config {} }
+}
+
+priv fn save_a(seen: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions {})?
+    defer v.release()
+    v.keep_history(.Some(io(try history_at("/h"))?))
+    let _ = v.scan()
+    let _ = v.write(NoteId { raw: 0 }, TextChange { seen: seen.clone(), text: text.clone() }, .Bulk)?
+}
+
+priv fn outcome(seen: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let done = try save_a(seen, text)
+    if done is .Ok(_) { return "saved" }
+    if done is .Err(.Conflict { path, .. }) && path == "a.md" { return "conflict" }
+    if done is .Err(.UnknownNote(_)) { "unknown" } else { "failed" }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing" }
+
+priv fn names_there() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list("/v")?]
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "a note is saved, its text before goes to the history, and readers see the change" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("a.md", "one"), ("b.md", "[[a]]")])?
+        let v = Vault.open("/v", VaultOptions {})?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let _ = v.scan()
+        let changes = v.changes()
+        defer changes.release()
+        let r = v.reader()
+        defer r.release()
+        assert v.write(NoteId { raw: 0 }, TextChange { seen: "one", text: "one two three" }, .Edit)? == Saved { unkept: .None }
+        assert read("/v/a.md") == "one two three" && words_of(r, 0) == 3
+        let told: Vec<Change> = []
+        let _ = changes.drain(mut told)
+        assert told.len() == 1 && told[0].notes == [NoteChange.Edited(NoteId { raw: 0 })]
+        let versions = history.list("a.md")?
+        assert versions.len() == 1 && history.read("a.md", versions[0].id)? == "one"
+        assert names_there()? == "a.md b.md"
+    }
+}
+
+test "a note that another program changed is left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "theirs")?
+        assert outcome("seen before", "mine") == "conflict"
+        assert read("/v/a.md") == "theirs" && names_there()? == "a.md"
+        std.sys.Fs.remove("/v/a.md")?
+        assert outcome("theirs", "mine") == "unknown"
+    }
+}
+
+test "a text that was saved already is no conflict" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "mine")?
+        save_a("seen before", "mine")?
+        assert read("/v/a.md") == "mine"
+    }
+}
+
+test "what another program writes during the save stays in the note" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "old")?
+        std.sys.Fs.make_dir_all("/w")?
+        assert provide { OneIntrusion } { outcome("old", "mine") } == "conflict"
+        assert read("/v/a.md") == "theirs 1" && names_there()? == "a.md"
+    }
+}
+
+test "when it writes twice, its second text goes to a copy that has its name" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "old")?
+        std.sys.Fs.make_dir_all("/w")?
+        let done = provide { Intruder } { try save_a("old", "mine") }
+        let copy = if done is .Err(.Conflict { copy: made, .. }) { made ?? "none" } else { "no conflict" }
+        assert read("/v/a.md") == "theirs 1" && read("/v/$copy") == "theirs 2"
+        assert focus.history.conflict_copy(copy) is .Some(name) && name.original == "a.md"
+        assert names_there()? == "$copy a.md"
+    }
+}
+
+test "a file system that cannot exchange files saves too, and still sees a change made before" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("a.md", "old")?
+        provide { NoExchange } {
+            save_a("old", "mine")?
+            assert read("/v/a.md") == "mine" && names_there()? == "a.md"
+            assert outcome("old", "other") == "conflict"
+        }
+        assert read("/v/a.md") == "mine"
+    }
+}
+
+test "a save keeps the rights of the file and writes through a link in the vault" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("focus-save")?
+        defer folder.close() ?? ()
+        let root = folder.path()
+        let real = std.path.join(root, "a.md")
+        std.sys.Fs.write_durable(real, "old", .Stable)?
+        for mode in [0o600u32, 0o664] {
+            {
+                let file = std.sys.Fs.open(real, .Read)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.os.fchmod(file.borrow().raw_fd(), mode)?
+            }
+            std.sys.Fs.write_durable(std.path.join(root, "text"), "x", .Stable)?
+            let v = Vault.open(root, VaultOptions {})?
+            defer v.release()
+            let _ = v.scan()
+            let seen = read(real)
+            let _ = v.write(NoteId { raw: 0 }, TextChange { seen, text: "with $mode" }, .Edit)?
+            assert read(real) == "with $mode" && std.sys.Fs.stat(real)?.mode.to_u32() & RIGHTS == mode
+        }
+        std.sys.Fs.symlink("a.md", std.path.join(root, "link.md"))?
+        let v = Vault.open(root, VaultOptions {})?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        let link = r.read { s => s.note_at("link.md") } ?? NoteId { raw: 99 }
+        let _ = v.write(link, TextChange { seen: read(real), text: "through" }, .Edit)?
+        assert read(real) == "through" && std.sys.Fs.stat(std.path.join(root, "link.md"))?.kind is .Symlink
+    }
+}
+
+test "the name of a temporary file says its note and its process, and stays short enough" {
+    provide { std.sys.MemFs } {
+        for name in ["a.md", ".hidden.md", "no extension", "1.2.3.md", "é".repeat(120)] {
+            let path = temporary_path("/v/$name")
+            assert file_name(path).len() <= 255 && dir_of(path) == "/v"
+            assert temporary_name(file_name(path).to_owned()) is .Some(found) && is_name_of(found, name) && found.process == "0"
+        }
+    }
+    for name in [".focus-tmp", "..focus-tmp", ".1.focus-tmp", ".1.2.focus-tmp", ".a.x.2.focus-tmp", ".a.1..focus-tmp", "a.md.1.2.focus-tmp", ".a.md.1.2.tmp"] {
+        assert temporary_name(name) is .None
+    }
+}
+
+test "a version that is brought back can be undone, however soon" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "one")])?
+        defer v.release()
+        let kept = history_at("/h")?
+        v.keep_history(.Some(kept.clone()))
+        let r = v.reader()
+        defer r.release()
+        let id = r.read { s => s.note_at("a.md") } ?? NoteId { raw: 9 }
+        let _ = v.write(id, TextChange { seen: "one", text: "two" }, .Edit)?
+        let _ = v.write(id, TextChange { seen: "two", text: "one" }, .Restore)?
+        assert read("/v/a.md") == "one"
+        let versions = kept.list("a.md")?
+        assert [kept.read("a.md", version.id)? for version in versions] == ["two", "one"] && versions[0].kind == .Restore
+        let _ = v.write(id, TextChange { seen: "one", text: "two" }, .Restore)?
+        assert read("/v/a.md") == "two"
+    }
+}
+
+test "the versions of a note follow it when another program moves it, also while the vault is closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let kept = history_at("/h")?
+        let options = VaultOptions { cache: .Some("/c") }
+        for path in ["Labs/Box.md", "b.md"] { put(path, "first /v/$path")? }
+        {
+            let v = Vault.open("/v", options)?
+            defer v.release()
+            v.keep_history(.Some(kept.clone()))
+            let _ = v.scan()
+            let r = v.reader()
+            defer r.release()
+            for path in ["Labs/Box.md", "b.md"] {
+                let _ = v.write(r.read { s => s.note_at(path) } ?? NoteId { raw: 99 }, TextChange { seen: "first /v/$path", text: "second $path" }, .Bulk)?
+            }
+            std.sys.Fs.rename("/v/Labs/Box.md", "/v/Boxed.md")?
+            assert v.scan().unfollowed is .None
+            assert versions_of(kept, "Boxed.md") == ["first /v/Labs/Box.md"] && versions_of(kept, "Labs/Box.md").is_empty()
+            let _ = v.rename("Boxed.md", "Labs/Box.md", .Follow) { _ => true }?
+            assert versions_of(kept, "Labs/Box.md") == ["first /v/Labs/Box.md"]
+            r.save_cache()?
+        }
+        std.sys.Fs.rename("/v/Labs/Box.md", "/v/c.md")?
+        let v = Vault.open("/v", options)?
+        defer v.release()
+        v.keep_history(.Some(kept.clone()))
+        v.restore()
+        let _ = v.scan()
+        assert versions_of(kept, "c.md") == ["first /v/Labs/Box.md"] && versions_of(kept, "b.md") == ["first /v/b.md"]
+    }
+}
+
+priv fn versions_of(h: focus.history.History, path: str) -> Vec<str> needs { std.sys.Fs } {
+    [(try h.read(path, version.id)).ok() ?? "damaged" for version in (try h.list(path)).ok() ?? []]
+}

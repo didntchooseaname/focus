@@ -1,0 +1,168 @@
+namespace focus.core
+
+pub fn Vault.write(mut v: Vault, id: NoteId, change: TextChange, kind: focus.history.Kind) -> Saved
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let path = (try path_in(v, id)).ok() ?? path_left_out(v, id) ?? fail VaultError.UnknownNote(id)
+    let told = save_all(v.site, v.history, kind, [Save { path: path.clone(), change: change.clone() }])
+    if told[0] is .Err(why) { fail why.clone() }
+    look_again(mut v, [path], Map.new())
+    Saved { unkept: if told[0] is .Ok(saved) { saved.unkept.clone() } else { .None } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum InVersions { Yes, No }
+
+pub fn Vault.keep_unsaved(v: Vault, id: NoteId, text: str) -> InVersions needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let path = (try path_in(v, id)).ok() ?? path_left_out(v, id) ?? fail VaultError.UnknownNote(id)
+    let .Some(history) = v.history else { return .No }
+    if !history.config.enabled { return .No }
+    let told = history.keep_all(.Unsaved, [focus.history.Before { rel: path, content: std.bytes.of_str(text) }])
+    if told[0] is .Err(error) { fail VaultError.Io(error.clone()) }
+    .Yes
+}
+
+pub fn Vault.create(mut v: Vault, path: str, text: str) -> NoteId needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let named = path_inside(v.site, note_file(path), .File)?
+    let made = make_folder(v.site, parent_dir(named).to_owned())?
+    put_new(v.site, named, text)?
+    look_again(mut v, [made ?? named.clone()], Map.new())
+    id_in(v, named)?
+}
+
+priv fn note_file(path: str) -> str { if is_markdown(path) || is_canvas(path) { path[..].clone() } else { "$path.md" } }
+
+priv fn put_new(site: Site, path: str, bytes: [u8]) needs { std.sys.Fs } fails { VaultError } {
+    let whole = std.path.join(site.root, path)
+    if is_taken(whole) { fail VaultError.Exists(path[..].clone()) }
+    let Staged { beside } = io(try stage(whole, 0, bytes))?
+    errdefer std.sys.Fs.remove(beside) ?? ()
+    let named = try give_name(beside, whole)
+    if named is .Err(error) {
+        fail if error.kind is .Exists { VaultError.Exists(path[..].clone()) } else { VaultError.Io(error.clone()) }
+    }
+    io(try sync_folder_of(whole))?
+}
+
+pub fn Vault.create_folder(mut v: Vault, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let named = path_inside(v.site, path, .Dir)?
+    let made = make_folder(v.site, named)? ?? fail VaultError.Exists(named)
+    look_again(mut v, [made], Map.new())
+}
+
+pub fn Vault.duplicate(mut v: Vault, id: NoteId) -> NoteId needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let path = path_in(v, id)?
+    let text = text_at_path(v.site, path)?
+    let name = file_name(path).to_owned()
+    let base = without_number(stem(name).to_owned())
+    let extension: str = name[stem(name).len()..].clone()
+    let copy = free_path(v.site, parent_dir(path).to_owned(), "$base$extension", 1)
+    put_new(v.site, copy, text)?
+    look_again(mut v, [copy.clone()], Map.new())
+    id_in(v, copy)?
+}
+
+priv fn without_number(stem: str) -> str {
+    let digits = stem.rskip_bytes(stem.len()) { b => std.text.is_ascii_digit(b) }
+    if digits < 2 || digits == stem.len() || stem.byte(digits - 1) != ' ' { return stem[..].clone() }
+    stem[..digits - 1].clone()
+}
+
+pub fn Vault.rename(mut v: Vault, from: str, to: str, links: LinkUpdate, go_on: Steps -> bool) -> BulkReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let held = hold(v)
+    let planned = held.with { s => try moves_for(v.site, s, from, to) }
+    release_snapshot(held)
+    let moves = (move planned)?
+    if moves.is_empty() { return BulkReport {} }
+    relocate(mut v, .Rename { from: moves[0].from.clone(), to: moves[0].to.clone() }, moves, Map.new(), [], links) { steps => go_on(steps) }?
+}
+
+pub fn Reader.preview_rename(r: Reader, from: str, to: str) -> BulkReport needs { std.sys.Fs, std.tasks.Tasks } fails { VaultError } {
+    let held = r.hold()
+    defer held.release()
+    let site = site_of(r)
+    let planned = held.snapshot.with { s => try moves_for(site, s, from, to) }
+    let moves = (move planned)?
+    report_of(held.snapshot.with { s => rewrites(site, s, Relocation { moved: files_moved(s, moves) }, .BeforeMoves) })
+}
+
+priv fn moves_for(site: Site, s: Snapshot, from: str, to: str) -> Vec<Move> needs { std.sys.Fs } fails { VaultError } {
+    let old = path_inside(site, from, .File)?
+    let kind = io(try std.sys.Fs.stat(std.path.join(site.root, old)))?.kind
+    let is_dir = kind is .Dir
+    let new = path_inside(site, if is_dir { to[..].clone() } else { of_same_kind(old, to) }, if is_dir { .Dir } else { .File })?
+    if new == old { return [] }
+    if new.starts_with("$old/") { fail VaultError.IntoItself(new) }
+    if !is_real(site, parent_dir(old).to_owned()) { fail VaultError.OutsideVault(old) }
+    if !is_free_for(std.path.join(site.root, old), std.path.join(site.root, new)) { fail VaultError.Exists(new) }
+    let folder = attachments_move(site, s, old, new)
+    let moves = [Move { from: old, to: new }]
+    if folder is .Some(step) { moves.push(step.clone()) }
+    moves
+}
+
+priv fn attachments_move(site: Site, s: Snapshot, from: str, to: str) -> Option<Move> needs { std.sys.Fs } {
+    let rules = site.attachments
+    if rules.moves is .Stay || rules.layout is .Shared || !is_markdown(from) || s.note_at(from) is .None { return .None }
+    let (old, new) = (attachment_folder(rules, from), attachment_folder(rules, to))
+    if old == new || to.starts_with("$old/") || new.starts_with("$old/") || leaves_out(site.rules, new, .Dir) { return .None }
+    let whole = std.path.join(site.root, old)
+    if !((try std.sys.Fs.stat(whole)) is .Ok(there) && there.kind is .Dir) || !is_real(site, old) { return .None }
+    if !is_free_for(whole, std.path.join(site.root, new)) { return .None }
+    if (s.names.notes.ids().any { slot => note_path(s.names, slot).starts_with("$old/") }) { return .None }
+    .Some(Move { from: old, to: new })
+}
+
+priv fn of_same_kind(from: str, to: str) -> str {
+    if is_markdown(from) && !is_markdown(to) { return "$to.md" }
+    if is_canvas(from) && !is_canvas(to) { "$to.canvas" } else { to[..].clone() }
+}
+
+pub fn Vault.trash(mut v: Vault, path: str) -> Trashed needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let named = path_inside(v.site, path, .File)?
+    let there = delete_path(v, named)?
+    look_again(mut v, [named], Map.new())
+    there
+}
+
+pub fn Vault.turn_task(mut v: Vault, id: NoteId, task: TaskLine) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let path = path_in(v, id)?
+    let seen = text_at_path(v.site, path)?
+    let now = nearest(parse(seen).tasks, task) ?? fail VaultError.NoTask(path, task.line)
+    if now.done != task.done { return now.done }
+    toggle_in(mut v, id, path, seen, now.line)?
+}
+
+priv fn nearest(tasks: Vec<TaskLine>, task: TaskLine) -> Option<TaskLine> {
+    let found: Option<TaskLine> = .None
+    let least = std.u64.MAX
+    for one in tasks {
+        let far = std.num.max(one.line, task.line) - std.num.min(one.line, task.line)
+        if one.text != task.text || far >= least { continue }
+        least = far
+        found = .Some(one.clone())
+    }
+    found
+}
+
+priv fn toggle_in(mut v: Vault, id: NoteId, path: str, seen: str, line: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let (at, done) = task_at(seen, line) ?? fail VaultError.NoTask(path.clone(), line)
+    let mark = Span { from: at, to: at + char_len(seen, at) }
+    let text = with_edits(seen, [Edit { at: mark, text: if done { " " } else { "x" } }])
+    let _ = v.write(id, TextChange { seen: seen.clone(), text }, .Edit)?
+    !done
+}
+
+priv fn task_at(text: str, line: u64) -> Option<(u64, bool)> {
+    let from: u64 = 0
+    for _ in 0..line {
+        let end = text.find_byte_in(from, text.len(), '\n')
+        if end == text.len() { return .None }
+        from = end + 1
+    }
+    let end = text.find_byte_in(from, text.len(), '\n')
+    let (at, done) = task_mark(text[from..end].trim_end())?
+    .Some((from + at, done))
+}

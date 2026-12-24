@@ -1,0 +1,110 @@
+namespace focus.core
+
+priv struct ReadText {
+    priv path: str
+    priv title: str
+    priv stamp: Stamp
+    priv digest: u64
+    priv outside: bool
+    priv brief: Brief
+    priv packed: Vec<u8>
+}
+
+priv struct ReadNote {
+    priv id: NoteId
+    priv text: ReadText
+}
+
+@derive(Default)
+priv struct Edits {
+    priv read: Vec<ReadNote> = []
+    priv gone: Vec<NoteId> = []
+    priv gone_files: Vec<FileSlot> = []
+    priv files: Vec<FileEntry> = []
+    priv folders: Option<Vec<str>> = .None
+    priv not_followed: Option<Vec<str>> = .None
+}
+
+priv const MOST_WASTE: u64 = 4_194_304
+
+priv const FEW_CHANGES: u64 = 64
+
+priv fn changed(s: Snapshot, edits: Edits, freshness: Freshness) -> Snapshot needs { std.tasks.Tasks } {
+    patched(s, edits, freshness) ?? rebuilt(s, edits, freshness)
+}
+
+priv fn patched(s: Snapshot, edits: Edits, freshness: Freshness) -> Option<Snapshot> needs { std.tasks.Tasks } {
+    if edits.read.len() + edits.gone.len() + edits.gone_files.len() + edits.files.len() > FEW_CHANGES { return .None }
+    if edits.read.any({ note => note.id.raw < s.next_id && slot_of(s.names, note.id) is .None }) { return .None }
+    let old = [if slot_of(s.names, note.id) is .Some(slot) { Option.Some(entry_at(s, slot)) } else { Option<NoteEntry>.None } for note in edits.read]
+    let draft = if keeps_names(s, edits, old) { draft_of(s, edits) } else { moved_draft(s, edits, old)? }
+    let packing = packing_after(s.blocks)
+    let linked: Vec<(Slot, Vec<LinkTo>)> = []
+    let tagged: Vec<(Slot, Vec<str>)> = []
+    for i in 0..edits.read.len() {
+        let (id, text) = (edits.read[i].id, edits.read[i].text.clone())
+        let slot = slot_of(draft.names, id) ?? continue
+        let at = slot.at.to_u64()
+        let row = NoteRow { id, path: draft.names.notes.at_view(slot).path, outside: text.outside, stamp: text.stamp, digest: text.digest, names_files: !text.brief.named.is_empty(), packed: add_packed(mut packing, text.packed) }
+        draft.names.notes.set_at(slot, row)
+        if text_at(draft.titles, at) != text.title { set_text(mut draft.titles, at, text.title) }
+        let before = old[i].clone() ?? empty_entry(id)
+        if before.brief.tags != text.brief.tags { tagged.push((slot, text.brief.tags.clone())) }
+        if before.path != text.path || before.brief.links != text.brief.links { linked.push((slot, targets_of(draft.names, slot, text.brief.links))) }
+    }
+    linked.append_move(asked_again(s, draft, linked))
+    let links = if linked.is_empty() { move draft.links } else { relinked(draft.names, draft.links, linked) }
+    let blocks = compacted(mut draft.names, packed_blocks(packing))
+    let made = Snapshot { version: s.version + 1, freshness, names: move draft.names, titles: move draft.titles, links, tags: Tags {}, tree: move draft.tree, blocks, next_id: next_id_after(s, edits) }
+    made.tags = if tagged.is_empty() && draft.lost.is_empty() { move draft.tags } else { retagged(draft.tags, tagged, draft.lost) { slot => brief_at(made, slot) } }
+    .Some(made)
+}
+
+priv fn rebuilt(s: Snapshot, edits: Edits, freshness: Freshness) -> Snapshot needs { std.tasks.Tasks } {
+    let contents = contents_of(s)
+    let ids = [note.id for note in edits.read]
+    for id in edits.gone { ids.push(id) }
+    ids.sort_unstable()
+    contents.notes.retain { note => (try ids.binary_search(note.id)) is .Err(_) }
+    let packing = packing_after(s.blocks)
+    for note in edits.read {
+        contents.notes.push(NoteEntry {
+            id: note.id, path: note.text.path.clone(), title: note.text.title.clone(), stamp: note.text.stamp, digest: note.text.digest
+            outside: note.text.outside, brief: note.text.brief.clone(), packed: add_packed(mut packing, note.text.packed)
+        })
+    }
+    contents.notes.sort_by_key { note => note.id }
+    let files = edits.files.clone()
+    for slot in s.names.files.ids() {
+        if (try edits.gone_files.binary_search(slot)) is .Err(_) { files.push(file_entry(s.names, slot)) }
+    }
+    contents.files = files
+    if edits.folders is .Some(folders) { contents.folders = folders.clone() }
+    if edits.not_followed is .Some(paths) { contents.not_followed = paths.clone() }
+    contents.next_id = next_id_after(s, edits)
+    build(contents, packed_blocks(packing), s.version + 1, freshness)
+}
+
+priv fn next_id_after(s: Snapshot, edits: Edits) -> u32 {
+    let next = s.next_id
+    for note in edits.read { next = std.num.max(next, note.id.raw + 1) }
+    next
+}
+
+priv fn compacted(mut names: Listing, move blocks: Vec<std.sync.Shared<Block>>) -> Vec<std.sync.Shared<Block>> {
+    let held: u64 = 0
+    for block in blocks.view_linear() { held += block.with { it => it.bytes.len() } }
+    let used: u64 = 0
+    for note in names.notes.values_view() { used += (note.packed.to - note.packed.from).to_u64() }
+    if held - used <= std.num.max(used, MOST_WASTE) { return blocks }
+    let packing = new_packing()
+    for slot in [slot for slot in names.notes.ids()] {
+        let note = names.notes.at_view(slot)
+        let bytes = with_packed(blocks, note.packed) { it => it.to_vec() }
+        let packed = add_packed(mut packing, bytes)
+        let moved = NoteRow { id: note.id, path: note.path, outside: note.outside, stamp: note.stamp, digest: note.digest, names_files: note.names_files, packed }
+        names.notes.set_at(slot, moved)
+    }
+    release_blocks(blocks)
+    packed_blocks(packing)
+}

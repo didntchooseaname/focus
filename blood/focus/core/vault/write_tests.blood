@@ -1,0 +1,222 @@
+namespace focus.core
+
+test "a note is made with its folders, and links that led nowhere lead to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "[[New note]]")])?
+        defer v.release()
+        let id = v.create("in/deep/New note", "# New\n")?
+        assert note_id(v, "in/deep/New note.md") == id && "${leads_of(v).values_view()[0]}" == "[in/deep/New note.md]"
+        assert read("/v/in/deep/New note.md") == "# New\n"
+        assert (try v.create("in/deep/New note.md", "other")).err() == .Some(.Exists("in/deep/New note.md"))
+        assert read("/v/in/deep/New note.md") == "# New\n"
+        assert (try v.create(".trash/x", "")).err() == .Some(.LeftOut(".trash/x.md"))
+        assert (try v.create("in/../../x", "")).err() == .Some(.OutsideVault("in/../../x.md"))
+        assert note_id(v, "Board.canvas") != v.create("Board.canvas", "{}")?
+        assert names_there()? == "Board.canvas a.md in"
+    }
+}
+
+test "an empty folder is made and shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "")])?
+        defer v.release()
+        v.create_folder("Empty/Under")?
+        let r = v.reader()
+        defer r.release()
+        assert tree_paths(r) == "Empty Empty/Under a.md"
+        assert (try v.create_folder("Empty")).err() == .Some(.Exists("Empty")) && (try v.create_folder("a.md")).err() == .Some(.Exists("a.md"))
+    }
+}
+
+test "a copy takes the first number that is free, whichever copy it is made from" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("in/Plan.md", "text"), ("2026.md", ""), ("in/Plan 3.md", "")])?
+        defer v.release()
+        let first = v.duplicate(note_id(v, "in/Plan.md"))?
+        let second = v.duplicate(first)?
+        let third = v.duplicate(second)?
+        assert [path_in(v, id)? for id in [first, second, third]] == ["in/Plan 1.md", "in/Plan 2.md", "in/Plan 4.md"]
+        assert read("/v/in/Plan 4.md") == "text" && path_in(v, v.duplicate(note_id(v, "2026.md"))?)? == "2026 1.md"
+    }
+}
+
+test "what is thrown away is in the trash of the vault with its history, and its id is not used again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("in/a.md", "one"), ("in/b.md", "[[a]]"), ("pic.png", "x")])?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let id = note_id(v, "in/a.md")
+        let _ = v.write(id, TextChange { seen: "one", text: "two" }, .Edit)?
+        assert v.trash("in/a.md")? == Trashed { path: ".trash/a.md", unfollowed: .None } && (try path_in(v, id)) is .Err(.UnknownNote(_))
+        assert read("/v/.trash/a.md") == "two" && history.list(".trash/a.md")?.len() == 1
+        let again = v.create("in/a.md", "")?
+        assert again.raw > id.raw && v.trash("in/a.md")?.path == ".trash/a 1.md"
+        assert v.trash("in")?.path == ".trash/in" && v.trash("pic.png")?.path == ".trash/pic.png"
+        assert read("/v/.trash/in/b.md") == "[[a]]" && names_there()? == ".trash"
+        assert (try v.trash("in")) is .Err(.Io(_)) && (try v.trash("")) is .Err(.OutsideVault(_)) && (try v.trash(".trash/a.md")) is .Err(.LeftOut(_))
+    }
+}
+
+test "a task is checked and unchecked, and nothing but its mark changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "# T\r\n- [ ] one\r\n> 1. [é] two\r\ntext"
+        let v = vault_of([("a.md", text.clone())])?
+        defer v.release()
+        let id = note_id(v, "a.md")
+        let task = TaskLine { line: 1, text: "one", done: false }
+        assert v.turn_task(id, task)?
+        assert read("/v/a.md") == text.replace("- [ ]", "- [x]")
+        assert !v.turn_task(id, TaskLine { done: true, ..task })?
+        assert read("/v/a.md") == text
+    }
+}
+
+test "a task that was read before the note changed is found by its words" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "- [ ] call\n- [ ] send\n- [ ] call")])?
+        defer v.release()
+        let id = note_id(v, "a.md")
+        let last = TaskLine { line: 2, text: "call", done: false }
+        std.sys.Fs.write("/v/a.md", std.bytes.of_str("New\n\n- [ ] call\n- [ ] send\n- [ ] call"))?
+        assert v.turn_task(id, last)? && read("/v/a.md") == "New\n\n- [x] call\n- [ ] send\n- [ ] call"
+        assert v.turn_task(id, last)? && read("/v/a.md") == "New\n\n- [x] call\n- [ ] send\n- [ ] call"
+        assert !v.turn_task(id, TaskLine { done: true, ..last })? && read("/v/a.md").contains("- [ ] call\n- [ ] send")
+        assert (try v.turn_task(id, TaskLine { line: 1, text: "gone", done: false })) == .Err(.NoTask("a.md", 1))
+    }
+}
+
+priv layer AnyCase: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let there = try std.sys.Fs.stat(path)
+        if there is .Ok(found) { return found }
+        for entry in std.sys.Fs.list(parent_dir(path).to_owned())? {
+            if fold_name(entry.name) == fold_name(file_name(path)) { return std.sys.Fs.stat(std.path.join(parent_dir(path).to_owned(), entry.name))? }
+        }
+        fail std.sys.io(.NotFound, path)
+    }
+    ..
+}
+
+test "the case of a name can be changed on a disk that ignores it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { AnyCase } {
+            let v = vault_of([("plan.md", "text"), ("other.md", "[[plan]]")])?
+            defer v.release()
+            let id = note_id(v, "plan.md")
+            let _ = v.rename("plan.md", "Plan.md", .Follow) { _ => true }?
+            assert note_id(v, "Plan.md") == id && names_there()? == "Plan.md other.md"
+            assert (try v.rename("other.md", "plan.md", .Follow) { _ => true }).err() == .Some(.Exists("plan.md"))
+            assert (try v.create("PLAN", "")).err() == .Some(.Exists("PLAN.md")) && read("/v/Plan.md") == "text"
+        }
+    }
+}
+
+test "nothing is made, moved or thrown away through a link that leads out of the vault" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("focus-outside")?
+        defer folder.close() ?? ()
+        let root = std.path.join(std.sys.Fs.resolve(folder.path())?, "vault")
+        let outside = std.path.join(std.sys.Fs.resolve(folder.path())?, "outside")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join(outside, "theirs.md"), std.bytes.of_str("theirs"))?
+        std.sys.Fs.write(std.path.join(root, "a.md"), std.bytes.of_str("a"))?
+        for link in ["Daily", ".trash"] { std.sys.Fs.symlink(outside, std.path.join(root, link))? }
+        std.sys.Fs.symlink(std.path.join(outside, "made.txt"), std.path.join(root, "Nowhere.md"))?
+        let v = Vault.open(root, VaultOptions { outside: .Follow })?
+        defer v.release()
+        let _ = v.scan()
+        assert (try v.create("Daily/x", "")).err() == .Some(.OutsideVault("Daily"))
+        assert (try v.create("Nowhere", "")).err() == .Some(.Exists("Nowhere.md"))
+        assert (try v.create_folder("Daily/sub")).err() == .Some(.OutsideVault("Daily"))
+        assert (try v.rename("a.md", "Daily/a.md", .Follow) { _ => true }).err() == .Some(.OutsideVault("Daily"))
+        assert (try v.rename("Daily/theirs.md", "mine.md", .Follow) { _ => true }).err() == .Some(.OutsideVault("Daily/theirs.md"))
+        assert (try v.trash("Daily/theirs.md")).err() == .Some(.OutsideVault("Daily/theirs.md"))
+        assert (try v.trash("a.md")).err() == .Some(.OutsideVault(".trash"))
+        assert [entry.name.clone() for entry in std.sys.Fs.list(outside)?] == ["theirs.md"]
+        let made = v.create("in/New", "text")?
+        let stat = std.sys.Fs.stat(std.path.join(root, path_in(v, made)?))?
+        assert stat.mode.to_u32() & 0o600 == 0o600 && stat.mode.to_u32() & 0o111 == 0
+    }
+}
+
+priv layer CutRename(from: str, to: str): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v/in")?
+        std.sys.Fs.write_durable("/v/a.md", "[b](in/b.md)", .Stable)?
+        std.sys.Fs.write_durable("/v/in/b.md", "the text", .Stable)?
+        let history = history_at("/h")?
+        let kept = history.keep_all(.Bulk, [focus.history.Before { rel: "in/b.md", content: b"an older text".to_vec() }])
+        if kept[0] is .Err(error) { fail error.clone() }
+        for folder in ["/", "/v", "/v/in", "/h", "/h/blobs", "/h/notes"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try renamed(from, to)) is .Err(_) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (_, texts) = (try recovered()).ok() ?? return false
+        let whole = texts.any { text => text.ends_with("b.md: the text") } && texts.any { text => text == "a.md: [b](in/b.md)" || text == "a.md: [b](new/deep/b.md)" }
+        let end = (try finished()).ok() ?? return false
+        let none: Vec<str> = ["a.md: [b](in/b.md)", "in/b.md: the text", "in/b.md~ an older text"]
+        let all: Vec<str> = ["a.md: [b](new/deep/b.md)", "a.md~ [b](in/b.md)", "new/deep/b.md: the text", "new/deep/b.md~ an older text"]
+        whole && (ends_as(end, none) || ends_as(end, all))
+    }
+}
+
+priv fn renamed(from: str, to: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+    defer v.release()
+    v.keep_history(.Some(io(try history_at("/h"))?))
+    let _ = v.scan()
+    let report = v.rename(from, to, .Follow) { _ => true }?
+    if !report.failed.is_empty() { fail report.failed[0].why.clone() }
+}
+
+test "wherever the rename of a note is cut, each note is there whole, and the rest can be done: steps 1, 5 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in/b.md", "new/deep/b.md") } { cut_at_each(0)? }) == ""
+}
+
+test "wherever the rename of a note is cut, each note is there whole, and the rest can be done: steps 2, 6 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in/b.md", "new/deep/b.md") } { cut_at_each(1)? }) == ""
+}
+
+test "wherever the rename of a note is cut, each note is there whole, and the rest can be done: steps 3, 7 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in/b.md", "new/deep/b.md") } { cut_at_each(2)? }) == ""
+}
+
+test "wherever the rename of a note is cut, each note is there whole, and the rest can be done: steps 4, 8 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in/b.md", "new/deep/b.md") } { cut_at_each(3)? }) == ""
+}
+
+test "wherever the rename of a folder is cut, each note is there whole, and the rest can be done: steps 1, 5 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in", "new/deep") } { cut_at_each(0)? }) == ""
+}
+
+test "wherever the rename of a folder is cut, each note is there whole, and the rest can be done: steps 2, 6 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in", "new/deep") } { cut_at_each(1)? }) == ""
+}
+
+test "wherever the rename of a folder is cut, each note is there whole, and the rest can be done: steps 3, 7 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in", "new/deep") } { cut_at_each(2)? }) == ""
+}
+
+test "wherever the rename of a folder is cut, each note is there whole, and the rest can be done: steps 4, 8 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutRename("in", "new/deep") } { cut_at_each(3)? }) == ""
+}
+
+test "a text that the disk refuses can go with the versions of its note" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "one")])?
+        defer v.release()
+        let id = note_id(v, "a.md")
+        assert v.keep_unsaved(id, "one two")? == .No
+        let history = io(try history_at("/h"))?
+        v.keep_history(.Some(history.clone()))
+        assert v.keep_unsaved(id, "one two")? == .Yes
+        assert versions_of(history, "a.md") == ["one two"] && read("/v/a.md") == "one"
+        history.config.enabled = false
+        v.keep_history(.Some(history.clone()))
+        assert v.keep_unsaved(id, "three")? == .No
+    }
+}

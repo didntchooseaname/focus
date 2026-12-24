@@ -1,0 +1,84 @@
+namespace focus.core
+
+priv fn text_change(seen: str, text: str) -> TextChange { TextChange { seen: seen.clone(), text: text.clone() } }
+
+test "a property gets its value in the file, the text before stays in the history, and the change goes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A.md", "---\nstatus: draft\n---\nBody\n"), ("B.canvas", "{}")])?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let r = v.reader()
+        defer r.release()
+        let note = id_at(r, "A.md")
+        let change = PropertyChange { note, name: "status", seen: .Some(.Text("draft")), to: .Some(.Text("ready")) }
+        let _ = v.set_property(change)?
+        assert read("/v/A.md") == "---\nstatus: ready\n---\nBody\n"
+        assert history.list("A.md")?.len() == 1
+        assert r.read { s => if s.parsed(note) is .Some(meta) { meta.props.clone() } else { [] } } == [Property { name: "status", value: .Text("ready") }]
+        let _ = v.set_property(change)?
+        assert history.list("A.md")?.len() == 1
+        let _ = v.set_property(change.back())?
+        assert read("/v/A.md") == "---\nstatus: draft\n---\nBody\n"
+        let board = id_at(r, "B.canvas")
+        assert (try v.set_property(PropertyChange { note: board, name: "a", seen: .None, to: .Some(.Null) })) is .Err(.NoText(_))
+    }
+}
+
+test "a property that somebody else changed, or wrote where there was none, is left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A.md", "---\nstatus: draft\nmap:\n  a: 1\n---\n")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let note = id_at(r, "A.md")
+        std.sys.Fs.write("/v/A.md", std.bytes.of_str("---\nstatus: theirs\ndue: 2025-01-01\nmap:\n  a: 1\n---\n"))?
+        let theirs = read("/v/A.md")
+        for change in [
+            PropertyChange { note, name: "status", seen: .Some(.Text("draft")), to: .Some(.Text("ready")) }
+            PropertyChange { note, name: "due", seen: .None, to: .Some(.Text("2025-02-02")) }
+        ] { assert (try v.set_property(change)) is .Err(.Conflict { path, .. }) && path == "A.md" }
+        let map = PropValue.Map([Property { name: "a", value: .Number(1.0) }])
+        assert (try v.set_property(PropertyChange { note, name: "map", seen: .Some(map), to: .None })) is .Ok(_)
+        assert read("/v/A.md") == "---\nstatus: theirs\ndue: 2025-01-01\n---\n" && theirs != read("/v/A.md")
+    }
+}
+
+test "only a base inside the vault is written, as long as it is what was read" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A.md", "note"), ("Work.base", "views:\n"), (".trash/Old.base", "views:\n")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/Out.base", std.bytes.of_str("views:\n"))?
+        std.sys.Fs.symlink("/out", "/v/away")?
+        std.sys.Fs.symlink("/out/Out.base", "/v/Link.base")?
+        let change = text_change("views:\n", "views: []\n")
+        for path in ["../out/Out.base", "/out/Out.base", "away/Out.base", "Link.base", ".trash/Old.base", "A.md", "None.base", ""] { assert (try v.write_base(path, change)) is .Err(_) }
+        assert (try v.write_base("A.md", text_change("note", "views:\n"))) is .Err(_)
+        assert read("/out/Out.base") == "views:\n" && read("/v/A.md") == "note" && read("/v/.trash/Old.base") == "views:\n"
+        let _ = v.write_base("Work.base", change)?
+        assert read("/v/Work.base") == "views: []\n"
+        assert (try v.write_base("Work.base", text_change("views:\n", "views: [a]\n"))) is .Err(.Conflict { .. })
+    }
+}
+
+test "a base is made where nothing is, with its folders, and goes to the trash as long as nobody changed it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A.md", "note"), ("Work.base", "views:\n")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.symlink("/out", "/v/away")?
+        for path in ["Work.base", "Work"] { assert (try v.create_base(path, "new")) is .Err(.Exists(_)) }
+        for path in ["../out/New", "/out/New", "away/New", ".trash/New", "In/", ""] { assert (try v.create_base(path, "new")) is .Err(_) }
+        assert read("/v/Work.base") == "views:\n" && std.sys.Fs.list("/out")?.is_empty()
+        let made = v.create_base("In/Deep/All", "views: []\n")?
+        assert made.path == "In/Deep/All.base" && read("/v/In/Deep/All.base") == "views: []\n"
+        let reader = v.reader()
+        defer reader.release()
+        assert reader.read { s => s.file_at("In/Deep/All.base") } is .Some(_)
+        assert v.take_back([made]).stays.is_empty() && !std.sys.Fs.exists("/v/In")? && read("/v/.trash/All.base") == "views: []\n"
+        let kept = v.create_base("All.base", "views: []\n")?
+        let _ = v.write_base("All.base", text_change("views: []\n", "views: [a, b]\n"))?
+        assert v.take_back([kept]).gone.is_empty() && read("/v/All.base") == "views: [a, b]\n"
+    }
+}

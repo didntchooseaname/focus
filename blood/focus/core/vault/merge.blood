@@ -1,0 +1,210 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum NoteChange {
+    Added(NoteId)
+    Edited(NoteId)
+    Moved(NoteId)
+    Removed(NoteId)
+}
+
+@derive(Default)
+priv struct Delta {
+    priv edits: Edits = Edits {}
+    priv changes: Vec<NoteChange> = []
+    priv left_out: Vec<(str, NoteId)> = []
+}
+
+priv struct Coverage {
+    priv extent: Extent
+    priv unreadable: Vec<str>
+    priv rules: Rules
+}
+
+priv fn covers(c: Coverage, path: str) -> bool {
+    if is_in_any(c.unreadable, path) { return false }
+    match c.extent {
+        .Everything => true
+        .At(paths) => is_in_any(paths, path)
+    }
+}
+
+priv fn is_in_any(sorted: Vec<str>, path: str) -> bool {
+    if sorted.is_empty() { return false }
+    if has(sorted, path) { return true }
+    for at in 0..path.len() {
+        if path.byte(at) != '/' { continue }
+        let folder: str = path[..at].clone()
+        if has(sorted, folder) { return true }
+    }
+    false
+}
+
+priv fn has(sorted: Vec<str>, path: str) -> bool { (try sorted.binary_search(path)) is .Ok(_) }
+
+priv struct Known {
+    priv notes: Vec<Slot> = []
+    priv files: Vec<FileSlot> = []
+}
+
+priv fn known_in(l: Listing, extent: Extent) -> Known {
+    let paths = match extent {
+        .Everything => return everything_in(l)
+        .At(paths) => paths
+    }
+    let known = Known {}
+    for path in paths {
+        if has_piece(l, l.folders, path) { return everything_in(l) }
+        if slot_at_path(l, path) is .Some(slot) { known.notes.push(slot) }
+        if file_at_path(l, path) is .Some(slot) { known.files.push(slot) }
+    }
+    known.files.sort()
+    known
+}
+
+priv fn everything_in(l: Listing) -> Known { Known { notes: l.notes.ids(), files: l.files.ids() } }
+
+priv fn merged(now: Snapshot, base: Snapshot, coverage: Coverage, came_from: Map<str, str>, away: Map<str, NoteId>, move found: Found, move read: Vec<ReadText>) -> Delta {
+    let next_id = now.next_id
+    found.files.sort_by { a, b => a.path.cmp(b.path) }
+    let delta = Delta {}
+    let known = known_in(now.names, coverage.extent)
+    let gone = gone_notes(now, base, known.notes, coverage, found.files)
+    let by_text: Map<u64, Vec<NoteId>> = Map.new()
+    let by_path: Map<str, NoteId> = Map.new()
+    for note in gone {
+        by_path.insert(note.path.clone(), note.id)
+        if leaves_out(coverage.rules, note.path, .File) || found.not_followed.contains(note.path) {
+            delta.left_out.push((note.path.clone(), note.id))
+        } else {
+            by_text.push_entry(note.digest, note.id)
+        }
+    }
+    let added: Vec<ReadText> = []
+    for text in move read {
+        let held = note_state(now, text.path)
+        if held != note_state(base, text.path) || held == .Some(NoteState { stamp: text.stamp, digest: text.digest, outside: text.outside }) { continue }
+        if id_at_path(now.names, text.path) is .Some(id) {
+            if held is .Some(before) && before.digest != text.digest { delta.changes.push(.Edited(id)) }
+            delta.edits.read.push(ReadNote { id, text: move text })
+        } else {
+            added.push(move text)
+        }
+    }
+    added.sort_by { a, b => a.path.cmp(b.path) }
+    let moved: Vec<NoteId> = []
+    for text in move added {
+        let known = if came_from.get_view(text.path) is .Some(old) { (try by_path.get(old)).ok() } else { moved_from(mut by_text, text.digest) }
+        let id = if known is .Some(id) {
+            moved.push(id)
+            delta.changes.push(.Moved(id))
+            id
+        } else if away.get_view(text.path) is .Some(back) {
+            delta.changes.push(.Added(back.to_owned()))
+            back.to_owned()
+        } else {
+            let id = NoteId { raw: next_id }
+            next_id += 1
+            delta.changes.push(.Added(id))
+            id
+        }
+        delta.edits.read.push(ReadNote { id, text: move text })
+    }
+    moved.sort()
+    for note in gone {
+        if (try moved.binary_search(note.id)) is .Ok(_) { continue }
+        delta.edits.gone.push(note.id)
+        delta.changes.push(.Removed(note.id))
+    }
+    delta.edits.gone.sort()
+    merge_files(mut delta.edits, now, base, known.files, coverage, found.files)
+    delta.edits.folders = merged_paths(now.names, now.names.folders, base.names, base.names.folders, coverage, found.folders)
+    delta.edits.not_followed = merged_paths(now.names, now.names.not_followed, base.names, base.names.not_followed, coverage, found.not_followed)
+    delta
+}
+
+priv struct GoneNote { priv id: NoteId, priv path: str, priv digest: u64 }
+
+priv fn gone_notes(now: Snapshot, base: Snapshot, known: Vec<Slot>, coverage: Coverage, found: Vec<FoundFile>) -> Vec<GoneNote> {
+    let gone: Vec<GoneNote> = []
+    for slot in known {
+        let path = note_path(now.names, slot).to_owned()
+        if is_found(found, path) is .Some(_) || !covers(coverage, path) { continue }
+        if note_state(now, path) != note_state(base, path) { continue }
+        let row = now.names.notes.at_view(slot)
+        gone.push(GoneNote { id: row.id, path, digest: row.digest })
+    }
+    gone
+}
+
+priv fn is_found(found: Vec<FoundFile>, path: str) -> Option<u64> {
+    (try found.view_of().binary_search_by { file => file.path.cmp(path) }).ok()
+}
+
+@derive(Copy, Eq)
+priv struct NoteState { priv stamp: Stamp, priv digest: u64, priv outside: bool }
+
+priv fn note_state(s: Snapshot, path: str) -> Option<NoteState> {
+    let slot = slot_at_path(s.names, path)?
+    let row = s.names.notes.at_view(slot)
+    .Some(NoteState { stamp: row.stamp, digest: row.digest, outside: row.outside })
+}
+
+priv fn moved_from(mut by_text: Map<u64, Vec<NoteId>>, digest: u64) -> Option<NoteId> {
+    let at = by_text.index_of_opt(digest)?
+    if by_text.values_view()[at].len() != 1 { return .None }
+    (try by_text.pop_at(at)).ok()
+}
+
+priv fn merge_files(mut edits: Edits, now: Snapshot, base: Snapshot, known: Vec<FileSlot>, coverage: Coverage, found: Vec<FoundFile>) {
+    for slot in known {
+        let held = file_entry(now.names, slot)
+        if !covers(coverage, held.path) || file_stamp(base, held.path) != .Some(held.stamp) { continue }
+        let .Some(at) = is_found(found, held.path) else {
+            edits.gone_files.push(slot)
+            continue
+        }
+        let seen = FileEntry { path: held.path.clone(), stamp: found[at].stamp, outside: found[at].outside }
+        if seen == held { continue }
+        edits.gone_files.push(slot)
+        edits.files.push(seen)
+    }
+    for file in found {
+        if is_markdown(file.path) || file_stamp(now, file.path) is .Some(_) || file_stamp(base, file.path) is .Some(_) { continue }
+        edits.files.push(FileEntry { path: file.path.clone(), stamp: file.stamp, outside: file.outside })
+    }
+    edits.files.sort_by { a, b => a.path.cmp(b.path) }
+}
+
+priv fn file_stamp(s: Snapshot, path: str) -> Option<Stamp> {
+    let slot = file_at_path(s.names, path)?
+    .Some(s.names.files.at_view(slot).stamp)
+}
+
+priv fn merged_paths(now: Listing, held: Vec<Piece>, base: Listing, before: Vec<Piece>, coverage: Coverage, move found: Vec<str>) -> Option<Vec<str>> {
+    found.sort()
+    let kept: Vec<str> = []
+    for piece in held {
+        let path = piece_of(now.texts, piece).to_owned()
+        if !covers(coverage, path) || has(found, path) || !has_piece(base, before, path) { kept.push(path) }
+    }
+    let fresh = found.filter { path => !has_piece(now, held, path) && !has_piece(base, before, path) }
+    if kept.len() == held.len() && fresh.is_empty() { return .None }
+    kept.append_move(fresh)
+    .Some(kept)
+}
+
+priv fn renames(delta: Delta) -> bool {
+    let edits = delta.edits.clone()
+    edits.files.len() != edits.gone_files.len() || edits.folders is .Some(_) || edits.not_followed is .Some(_) || delta.changes.any { it => !(it is .Edited(_)) }
+}
+
+priv fn is_empty_delta(delta: Delta) -> bool {
+    let edits = delta.edits.clone()
+    edits.read.is_empty() && edits.gone.is_empty() && edits.files.is_empty() && edits.gone_files.is_empty() && edits.folders is .None && edits.not_followed is .None
+}
+
+priv fn applied(s: Snapshot, delta: Delta, freshness: Freshness) -> Option<Snapshot> needs { std.tasks.Tasks } {
+    if !is_empty_delta(delta) { return .Some(changed(s, delta.edits, freshness)) }
+    if s.freshness == freshness { .None } else { .Some(with_freshness(s, freshness)) }
+}

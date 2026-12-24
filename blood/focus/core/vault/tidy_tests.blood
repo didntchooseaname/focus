@@ -1,0 +1,97 @@
+namespace focus.core
+
+priv fn untidy() -> Vec<(str, str)> {
+    [
+        ("30/Note rangée.md", "# Note rangée\n## Preuves\n![](../loose.png) ![](../copy.png)\n![[ailleurs.png]] ![[both.png]] [d](../data.csv)\n"), ("Other.md", "![[both.png]]")
+        ("loose.png", "SAME"), ("copy.png", "SAME"), ("30/x/ailleurs.png", "OTHER"), ("both.png", "SAME"), ("data.csv", "SAME")
+    ]
+}
+
+test "the attachments of a note go to its folder, and one of two that are the same goes to the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(untidy())?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let plan = r.plan_tidy(.Note(note_id(v, "30/Note rangée.md")))
+        assert plan == TidyPlan {
+            moves: [
+                FileMove { from: "loose.png", to: "30/assets/Note rangée/note-rangee-preuves-01.png" }, FileMove { from: "30/x/ailleurs.png", to: "30/assets/Note rangée/note-rangee-preuves-02.png" }
+            ]
+            duplicates: [Duplicate { path: "copy.png", kept: "loose.png" }]
+            links: 3
+        }
+        assert plan == r.plan_tidy(.Vault) && read("/v/loose.png") == "SAME"
+        let report = v.tidy(plan) { _ => true }?
+        assert report.failed.is_empty() && report.trashed == [Trashed { path: ".trash/copy.png", unfollowed: .None }]
+        assert read("/v/30/Note rangée.md") == "# Note rangée\n## Preuves\n![](assets/Note%20rangée/note-rangee-preuves-01.png) ![](assets/Note%20rangée/note-rangee-preuves-01.png)\n![[note-rangee-preuves-02.png]] ![[both.png]] [d](../data.csv)\n"
+        assert r.plan_tidy(.Vault) == TidyPlan {}
+    }
+}
+
+test "what changed since a plan was made stays, and is told" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("n/a.md", "![](../a.png) ![](../b.png) ![](../c.png)"), ("a.png", "A"), ("b.png", "B"), ("c.png", "B")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let plan = r.plan_tidy(.Vault)
+        assert plan.moves.len() == 2 && plan.duplicates == [Duplicate { path: "c.png", kept: "b.png" }]
+        put("c.png", "C")?
+        put("n/assets/a/a-01.png", "taken")?
+        let report = v.tidy(plan) { _ => true }?
+        assert [failure.path.clone() for failure in report.failed] == ["c.png", "a.png"] && report.trashed.is_empty()
+        assert read("/v/n/a.md") == "![](../a.png) ![](assets/a/a-02.png) ![](../c.png)"
+    }
+}
+
+test "files keep their names when the rules say so, and a taken name is left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("n/a.md", "![[p.png]] ![[q.png]]"), ("p.png", "P"), ("x/q.png", "Q"), ("files/q.png", "taken")])?
+        let v = Vault.open("/v", VaultOptions { attachments: AttachmentRules { folder: "files", layout: .Shared, names: .AsGiven } })?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        assert r.plan_tidy(.Vault).moves == [FileMove { from: "p.png", to: "files/p.png" }]
+    }
+}
+
+test "the folder of the attachments of a note goes with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a/Note.md", "![](assets/Note/note-01.png)"), ("a/assets/Note/note-01.png", "1"), ("b.md", "![[note-01.png]] ![x](a/assets/Note/note-01.png)")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let preview = r.preview_rename("a/Note.md", "c/Plan.md")?
+        let report = v.rename("a/Note.md", "c/Plan.md", .Follow) { _ => true }?
+        assert report.failed.is_empty() && report == preview
+        assert read("/v/c/Plan.md") == "![](assets/Plan/note-01.png)" && read("/v/c/assets/Plan/note-01.png") == "1"
+        assert read("/v/b.md") == "![[note-01.png]] ![x](c/assets/Plan/note-01.png)"
+        put("d/assets/Plan/x.png", "x")?
+        let _ = v.scan()
+        let _ = v.rename("c/Plan.md", "d/Plan.md", .Follow) { _ => true }?
+        assert read("/v/d/Plan.md") == "![](../c/assets/Plan/note-01.png)" && read("/v/c/assets/Plan/note-01.png") == "1"
+        put_all([("d/assets/Plan/in.md", "x"), ("e/keep.md", "")])?
+        let _ = v.scan()
+        let _ = v.rename("d/Plan.md", "e/Plan.md", .Follow) { _ => true }?
+        assert read("/v/d/assets/Plan/x.png") == "x" && r.read { s => s.note_at("d/assets/Plan/in.md") } is .Some(_)
+    }
+}
+
+test "tidying follows what HTML names, and leaves a file that it could not follow" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([
+            ("n/a.md", "![](../a.png) <img src=\"../a.png\"> ![](../b.png) <img src=\"../c.png\"> ![](../c.png) ![](../d.png) <img src=../d.png>"), ("o.md", "<img src=\"b.png\">")
+            ("a.png", "SAME"), ("b.png", "B"), ("c.png", "SAME"), ("d.png", "SAME")
+        ])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let plan = r.plan_tidy(.Vault)
+        assert plan == TidyPlan { moves: [FileMove { from: "a.png", to: "n/assets/a/a-01.png" }], duplicates: [Duplicate { path: "c.png", kept: "a.png" }], links: 4 }
+        let report = v.tidy(plan) { _ => true }?
+        assert report.failed.is_empty() && report.trashed.len() == 1
+        assert read("/v/n/a.md") == "![](assets/a/a-01.png) <img src=\"assets/a/a-01.png\"> ![](../b.png) <img src=\"assets/a/a-01.png\"> ![](assets/a/a-01.png) ![](../d.png) <img src=../d.png>"
+    }
+}

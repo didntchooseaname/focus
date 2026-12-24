@@ -1,0 +1,64 @@
+namespace focus.core
+
+priv fn wished(v: Vault, old: str, new: str) -> Vec<NoteEdits> needs { std.sys.Fs } {
+    let r = v.reader()
+    defer r.release()
+    let out: Vec<NoteEdits> = []
+    for note in (r.read { s => s.notes() }) {
+        let path = r.read { s => (s.path(note) ?? "").to_owned() }
+        let text = read("/v/$path")
+        let edits = reworded(path, text, each(text, old, new)).edits
+        if !edits.is_empty() { out.push(NoteEdits { note, path, seen: text_hash(text), edits }) }
+    }
+    out
+}
+
+test "words change in every note at once, their old texts are kept, and one undo gives all of them back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let texts: Vec<(str, str)> = [("a.md", "---\nt: old\n---\nold and old\r\n"), ("in/b.canvas", "{\"nodes\":[{\"type\":\"text\",\"text\":\"old\"}]}"), ("c.md", "none")]
+        let v = vault_of(texts)?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let report = v.replace_words("old", "a: b", wished(v, "old", "a: b")) { _ => true }?
+        assert [(note.path.clone(), note.changes) for note in report.rewritten] == [("a.md", 3u64), ("in/b.canvas", 1)] && report.failed.is_empty()
+        assert read("/v/a.md") == "---\nt: \"a: b\"\n---\na: b and a: b\r\n" && read("/v/in/b.canvas") == texts[1].1.replace("old", "a: b")
+        assert history.list("a.md")?.len() == 1 && history.list("c.md")?.is_empty()
+        let back = v.undo(report.undo ?? Undo { texts: [] }) { _ => true }?
+        assert back.failed.is_empty()
+        for (path, text) in texts { assert read("/v/$path") == text }
+    }
+}
+
+test "a note that changed since the words were found is told and not written, and so is one that is gone; one that moved is followed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "old"), ("b.md", "old"), ("c.md", "old"), ("d.md", "old")])?
+        defer v.release()
+        let wishes = wished(v, "old", "new")
+        std.sys.Fs.write("/v/a.md", b"old, and more".to_vec())?
+        let _ = v.trash("b.md")?
+        let _ = v.rename("c.md", "in/c.md", .Follow) { _ => true }?
+        let report = v.replace_words("old", "new", wishes) { _ => true }?
+        assert [note.path.clone() for note in report.rewritten] == ["in/c.md", "d.md"] && read("/v/in/c.md") == "new" && read("/v/a.md") == "old, and more"
+        assert [failure.path.clone() for failure in report.failed] == ["a.md", "b.md"] && report.failed[0].why == .Conflict { path: "a.md", copy: .None }
+    }
+}
+
+test "a replacement that is stopped says what it was, and does the rest at the next opening" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        io(try put_all([("n$i.md".clone(), "old $i") for i in 0..100]))?
+        let first = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+        let _ = first.scan()
+        let told = try first.replace_words("old", "new", wished(first, "old", "new")) { steps => steps.done == 0 }
+        first.release()
+        let report = told?
+        assert report.rewritten.len() == 64 && report.left.len() == 36
+        let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+        defer v.release()
+        let _ = v.scan()
+        let works = v.unfinished()
+        assert works.len() == 1 && works[0].what == BulkChange.Replace { words: "old", with: "new" } && works[0].left == report.left
+        assert v.finish(works[0]) { _ => true }?.failed.is_empty() && v.unfinished().is_empty()
+        for i in 0..100 { assert read("/v/n$i.md") == "new $i" }
+    }
+}

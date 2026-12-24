@@ -1,0 +1,163 @@
+namespace focus.core
+
+@derive(Eq, Show)
+pub struct ExtractHabits {
+    pub folder: str
+    pub unnamed: str
+    pub style: ExtractStyle
+}
+
+@derive(Eq, Show)
+pub struct ToExtract {
+    pub what: Extraction
+    pub links: u64
+}
+
+pub fn Snapshot.to_extract(s: Snapshot, from: NoteId, seen: str, selected: Span, habits: ExtractHabits) -> Option<ToExtract> {
+    let part = part_to_extract(seen, selected)?
+    let name = name_of_text(part.of(seen).to_owned())
+    let path = s.free_note(habits.folder, if name.is_empty() { habits.unnamed.clone() } else { name })
+    let says = parse(seen)
+    let lines = lines_of(seen, cut_of(seen, part)?.at)
+    let links: u64 = 0
+    for note in s.linked_from(from) {
+        if note == from { continue }
+        for linked in s.links(note) {
+            if linked.to != LinkTarget.Note(from) || linked.link.anchor is .None { continue }
+            let line = says.anchor_line(linked.link.anchor ?? "") ?? continue
+            if line >= lines.from && line < lines.to { links += 1 }
+        }
+    }
+    .Some(ToExtract { what: Extraction { seen: seen[..].clone(), part, path, style: habits.style }, links })
+}
+
+pub fn part_to_extract(text: str, selected: Span) -> Option<Span> {
+    let start = frontmatter_end(text) ?? 0
+    let to = std.num.min(selected.to, text.len())
+    if selected.from >= to { return section_at(text, start, std.num.min(selected.from, text.len())) }
+    let from = std.num.max(selected.from, start)
+    if from >= to || is_blank(text[from..to]) { .None } else { .Some(Span { from, to }) }
+}
+
+priv fn section_at(text: str, start: u64, caret: u64) -> Option<Span> {
+    let open: Option<(u64, u8)> = .None
+    let end = text.len()
+    let (at, line): (u64, u64) = (0, 0)
+    for heading in parse(text).headings {
+        while line < heading.line {
+            at = line_end(text, at).next
+            line += 1
+        }
+        if at <= caret {
+            open = .Some((at, heading.level))
+        } else if open is .Some((_, level)) && heading.level <= level {
+            end = at
+            break
+        }
+    }
+    let (from, _) = open?
+    if end == text.len() && is_blank(text[start..from]) { .None } else { .Some(Span { from, to: end }) }
+}
+
+priv const LONGEST_NAME: u64 = 80
+
+pub fn name_of_text(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let line = line_end(text, at)
+        let words: view str = text[at..line.to]
+        if fence_open(words, 0) is .None {
+            let name = shortened(name_of_line(words))
+            if has_letter(name) { return name }
+        }
+        at = line.next
+    }
+    ""
+}
+
+priv fn has_letter(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if is_word_at(text, at) { return true }
+        at += text.decode_char(at).len
+    }
+    false
+}
+
+priv fn name_of_line(line: str) -> str {
+    let from = quote_prefix(line)
+    let to = if block_id(line) is .Some(id) { id.from - 1 } else { line.len() }
+    let content: view str = line[from..std.num.max(from, to)]
+    let words: view str = if atx_heading(content) is .Some((_, at)) { at.of(content) } else if task_in(content) is .Some(task) { task.text.of(content) } else { content[after_list_marker(content) ?? 0..] }
+    let plain = ""
+    let at: u64 = 0
+    for link in link_spans(words.to_owned()) {
+        if link.full.from < at { continue }
+        plain.push(words[at..link.full.from])
+        plain.push(words_of_link(link, link.full.of(words)))
+        at = link.full.to
+    }
+    plain.push(words[at..])
+    as_name(plain)
+}
+
+priv fn words_of_link(link: LinkSpan, written: view str) -> str {
+    if link.kind is .Embed { return "" }
+    if link.plain {
+        let bar = written.find_byte_in(0, written.len(), '|')
+        if bar < written.len() { return written[bar + 1..written.len() - 2].clone() }
+        return stem(link.target).to_owned()
+    }
+    let end = (try written.rfind("](")).ok() ?? return written.to_owned()
+    written[1..end].clone()
+}
+
+priv fn as_name(words: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < words.len() {
+        let next = words.decode_char(at)
+        let c = next.c
+        at += next.len
+        match c {
+            '*' | '`' | '~' | '=' | '\\' => {}
+            '_' if out.is_empty() || out.ends_with(" ") || !is_word_at(words, at) => {}
+            '/' | ':' | '?' | '"' | '<' | '>' | '|' | '#' | '^' | '[' | ']' | '{' | '}' => out.push(" ")
+            _ => if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { out.push_char(c) }
+        }
+    }
+    let joined = std.text.join(out.split_whitespace(), " ")
+    let from = joined.skip_bytes(0) { b => b == '.' || b == ' ' }
+    let to = joined.rskip_bytes(joined.len()) { b => b == '.' || b == ' ' }
+    if from < to { joined[from..to].clone() } else { "" }
+}
+
+priv fn is_word_at(text: str, at: u64) -> bool { at < text.len() && std.text.is_alphanumeric(std.text.Char(text.decode_char(at).c)) }
+
+priv fn shortened(name: str) -> str {
+    let end: u64 = 0
+    let space: u64 = 0
+    for _ in 0..LONGEST_NAME {
+        if end == name.len() { return name[..].clone() }
+        if name.byte(end) == ' ' { space = end }
+        end += name.decode_char(end).len
+    }
+    if end == name.len() { return name[..].clone() }
+    let is_after_word = name.byte(end) == ' ' || space == 0
+    name[..if is_after_word { end } else { space }].clone()
+}
+
+pub fn Snapshot.free_note(s: Snapshot, folder: str, name: str) -> str {
+    let taken: Set<str> = Set.new()
+    for note in s.names.notes.values_view() {
+        let path = piece_of(s.names.texts, note.path)
+        if parent_dir(path) == folder { let _ = taken.insert(fold_name(path)) }
+    }
+    let number: u64 = 0
+    while true {
+        let path = join(folder, if number == 0 { "$name.md" } else { "$name $number.md" })
+        if !taken.contains(fold_name(path)) { return path }
+        number += 1
+    }
+    ""
+}

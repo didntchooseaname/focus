@@ -1,0 +1,192 @@
+namespace focus.core
+
+@derive(Copy, Eq, Show)
+pub enum Placement {
+    Start
+    End
+}
+
+@derive(Eq, Show)
+priv struct Joined {
+    priv text: str
+    priv dropped: Vec<str> = []
+}
+
+priv fn joined_notes(note: str, other: str, placement: Placement) -> Joined {
+    let ends = line_ending(if note.contains("\n") { note } else { other })
+    let added = with_line_ending(other, ends)
+    let (at, from) = (frontmatter_end(note) ?? 0, frontmatter_end(added) ?? 0)
+    let front = joined_fronts(note[..at], added[..from], ends)
+    let body = joined_bodies(note[at..], added[from..], placement, ends)
+    let gap = if front.text.is_empty() || body.is_empty() || front.text.ends_with("\n") { "" } else { ends }
+    Joined { text: "${front.text}$gap$body", dropped: front.dropped }
+}
+
+@derive(Eq, Show)
+pub struct Inserted {
+    pub text: str
+    pub end: u64
+    pub dropped: Vec<str>
+}
+
+pub fn inserted(note: str, at: u64, other: str) -> Inserted {
+    let ends = line_ending(if note.contains("\n") { note } else { other })
+    let added = with_line_ending(other, ends)
+    let (start, from) = (frontmatter_end(note) ?? 0, frontmatter_end(added) ?? 0)
+    let place = std.num.clamp(at, start, note.len())
+    while !note.is_char_boundary(place) { place += 1 }
+    let front = joined_fronts(note[..start], added[..from], ends)
+    let gap = if front.text.is_empty() || front.text.ends_with("\n") { "" } else { ends }
+    let before = "${front.text}$gap${note[start..place]}${added[from..]}"
+    Inserted { text: "$before${note[place..]}", end: before.len(), dropped: front.dropped }
+}
+
+priv fn line_ending(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+priv fn with_line_ending(text: str, ends: str) -> str {
+    let plain = text.replace("\r\n", "\n")
+    if ends == "\n" { plain } else { plain.replace("\n", ends) }
+}
+
+priv fn joined_bodies(body: str, added: str, placement: Placement, ends: str) -> str {
+    if is_blank(added) { return body[..].clone() }
+    let (first, second) = match placement { .End => (body[..].clone(), added[..].clone()), .Start => (added[..].clone(), body[..].clone()) }
+    let head = first[..first.rskip_bytes(first.len()) { b => is_line_break(b) }]
+    let tail = second[second.skip_bytes(0) { b => is_line_break(b) }..]
+    let whole = if is_blank(head) { tail.clone() } else if is_blank(tail) { head.clone() } else { "$head$ends$ends$tail" }
+    if whole.ends_with("\n") { whole } else { "$whole$ends" }
+}
+
+priv fn is_line_break(b: u8) -> bool { b == '\n' || b == '\r' }
+
+priv fn joined_fronts(front: str, added: str, ends: str) -> Joined {
+    if front.is_empty() || added.is_empty() { return Joined { text: if front.is_empty() { added[..].clone() } else { front[..].clone() } } }
+    let mine = written_props(front)
+    let edits: Vec<Edit> = []
+    let changed: Vec<str> = []
+    let new: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for prop in written_props(added) {
+        let key = fold_name(prop.name)
+        let place = [i for i in 0..mine.len() if fold_name(mine[i].name) == key]
+        if place.is_empty() {
+            new.push(with_end(prop.lines.of(added), ends))
+        } else if seen.insert(key.clone()) {
+            for edit in move edits_for(front, mine[place[0]], added, prop, ends) {
+                edits.push(edit)
+                changed.push(key.clone())
+            }
+        }
+    }
+    let end = if front_matter(front) is .Some(lines) { lines.to } else { front.len() }
+    edits.push(Edit { at: Span { from: end, to: end }, text: std.text.join(new, "") })
+    let text = with_edits(front, edits)
+    if !keeps(text, front, changed, new.len()) { text = front[..].clone() }
+    let held = parse(text).props
+    let dropped = [prop.name.clone() for prop in parse(added).props if !(prop.value is .Null) && !held.any { other => says_too(other, prop) }]
+    Joined { text, dropped }
+}
+
+priv fn says_too(held: Property, prop: Property) -> bool {
+    if fold_name(held.name) != fold_name(prop.name) { return false }
+    if held.value == prop.value { return true }
+    let has = items_of(prop.name, held.value) ?? return false
+    let some = items_of(prop.name, prop.value) ?? return false
+    some.all { item => has.any { other => other.key == item.key } }
+}
+
+priv fn edits_for(front: str, held: WrittenProp, added: str, prop: WrittenProp, ends: str) -> Vec<Edit> {
+    let (there, value) = (value_of(front, held), value_of(added, prop))
+    if value is .Null || value == there { return [] }
+    if there is .Null && held.form is .Empty { return [Edit { at: held.lines, text: with_end(prop.lines.of(added), ends) }] }
+    missing_items(front, held, there, value, ends)
+}
+
+priv fn keeps(text: str, front: str, changed: Vec<str>, more: u64) -> bool {
+    let (now, before) = (parse(text).props, parse(front).props)
+    now.len() == before.len() + more && [i for i in 0..before.len()].all { i =>
+        now[i].name == before[i].name && (now[i].value == before[i].value || changed.contains(fold_name(before[i].name)))
+    }
+}
+
+priv fn with_end(lines: str, ends: str) -> str { if lines.ends_with("\n") { lines[..].clone() } else { "$lines$ends" } }
+
+priv fn value_of(source: str, prop: WrittenProp) -> PropValue {
+    let lines: Vec<view str> = []
+    let at = prop.lines.from
+    while at < prop.lines.to {
+        let end = line_end(source, at)
+        let line: view str = source[at..end.to]
+        lines.push(line)
+        at = end.next
+    }
+    let read = parse_yaml(lines)
+    if read.is_empty() { .Null } else { read[0].value.clone() }
+}
+
+priv struct ListItem {
+    priv key: str
+    priv text: str
+}
+
+priv fn separator_of(name: str) -> Option<Separator> {
+    match fold_name(name) {
+        "tags" | "tag" => .Some(.CommaOrSpace)
+        "aliases" | "alias" | "cssclasses" | "cssclass" => .Some(.Comma)
+        _ => .None
+    }
+}
+
+priv fn items_of(name: str, value: PropValue) -> Option<Vec<ListItem>> {
+    let out: Vec<ListItem> = []
+    if separator_of(name) is .Some(separator) {
+        if value is .Map(_) || value is .Bool(_) { return .None }
+        let names: Vec<str> = []
+        push_names(mut names, value, separator)
+        for word in names {
+            let named = if separator is .CommaOrSpace { tag_name(word) ?? continue } else { word.clone() }
+            out.push(ListItem { key: if separator is .CommaOrSpace { fold_name(named) } else { named.clone() }, text: yaml_text(named) })
+        }
+        return .Some(out)
+    }
+    let .List(values) = value else { return .None }
+    for item in values {
+        let text = match item {
+            .Text(text) => yaml_text(text)
+            .Number(n) => format_number(n)
+            .Bool(b) => "$b"
+            .Null => continue
+            .List(_) | .Map(_) => return .None
+        }
+        out.push(ListItem { key: text.clone(), text })
+    }
+    .Some(out)
+}
+
+priv fn missing_items(front: str, held: WrittenProp, there: PropValue, value: PropValue, ends: str) -> Vec<Edit> {
+    let has = items_of(held.name, there) ?? return []
+    let wanted = items_of(held.name, value) ?? return []
+    let known: Set<str> = Set.new()
+    for item in has { known.insert(item.key.clone()) }
+    let missing = [item.text.clone() for item in wanted if known.insert(item.key.clone())]
+    if missing.is_empty() { return [] }
+    match held.form {
+        .Flow => {
+            if held.items.is_empty() { return [insertion(held.value + 1, std.text.join(missing, ", "))] }
+            [insertion(held.items[held.items.len() - 1].at.to, ", ${std.text.join(missing, ", ")}")]
+        }
+        .Block => {
+            let last = held.items[held.items.len() - 1]
+            let dash: view str = front[last.lines.from..last.at.from]
+            [insertion(last.lines.to, std.text.join(["$dash$text$ends" for text in missing], ""))]
+        }
+        .Line => {
+            let whole = [item.text.clone() for item in has]
+            whole.append_move(missing)
+            [Edit { at: held.items[0].at, text: "[${std.text.join(whole, ", ")}]" }]
+        }
+        .Empty | .Other => []
+    }
+}
+
+priv fn insertion(at: u64, text: str) -> Edit { Edit { at: Span { from: at, to: at }, text: text[..].clone() } }

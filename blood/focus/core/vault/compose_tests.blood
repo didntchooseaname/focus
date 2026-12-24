@@ -1,0 +1,177 @@
+namespace focus.core
+
+priv fn to_merge() -> Vec<(str, str)> {
+    [
+        ("Dest.md", "---\ntags: [a]\ntitle: D\n---\n# Dest\nSee [[Src]].\n")
+        ("Notes/Src.md", "---\ntags: [b]\naliases: [Source]\ntitle: S\n---\n## Part\nSee [up](../Other.md) and [[Src#Part]] and [[#Part]].\n")
+        ("Other.md", "[[Src]] and [s](Notes/Src.md) and [[Src#Part|p]] and [[Source]]\n")
+        ("Board.canvas", "{\"nodes\":[{\"id\":\"1\",\"type\":\"file\",\"file\":\"Notes/Src.md\",\"x\":0,\"y\":0,\"width\":10,\"height\":10}],\"edges\":[]}")
+    ]
+}
+
+priv fn id_at(r: Reader, path: str) -> NoteId { r.read { s => s.note_at(path) } ?? NoteId { raw: 9999 } }
+
+test "a merge joins two notes, makes the links lead to one, and puts the other in the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_merge())?
+        defer v.release()
+        let history = history_at("/h")?
+        v.keep_history(.Some(history.clone()))
+        let r = v.reader()
+        defer r.release()
+        let (source, into) = (id_at(r, "Notes/Src.md"), id_at(r, "Dest.md"))
+        let (source_text, into_text) = (read("/v/Notes/Src.md"), read("/v/Dest.md"))
+        let report = v.merge(source, into, .End) { _ => true }?
+        assert report.dropped == ["title"]
+        assert [note.changes for note in report.files.rewritten] == [3u64, 1, 3]
+        assert report.files.failed.is_empty()
+        assert report.files.trashed == [Trashed { path: ".trash/Src.md", unfollowed: .None }]
+        assert read("/v/Dest.md") == "---\ntags: [a, b]\ntitle: D\naliases: [Source]\n---\n# Dest\nSee [[Dest]].\n\n## Part\nSee [up](Other.md) and [[Dest#Part]] and [[#Part]].\n"
+        assert read("/v/Other.md") == "[[Dest]] and [s](Dest.md) and [[Dest#Part|p]] and [[Source]]\n"
+        assert read("/v/Board.canvas").contains("\"file\":\"Dest.md\"") && read("/v/.trash/Src.md") == source_text
+        let leads = r.read { s => [link.to for link in s.links(s.note_at("Other.md") ?? into)] }
+        assert leads == [LinkTarget.Note(into), .Note(into), .Note(into), .Note(into)] && r.read { s => s.note_at("Notes/Src.md") } is .None
+        let kept = [history.read("Dest.md", version.id)? for version in history.list("Dest.md")?]
+        assert kept == [into_text, source_text]
+    }
+}
+
+test "a merge at the start puts the text before that of the note, and one that cannot be is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_merge())?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let (source, into, board) = (id_at(r, "Notes/Src.md"), id_at(r, "Dest.md"), id_at(r, "Board.canvas"))
+        assert (try v.merge(into, into, .End) { _ => true }).err() == .Some(.IntoItself("Dest.md"))
+        assert (try v.merge(board, into, .End) { _ => true }).err() == .Some(.NoText("Board.canvas"))
+        let _ = v.merge(source, into, .Start) { _ => true }?
+        assert read("/v/Dest.md").ends_with("---\n## Part\nSee [up](Other.md) and [[Dest#Part]] and [[#Part]].\n\n# Dest\nSee [[Dest]].\n")
+    }
+}
+
+test "a note that a link still needs stays, and so does one that was written meanwhile" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_merge())?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        std.sys.Fs.make_dir_all("/w")?
+        let (source, into) = (id_at(r, "Notes/Src.md"), id_at(r, "Dest.md"))
+        let report = provide { IntrusionIn("/v/Other.md") } { v.merge(source, into, .End) { _ => true }? }
+        assert [failure.why.clone() for failure in report.files.failed] == [VaultError.Conflict { path: "Other.md", copy: .None }, .StillLinked("Notes/Src.md")]
+        assert report.files.trashed.is_empty() && read("/v/Notes/Src.md").contains("## Part")
+    }
+}
+
+test "when the merged note cannot be written nothing leads to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of(to_merge())?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        std.sys.Fs.make_dir_all("/w")?
+        let report = provide { IntrusionIn("/v/Dest.md") } { v.merge(id_at(r, "Notes/Src.md"), id_at(r, "Dest.md"), .End) { _ => true }? }
+        assert report.files.rewritten.is_empty() && report.files.left == ["Board.canvas", "Other.md"] && report.files.trashed.is_empty()
+        assert read("/v/Other.md").starts_with("[[Src]]") && read("/v/Dest.md") == "theirs 1"
+    }
+}
+
+test "a merge that is stopped and finished keeps a note that a link could not be led away from" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("a.md", "[[b]] [b](b.md)"), ("b.md", "two"), ("C#.md", "one")])?
+        let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+        defer v.release()
+        let _ = v.scan()
+        let stopped = v.merge(note_id(v, "b.md"), note_id(v, "C#.md"), .End) { _ => false }?
+        assert stopped.files.left == ["a.md"] && read("/v/C#.md") == "one\n\ntwo\n"
+        let works = v.unfinished()
+        assert works.len() == 1 && works[0].what == BulkChange.Merge { source: "b.md", into: "C#.md" } && works[0].unneeded.is_empty()
+        let report = v.finish(works[0], { _ => true })?
+        assert report.trashed.is_empty() && read("/v/a.md") == "[[b]] [b](C%23.md)" && read("/v/b.md") == "two"
+    }
+}
+
+priv layer CutMerge: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        for (path, text) in [("a.md", "one"), ("b.md", "two"), ("c.md", "[[b]]")] { std.sys.Fs.write_durable("/v/$path", text, .Stable)? }
+        let _ = history_at("/h")?
+        for folder in ["/", "/v", "/h", "/h/blobs", "/h/notes"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try notes_merged()).ok() != .Some(1) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (_, texts) = (try recovered()).ok() ?? return false
+        let two = std.sys.Fs.exists("/v/b.md")? || std.sys.Fs.exists("/v/.trash/b.md")?
+        let end = (try finished()).ok() ?? return false
+        let none: Vec<str> = ["a.md: one", "b.md: two", "c.md: [[b]]"]
+        let all: Vec<str> = ["a.md: one\n\ntwo\n", "a.md~ one", "a.md~ two", "c.md: [[a]]", "c.md~ [[b]]"]
+        let whole = texts.contains("a.md: one") || texts.contains("a.md: one\n\ntwo\n")
+        whole && two && (ends_as(end, none) || (ends_as(end, all) && read("/v/.trash/b.md") == "two"))
+    }
+}
+
+priv fn notes_merged() -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions { cache: .Some("/c") })?
+    defer v.release()
+    v.keep_history(.Some(io(try history_at("/h"))?))
+    let _ = v.scan()
+    v.merge(NoteId { raw: 1 }, NoteId { raw: 0 }, .End) { _ => true }?.files.trashed.len()
+}
+
+test "wherever a merge is cut, both texts are there, and the rest can be done: steps 1, 5 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutMerge } { cut_at_each(0)? }) == ""
+}
+
+test "wherever a merge is cut, both texts are there, and the rest can be done: steps 2, 6 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutMerge } { cut_at_each(1)? }) == ""
+}
+
+test "wherever a merge is cut, both texts are there, and the rest can be done: steps 3, 7 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutMerge } { cut_at_each(2)? }) == ""
+}
+
+test "wherever a merge is cut, both texts are there, and the rest can be done: steps 4, 8 and on" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutMerge } { cut_at_each(3)? }) == ""
+}
+
+test "a link leads where it is asked to, in the form that is asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A/From.md", "x"), ("B/To Note.md", "y"), ("B/one.md", ""), ("A/one.md", ""), ("B/a#b.md", ""), ("p.png", "")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let from = id_at(r, "A/From.md")
+        let cases = [
+            ("B/To Note.md", "To Note", LinkMarkup.Markdown, LinkPath.Relative, "[To Note](../B/To%20Note.md)")
+            ("B/To Note.md", "To Note", .Wiki, .Shortest, "[[To Note]]"), ("B/To Note.md", "this", .Wiki, .Root, "[[B/To Note|this]]")
+            ("B/one.md", "one", .Wiki, .Shortest, "[[B/one|one]]"), ("A/one.md", "one", .Wiki, .Relative, "[[one]]")
+            ("B/To Note.md", "C#", .Wiki, .Shortest, "[[To Note|C#]]"), ("B/a#b.md", "a [b]", .Wiki, .Root, "[a \\[b\\]](B/a%23b.md)"), ("p.png", "p", .Markdown, .Root, "[p](p.png)")
+        ]
+        for (path, words, markup, way, link) in cases { assert r.read { s => s.link_to(from, path, words, LinkStyle { markup, path: way }) } == link }
+    }
+}
+
+test "a link leads to a heading, or to a note that is not there yet" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("A/From.md", "# One *two*\n"), ("B/To Note.md", "## Why: C# | now\n"), ("B/a#b.md", "# In\n")])?
+        defer v.release()
+        let r = v.reader()
+        defer r.release()
+        let from = id_at(r, "A/From.md")
+        let (wiki, plain) = (LinkStyle { markup: .Wiki, path: .Shortest }, LinkStyle { markup: .Markdown, path: .Relative })
+        for (path, heading, style, link) in [
+            ("A/From.md", "One *two*", wiki, "[[#One two]]"), ("A/From.md", "One *two*", plain, "[One two](#One%20two)")
+            ("B/To Note.md", "Why: C# | now", wiki, "[[To Note#Why C now]]"), ("B/To Note.md", "Why: C# | now", plain, "[Why C now](../B/To%20Note.md#Why%20C%20now)")
+            ("B/a#b.md", "In", wiki, "[In](a%23b.md#In)")
+        ] {
+            assert r.read { s => s.link_to_heading(from, path, heading, style) } == link
+            let line: Option<u64> = r.read { s => if s.parsed(id_at(r, path)) is .Some(meta) { meta.anchor_line(heading) } else { .None } }
+            assert line == .Some(0)
+        }
+        assert wiki.link_to_new("Ideas/New") == "[[Ideas/New]]"
+        assert plain.link_to_new("Ideas/New one") == "[New one](Ideas/New%20one.md)"
+    }
+}

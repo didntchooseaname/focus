@@ -1,0 +1,80 @@
+namespace focus.core
+
+priv struct Block { priv bytes: Vec<u8> }
+
+@derive(Copy, bind.Pack)
+priv struct PackedAt {
+    priv block: u32
+    priv from: u32
+    priv to: u32
+}
+
+priv const BLOCK_BYTES: u64 = 65_536
+
+priv const MOST_PACKED: u64 = 4_294_967_295
+
+priv fn push_packed(mut bytes: buf<u8>, meta: ParsedMeta) -> u64 {
+    meta.pack(mut bytes)
+    bytes.len()
+}
+
+priv fn packed_reader(bytes: [u8]) -> bind.Reader fails { Malformed } {
+    bind.reader_with_limit(bytes, MOST_PACKED) catch { bind.TooLarge { .. } => fail Malformed { at: 0 } }
+}
+
+priv fn unpack_meta(bytes: [u8]) -> ParsedMeta fails { Malformed } {
+    let reader = packed_reader(bytes)?
+    let meta: ParsedMeta = bind.Pack.unpack(bytes, mut reader)?
+    bind.finished(bytes, reader)?
+    meta
+}
+
+priv fn unpack_brief(bytes: [u8]) -> Brief fails { Malformed } {
+    let reader = packed_reader(bytes)?
+    bind.Pack.unpack(bytes, mut reader)?
+}
+
+priv linear struct Packing {
+    priv closed: Vec<std.sync.Shared<Block>>
+    priv open: Vec<u8>
+}
+
+priv fn new_packing() -> Packing { Packing { closed: Vec.new_linear<std.sync.Shared<Block>>(), open: [] } }
+
+priv fn packing_after(blocks: Vec<std.sync.Shared<Block>>) -> Packing {
+    let closed = Vec.new_linear<std.sync.Shared<Block>>()
+    let open: Vec<u8> = []
+    let held = blocks.view_linear()
+    for i in 0..held.len() {
+        let has_room = held[i].with { block => block.bytes.len() < BLOCK_BYTES }
+        if i + 1 == held.len() && has_room {
+            open = held[i].with { block => block.bytes.clone() }
+        } else {
+            closed.push_linear(held[i].share())
+        }
+    }
+    Packing { closed, open }
+}
+
+priv fn add_packed(mut p: Packing, packed: [u8]) -> PackedAt {
+    if p.open.len() > 0 && p.open.len() + packed.len() > BLOCK_BYTES { close_block(mut p) }
+    let from = p.open.len().to_u32()
+    p.open.append_copy(packed.to_vec())
+    PackedAt { block: p.closed.len_linear().to_u32(), from, to: p.open.len().to_u32() }
+}
+
+priv fn close_block(mut p: Packing) {
+    p.closed.push_linear(std.sync.Shared.new(Block { bytes: std.mem.take(mut p.open) }))
+}
+
+priv fn packed_blocks(move p: Packing) -> Vec<std.sync.Shared<Block>> {
+    if p.open.len() > 0 { close_block(mut p) }
+    let Packing { closed, .. } = move p
+    closed
+}
+
+priv fn release_blocks(move blocks: Vec<std.sync.Shared<Block>>) { blocks.drain_with { move block => block.release() } }
+
+priv fn with_packed<R>(blocks: Vec<std.sync.Shared<Block>>, at: PackedAt, read: [u8] -> R from {}) -> R {
+    blocks.view_linear()[at.block.to_u64()].with { block => read(block.bytes.view_of()[at.from.to_u64()..at.to.to_u64()]) }
+}

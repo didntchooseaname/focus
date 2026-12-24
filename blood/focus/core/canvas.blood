@@ -1,0 +1,142 @@
+namespace focus.core
+
+@derive(Eq, Show)
+priv struct FileNode {
+    priv at: Span
+    priv file: str
+    priv part: Option<str>
+    priv line: u64
+}
+
+@derive(Default)
+priv struct Canvas {
+    priv files: Vec<FileNode> = []
+    priv cards: Vec<str> = []
+    priv backgrounds: Vec<str> = []
+}
+
+priv enum CanvasNode {
+    File(FileNode)
+    Card(str)
+    Background(str)
+}
+
+priv fn file_nodes(text: str) -> Option<Vec<FileNode>> { .Some(canvas_of(text)?.files) }
+
+priv fn canvas_of(text: str) -> Option<Canvas> {
+    let whole = std.json.Cursor.new(text)
+    if (try whole.skip_value()) is .Err(_) || !whole.at_end() { return .None }
+    (try nodes_in(text)).ok()
+}
+
+priv fn nodes_in(text: str) -> Canvas fails { std.json.Bad } {
+    let found = Canvas {}
+    let whole = std.json.Cursor.new(text)
+    if !(whole.kind()? is .Object) { return found }
+    while whole.next_field()? is .Some(field) {
+        if !std.json.key_eq(field.key_raw, "nodes") || !(field.value.kind()? is .Array) { continue }
+        found = Canvas {}
+        let length = field.value.raw()?.len()
+        let end = whole.offset()
+        let nodes = std.json.Cursor.new(text[end - length..end])
+        while nodes.next_elem()? is .Some(node) {
+            match node_of(node)? ?? continue {
+                .File(shown) => {
+                    let size = node.raw()?.len()
+                    let base = end - length + nodes.offset() - size
+                    shown.at = Span { from: base + shown.at.from, to: base + shown.at.to }
+                    found.files.push(shown)
+                }
+                .Card(words) => found.cards.push(words)
+                .Background(path) => found.backgrounds.push(path)
+            }
+        }
+    }
+    let line: u64 = 0
+    let counted: u64 = 0
+    for node in mut found.files {
+        line += text[counted..node.at.from].count("\n")
+        counted = node.at.from
+        node.line = line
+    }
+    found
+}
+
+priv fn node_of(node: std.json.Cursor) -> Option<CanvasNode> fails { std.json.Bad } {
+    if !(node.kind()? is .Object) { return .None }
+    let kind = ""
+    let part = ""
+    let (words, background) = ("", "")
+    let shown = FileNode { at: Span { from: 0, to: 0 }, file: "", part: .None, line: 0 }
+    let fields = node
+    while fields.next_field()? is .Some(field) {
+        if !(field.value.kind()? is .Str) { continue }
+        if std.json.key_eq(field.key_raw, "type") { kind = field.value.as_str()? }
+        if std.json.key_eq(field.key_raw, "subpath") { part = field.value.as_str()? }
+        if std.json.key_eq(field.key_raw, "text") { words = field.value.as_str()? }
+        if std.json.key_eq(field.key_raw, "background") { background = field.value.as_str()? }
+        if std.json.key_eq(field.key_raw, "file") {
+            shown.file = field.value.as_str()?
+            let length = field.value.raw()?.len()
+            let to = fields.offset()
+            shown.at = Span { from: to - length, to }
+        }
+    }
+    if kind == "text" { return .Some(.Card(words)) }
+    if kind == "group" && !background.is_empty() { return .Some(.Background(background)) }
+    if kind != "file" || shown.file.is_empty() { return .None }
+    let start = part.skip_bytes(0) { b => b == '#' }
+    if start < part.len() { shown.part = .Some(part[start..].clone()) }
+    .Some(.File(shown))
+}
+
+priv fn parse_canvas(text: str) -> ParsedMeta {
+    let canvas = canvas_of(text) ?? Canvas {}
+    let named = [NamedFile { path: path.clone(), is_certain: false } for path in canvas.backgrounds]
+    for card in canvas.cards {
+        let says = parse(card)
+        for link in says.links { if !link.target.is_empty() && !is_external(link.target) { named.push(NamedFile { path: link.target.clone(), is_certain: false }) } }
+        for file in says.named { named.push(NamedFile { path: file.path.clone(), is_certain: false }) }
+    }
+    ParsedMeta { links: [OutLink { kind: .Embed, target: node.file.clone(), anchor: node.part.clone(), line: node.line } for node in canvas.files], named }
+}
+
+priv fn texts_of_canvas(text: str) -> Vec<Holder> {
+    if canvas_of(text) is .None { return [] }
+    let found = (try strings_in(text)).ok() ?? []
+    [Holder { at, quotes: .Json } for at in found]
+}
+
+priv fn strings_in(text: str) -> Vec<Span> fails { std.json.Bad } {
+    let out: Vec<Span> = []
+    let whole = std.json.Cursor.new(text)
+    while whole.next_field()? is .Some(field) {
+        let holds_words = std.json.key_eq(field.key_raw, "nodes") || std.json.key_eq(field.key_raw, "edges")
+        if !holds_words || !(field.value.kind()? is .Array) { continue }
+        let size = field.value.raw()?.len()
+        let end = whole.offset()
+        let items = std.json.Cursor.new(text[end - size..end])
+        while items.next_elem()? is .Some(item) {
+            let said = words_of_item(item)?
+            let length = item.raw()?.len()
+            let from = end - size + items.offset() - length
+            for at in said { out.push(Span { from: from + at.from, to: from + at.to }) }
+        }
+    }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out
+}
+
+priv fn words_of_item(item: std.json.Cursor) -> Vec<Span> fails { std.json.Bad } {
+    let out: Vec<Span> = []
+    if !(item.kind()? is .Object) { return out }
+    let fields = item
+    while fields.next_field()? is .Some(field) {
+        let is_said = std.json.key_eq(field.key_raw, "text") || std.json.key_eq(field.key_raw, "label")
+        if !is_said || !(field.value.kind()? is .Str) { continue }
+        let length = field.value.raw()?.len()
+        let to = fields.offset()
+        out.push(Span { from: to - length, to })
+    }
+    out
+}

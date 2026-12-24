@@ -1,0 +1,147 @@
+namespace focus.core
+
+pub const LONGEST_NOTE: u64 = 67_108_864
+
+@derive(Eq, Show)
+priv struct FoundFile {
+    priv path: str
+    priv stamp: Stamp
+    priv outside: bool
+}
+
+@derive(Default)
+priv struct Found {
+    priv files: Vec<FoundFile> = []
+    priv folders: Vec<str> = []
+    priv not_followed: Vec<str> = []
+    priv unreadable: Vec<str> = []
+    priv leftovers: Vec<Leftover> = []
+}
+
+priv struct Site {
+    priv root: str
+    priv rules: Rules
+    priv links: OutsideLinks
+    priv cache: Option<str>
+    priv attachments: AttachmentRules
+    priv trash: Trash
+    priv desktop: Option<Desktop>
+    priv turn: u64 = 0
+}
+
+priv enum AtPath {
+    File(FoundFile)
+    Folder
+    NotFollowed
+    Nothing
+}
+
+priv fn find_below(site: Site, below: str) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let options = walk.Options.new([std.path.join(site.root, below)])
+    options.no_ignore = true
+    options.gitignore = .Never
+    options.excludes = site.rules.globs.clone()
+    options.excludes.push(walk.Glob.parse("!.*$TEMPORARY_END"))
+    options.sorted = false
+    let found = Found {}
+    let paths: Vec<str> = []
+    let entries = walk.Walk.new(options)
+    while entries.next() is .Some(entry) {
+        let path = std.path.join(below, entry.rel)
+        if leftover_at(site, path) is .Some(leftover) {
+            if entry.kind is .File { found.leftovers.push(leftover) }
+            continue
+        }
+        if !below.is_empty() && leaves_out(site.rules, path, if entry.kind is .Dir { .Dir } else { .File }) { continue }
+        match entry.kind {
+            .Dir => found.folders.push(path)
+            .File | .Symlink => paths.push(path)
+            .Other => {}
+        }
+    }
+    for failed in entries.all_errors() {
+        if inside_path(site, failed) is .Some(path) { found.unreadable.push(path) }
+    }
+    let seen = std.tasks.par_map(paths) { path => look_at(site, path) }
+    for i in 0..paths.len() { add_seen(mut found, paths[i], seen[i]) }
+    for file in found.files { if file.outside { found.leftovers.append_move(leftovers_behind(site, file.path)) } }
+    found
+}
+
+priv fn find_at(site: Site, paths: Vec<str>) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let found = Found {}
+    let alike: Map<str, Vec<str>> = Map.new()
+    for path in paths { alike.push_entry(fold_name(path), path.clone()) }
+    for path in paths {
+        let has_twin = alike.get_view(fold_name(path)) is .Some(names) && names.len() > 1
+        let there = is_reached(site, path) && (!has_twin || is_listed(site, path))
+        let seen = if there { look_at(site, path) } else { AtPath.Nothing }
+        if leaves_out(site.rules, path, if seen is .Folder { .Dir } else { .File }) { continue }
+        add_seen(mut found, path, seen)
+        if !(seen is .Folder) { continue }
+        let below = find_below(site, path)
+        found.files.append_move(below.files)
+        found.folders.append_move(below.folders)
+        found.not_followed.append_move(below.not_followed)
+        found.unreadable.append_move(below.unreadable)
+        found.leftovers.append_move(below.leftovers)
+    }
+    found
+}
+
+priv fn is_listed(site: Site, path: str) -> bool needs { std.sys.Fs } {
+    let folder = std.path.join(site.root, parent_dir(path).to_owned())
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? []
+    entries.any { entry => entry.name == file_name(path) }
+}
+
+priv fn is_reached(site: Site, path: str) -> bool needs { std.sys.Fs } {
+    let folder: str = parent_dir(path).to_owned()
+    if folder.is_empty() { return true }
+    let whole = std.path.join(site.root, folder)
+    (try std.sys.Fs.resolve(whole)).ok() == .Some(whole)
+}
+
+priv fn add_seen(mut found: Found, path: str, seen: AtPath) {
+    match seen {
+        .File(file) => found.files.push(file.clone())
+        .Folder => found.folders.push(path[..].clone())
+        .NotFollowed => found.not_followed.push(path[..].clone())
+        .Nothing => {}
+    }
+}
+
+priv fn look_at(site: Site, path: str) -> AtPath needs { std.sys.Fs } {
+    let whole = std.path.join(site.root, path)
+    let stat = (try std.sys.Fs.stat(whole)).ok() ?? return .Nothing
+    match stat.kind {
+        .File => .File(FoundFile { path: path[..].clone(), stamp: stamp_of(stat), outside: false })
+        .Dir => .Folder
+        .Other => .Nothing
+        .Symlink => {
+            let real = (try std.sys.Fs.resolve(whole)).ok() ?? return .Nothing
+            let behind = (try std.sys.Fs.stat(real)).ok() ?? return .Nothing
+            let outside = !is_inside(site, real)
+            if outside && site.links is .Skip { return .NotFollowed }
+            if !(behind.kind is .File) { return .Nothing }
+            .File(FoundFile { path: path[..].clone(), stamp: stamp_of(behind), outside })
+        }
+    }
+}
+
+priv fn stamp_of(stat: std.sys.Stat) -> Stamp { Stamp { size: stat.len, modified: stat.modified } }
+
+priv fn is_inside(site: Site, real: str) -> bool { inside_path(site, real) is .Some(_) }
+
+priv fn inside_path(site: Site, whole: str) -> Option<str> {
+    if whole == site.root { return .Some("") }
+    let start = if site.root.ends_with("/") { site.root.len() } else { site.root.len() + 1 }
+    if whole.len() < start || !whole.starts_with(site.root) || whole.byte(start - 1) != '/' { return .None }
+    .Some(whole[start..].clone())
+}
+
+priv fn read_inside(site: Site, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { VaultError } {
+    let place = file_of(site, path)?
+    if place.size > LONGEST_NOTE { fail VaultError.TooLarge(place.path, place.size) }
+    io(try std.sys.Fs.read_regular_bounded_nofollow(place.real, LONGEST_NOTE))?
+}

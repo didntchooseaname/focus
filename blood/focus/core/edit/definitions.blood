@@ -1,0 +1,160 @@
+namespace focus.core
+
+@derive(Copy)
+priv struct LabelSpan {
+    priv at: Span
+    priv role: LabelRole
+}
+
+@derive(Copy, Eq)
+priv enum LabelRole { Use, Definition }
+
+priv fn push_labels(mut out: Vec<LabelSpan>, line: str, part: Span, place: Place) {
+    let open = line.find_byte_in(part.from, part.to, '[')
+    while open < part.to {
+        let close = std.num.min(line.skip_bytes(open + 1) { b => b != '[' && b != ']' }, part.to)
+        let is_name = close < part.to && line.byte(close) == ']' && close > open + 1 && !(open > 0 && line.byte(open - 1) == '\\')
+        if is_name {
+            let is_first = open < 4 && run_of(line, 0, ' ') == open && byte_is(line, close + 1, ':')
+            let is_words = byte_is(line, close + 1, '(') || (byte_is(line, close + 1, '[') && !byte_is(line, close + 2, ']'))
+            if is_first || !is_words || line.byte(open + 1) == '^' {
+                out.push(LabelSpan { at: span_at(place, open + 1, close), role: if is_first { .Definition } else { .Use } })
+            }
+        }
+        open = line.find_byte_in(close, part.to, '[')
+    }
+}
+
+priv struct Definition {
+    priv label: str
+    priv at: Span
+    priv says: u64
+    priv used: Vec<str> = []
+}
+
+priv fn is_footnote(d: Definition) -> bool { d.label.starts_with("^") }
+
+@derive(Default)
+priv struct Labels {
+    priv given: Vec<Definition> = []
+    priv used: Vec<(str, u64)> = []
+}
+
+priv fn labels_in(text: str) -> Labels {
+    let out = Labels {}
+    let end: u64 = 0
+    for label in label_spans(text) {
+        let name = fold_name(std.text.join(trimmed(label.at.of(text)).split_whitespace(), " "))
+        let start = label.at.from - 1
+        if start < end {
+            let last = out.given.len() - 1
+            out.given[last].used.push(name)
+            continue
+        }
+        let line = text.rskip_bytes(start) { b => b == ' ' }
+        let is_given = label.role is .Definition && (name.starts_with("^") || line == end || is_after_break(text, line))
+        if !is_given {
+            out.used.push((name, start))
+            continue
+        }
+        end = if name.starts_with("^") { end_of_footnote(text, line) } else { end_of_address(text, line, label.at.to + 2) }
+        out.given.push(Definition { label: name, at: Span { from: line, to: end }, says: label.at.to + 2 })
+    }
+    out
+}
+
+priv fn is_after_break(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let before: view str = text[start_of_line(text, at - 1)..at]
+    is_blank(before) || is_front_end(before) || atx_heading(before) is .Some(_)
+}
+
+priv fn start_of_line(text: str, at: u64) -> u64 { text.rskip_bytes(at) { b => b != '\n' } }
+
+priv fn end_of_footnote(text: str, from: u64) -> u64 {
+    let end = line_end(text, from).next
+    let at = end
+    let in_words = true
+    while at < text.len() {
+        let line = line_end(text, at)
+        let words: view str = text[at..line.to]
+        if is_blank(words) {
+            in_words = false
+        } else if is_set_in(words) || (in_words && !starts_block(words)) {
+            end = line.next
+            in_words = true
+        } else {
+            break
+        }
+        at = line.next
+    }
+    end
+}
+
+priv fn end_of_address(text: str, from: u64, says: u64) -> u64 {
+    let end = line_end(text, from)
+    if is_blank(text[says..std.num.max(says, end.to)]) { end = line_end(text, end.next) }
+    let next = line_end(text, end.next)
+    let title = trimmed(text[end.next..std.num.max(end.next, next.to)])
+    let is_title = title.len() > 1 && ((title.starts_with("\"") && title.ends_with("\"")) || (title.starts_with("'") && title.ends_with("'")))
+    if is_title { next.next } else { end.next }
+}
+
+priv fn is_set_in(line: str) -> bool {
+    let spaces = run_of(line, 0, ' ')
+    spaces > 3 || byte_is(line, spaces, '\t')
+}
+
+priv fn starts_block(line: str) -> bool {
+    quote_prefix(line) > 0 || after_list_marker(line) is .Some(_) || atx_heading(line) is .Some(_) || fence_open(line, 0) is .Some(_) || is_definition(line)
+}
+
+priv fn is_definition(line: str) -> bool {
+    let open = run_of(line, 0, ' ')
+    if open > 3 || !byte_is(line, open, '[') { return false }
+    let close = line.skip_bytes(open + 1) { b => b != '[' && b != ']' }
+    close > open + 1 && byte_is(line, close, ']') && byte_is(line, close + 1, ':')
+}
+
+priv fn Labels.needed(n: Labels, is_here: u64 -> bool) -> Vec<bool> {
+    let out = Vec.filled(n.given.len(), false)
+    let order = [i for i in 0..n.given.len()]
+    order.sort_by { a, b => n.given[a].label.cmp(n.given[b].label).then(a.cmp(b)) }
+    let work = [label.clone() for (label, at) in n.used if is_here(at)]
+    while (try work.pop()) is .Ok(label) {
+        let at = std.slice.partition_point(order) { i => n.given[i].label < label }
+        if at == order.len() || n.given[order[at]].label != label || out[order[at]] { continue }
+        out[order[at]] = true
+        for other in n.given[order[at]].used { work.push(other.clone()) }
+    }
+    out
+}
+
+@derive(Default)
+priv struct Exchange {
+    priv taken_along: Vec<Span> = []
+    priv out_of_rest: Vec<Span> = []
+    priv left_behind: Vec<Span> = []
+    priv out_of_taken: Vec<Span> = []
+}
+
+priv fn exchange_of(text: str, taken: Span) -> Exchange {
+    let names = labels_in(text)
+    let there = names.needed { at => at >= taken.from && at < taken.to }
+    let here = names.needed { at => at < taken.from || at >= taken.to }
+    let out = Exchange {}
+    for i in 0..names.given.len() {
+        let one = names.given[i].at
+        if one.from >= taken.from && one.from < taken.to {
+            if !here[i] { continue }
+            let part = Span { from: one.from, to: std.num.min(one.to, taken.to) }
+            out.left_behind.push(part)
+            if !there[i] { out.out_of_taken.push(part) }
+        } else if there[i] {
+            let part = Span { from: one.from, to: if one.from < taken.from { std.num.min(one.to, taken.from) } else { one.to } }
+            out.taken_along.push(part)
+            if !here[i] { out.out_of_rest.push(part) }
+        }
+    }
+    out
+}

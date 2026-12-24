@@ -1,0 +1,240 @@
+namespace focus.core
+
+priv fn given(mut v: Vault, goal: Goal, what: Vec<Handed>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    [said(one) for one in v.deliver(goal, what) { _ => true }?]
+}
+
+priv fn said(one: Arrived) -> str {
+    match one {
+        .Made { made, missing, .. } => if missing.is_empty() { made.path.clone() } else { "${made.path} without ${missing.len()}" }
+        .Here(path) => "$path was there"
+        .Refused(.Failed(.LeftOut(_))) => "left out"
+        .Refused(.Failed(_)) => "failed"
+        .Refused(.TooLarge { size, most }) => "$size is more than $most"
+        .Refused(.Link) => "a link"
+        .Refused(.Folder) => "a folder"
+        .Refused(.IntoItself) => "into itself"
+        .Refused(_) => "refused"
+        .Left => "left"
+    }
+}
+
+priv fn beside(v: Vault, heading: Option<str>) -> Goal { .Beside(Spot { note: note_id(v, "Labs/Box.md"), heading: heading.clone() }) }
+
+priv fn pasted(text: str) -> Handed { .Bytes { bytes: std.bytes.of_str(text), extension: "png" } }
+
+priv fn trash_names() -> Vec<str> needs { std.sys.Fs } { [entry.name.clone() for entry in (try std.sys.Fs.list("/v/.trash")).ok() ?? []] }
+
+test "a pasted picture goes to the folder of its note, once, under a name that says where it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "# Box\n")])?
+        defer v.release()
+        let under = beside(v, .Some("Énumération SPN"))
+        assert given(mut v, under, [pasted("IMG-A"), pasted("IMG-B"), pasted("IMG-A")])? == ["Labs/assets/Box/box-enumeration-spn-01.png", "Labs/assets/Box/box-enumeration-spn-02.png", "Labs/assets/Box/box-enumeration-spn-01.png was there"]
+        let plain = beside(v, .None)
+        assert given(mut v, plain, [pasted("IMG-A")])? == ["Labs/assets/Box/box-enumeration-spn-01.png was there"]
+        assert read("/v/Labs/assets/Box/box-enumeration-spn-02.png") == "IMG-B"
+        let r = v.reader()
+        defer r.release()
+        let style = LinkStyle { markup: .Markdown, path: .Relative }
+        assert r.read { s => s.link_to(note_id(v, "Labs/Box.md"), "Labs/assets/Box/box-enumeration-spn-01.png", "Énumération [SPN]", style) } == "[Énumération \\[SPN\\]](assets/Box/box-enumeration-spn-01.png)"
+        assert r.read { s => s.link_to(note_id(v, "Labs/Box.md"), "Labs/assets/Box/box-enumeration-spn-01.png", "", WIKI) } == "[[box-enumeration-spn-01.png]]"
+        let evidence = Spot { note: note_id(v, "Labs/Box.md"), folder: .Some("Ops/Evidence"), prefix: .Some("2026 q4") }
+        assert given(mut v, .Beside(evidence), [pasted("IMG-A")])? == ["Ops/Evidence/2026-q4-box-01.png"]
+        for folder in ["../out", ".hidden", "/etc"] {
+            let away = Spot { note: note_id(v, "Labs/Box.md"), folder: .Some(folder.clone()) }
+            assert given(mut v, .Beside(away), [pasted("IMG-C")])?.all { told => told == "failed" || told == "left out" }
+        }
+        assert trash_names().is_empty()
+    }
+}
+
+test "a file keeps its own name when that is asked for, and none takes the place of another" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put_all([("Labs/Box.md", "# Box\n"), ("Files/Plan.pdf", "old")])?
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.write("/home/Plan.pdf", std.bytes.of_str("new"))?
+        let rules = AttachmentRules { folder: "Files", layout: .Shared, names: .AsGiven, copies: .Keep }
+        let v = Vault.open("/v", VaultOptions { attachments: rules })?
+        defer v.release()
+        let _ = v.scan()
+        let goal = beside(v, .None)
+        assert given(mut v, goal, [.File("/home/Plan.pdf"), .File("/home/Plan.pdf")])? == ["Files/Plan 1.pdf", "Files/Plan 2.pdf"] && read("/v/Files/Plan.pdf") == "old"
+        let told = given(mut v, goal, [pasted("x")])?
+        assert told[0].starts_with("Files/Pasted image 2") && told[0].len() == "Files/Pasted image 20261223171446.png".len()
+    }
+}
+
+test "of the files given to a note, each is copied, named where it is, or refused for a reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "# Box\n"), ("Other/Map.png", "map")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/home/folder")?
+        std.sys.Fs.write("/home/Report.PDF", std.bytes.of_str("report"))?
+        std.sys.Fs.symlink("/etc/secret", "/home/link.png")?
+        std.sys.Fs.symlink("/home/Report.PDF", "/home/other.png")?
+        std.sys.Fs.write("/v/.obsidian.png", std.bytes.of_str("hidden"))?
+        let goal = beside(v, .None)
+        let told = given(mut v, goal, [.File("/home/Report.PDF"), .File("/v/Other/Map.png"), .File("/home/link.png"), .File("/home/other.png"), .File("/home/folder"), .File("/home/gone"), .File("/v/.obsidian.png")])?
+        assert told == ["Labs/assets/Box/Report.PDF", "Other/Map.png was there", "a link", "a link", "a folder", "failed", "Labs/assets/Box/box-01.png"]
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.link_to(note_id(v, "Labs/Box.md"), "Labs/assets/Box/Report.PDF", "", WIKI) } == "[[Report.PDF]]"
+        let d = r.start_delivery(goal)?
+        d.most = 4
+        d.run([.File("/home/Report.PDF"), pasted("12345"), pasted("1234")]) { _ => true }
+        assert [said(one) for one in v.finish_delivery(d)] == ["6 is more than 4", "5 is more than 4", "Labs/assets/Box/box-02.png"]
+        assert trash_names().is_empty()
+    }
+}
+
+test "files dropped on a folder come whole, with a number when their name is taken" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Plan.md", "mine"), ("In/Plan.md", "there")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/home/trip/pictures")?
+        for (path, text) in [("Plan.md", "[[Trip]]"), ("trip/Trip.md", "day"), ("trip/pictures/a.png", "a"), (".secret", "x")] { std.sys.Fs.write("/home/$path", std.bytes.of_str(text))? }
+        std.sys.Fs.symlink("/etc/secret", "/home/trip/link")?
+        let told = given(mut v, .Folder("In"), [.File("/home/Plan.md"), .File("/home/trip"), .File("/v/In/Plan.md"), .File("/v/Plan.md"), .File("/home/.secret"), .File("/v"), .File("/v/In")])?
+        assert told == ["In/Plan 1.md", "In/trip without 1", "In/Plan.md was there", "In/Plan 2.md", "left out", "into itself", "into itself"]
+        assert read("/v/In/Plan.md") == "there" && read("/v/In/Plan 2.md") == "mine" && read("/v/In/trip/pictures/a.png") == "a" && read("/home/trip/Trip.md") == "day"
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.broken_links().is_empty() && s.note_at("In/trip/Trip.md") is .Some(_) }
+        assert (try given(mut v, .Folder("Gone"), [.File("/home/Plan.md")])) is .Err(_)
+        assert given(mut v, .Folder(""), [.File("/home/Plan.md")])? == ["Plan 1.md"]
+    }
+}
+
+test "what is stopped leaves nothing in the vault, and what came before stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "# Box\n")])?
+        defer v.release()
+        let goal = beside(v, .None)
+        let told = [said(one) for one in v.deliver(goal, [pasted("1"), pasted("2"), pasted("3")]) { sum => sum.files < 1 }?]
+        assert told == ["Labs/assets/Box/box-01.png", "left", "left"]
+        assert trash_names().is_empty()
+        let r = v.reader()
+        defer r.release()
+        let d = r.start_delivery(goal)?
+        d.run([pasted("4")]) { _ => true }
+        assert trash_names().len() == 1
+        d.release()
+        assert trash_names().is_empty() && !(std.sys.Fs.exists("/v/Labs/assets/Box/box-02.png")?)
+    }
+}
+
+test "a long file is copied by pieces, and can be stopped between two of them" {
+    provide { std.sys.MemFs } {
+        let long: Vec<u8> = [(n % 251).to_u8() for n in 0..PIECE + 5]
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.write("/home/long", long)?
+        let none = ImportProgress { files: 0, bytes: 0 }
+        let seen: Vec<u64> = []
+        assert (try copied_by_pieces("/home/long", "/home/copy", long.len(), none) { sum => { seen.push(sum.bytes); true } }) == .Ok(.Some(long.len()))
+        assert seen == [PIECE, PIECE + 5] && is_same_file("/home/long", "/home/copy")
+        assert (try copied_by_pieces("/home/long", "/home/stopped", long.len(), none) { _ => false }) == .Ok(.None)
+        assert (try copied_by_pieces("/home/long", "/home/more", PIECE, none) { _ => true }) == .Err(.TooLarge { size: PIECE + 5, most: PIECE })
+        long[PIECE + 1] = 0
+        std.sys.Fs.write("/home/other", long)?
+        assert !is_same_file("/home/long", "/home/other") && !is_same_file("/home/long", "/home/gone")
+    }
+}
+
+test "what came can be taken back, with its folders, and what was changed since stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("Labs/Box.md", "# Box\n"), ("In/a.md", "mine")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/home/trip")?
+        for (path, text) in [("a.md", "new"), ("trip/b.md", "b")] { std.sys.Fs.write("/home/$path", std.bytes.of_str(text))? }
+        let goal = beside(v, .None)
+        let pictures = made_of(v.deliver(goal, [pasted("1"), pasted("2")]) { _ => true }?)
+        let back = v.take_back(pictures)
+        assert back.gone.len() == 2 && back.stays.is_empty()
+        assert !(std.sys.Fs.exists("/v/Labs/assets")?) && std.sys.Fs.exists("/v/Labs/Box.md")? && std.sys.Fs.exists("/v/.trash/box-01.png")?
+        let files = made_of(v.deliver(.Folder("In"), [.File("/home/a.md"), .File("/home/trip")]) { _ => true }?)
+        assert [one.path.clone() for one in files] == ["In/a 1.md", "In/trip"]
+        let _ = v.write(note_id(v, "In/a 1.md"), TextChange { seen: "new", text: "new, and more" }, .Edit)?
+        let _ = v.create("In/trip/c.md", "own")?
+        let kept = v.take_back(files)
+        assert kept.gone.is_empty() && [one.path.clone() for one in kept.stays] == ["In/trip", "In/a 1.md"]
+        assert read("/v/In/a 1.md") == "new, and more" && read("/v/In/trip/c.md") == "own" && read("/v/In/a.md") == "mine"
+        assert v.take_back(pictures).stays.len() == 2
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.file_at("Labs/assets/Box/box-01.png") } is .None
+    }
+}
+
+test "copies that were cut are cleared, and nothing that a reader threw away is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let v = vault_of([("a.md", "a")])?
+        defer v.release()
+        std.sys.Fs.make_dir_all("/v/.trash/import-12.5/0")?
+        std.sys.Fs.make_dir_all("/v/.trash/import-2024")?
+        for (path, text) in [("import-12.5/$STAGING_LOCK", ""), ("import-12.5/0/copy", "half"), ("import-2024/mine.md", "mine")] { std.sys.Fs.write("/v/.trash/$path", std.bytes.of_str(text))? }
+        let held = open_staging(v.site)?
+        v.clear_cut_copies()
+        assert trash_names().len() == 2 && read("/v/.trash/import-2024/mine.md") == "mine"
+        close_staging(held)
+        assert trash_names() == ["import-2024"]
+    }
+}
+
+priv layer CutDelivery(): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        for folder in ["/v/In", "/home/trip"] { std.sys.Fs.make_dir_all(folder)? }
+        for (path, text) in [("/v/a.md", "note"), ("/home/p.png", "picture"), ("/home/trip/b.md", "b"), ("/home/trip/c.png", "c")] { std.sys.Fs.write_durable(path, text, .Stable)? }
+        for folder in ["/", "/v", "/v/In", "/home", "/home/trip"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try brought_all()).ok() != .Some(3) { fail std.sys.io_of(std.os.EINVAL, "/v") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let v = (try Vault.open("/v", VaultOptions {})).ok() ?? return false
+        defer v.release()
+        let _ = v.scan()
+        v.clear_cut_copies()
+        let r = v.reader()
+        defer r.release()
+        let is_whole = r.read { s => [file.path.clone() for file in s.files()] }.all { path => read("/v/$path") == text_wanted(path) }
+        let has_half = std.sys.Fs.exists("/v/In/trip")? && !(std.sys.Fs.exists("/v/In/trip/b.md")? && std.sys.Fs.exists("/v/In/trip/c.png")?)
+        is_whole && !has_half && read("/home/p.png") == "picture" && read("/home/trip/b.md") == "b" && !(trash_names().any { name => std.sys.Fs.exists("/v/.trash/$name/$STAGING_LOCK") ?? true })
+    }
+}
+
+priv fn text_wanted(path: str) -> str {
+    match path {
+        "a.md" => "note"
+        "assets/a/a-01.png" => "picture"
+        "assets/a/a-02.png" => "pasted"
+        "In/trip/b.md" => "b"
+        "In/trip/c.png" => "c"
+        _ => "nothing that was given"
+    }
+}
+
+priv fn brought_all() -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { VaultError } {
+    let v = Vault.open("/v", VaultOptions {})?
+    defer v.release()
+    let _ = v.scan()
+    let files = v.deliver(.Beside(Spot { note: note_id(v, "a.md") }), [.File("/home/p.png"), pasted("pasted")]) { _ => true }?
+    let folder = v.deliver(.Folder("In"), [.File("/home/trip")]) { _ => true }?
+    made_of(files).len() + made_of(folder).len()
+}
+
+test "files that come are whole or not there when they are cut, one step in four" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutDelivery() } { cut_at_each(0)? }) == ""
+}
+
+test "files that come are whole or not there when they are cut, the next step in four" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutDelivery() } { cut_at_each(1)? }) == ""
+}
+
+test "files that come are whole or not there when they are cut, the third step in four" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutDelivery() } { cut_at_each(2)? }) == ""
+}
+
+test "files that come are whole or not there when they are cut, the last step in four" {
+    assert (provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, CutDelivery() } { cut_at_each(3)? }) == ""
+}
