@@ -1,0 +1,135 @@
+/// What an adapter for screen readers that the application has reads of a window, and how it acts there.
+/// The hosts that have an adapter of their own (`ui.CAP_A11Y`) need none of this.
+namespace ui.app
+
+/// The field that has the keyboard, as it was drawn.
+pub struct HeardField {
+    pub id: ui.Id
+    pub selection: ui.FieldSelection
+    pub is_single_line: bool
+    /// How far each place of its text is from the start of the text, in points, with the byte it is at.
+    pub stops: Vec<ui.authority.GlyphStop>
+}
+
+/// A node of a window as a screen reader meets it.
+pub struct HeardNode {
+    pub id: ui.Id
+    /// The node it is in, `ui.Id.none()` for one of the window itself.
+    pub parent: ui.Id
+    pub role: ui.engine.Role
+    pub standing: ui.Standing
+    /// Bits as `View.describe` takes them.
+    pub flags: u8
+    /// Where it is seen, from the top left corner of the window.
+    pub bounds: ui.Rect
+    pub label: str
+    pub value: str
+}
+
+/// The nodes of a window, each after the one it is in, and what has the keyboard.
+pub struct HeardWindow {
+    pub nodes: Vec<ui.app.HeardNode>
+    pub focus: ui.Id
+    pub field: Option<ui.app.HeardField>
+}
+
+/// Changes when `heard` would. It costs nothing to ask for at every turn.
+pub fn Runner.heard_stamp<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> u64 {
+    let .Some(at) = r.find_slot(id) else { return 0 }
+    let access = r.live[at].session.scene.a11y
+    let stamp = (std.hash.FNV_BASIS ^ access.diffs).wrapping_mul(std.hash.FNV_PRIME)
+    stamp = (stamp ^ r.live[at].session.scene.eph.focus.bits).wrapping_mul(std.hash.FNV_PRIME)
+    let .Some(field) = focused_field(r.live[at].session.scene) else { return stamp }
+    let selection = ui.engine.input_selection(r.live[at].session.scene, field.id, field)
+    stamp = (stamp ^ selection.caret).wrapping_mul(std.hash.FNV_PRIME)
+    (stamp ^ selection.anchor).wrapping_mul(std.hash.FNV_PRIME)
+}
+
+/// What has the keyboard in the window `id`, `ui.Id.none()` when nothing does.
+pub fn Runner.keyboard<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> ui.Id {
+    if r.find_slot(id) is .Some(at) { r.live[at].session.scene.eph.focus } else { ui.Id.none() }
+}
+
+/// What a screen reader meets in the window `id`, or nothing when it is not open.
+pub fn Runner.heard<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<ui.app.HeardWindow> {
+    let at = r.find_slot(id)?
+    let scene = r.live[at].session.scene
+    let nodes: Vec<ui.app.HeardNode> = Vec.with_capacity(scene.a11y.curr.all_nodes().len())
+    let corners: std.Map<u64, (f32, f32)> = std.Map.new()
+    for node in scene.a11y.curr.all_nodes() {
+        let (x, y) = corners.get(node.parent.bits) ?? (0.0, 0.0)
+        let bounds = ui.Rect { x: node.bounds.x + x, y: node.bounds.y + y, w: node.bounds.w, h: node.bounds.h }
+        let _ = corners.insert(node.id.bits, (bounds.x, bounds.y))
+        nodes.push(ui.app.HeardNode {
+            id: node.id, parent: node.parent, role: node.role, flags: node.flags, bounds
+            standing: ui.Standing { part: node.part, level: node.level, at: node.pos_in_set.to_u32(), of: node.set_size.to_u32() }
+            label: said(scene.a11y.curr.name_bytes(), node.label_at, node.label_len)
+            value: said(scene.a11y.curr.name_bytes(), node.value_at, node.value_len)
+        })
+    }
+    .Some(ui.app.HeardWindow { nodes, focus: scene.eph.focus, field: heard_field(scene) })
+}
+
+priv fn said(bytes: [u8], at: u32, len: u32) -> str {
+    let (from, to) = (at.to_u64(), at.to_u64() + len.to_u64())
+    if to > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[from..to])
+}
+
+priv fn focused_field<Msg>(scene: ui.Scene<Msg>) -> Option<ui.engine.FieldBinding> {
+    let has = scene.eph.focus
+    if has.is_none() { return .None }
+    for field in scene.slab.v.fields { if field.id == has { return .Some(field) } }
+    .None
+}
+
+priv fn heard_field<Msg>(scene: ui.Scene<Msg>) -> Option<ui.app.HeardField> {
+    let field = focused_field(scene)?
+    let from = field.first_stop.to_u64()
+    .Some(ui.app.HeardField {
+        id: field.id, selection: ui.engine.input_selection(scene, field.id, field), is_single_line: field.kind is .SingleLine
+        stops: scene.slab.v.field_stops[from..from + field.stop_count.to_u64()].to_vec()
+    })
+}
+
+/// Presses the node `node` of the window `id`, or gives it the keyboard, at the next turn and as the adapter of a
+/// host does. Nothing comes of it when the node is gone by then.
+pub fn Runner.act<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, act: ui.app.HeardAct, node: ui.Id) {
+    let .Some(at) = r.find_slot(id) else { return }
+    r.acts.push((r.live[at].seq, ui.engine.HostEvent {
+        kind: ui.engine.EV_A11Y_ACTION
+        mods: match act { .Press => ui.engine.A11Y_ACT_PRESS, .Focus => ui.engine.A11Y_ACT_FOCUS }
+        a: (node.bits & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        b: (node.bits >> 32u64).to_u32().cast_signed()
+        t_ns: r.last_now_ns
+    }))
+    r.wake_now()
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeardAct { Press, Focus }
+
+/// Gives the keyboard to the field `field` and selects in it, by the bytes of its text as `heard` tells it, then puts
+/// `text` there when there is one, at the next turn. Nothing comes of it when the field is gone by then.
+pub fn Runner.write<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, field: ui.Id, selection: ui.FieldSelection, move text: Option<str>) {
+    let .Some(at) = r.find_slot(id) else { return }
+    r.live[at].session.scene.asked.push(ui.Input.Write { id: field, selection, text: move text })
+    r.acts.push((r.live[at].seq, ui.engine.HostEvent { kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_WRITE, a: 0, b: 0, t_ns: r.last_now_ns }))
+    r.wake_now()
+}
+
+/// Puts what readers asked after what the host said, as far as there is room; the rest is for the next turn.
+priv fn queue_acts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    if r.acts.is_empty() { return }
+    let taken: u64 = 0u64
+    for (seq, event) in r.acts {
+        if r.ev_n >= r.ev_buf.len() { break }
+        if find_live_seq(r, seq) is .Some(_) {
+            r.ev_buf.set(r.ev_n, event)
+            r.ev_win.push(seq)
+            r.ev_n += 1u64
+        }
+        taken += 1u64
+    }
+    if taken == r.acts.len() { r.acts.clear() } else { r.acts = r.acts[taken..].to_vec(); r.wake_now_flag = true }
+}

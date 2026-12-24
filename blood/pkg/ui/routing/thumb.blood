@@ -1,0 +1,80 @@
+/// The thumb of a scroll: it follows the scroll without a new draw, and a press on it drags the content.
+namespace ui
+
+/// Makes the target node (open container, just-closed container, or leaf) the thumb of `scroll`,
+/// which is declared before it, in a stack for instance. The box of the node is the whole track. Each
+/// frame, also one that only scrolls, shows the node on the part of the track that answers to what is
+/// seen of the content, and hides it when all of the content is seen. The primary button on it drags
+/// the content; beside it the pointer goes to what is under the track.
+pub fn View.thumb_of<Msg>(mut v: ui.View<Msg>, scroll: ui.Id) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark { node, thumb_of: scroll, flags: 0u8, value_at: 0u32, value_len: 0u32 })
+    v.memo_edit(node.to_u64())
+}
+
+namespace ui.engine
+
+/// The least height of a thumb, for a pointer to take it.
+priv const THUMB_MIN: f32 = 24.0
+
+/// A thumb that is held: what it scrolls, where it was pressed and what was scrolled then.
+@derive(Copy)
+struct ThumbGrip { scroll: ui.Id, y: f32, from: f32 }
+
+/// Puts every thumb on its part of its track.
+@budget(max_heap_allocs: 0)
+fn place_thumbs(d: Decl, laid: Laid, e: Ephemera, t_ns: u64, mut s: Shown) {
+    for mark in d.marks {
+        if mark.thumb_of.is_none() { continue }
+        let i = mark.node.to_u64()
+        let track = s.presented[i]
+        let range = match d.find(mark.thumb_of) {
+            .Some(k) => laid_scroll_range(d, laid, k.to_u64(), mark.thumb_of)
+            .None => ScrollRange { key: 0, height: 0.0, most: 0.0 }
+        }
+        if !(range.most >= 0.5) || track.h <= THUMB_MIN {
+            s.alpha[i] = 0.0
+            continue
+        }
+        let h = std.num.max<f32>(track.h * range.height / (range.height + range.most), THUMB_MIN)
+        let at = ui.engine.clamp(e.scroll_at(mark.thumb_of, t_ns).x, range.most)
+        s.presented[i] = ui.Rect { y: track.y + (track.h - h) * at / range.most, h, ..track }
+        if e.thumb is .Some(held) && held.scroll == mark.thumb_of { s.state[i] = s.state[i] | HOVER }
+    }
+}
+
+/// The thumb that shows at `(x, y)`, unless something lies over its scroll there.
+@budget(max_heap_allocs: 0)
+fn thumb_at<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<ThumbGrip> {
+    for mark in w.slab.v.decl.marks {
+        if mark.thumb_of.is_none() { continue }
+        let i = mark.node.to_u64()
+        if i >= w.slab.shown.presented.len() || !(w.slab.shown.alpha[i] > 0.0) { continue }
+        let r = clip_to(w.slab.shown.clip[i], w.slab.shown.presented[i])
+        if !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) { continue }
+        let range = w.scroll_range(x, y) ?? continue
+        if range.key == mark.thumb_of.bits { return .Some(ThumbGrip { scroll: mark.thumb_of, y, from: w.eph.scroll_at(mark.thumb_of, w.now_ns).x }) }
+    }
+    .None
+}
+
+/// Scrolls what the held thumb scrolls until the thumb is under the pointer. True when it moved.
+@budget(max_heap_allocs: 0)
+fn pull_thumb<Msg>(mut w: ui.Scene<Msg>, held: ThumbGrip, y: f32) -> bool {
+    if !std.f32.is_finite(y) { return false }
+    let d = w.slab.v.decl
+    let k = (d.find(held.scroll) ?? return false).to_u64()
+    let range = laid_scroll_range(d, w.slab.laid, k, held.scroll)
+    for mark in d.marks {
+        if mark.thumb_of != held.scroll { continue }
+        let i = mark.node.to_u64()
+        if i >= w.slab.shown.presented.len() { return false }
+        let room = w.slab.laid.target[i].h - w.slab.shown.presented[i].h
+        if room <= 0.0 { return false }
+        let to = held.from + (y - held.y) * range.most / room
+        let moved = w.eph.scroll_by(held.scroll, to - w.eph.scroll_at(held.scroll, w.now_ns).x, range.most, w.now_ns)
+        if moved { w.scroll_moved = true }
+        return moved
+    }
+    false
+}

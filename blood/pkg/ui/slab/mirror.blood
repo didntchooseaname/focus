@@ -1,0 +1,88 @@
+namespace ui
+
+/// The side from which a box is read. What is inside it follows, until a box says otherwise.
+@derive(Eq, Show, Hash, Copy)
+pub enum Dir {
+    Inherit
+    Ltr
+    /// The box and all that it holds are laid out as if from the left, then reflected about its middle:
+    /// the first child of a row stands at the right, left and right paddings, corners and text
+    /// alignments change places. What a node paints in its own points (`View.paint_rect`,
+    /// `View.paint_text`, canvases) is not reflected.
+    Rtl
+}
+
+/// `Rtl` when what is drawn now is read from the right, else `Ltr`. For what does not turn by itself:
+/// a sign that points along the line, the keys Left and Right, a drag along the line. A memoized
+/// region that asks has the answer among its dependencies.
+@budget(max_heap_allocs: 0)
+pub fn View.dir<Msg>(v: ui.View<Msg>) -> ui.Dir {
+    let left = v.open.len()
+    while left > 0 {
+        left -= 1
+        let node = v.open[left]
+        let at = ui.engine.mark_lower_bound(v.decl, node)
+        while at < v.decl.marks.len() && v.decl.marks[at].node == node {
+            if !(v.decl.marks[at].dir is .Inherit) { return v.decl.marks[at].dir }
+            at += 1
+        }
+    }
+    .Ltr
+}
+
+namespace ui.engine
+
+/// How the children of a node go from where they were laid out to where they are read.
+@derive(Copy)
+struct Turn {
+    is_rtl: bool = false
+    /// The text keeps its side: the caret of an editor of several lines is placed from the left.
+    keeps_text: bool = false
+    /// What is added to the left edge of a child, or what its right edge is taken from.
+    at: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Turn.left_of(t: Turn, r: ui.Rect) -> f32 { if t.is_rtl { t.at - r.x - r.w } else { t.at + r.x } }
+
+/// Reflects the laid out boxes inside every `ui.Dir.Rtl`, once per layout and after the layouts of
+/// the memoized regions are kept, for those are read again as they were solved.
+/// `Laid.turns` stays empty when no box is read from the right.
+fn mirror_boxes(d: Decl, mut laid: Laid) {
+    laid.turns.clear()
+    for mark in d.marks { if mark.dir is .Rtl { break () } } else { return }
+    let n = d.len()
+    laid.turns.reserve(n)
+    let next: u64 = 0
+    for i in 0..n {
+        let r = laid.target[i]
+        let outer = if d.parent[i] == ui.NO_NODE { Turn {} } else { laid.turns[d.parent[i].to_u64()] }
+        let (is_rtl, keeps_text) = (outer.is_rtl, false)
+        while next < d.marks.len() && d.marks[next].node.to_u64() <= i {
+            match d.marks[next].dir {
+                .Inherit => ()
+                .Ltr => is_rtl = false
+                .Rtl => is_rtl = true
+            }
+            if d.marks[next].multiline_field { keeps_text = true }
+            next += 1
+        }
+        let x = outer.left_of(r)
+        laid.target[i].x = x
+        laid.turns.push(Turn { is_rtl, keeps_text, at: if is_rtl { x + r.x + r.w } else { x - r.x } })
+    }
+}
+
+/// Gives node `i` the look it has when it is read from the right, or leaves `st` as it is.
+@budget(max_heap_allocs: 0)
+fn mirror_style(laid: Laid, i: u64, font: ui.Font, mut st: ui.Style) {
+    if i >= laid.turns.len() || !laid.turns[i].is_rtl { return }
+    st.pad = ui.Insets { left: st.pad.right, right: st.pad.left, ..st.pad }
+    if st.radii is .Some(r) { st.radii = .Some(ui.CornerRadii { tl: r.tr, tr: r.tl, br: r.bl, bl: r.br }) }
+    if laid.turns[i].keeps_text { return }
+    st.text_align = .Some(match field_text_align(st, font) {
+        .Left => .Right
+        .Center => .Center
+        .Right => .Left
+    })
+}

@@ -1,0 +1,116 @@
+/// What a notch of a wheel and the fingers on a touchpad make of a scroll.
+namespace ui.engine
+
+priv const FRAME: u64 = 16_666_667
+priv const START: u64 = 5_000_000_000
+
+priv fn notch(by: i32, at: u64) -> HostEvent { HostEvent { kind: EV_SCROLL, mods: 0, a: 0, b: by, t_ns: at } }
+
+priv fn stroke(by: i32, at: u64) -> HostEvent { HostEvent { kind: EV_SCROLL, mods: WHEEL_PRECISE, a: 0, b: by, t_ns: at } }
+
+priv fn leave(at: u64) -> HostEvent { HostEvent { kind: EV_SCROLL, mods: pack_wheel_mods(ui.Mods {}, .Ended, .None, true), a: 0, b: 0, t_ns: at } }
+
+/// How far `ev` moves the content now.
+priv fn now_by(mut g: Glide, ev: HostEvent, pref: ui.MotionPref) -> i32 { if g.hear(ev, pref) is .Some(done) { done.b } else { 0 } }
+
+/// The steps of `g` from `from` on, one a frame, until it is still.
+priv fn steps(mut g: Glide, from: u64) -> Vec<i32> {
+    let (out, at): (Vec<i32>, u64) = ([], from)
+    while g.is_moving() && out.len() < 1000 {
+        at += FRAME
+        if g.step(at) is .Some(ev) { out.push(ev.b) }
+    }
+    out
+}
+
+priv fn sum(all: [i32]) -> i32 {
+    let total: i32 = 0
+    for one in all { total += one }
+    total
+}
+
+test "a notch moves at once and glides the rest in a few frames, each shorter than the last" {
+    let g = Glide {}
+    let first = now_by(mut g, notch(-384, START), .Full)
+    assert first < -100 && first > -200
+    let rest = steps(mut g, START)
+    assert first + sum(rest) == -384
+    assert rest.len() <= 12
+    // The last one takes what is left.
+    for i in 1..rest.len() - 1 { assert rest[i].abs() <= rest[i - 1].abs() }
+}
+
+test "nine tenths of a notch are done in 100 ms" {
+    let g = Glide {}
+    let done = now_by(mut g, notch(-1600, START), .Full)
+    for i in 1..7 { if g.step(START + i * FRAME) is .Some(ev) { done += ev.b } }
+    assert done <= -1440
+}
+
+test "notches during a glide add up, and one the other way drops what was left" {
+    let g = Glide {}
+    let first = now_by(mut g, notch(-384, START), .Full)
+    assert g.hear(notch(-384, START + 1), .Full) is .None
+    assert first + sum(steps(mut g, START)) == -768
+    let down = now_by(mut g, notch(-384, START), .Full)
+    assert g.hear(notch(384, START + 1), .Full) is .None
+    assert down + sum(steps(mut g, START)) == down + 384
+}
+
+test "nothing glides with less motion, or while a key that changes a size is held" {
+    for pref in [ui.MotionPref.Reduced, ui.MotionPref.Instant] {
+        let g = Glide {}
+        assert now_by(mut g, notch(-384, START), pref) == -384
+        assert !g.is_moving()
+    }
+    let g = Glide {}
+    assert now_by(mut g, HostEvent { mods: mac_mod_bits(ui.Mods { ctrl: true }), ..notch(-384, START) }, .Full) == -384
+    assert !g.is_moving()
+}
+
+test "fingers on a touchpad move the content by what they do, and stop a glide" {
+    let g = Glide {}
+    let _ = g.hear(notch(-384, START), .Full)
+    assert now_by(mut g, stroke(-20, START + 1), .Full) == -20
+    assert !g.is_moving()
+}
+
+test "fingers that leave at speed let the content run on, always slower" {
+    let g = Glide {}
+    for i in 0..10 { let _ = g.hear(stroke(-320, START + i * 8_000_000), .Full) }
+    // The end of the stroke is no scroll of its own.
+    assert g.hear(leave(START + 80_000_000), .Full) is .None
+    let run = steps(mut g, START + 80_000_000)
+    assert run.len() > 20
+    for i in 1..run.len() { assert run[i].abs() <= run[i - 1].abs() + 1 }
+    // 2,500 points a second at first, slowed down to nothing: a quarter of a second of it.
+    let far = sum(run).abs() / 16
+    assert far > 600 && far < 640
+}
+
+test "fingers that rested, or went slowly, leave the content where it is" {
+    let g = Glide {}
+    for i in 0..10 { let _ = g.hear(stroke(-320, START + i * 8_000_000), .Full) }
+    let _ = g.hear(leave(START + 200_000_000), .Full)
+    assert !g.is_moving()
+    for i in 0..10 { let _ = g.hear(stroke(-8, START + i * 8_000_000), .Full) }
+    let _ = g.hear(leave(START + 80_000_000), .Full)
+    assert !g.is_moving()
+}
+
+test "a press or a key ends the motion where it is" {
+    let g = Glide {}
+    let _ = g.hear(notch(-384, START), .Full)
+    g.halt()
+    assert g.step(START + FRAME) is .None
+    assert g.due() is .None
+}
+
+test "a step is not cut again, and a system that runs on by itself is left alone" {
+    let g = Glide {}
+    let _ = g.hear(notch(-384, START), .Full)
+    let next = g.step(START + FRAME) ?? notch(0, START)
+    assert next.b != 0
+    assert now_by(mut g, next, .Full) == next.b
+    assert g.is_moving()
+}

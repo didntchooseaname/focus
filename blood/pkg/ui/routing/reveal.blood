@@ -1,0 +1,105 @@
+/// The keyboard reaches what a scroll hides, and the scroll follows it.
+namespace ui.engine
+
+/// Room left between a control and the edge of its viewport, for its focus ring.
+priv const REVEAL_MARGIN: f32 = 8.0
+
+/// `1/64 pt`, the unit of `ui.resolve_scroll_offset`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn to_64ths(pt: f32) -> i64 { if std.f32.is_finite(pt) { std.f32.round(pt * 64.0).to_i64() } else { 0 } }
+
+/// Moves the scrolls around node `i` as little as shows it, the innermost first. True when one moved.
+@budget(max_heap_allocs: 0)
+fn reveal_node(d: Decl, laid: Laid, mut e: Ephemera, i: u64, t_ns: u64) -> bool {
+    let tall = laid.target[i].h
+    // The top of the node in the content of the scroll that is reached, once those inside have moved.
+    let y = laid.target[i].y
+    let moved = false
+    loop (p: u32 = d.parent[i]) {
+        if p == ui.NO_NODE { break () }
+        let k = p.to_u64()
+        if d.kind[k] is .Scroll {
+            let id = d.id[k]
+            let range = laid_scroll_range(d, laid, k, id)
+            let (top, _) = inset_span(laid.target[k].y, laid.target[k].h, border_w_of(d, k))
+            let was = e.scroll_at(id, t_ns).x
+            let start = y - top
+            let to = ui.resolve_scroll_offset(to_64ths(was), to_64ths(range.height), to_64ths(range.height + range.most),
+                ui.ScrollTo { target_start: to_64ths(start), target_len: to_64ths(tall), margin: to_64ths(REVEAL_MARGIN) })
+            // A control taller than the viewport that fills it shows as much as it can.
+            let fills = start <= was && start + tall >= was + range.height
+            if !fills && to != to_64ths(was) && e.scroll_by(id, to.to_f32() / 64.0 - was, range.most, t_ns) { moved = true }
+            y = y - e.scroll_at(id, t_ns).x
+        }
+        continue(d.parent[k])
+    }
+    moved
+}
+
+/// Whether only scrolls hide node `i`: it takes the focus and shows once they have moved.
+@budget(max_heap_allocs: 0)
+priv fn is_scrolled_out(d: Decl, laid: Laid, s: Shown, i: u64) -> bool {
+    if !is_focusable_node(d, i) || !(s.alpha[i] > 0.0) || !std.f32.is_finite(s.alpha[i]) { return false }
+    let out = clip_to(s.clip[i], s.presented[i])
+    if out.w > 0.0 && out.h > 0.0 { return false }
+    if has_any_disabled(d) && is_disabled_node(d, i) { return false }
+    let at = laid.target[i]
+    // What has no size of its own shows nowhere, however far its scroll goes.
+    if !(at.w > 0.0 && at.h > 0.0) { return false }
+    let scroll = Option<u64>.None
+    loop (p: u32 = d.parent[i]) {
+        if p == ui.NO_NODE { break () }
+        let k = p.to_u64()
+        let is_scroll = d.kind[k] is .Scroll
+        if is_scroll || d.clips_children(k) || d.kind[k] is .List { .. } {
+            let (inner, _) = inner_clip_box(s.style[k], laid.target[k])
+            // A scroll brings the node to its own height, not to its width.
+            at = clip_to(inner, if is_scroll { ui.Rect { y: inner.y, h: inner.h, ..at } } else { at })
+            if !(at.w > 0.0 && at.h > 0.0) { return false }
+        }
+        if is_scroll { scroll = .Some(k) }
+        continue(d.parent[k])
+    }
+    let k = scroll ?? return false
+    let front = clip_to(s.clip[k], s.presented[k])
+    front.w > 0.0 && front.h > 0.0 && !button_covered(d, s, k, front)
+}
+
+/// The control that Tab meets before `next`, the next of those that show: the first of the
+/// declaration after the focus that is only scrolled out.
+@budget(max_heap_allocs: 0)
+fn tab_scrolled_out<Msg>(w: ui.Scene<Msg>, next: ui.Id, reverse: bool) -> Option<ui.authority.Target> {
+    let d = w.slab.v.decl
+    let n = d.len()
+    if n == 0 || n > w.slab.shown.id.len() || n > w.slab.laid.target.len() { return .None }
+    let i = match d.find(w.eph.focus) {
+        .Some(node) if !w.eph.focus.is_none() => node.to_u64()
+        _ => if reverse { 0 } else { n - 1 }
+    }
+    for _ in 0..n {
+        i = if reverse { if i == 0 { n - 1 } else { i - 1 } } else if i + 1 == n { 0 } else { i + 1 }
+        if !next.is_none() && d.id[i] == next { return .None }
+        if is_skipped_by_tab(d, i) || !is_scrolled_out(d, w.slab.laid, w.slab.shown, i) { continue }
+        if focus_right(w, d.id[i]) is .Some(target) { return .Some(target) }
+    }
+    .None
+}
+
+/// What the keyboard would be given with `id`, when it is a live control of this window.
+@budget(max_heap_allocs: 0)
+fn focus_right<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.authority.Target> {
+    let r = w.authority.right(id.bits)?
+    let takes = r.target.action == Action.Press.to_u32() || r.target.action == Action.Field.to_u32()
+    if r.enabled && takes && r.target.window == w.routing.window { .Some(r.target) } else { .None }
+}
+
+/// Scrolls until control `id` shows. True when a scroll moved, which asks for a frame.
+@budget(max_heap_allocs: 0)
+fn reveal<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let i = (w.slab.v.decl.find(id) ?? return false).to_u64()
+    if i >= w.slab.laid.target.len() || !reveal_node(w.slab.v.decl, w.slab.laid, mut w.eph, i, w.now_ns) { return false }
+    w.scroll_moved = true
+    w.pending = w.pending.join(.Paint)
+    true
+}

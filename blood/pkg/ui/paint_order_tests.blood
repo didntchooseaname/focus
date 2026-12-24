@@ -1,0 +1,74 @@
+namespace ui.paint_order_tests
+
+priv const INK: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+/// A node that paints a rect, a triangle and a word on the same place, the word first.
+priv fn order_draw(_s: u8, mut v: ui.View<u8>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        let at = ui.Rect.new(0.0, 0.0, 60.0, 20.0)
+        let _ = v.paint_text("word", ui.PaintText { at, color: INK, font: ui.Font.sized(14.0, 0) })
+        v.tri(ui.engine.tri_solid(0.0, 0.0, 60.0, 0.0, 30.0, 20.0, INK, 1.0, ui.engine.NO_CLIP, 0u32))
+        let _ = v.paint_rect(ui.PaintRect { at, fill: INK })
+    })
+}
+
+test "the words of a node are over its triangles, and these over its rects" {
+    let w = ui.Scene.open<u8>(16, 200.0, 100.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(0u8, mut sh, ui.OutlineText {}, order_draw)
+    let fb = sh.core.fb
+    assert fb.tris.len() == 1 && fb.runs.len() == 1
+    let tri = (std.simd.u32x4.to_array(fb.tris[0].meta)[1] & ui.engine.TRI_BAND_MASK) >> ui.engine.TRI_BAND_SHIFT
+    let rect = (fb.quads[fb.quads.len() - 1].flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+    // All in the first band, which is drawn as rects, triangles and then words.
+    assert rect == 0 && tri == 0 && (fb.runs[0].align & ui.engine.RUN_BANDED) == 0
+}
+
+/// Lines through a box of 60 by 20 points, from corner to corner.
+priv fn many_lines(mut v: ui.View<u64>, key: str, lines: u64) {
+    let (node, from) = ui.canvas_begin(mut v, key, ui.Size { w: 60.0, h: 20.0 })
+    for i in 0..lines {
+        let y = (i % 20).to_f32()
+        v.decl.strokes.push(ui.engine.stroke_inst(0.0, y, 0.0, 0.0, 60.0, 20.0 - y, 0.5, 60.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_LINE, 0u32, INK, 1.0, ui.engine.NO_CLIP))
+        v.decl.canvas_clip.push(ui.Rect.zero())
+        v.decl.drift.push(ui.canvas.Drift.Still)
+    }
+    v.decl.canvases.push(ui.canvas.Rec { node, from, to: v.decl.strokes.len().to_u32(), live: true })
+}
+
+/// A word, then a canvas of `lines` lines on it, then a triangle and a line on that.
+priv fn layers_draw(lines: u64, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }, |mut v| {
+        v.stack("under", ui.Box { w: .Fixed(60.0), h: .Fixed(20.0) }, |mut v| {
+            let _ = v.paint_text("word", ui.PaintText { at: ui.Rect.new(0.0, 0.0, 60.0, 20.0), color: INK, font: ui.Font.sized(14.0, 0) })
+        })
+        many_lines(mut v, "middle", lines)
+        v.stack("over", ui.Box { w: .Fixed(60.0), h: .Fixed(20.0) }, |mut v| {
+            v.tri(ui.engine.tri_solid(0.0, 0.0, 60.0, 0.0, 30.0, 20.0, INK, 1.0, ui.engine.NO_CLIP, 0u32))
+            many_lines(mut v, "line", 1)
+        })
+    })
+}
+
+/// The bands of the word, of the triangle over all, and of each line in the order in which they are drawn.
+priv fn bands_of(lines: u64) -> (u32, u32, Vec<u32>) {
+    let w = ui.Scene.open<u64>(64, 200.0, 100.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(lines, mut sh, ui.OutlineText {}, layers_draw)
+    let fb = sh.core.fb
+    let word: u32 = if (fb.runs[0].align & ui.engine.RUN_BANDED) == 0 { 0 } else { std.f32.to_bits(std.simd.f32x4.to_array(fb.runs[0].clip)[1]) }
+    let tri = (std.simd.u32x4.to_array(fb.tris[0].meta)[1] & ui.engine.TRI_BAND_MASK) >> ui.engine.TRI_BAND_SHIFT
+    (word, tri, [(std.simd.u32x4.to_array(stroke.meta)[2] & ui.engine.STROKE_BAND_MASK) >> ui.engine.STROKE_BAND_SHIFT for stroke in fb.strokes])
+}
+
+test "a canvas of a great many lines is over what comes before it and under what comes after" {
+    for lines in [20u64, ui.canvas.CTX_STROKES, ui.canvas.CTX_STROKES + 1, 2_000] {
+        let (word, tri, strokes) = bands_of(lines)
+        assert strokes.len() == lines + 1
+        let middle = strokes[0]
+        assert word < middle && middle < tri
+        assert strokes.view_of()[..lines].all { band => band == middle } && strokes[lines] == tri
+    }
+}

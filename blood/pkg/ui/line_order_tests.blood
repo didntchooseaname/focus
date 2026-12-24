@@ -1,0 +1,158 @@
+/// The order of a line, where it is cut, and what a live host makes of Arabic and Chinese.
+namespace ui.line_order_tests
+
+priv fn order(text: str, dir: u32) -> Vec<(str, u32)> {
+    let runs: [ui.engine.LineRun; 8] = [ui.engine.LineRun { start: 0u32, len: 0u32, level: 0u32 }; 8]
+    let bytes = std.bytes.of_str(text)
+    let levels: [u8; 64] = [0u8; 64]
+    let (count, _) = ui.engine.order_line(bytes.view_of(), dir, mut levels, mut runs)
+    let out: Vec<(str, u32)> = []
+    for i in 0u64..count {
+        let from = runs[i].start.to_u64()
+        out.push((text[from..from + runs[i].len.to_u64()].clone(), runs[i].level))
+    }
+    out
+}
+
+/// The lines of `text` in a width of `columns` letters, on a host that gives them all one width.
+priv fn lines(text: str, columns: u64) -> u64 needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len().to_u32()
+    let font = ui.Font.sized(13.0, 0u8)
+    let host = ui.engine.HostText.headless()
+    let one = host.line(font, bytes, 0u32, len).h
+    let all = host.wrap(font, bytes, 0u32, len, columns.to_f32() * 7.8 + 0.1).h
+    (all / one).round().to_u64()
+}
+
+test "a Latin word in an Arabic line is read from left to right" {
+    assert order("شغل git هنا", ui.engine.LINE_AUTO) == [(" هنا", 1u32), ("git", 2u32), ("شغل ", 1u32)]
+}
+
+test "a line of an Arabic paragraph is read from right to left even when it starts with a Latin word" {
+    assert order("git هنا", ui.engine.LINE_RTL) == [(" هنا", 1u32), ("git", 2u32)]
+    assert order("git هنا", ui.engine.LINE_AUTO) == [("git ", 0u32), ("هنا", 1u32)]
+}
+
+test "a line of many runs says how many it has when they do not fit" {
+    let text = std.bytes.of_str("a ש b ש c ש d ש e ש f")
+    let levels: [u8; 64] = [0u8; 64]
+    let few: [ui.engine.LineRun; 3] = [ui.engine.LineRun { start: 0u32, len: 0u32, level: 0u32 }; 3]
+    let (count, rtl) = ui.engine.order_line(text.view_of(), ui.engine.LINE_AUTO, mut levels, mut few)
+    assert count == 11
+    assert !rtl
+}
+
+test "a Chinese line is cut between two characters" {
+    provide { ui.WindowHost } {
+        assert lines("一二三四五六七八", 4) == 2
+        assert lines("一二三四五六七八九", 4) == 3
+    }
+}
+
+test "a full stop does not start a line of Chinese, nor does an opening bracket end one" {
+    assert !ui.tokens.cuts_between(0x4E00u32, 0x3002u32)
+    assert !ui.tokens.cuts_between(0x300Cu32, 0x4E00u32)
+    assert ui.tokens.cuts_between(0x3002u32, 0x4E00u32)
+    assert ui.tokens.cuts_between(0x4E00u32, 0x300Cu32)
+}
+
+test "a mark stays with the letter before it" {
+    assert !ui.tokens.cuts_between(0x304Bu32, 0x3099u32)
+    assert !ui.tokens.cuts_between(0x845Bu32, 0xE0100u32)
+}
+
+test "an English word stays whole between Chinese characters" {
+    assert ui.tokens.cuts_between(0x4E00u32, 0x67u32)
+    assert !ui.tokens.cuts_between(0x67u32, 0x69u32)
+    provide { ui.WindowHost } {
+        assert lines("一二git三", 4) == 2
+    }
+}
+
+test "an English line is cut at its spaces only" {
+    provide { ui.WindowHost } {
+        assert lines("one two", 5) == 2
+        assert lines("one-two", 7) == 1
+    }
+}
+
+/// A window that no screen shows, on the real host.
+priv fn live() -> ui.Window needs { ui.WindowHost } {
+    let window = ui.Window.open(240.0, 100.0, "line-order", .Dark, .Headless {})
+    assert window.is_open()
+    window
+}
+
+/// Asks for `text` until the host has looked for the fonts it lacks, two seconds at most.
+priv fn settled(window: ui.Window, text: str) -> f32 needs { ui.WindowHost } {
+    let before = ui.WindowHost.font_epoch(window.core.host_handle())
+    let first = window.measure_text(text, 20.0, 0u8, "")
+    for _ in 0u64..100u64 {
+        if ui.WindowHost.font_epoch(window.core.host_handle()) != before { break }
+        ui.WindowHost.wait(20u64)
+    }
+    let after = window.measure_text(text, 20.0, 0u8, "")
+    assert first > 0.0 && after > 0.0
+    after
+}
+
+test "Arabic letters are measured joined" {
+    provide { ui.WindowHost } {
+        let window = live()
+        defer window.close()
+        let joined = settled(window, "سلام")
+        // The same word written with the letters already joined.
+        let shapes = settled(window, "\u{FEB3}\u{FEFC}\u{FEE1}")
+        assert std.f32.abs(joined - shapes) < 0.5
+    }
+}
+
+test "a Chinese character is as wide before its font is found as after" {
+    provide { ui.WindowHost } {
+        let window = live()
+        defer window.close()
+        let before = window.measure_text("漢字", 20.0, 0u8, "")
+        let after = settled(window, "漢字")
+        assert std.f32.abs(before - 40.0) < 0.5
+        assert std.f32.abs(after - before) < 0.5
+    }
+}
+
+test "the caret goes through a mixed line in the order of its letters" {
+    provide { ui.WindowHost } {
+        let window = live()
+        defer window.close()
+        let _ = settled(window, "شغل git هنا")
+        let text = std.bytes.of_str("شغل git هنا")
+        let stops: Vec<u64> = [0, 2, 4, 6, 7, 8, 9, 10, 11, 13, 15, 17]
+        let xs: Vec<f32> = []
+        assert ui.host_field_offsets(window.core.host_handle(), text, 20.0, 0u64, stops, mut xs) == stops.len()
+        // Arabic goes left, git goes right, then Arabic goes left again to the start of the line.
+        assert xs[0u64] > xs[1u64] && xs[1u64] > xs[2u64] && xs[2u64] > xs[3u64] && xs[3u64] > xs[4u64]
+        assert xs[5u64] < xs[6u64]
+        assert xs[8u64] > xs[9u64] && xs[9u64] > xs[10u64] && xs[10u64] > xs[11u64]
+        assert xs[11u64] == 0.0
+    }
+}
+
+/// How much wider `text` is in a face that spaces its letters than in the same one that does not.
+priv fn more(window: ui.Window, text: str, size: f32) -> f32 needs { ui.WindowHost } {
+    window.measure_text(text, size, ui.FACE_USER + 1u8, "") - window.measure_text(text, size, ui.FACE_USER, "")
+}
+
+test "a face says how far apart its letters are, by their size" {
+    provide { ui.WindowHost } {
+        let window = live()
+        defer window.close()
+        let file = "focus/tools/fixtures/fonts/Inter-Regular.ttf"
+        assert window.font(ui.FACE_USER, file, 0u8)
+        assert window.font(ui.FACE_USER + 1u8, file, 0u8, ui.FaceSpacing { small: 0.1, large: -0.05, large_from: 24.0 })
+        assert std.f32.abs(more(window, "bébé", 20.0) - 4.0 * 2.0) < 0.1
+        assert std.f32.abs(more(window, "bébé", 24.0) + 4.0 * 1.2) < 0.1
+        // A mark does not count as a letter, and the letters of another face keep their places.
+        assert std.f32.abs(more(window, "o\u{303}", 20.0) - 2.0) < 0.1
+        let _ = settled(window, "سلام")
+        assert more(window, "سلام", 20.0) == 0.0
+    }
+}

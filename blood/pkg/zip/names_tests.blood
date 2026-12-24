@@ -1,0 +1,102 @@
+/// The names of entries that are not in UTF-8.
+namespace zip
+
+/// An archive of stored entries, `x` each, with these names and these central extra fields.
+priv fn named_all(names: Vec<Vec<u8>>, flags: u16, extra: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let crc = std.hash.crc32(b"x")
+    let starts: Vec<u64> = []
+    for name in names {
+        starts.push(out.len())
+        out.push_u32_le(SIG_LOCAL)
+        push_header(mut out, name.len(), flags, crc, 0)
+        out.push_bytes(name)
+        out.push_bytes(b"x")
+    }
+    let directory = out.len()
+    for at in 0..names.len() {
+        out.push_u32_le(SIG_CENTRAL)
+        out.push_u16_le(20)
+        push_header(mut out, names[at].len(), flags, crc, extra.len())
+        for _ in 0..5 { out.push_u16_le(0) }
+        out.push_u32_le(starts[at].to_u32())
+        out.push_bytes(names[at])
+        out.push_bytes(extra)
+    }
+    let size = out.len() - directory
+    out.push_u32_le(SIG_EOCD)
+    for field in [0u16, 0, names.len().to_u16(), names.len().to_u16()] { out.push_u16_le(field) }
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(directory.to_u32())
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, name: u64, flags: u16, crc: u32, extra: u64) {
+    for field in [20u16, flags, 0, 0, 33] { out.push_u16_le(field) }
+    for field in [crc, 1, 1] { out.push_u32_le(field) }
+    out.push_u16_le(name.to_u16())
+    out.push_u16_le(extra.to_u16())
+}
+
+priv fn named(name: [u8], flags: u16, extra: [u8]) -> Vec<u8> { named_all([name.to_vec()], flags, extra) }
+
+/// The Unicode Path field of a header whose name has this checksum.
+priv fn unicode_field(crc: u32, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0xcafe)
+    out.push_u16_le(2)
+    out.push_u16_le(0)
+    out.push_u16_le(EXTRA_UNICODE_PATH)
+    out.push_u16_le((name.len() + 5).to_u16())
+    out.push_byte(1)
+    out.push_u32_le(crc)
+    out.push_bytes(name)
+    out.into_vec()
+}
+
+priv fn name_read(wire: Vec<u8>) -> Result<str, Error> {
+    let archive = try Archive.from_bytes(wire)
+    match archive {
+        .Ok(a) => .Ok(a.entries()[0].path.clone())
+        .Err(e) => .Err(e)
+    }
+}
+
+test "a name that is not in UTF-8 is read as CP437, and its entry is found by the name it was given" {
+    let raw: [u8] = ['r', 0x82, 's', 'u', 'm', 0x82, '/', 0x80, 0xff, 0xe1]
+    let archive = Archive.from_bytes(named(raw, 0, []))?
+    assert archive.entries()[0].path == "résumé/Ç\u{a0}ß"
+    assert archive.find("résumé/Ç\u{a0}ß") is .Some(0)
+    assert archive.bytes("résumé/Ç\u{a0}ß", Options.default())? == b"x"
+    let again = Archive.from_bytes(archive.to_bytes())?
+    assert again.find("résumé/Ç\u{a0}ß") is .Some(0)
+}
+
+test "a name in UTF-8 is read as such, with or without the flag that says it" {
+    assert name_read(named("é.md", 0, [])) is .Ok("é.md")
+    assert name_read(named("é.md", FLAG_UTF8, [])) is .Ok("é.md")
+    assert name_read(named([0x82], FLAG_UTF8, [])) is .Err(.InvalidName { len: 1 })
+}
+
+test "the Unicode field gives the name when it was made for the header" {
+    let raw: [u8] = b"????.md"
+    assert name_read(named(raw, 0, unicode_field(std.hash.crc32(raw), "заметка.md"))) is .Ok("заметка.md")
+    assert name_read(named(raw, 0, unicode_field(1, "заметка.md"))) is .Ok("????.md")
+    assert name_read(named(raw, 0, unicode_field(std.hash.crc32(raw), [0xff, 0xfe]))) is .Ok("????.md")
+    assert name_read(named(raw, 0, unicode_field(std.hash.crc32(raw), b"a\0b"))) is .Ok("????.md")
+    assert name_read(named(raw, 0, unicode_field(std.hash.crc32(raw), b""))) is .Ok("????.md")
+    let cut = unicode_field(std.hash.crc32(raw), "заметка.md")
+    cut.truncate(12)
+    assert name_read(named(raw, 0, cut)) is .Ok("????.md")
+}
+
+test "a name that is too long once decoded is refused" {
+    let raw: Vec<u8> = Vec.filled(40_000, 0xb0u8)
+    assert name_read(named(raw, 0, [])) is .Err(.InvalidName { len: 40_000 })
+}
+
+test "two names that decode to the same one are refused" {
+    let archive = try Archive.from_bytes(named_all([[0x82], std.bytes.of_str("é")], 0, []))
+    assert archive is .Err(.DuplicateEntry)
+}

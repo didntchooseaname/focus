@@ -1,0 +1,158 @@
+/// The shape of the pointer, chosen from what is under it.
+namespace ui.engine
+
+/// What `View.cursor` and `View.cursor_at` say: the shape over a node, or over a part of it in its
+/// own points.
+@derive(Copy)
+pub struct CursorMark { intent: ui.CursorIntent, part: Option<ui.Rect> = .None }
+
+/// The shape that was last chosen, and what it was chosen for.
+@derive(Copy)
+pub struct PointerShape {
+    x: f32 = -1.0
+    y: f32 = -1.0
+    intent: ui.CursorIntent = .Default
+    /// A press holds the pointer: the shape stays the one of what was pressed.
+    is_held: bool = false
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn holds_point(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x - r.x < r.w && y - r.y < r.h
+}
+
+/// What node `i` asks for at a point given in its own points: the last of its parts that holds the
+/// point, or else its own shape.
+@budget(max_heap_allocs: 0)
+priv fn asked_cursor(d: Decl, i: u64, x: f32, y: f32) -> Option<ui.CursorIntent> {
+    let part = Option<ui.CursorIntent>.None
+    let whole = Option<ui.CursorIntent>.None
+    let n = d.marks.len()
+    loop (k: u64 = mark_lower_bound(d, i.to_u32())) {
+        if k >= n || d.marks[k].node.to_u64() != i { break () }
+        if d.marks[k].cursor is .Some(mark) {
+            match mark.part {
+                .Some(at) => if holds_point(at, x, y) { part = .Some(mark.intent) }
+                .None => whole = .Some(mark.intent)
+            }
+        }
+        continue(k + 1)
+    }
+    if part is .Some(_) { part } else { whole }
+}
+
+/// Whether node `i` stops the pointer: what is seen or can be pressed there. A container that shows
+/// nothing lets it through to what is under it, and so does an ornament.
+@budget(max_heap_allocs: 0)
+priv fn stops_pointer(d: Decl, s: Shown, i: u64) -> bool {
+    let k = d.kind[i]
+    if k is .Text | .Icon { return false }
+    let marked = false
+    let n = d.marks.len()
+    loop (m: u64 = mark_lower_bound(d, i.to_u32())) {
+        if m >= n || d.marks[m].node.to_u64() != i { break () }
+        if d.marks[m].decorative { return false }
+        if d.marks[m].cursor is .Some(_) { marked = true }
+        continue(m + 1)
+    }
+    let is_filled = match s.style[i].bg {
+        .Some(color) => color.a > 0.0
+        .None => false
+    }
+    marked || is_filled || is_clickable(d, i, k) || is_modal_backdrop(d, i)
+}
+
+/// The node that the pointer touches: the last one of the overlays, or of the rest when none is there.
+@budget(max_heap_allocs: 0)
+priv fn touched_node(d: Decl, s: Shown, x: f32, y: f32) -> Option<u64> {
+    let below = Option<u64>.None
+    loop (left: u64 = std.num.min<u64>(d.len(), s.presented.len())) {
+        if left == 0 { break below }
+        let i = left - 1
+        if holds_point(s.presented[i], x, y) {
+            let is_above = d.has_overlay && s.style[i].overlay
+            let can_win = is_above || below is .None
+            if can_win && s.alpha[i] > 0.0 && (is_no_clip(s.clip[i]) || holds_point(s.clip[i], x, y)) && stops_pointer(d, s, i) {
+                if is_above || !d.has_overlay { break .Some(i) }
+                below = .Some(i)
+            }
+        }
+        continue(i)
+    }
+}
+
+/// The shape for a point of the window: what the node there or the nearest one around it asks for.
+/// Without a word, a field has the text shape and what can be pressed has the hand.
+@budget(max_heap_allocs: 0)
+fn cursor_under(d: Decl, s: Shown, x: f32, y: f32) -> ui.CursorIntent {
+    let start = touched_node(d, s, x, y) ?? return .Default
+    loop (i: u64 = start) {
+        if asked_cursor(d, i, x - s.presented[i].x, y - s.presented[i].y) is .Some(intent) { break intent }
+        if d.kind[i] is .Button || (d.has_routes && d.msg[i] is .Some(_)) {
+            break if is_disabled_node(d, i) { .Default } else if field_flags(d, i).1 { .Text } else { .Pointer }
+        }
+        let p = d.parent[i]
+        if p == ui.NO_NODE { break .Default }
+        continue(p.to_u64())
+    }
+}
+
+/// Whether a press has the pointer until it ends: a drag, a node that took the press, or a
+/// selection in a field.
+@budget(max_heap_allocs: 0)
+priv fn is_pointer_held(e: Ephemera) -> bool {
+    let selects = match e.grip {
+        .Some(pick) => pick.target.action == Action.Field.to_u32()
+        .None => false
+    }
+    e.drag is .Some(_) || e.input_grip is .Some(_) || selects
+}
+
+namespace ui
+
+/// The shape of the pointer over the target node (open container, just-closed container, or leaf)
+/// and over what is inside it that asks for none itself. `Grab` closes to `Grabbing` by itself while
+/// a press holds the node.
+pub fn View.cursor<Msg>(mut v: ui.View<Msg>, intent: ui.CursorIntent) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    push_cursor(mut v, node, ui.engine.CursorMark { intent })
+}
+
+/// `View.cursor` for the part `at` of the open container, in its own points like the `at` of
+/// `View.paint_text`: the links of a paragraph that is painted as one node. A part counts before the
+/// node, and the last part that holds the pointer before the others.
+pub fn View.cursor_at<Msg>(mut v: ui.View<Msg>, at: ui.Rect, intent: ui.CursorIntent) {
+    let .Some(node) = ui.engine.enclosing_node(v) else { return }
+    push_cursor(mut v, node, ui.engine.CursorMark { intent, part: .Some(at) })
+}
+
+priv fn push_cursor<Msg>(mut v: ui.View<Msg>, node: u32, cursor: ui.engine.CursorMark) {
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, cursor: .Some(cursor), flags: 0u8, value_at: 0u32, value_len: 0u32
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// The shape that the pointer takes now, or none while there is no pointer over the window.
+/// `is_drawn` says that a frame moved things since the last call; without it, a pointer that did not
+/// move is answered from what is known.
+@budget(max_heap_allocs: 0)
+fn Scene.follow_pointer<Msg>(mut w: Scene<Msg>, is_drawn: bool) -> Option<ui.CursorIntent> {
+    let (x, y) = (w.eph.pointer_x, w.eph.pointer_y)
+    if !(w.eph.pointer is .Hovers) { return .None }
+    let is_held = ui.engine.is_pointer_held(w.eph)
+    let known = w.pointer_shape
+    let rests = !is_drawn && known.x == x && known.y == y
+    if is_held == known.is_held && (is_held || rests) { return .Some(known.intent) }
+    let under = ui.engine.cursor_under(w.slab.v.decl, w.slab.shown, x, y)
+    let intent: ui.CursorIntent = if is_held && under == .Grab { .Grabbing } else { under }
+    w.pointer_shape = ui.engine.PointerShape { x, y, intent, is_held }
+    .Some(intent)
+}
+
+/// Gives the pointer of the window the shape of `Scene.follow_pointer`.
+@budget(max_heap_allocs: 0)
+fn Scene.show_pointer<Msg>(mut w: Scene<Msg>, mut sh: ui.Window, is_drawn: bool) needs { ui.WindowHost } {
+    if w.follow_pointer(is_drawn) is .Some(intent) { let _ = sh.set_cursor(intent.to_pointer_cursor()) }
+}

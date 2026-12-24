@@ -1,0 +1,252 @@
+namespace ui.reveal_tests
+
+@derive(Eq, Show, Copy)
+priv enum Msg { Pick(u64), Jump(ui.Id) }
+
+/// A button, a scroll of ten 24-point rows in a 100-point viewport with a nested one at its end, and
+/// a button below. `folded` rows sit in a box of no height: no scroll can show them.
+@derive(Copy)
+priv struct Rows { priv last: u64 = 99, priv folded: bool = false, priv veiled: bool = false, priv tall: bool = false }
+
+priv fn row(mut v: ui.View<Msg>, name: str, n: u64) {
+    v.button_box(name, name, .Fixed(80.0), .Fixed(24.0), ui.StyleId.none(), Msg.Pick(n))
+}
+
+priv fn rows_draw(s: Rows, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("page", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            row(mut v, "top", 0)
+            v.scroll("list", ui.Box { w: .Fill, h: .Fixed(100.0) }, |mut v| {
+                for n in 1..11u64 { row(mut v, "r$n", n) }
+                if s.folded {
+                    let shut = v.style(ui.Style { clip_children: true })
+                    v.col("fold", ui.Box { w: .Fill, h: .Fixed(0.0), style: shut }, |mut v| { row(mut v, "in", 50) })
+                }
+                v.scroll("inner", ui.Box { w: .Fill, h: .Fixed(50.0) }, |mut v| {
+                    for n in 11..16u64 { row(mut v, "r$n", n) }
+                })
+                if s.tall { v.button_box("tall", "tall", .Fill, .Fixed(300.0), ui.StyleId.none(), Msg.Pick(60)) }
+            })
+            row(mut v, "end", 98)
+        })
+        if s.veiled {
+            let modal = v.style(ui.Style { overlay: true })
+            v.stack("veil", ui.Box { w: .Fill, h: .Fill, style: modal }, |mut v| { row(mut v, "ok", 97) })
+        }
+    })
+}
+
+priv fn rows_on(mut s: Rows, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Pick(n) => s.last = n
+        .Jump(id) => cmds.focus(id)
+    }
+    cmds
+}
+
+priv fn list() -> ui.Id { ui.key("root").child("page").child("list") }
+
+priv fn open(s: Rows, mut sh: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    w.prefer(ui.MotionPref.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rows_draw)
+    w
+}
+
+/// Tab, and the frame that the window draws after it.
+priv fn tab(mut w: ui.Scene<Msg>, mut s: Rows, mut sh: ui.FakeShell, back: bool) {
+    w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: back } }, rows_draw, rows_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, rows_draw) }
+}
+
+/// Whether `id` shows whole in the viewport of `scroll`.
+priv fn shows_in(w: ui.Scene<Msg>, id: ui.Id, scroll: ui.Id) -> bool {
+    let at = w.slab.shown.presented[w.slab.shown.find(id) ?? return false]
+    let room = w.slab.shown.presented[w.slab.shown.find(scroll) ?? return false]
+    at.y >= room.y && at.y + at.h <= room.y + room.h
+}
+
+test "Tab visits every control of a scroll in declaration order and brings each into view; Shift+Tab walks back" {
+    let (s, sh) = (Rows {}, ui.FakeShell {})
+    let w = open(s, mut sh)
+    let inner = list().child("inner")
+    let stops: Vec<ui.Id> = [ui.key("root").child("page").child("top")]
+    for n in 1..11u64 { stops.push(list().child("r$n")) }
+    for n in 11..16u64 { stops.push(inner.child("r$n")) }
+    stops.push(ui.key("root").child("page").child("end"))
+    for i in 0..stops.len() {
+        tab(mut w, mut s, mut sh, false)
+        assert w.eph.focus == stops[i]
+        if i >= 1 && i <= 15 { assert shows_in(w, stops[i], list()) }
+        if i >= 11 && i <= 15 { assert shows_in(w, stops[i], inner) }
+    }
+    for k in 1..stops.len() {
+        tab(mut w, mut s, mut sh, true)
+        let i = stops.len() - 1 - k
+        assert w.eph.focus == stops[i]
+        if i >= 1 && i <= 15 { assert shows_in(w, stops[i], list()) }
+    }
+    // Enter presses the control the scroll came to.
+    tab(mut w, mut s, mut sh, true)
+    tab(mut w, mut s, mut sh, true)
+    w.input_with(mut s, ui.Input.Key { key: .Enter }, rows_draw, rows_on)
+    assert s.last == 15
+}
+
+test "Tab goes on from the focus after the wheel has scrolled it out" {
+    let (s, sh) = (Rows {}, ui.FakeShell {})
+    let w = open(s, mut sh)
+    for _ in 0..2 { tab(mut w, mut s, mut sh, false) }
+    assert w.eph.focus == list().child("r1")
+    w.input_with(mut s, ui.Input.Wheel { x: 10.0, y: 60.0, dy: 120.0 }, rows_draw, rows_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, rows_draw) }
+    tab(mut w, mut s, mut sh, false)
+    assert w.eph.focus == list().child("r2") && shows_in(w, w.eph.focus, list())
+}
+
+test "Effect.Focus brings a control into view through nested scrolls" {
+    let (s, sh) = (Rows {}, ui.FakeShell {})
+    let w = open(s, mut sh)
+    let id = list().child("inner").child("r15")
+    ui.dispatch_with(mut w, mut s, Msg.Jump(id), rows_draw, rows_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, rows_draw) }
+    assert w.eph.focus == id
+    assert shows_in(w, id, list().child("inner")) && shows_in(w, id, list())
+}
+
+test "a control taller than the viewport is brought to its start once, and stays while it fills it" {
+    let (s, sh) = (Rows { tall: true }, ui.FakeShell {})
+    let w = open(s, mut sh)
+    let tall = list().child("tall")
+    ui.dispatch_with(mut w, mut s, Msg.Jump(tall), rows_draw, rows_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, rows_draw) }
+    let start = w.eph.scroll_of(list())
+    assert w.eph.focus == tall && start == 10.0 * 24.0 + 50.0 - 8.0
+    w.input_with(mut s, ui.Input.Wheel { x: 10.0, y: 60.0, dy: 50.0 }, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut s, Msg.Jump(tall), rows_draw, rows_on)
+    assert w.eph.scroll_of(list()) == start + 50.0
+}
+
+test "Tab passes a control that no scroll can show, and one that an overlay covers" {
+    let (s, sh) = (Rows { folded: true }, ui.FakeShell {})
+    let w = open(s, mut sh)
+    for _ in 0..12 { tab(mut w, mut s, mut sh, false) }
+    assert w.eph.focus == list().child("inner").child("r11")
+
+    let (s, sh) = (Rows { veiled: true }, ui.FakeShell {})
+    let w = open(s, mut sh)
+    for _ in 0..3 {
+        tab(mut w, mut s, mut sh, false)
+        assert w.eph.focus == ui.key("root").child("veil").child("ok")
+    }
+    assert w.eph.scroll_of(list()) == 0.0
+}
+
+test "a control that shows already leaves the scroll where it is, and a warm Tab allocates nothing" {
+    let (s, sh) = (Rows {}, ui.FakeShell {})
+    let w = open(s, mut sh)
+    for _ in 0..3 { tab(mut w, mut s, mut sh, false) }
+    assert w.eph.focus == list().child("r2") && w.eph.scroll_of(list()) == 0.0
+    for _ in 0..34 { tab(mut w, mut s, mut sh, false) }
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..34 { tab(mut w, mut s, mut sh, false) }
+    assert std.perf.heap_allocs() == a0
+}
+
+priv fn flat_draw(_s: Rows, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.scroll("list", ui.Box { h: .Fixed(100.0) }) { mut v =>
+            row(mut v, "before", 1)
+            v.scroll("flat", ui.Box { h: .Fixed(0.0) }) { mut v => v.on_input { move _e => .Pass } }
+            v.button_box("none", "none", .Fixed(80.0), .Fixed(0.0), ui.StyleId.none(), .Pick(2))
+            row(mut v, "after", 3)
+        }
+    }
+}
+
+test "Tab passes a control of a scroll that has no height" {
+    let (s, sh) = (Rows {}, ui.FakeShell {})
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, flat_draw)
+    for name in ["before", "after", "before"] {
+        w.input_with(mut s, ui.Input.Key { key: .Tab }, flat_draw, rows_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, flat_draw) }
+        assert w.eph.focus == ui.key("root").child("list").child(name)
+    }
+}
+
+/// Rows to press: one outside a scroll, then three in it, each with another inside. The `late` one comes
+/// with the message that gives it the focus.
+@derive(Copy)
+priv struct Presses { priv is_late: bool = false }
+
+priv fn pressed(mut v: ui.View<Msg>, name: str, n: u64) {
+    v.row(name, ui.Box { w: .Fixed(120.0), h: .Fixed(24.0) }) { mut v =>
+        v.on_click(.Pick(n))
+        v.row("inside", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v => v.on_click(.Pick(n + 100)) }
+    }
+}
+
+priv fn presses_draw(s: Presses, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        pressed(mut v, "top", 0)
+        v.scroll("list", ui.Box { h: .Fixed(48.0) }) { mut v =>
+            for n in 1..4u64 {
+                // More than what a scroll shows around the row that has the focus.
+                v.spacer("gap$n", .Fill, .Fixed(40.0))
+                pressed(mut v, "r$n", n)
+            }
+        }
+        if s.is_late {
+            pressed(mut v, "late", 4)
+            v.row("off", ui.Box { h: .Fixed(24.0) }) { mut v =>
+                v.on_click(.Pick(5))
+                v.describe(ui.DISABLED, "")
+            }
+            v.row("still", ui.Box { h: .Fixed(24.0) }) { mut _v => }
+        }
+    }
+}
+
+priv fn presses_on(mut s: Presses, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Jump(id) {
+        s.is_late = true
+        cmds.focus(id)
+    }
+    cmds
+}
+
+test "Effect.Focus reaches a row to press that the same message draws, and no other row" {
+    let root = ui.key("root")
+    for (name, takes) in [("late", true), ("off", false), ("still", false)] {
+        let (s, sh) = (Presses {}, ui.FakeShell {})
+        let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, presses_draw)
+        ui.dispatch_with(mut w, mut s, Msg.Jump(root.child(name)), presses_draw, presses_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, presses_draw) }
+        assert w.eph.focus == (if takes { root.child(name) } else { ui.Id.none() })
+    }
+}
+
+test "Tab stops once on each row to press, on the one inside it, and on those that a scroll hides" {
+    let (s, sh) = (Presses {}, ui.FakeShell {})
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    w.prefer(ui.MotionPref.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, presses_draw)
+    let (root, list) = (ui.key("root"), ui.key("root").child("list"))
+    let stops: Vec<ui.Id> = []
+    for row in [root.child("top"), list.child("r1"), list.child("r2"), list.child("r3")] {
+        stops.push(row)
+        stops.push(row.child("inside"))
+    }
+    for back in [false, true] {
+        for k in 0..stops.len() {
+            w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: back } }, presses_draw, presses_on)
+            while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, presses_draw) }
+            // The first Tab back goes around, from the first row to the last.
+            assert w.eph.focus == stops[if back { stops.len() - 1 - k } else { k }]
+        }
+        w.input_with(mut s, ui.Input.Focus { id: if back { ui.Id.none() } else { stops[0] } }, presses_draw, presses_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut sh, ui.OutlineText {}, presses_draw) }
+    }
+}

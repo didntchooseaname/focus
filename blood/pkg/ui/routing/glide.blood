@@ -1,0 +1,162 @@
+/// `Glide`: what a scroll has left to do once the hand is still. A notch of a wheel moves the content by a part at
+/// once and by the rest over the next frames, and fingers that leave a touchpad at speed let it run on and slow
+/// down. The steps are sent as scrolls of their own, so that everything that hears a wheel moves the same way.
+namespace ui.engine
+
+/// The time in which what is left of a notch falls to a third: nine tenths of it are done in 100 ms.
+priv const GLIDE_MS: f32 = 40.0
+/// How far into the glide the first step already is, so that the content answers in the frame of the notch.
+priv const HEAD_START_MS: f32 = 16.0
+/// What is left goes in one step under this, in the unit of the wire.
+priv const SETTLED: f32 = 8.0
+
+/// How much of its speed a run loses in a second, as the power of e.
+priv const FRICTION: f32 = 4.0
+/// The speeds, in points a second, under which nothing runs on, and at which a run ends; and the highest one.
+priv const RUN_FROM: f32 = 150.0
+priv const RUN_UNTIL: f32 = 12.0
+priv const RUN_MOST: f32 = 8000.0
+/// The speed of the fingers is that of their last moments, and none if they rested before they left.
+priv const HEARD_FOR: u64 = 100_000_000
+priv const RESTED: u64 = 50_000_000
+/// A frame that took longer moves no farther than one of this length.
+priv const LONGEST_STEP: u64 = 50_000_000
+/// The time between two steps when nothing else draws the window.
+priv const STEP_EVERY: u64 = 16_000_000
+/// Points on the wire.
+priv const WIRE: f32 = 16.0
+
+@derive(Copy)
+priv enum Motion {
+    Still
+    /// How much of the notches is left.
+    Gliding { x: f32, y: f32 }
+    /// The speed, a second, and what the last steps had under a unit of the wire.
+    Running { x: f32, y: f32, rest_x: f32, rest_y: f32 }
+}
+
+@derive(Copy)
+priv struct Moved { priv at: u64, priv x: f32, priv y: f32 }
+
+pub struct Glide {
+    priv motion: Motion = .Still
+    priv last: u64 = 0
+    /// The keys that were held, as the wire says them.
+    priv mods: u32 = 0
+    /// What the fingers did last, the oldest first.
+    priv moves: Vec<Moved> = []
+}
+
+pub fn Glide.is_moving(g: Glide) -> bool { !(g.motion is .Still) }
+
+/// When the next step is due, if one is.
+pub fn Glide.due(g: Glide) -> Option<u64> { if g.is_moving() { .Some(g.last + STEP_EVERY) } else { .None } }
+
+/// Ends the motion where it is, as a press or a key does.
+pub fn Glide.halt(mut g: Glide) {
+    g.motion = .Still
+    g.moves.clear()
+}
+
+/// What of a scroll `ev` is to be done now. None when it is only added to what is under way.
+pub fn Glide.hear(mut g: Glide, ev: HostEvent, pref: ui.MotionPref) -> Option<HostEvent> {
+    // Steps of a glide, and those of a system that has its own.
+    if ui.engine.wheel_momentum_phase(ev.mods) != .None { return .Some(ev) }
+    if pref != .Full {
+        g.halt()
+        return .Some(ev)
+    }
+    if ui.engine.wheel_precise(ev.mods) { return g.hear_fingers(ev) }
+    g.moves.clear()
+    let held = ui.engine.mac_mods(ev.mods)
+    // With these a wheel changes a size, one step a notch.
+    if held.cmd || held.ctrl {
+        g.motion = .Still
+        return .Some(ev)
+    }
+    let (x, y) = (ev.a.to_f32(), ev.b.to_f32())
+    g.mods = ev.mods
+    if g.motion is .Gliding { x: left_x, y: left_y } {
+        g.motion = .Gliding { x: joined(left_x, x), y: joined(left_y, y) }
+        return .None
+    }
+    let share = share_after(HEAD_START_MS)
+    let (first_x, first_y) = (std.f32.round(x * share), std.f32.round(y * share))
+    g.motion = .Gliding { x: x - first_x, y: y - first_y }
+    g.last = ev.t_ns
+    .Some(step_event(ev.mods, first_x, first_y, ev.t_ns))
+}
+
+/// The scroll to do at `now`, when something is under way.
+pub fn Glide.step(mut g: Glide, now: u64) -> Option<HostEvent> {
+    if !g.is_moving() || now <= g.last { return .None }
+    let took = std.num.min(now - g.last, LONGEST_STEP).to_f32() / 1_000_000.0
+    g.last = now
+    match g.motion {
+        .Still => .None
+        .Gliding { x, y } => {
+            let share = share_after(took)
+            let (by_x, by_y) = (std.f32.round(x * share), std.f32.round(y * share))
+            let is_done = std.num.max(std.f32.abs(x - by_x), std.f32.abs(y - by_y)) < SETTLED
+            g.motion = if is_done { .Still } else { .Gliding { x: x - by_x, y: y - by_y } }
+            .Some(if is_done { step_event(g.mods, x, y, now) } else { step_event(g.mods, by_x, by_y, now) })
+        }
+        .Running { x, y, rest_x, rest_y } => {
+            let kept = std.f32.exp(0.0 - FRICTION * took / 1000.0)
+            let far = (1.0 - kept) / FRICTION
+            let (to_x, to_y) = (x * far + rest_x, y * far + rest_y)
+            let (by_x, by_y) = (std.f32.round(to_x), std.f32.round(to_y))
+            let is_done = std.num.max(std.f32.abs(x), std.f32.abs(y)) * kept < RUN_UNTIL * WIRE
+            g.motion = if is_done { .Still } else { .Running { x: x * kept, y: y * kept, rest_x: to_x - by_x, rest_y: to_y - by_y } }
+            .Some(step_event(g.mods, by_x, by_y, now))
+        }
+    }
+}
+
+/// `std.os.target_os()` where the system does not send the run itself.
+priv const LINUX: u8 = 0
+
+/// Fingers move the content themselves. Once they leave it at speed, it runs on.
+priv fn Glide.hear_fingers(mut g: Glide, ev: HostEvent) -> Option<HostEvent> {
+    if ui.engine.wheel_phase(ev.mods) == .Ended && ev.a == 0 && ev.b == 0 {
+        if std.os.target_os() != LINUX { return .Some(ev) }
+        g.let_run(ev)
+        return .None
+    }
+    g.motion = .Still
+    if !g.moves.is_empty() && ev.t_ns > g.moves[g.moves.len() - 1].at + RESTED { g.moves.clear() }
+    g.moves = [m for m in g.moves if m.at + HEARD_FOR >= ev.t_ns]
+    g.moves.push(Moved { at: ev.t_ns, x: ev.a.to_f32(), y: ev.b.to_f32() })
+    .Some(ev)
+}
+
+priv fn Glide.let_run(mut g: Glide, ev: HostEvent) {
+    let moves = std.mem.take(mut g.moves)
+    g.motion = .Still
+    if moves.len() < 2 { return }
+    let (first, last) = (moves[0].at, moves[moves.len() - 1].at)
+    if last <= first || ev.t_ns > last + RESTED { return }
+    let seconds = (last - first).to_f32() / 1_000_000_000.0
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for m in moves[1..] {
+        x += m.x
+        y += m.y
+    }
+    let speed = std.num.max(std.f32.abs(x), std.f32.abs(y)) / seconds
+    if speed < RUN_FROM * WIRE { return }
+    let slowed = std.num.min(1.0, RUN_MOST * WIRE / speed) / seconds
+    g.motion = .Running { x: x * slowed, y: y * slowed, rest_x: 0.0, rest_y: 0.0 }
+    g.last = ev.t_ns
+    g.mods = ev.mods
+}
+
+/// The part of a glide that `ms` do.
+priv fn share_after(ms: f32) -> f32 { 1.0 - std.f32.exp(0.0 - ms / GLIDE_MS) }
+
+/// A notch more. One the other way starts over: what was left of the first direction is not done.
+priv fn joined(left: f32, more: f32) -> f32 { if left * more < 0.0 { more } else { left + more } }
+
+priv fn step_event(mods: u32, x: f32, y: f32, at: u64) -> HostEvent {
+    let packed = ui.engine.pack_wheel_mods(ui.engine.mac_mods(mods), .None, .Changed, true)
+    HostEvent { kind: ui.engine.EV_SCROLL, mods: packed, a: x.to_i32(), b: y.to_i32(), t_ns: at }
+}
