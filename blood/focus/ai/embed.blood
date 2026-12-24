@@ -1,0 +1,97 @@
+namespace focus.ai
+
+pub const EMBED_BASE_URL: str = "http://127.0.0.1:11434/v1"
+pub const EMBED_MODEL: str = "nomic-embed-text"
+
+priv const EMBED_WITHIN: std.time.Duration = std.time.seconds(120)
+priv const MAX_VECTORS: u64 = 64 << 20
+
+@derive(Copy, Eq, Show)
+pub enum Purpose { Document, Query }
+
+pub struct Embedder { priv config: Config, priv service: EmbedService = .Here }
+
+pub fn Embedder.local(base_url: str, model: str) -> Option<Embedder> {
+    if !is_loopback(base_url) || model.trim().is_empty() { return .None }
+    let config = Config.for_provider(.Compatible, .None)
+    config.base_url = join_url(base_url.trim(), "")
+    config.model = .Some(model.trim())
+    config.timeout = EMBED_WITHIN
+    .Some(Embedder { config: move config })
+}
+
+pub fn Embedder.base_url(e: Embedder) -> view str from { e } { e.config.base_url }
+
+pub fn Embedder.model(e: Embedder) -> str { e.config.model.clone() ?? "" }
+
+pub fn Embedder.service(e: Embedder) -> EmbedService { e.service }
+
+pub fn Embedder.is_online(e: Embedder) -> bool { e.service.is_online() }
+
+pub fn Embedder.identity(e: Embedder) -> str {
+    if !e.is_online() { return e.model() }
+    let spec = e.service.spec()
+    let numbers = if spec.numbers is .Some(count) { " $count" } else { "" }
+    "${spec.id} ${e.base_url()} ${e.model()}$numbers"
+}
+
+@derive(std.Json)
+priv struct Embedder.Body { priv model: str, priv input: Vec<str> }
+
+@derive(std.Json)
+priv struct Embedder.Reply { priv data: Vec<EmbeddedText> }
+
+@derive(std.Json)
+priv struct EmbeddedText {
+    priv index: Option<u64>
+    priv embedding: Vec<f64>
+}
+
+priv fn lead_of(model: str, purpose: Purpose) -> str {
+    if !model.ascii_lower_str().contains("nomic-embed") { return "" }
+    match purpose {
+        .Document => "search_document: "
+        .Query => "search_query: "
+    }
+}
+
+pub fn Embedder.embed(e: Embedder, texts: [str], purpose: Purpose, cancel: std.tasks.CancelSource) -> Vec<Vec<f32>>
+    needs { focus.http.Http, std.sys.Clock } fails { Error }
+{
+    if texts.is_empty() { return [] }
+    if e.is_online() { return embed_online(e, texts, purpose, cancel)? }
+    let lead = lead_of(e.model(), purpose)
+    let body = std.json.encode(Embedder.Body { model: e.model(), input: ["$lead$text" for text in texts] })
+    let answer = start_request(e.config, join_url(e.config.base_url, "/embeddings"), .Post(body), cancel)?
+    defer focus.http.Answer.close(move answer)
+    let text = read_all(mut answer, cancel, MAX_VECTORS)?
+    if answer.status < 200 || answer.status > 299 { fail status_error(answer.status, retry_after(answer), text, e.config.api_key) }
+    read_vectors(text, texts.len())?
+}
+
+priv fn not_vectors(reason: str) -> Error { .Protocol("embeddings: $reason") }
+
+priv fn read_vectors(text: str, count: u64) -> Vec<Vec<f32>> fails { Error } {
+    let reply = decoded<Embedder.Reply>(text, "embeddings")?
+    checked_vectors(reply.data, count)?
+}
+
+priv const MOST_NUMBERS: u64 = 8192
+
+priv fn checked_vectors(given: [EmbeddedText], count: u64) -> Vec<Vec<f32>> fails { Error } {
+    if given.len() != count { fail not_vectors("${given.len()} vectors for $count texts") }
+    let ordered: Vec<Vec<f32>> = [[] for _ in 0..count]
+    let place: u64 = 0
+    for vector in given {
+        let at = vector.index ?? place
+        place += 1
+        if at >= count || !ordered[at].is_empty() { fail not_vectors("two vectors for one text") }
+        if vector.embedding.len() > MOST_NUMBERS { fail not_vectors("a vector of ${vector.embedding.len()} numbers") }
+        let numbers: Vec<f32> = [x.to_f32() for x in vector.embedding]
+        if numbers.is_empty() || numbers.any({ x => !x.is_finite() }) { fail not_vectors("a vector without a length") }
+        ordered[at] = move numbers
+    }
+    let length = ordered[0].len()
+    if ordered.any({ v => v.len() != length }) { fail not_vectors("vectors of unequal length") }
+    ordered
+}

@@ -1,0 +1,101 @@
+namespace focus.ai
+
+@derive(Eq, Show)
+pub enum ToolOutcome {
+    Ok(str)
+    Error(str)
+    Denied
+}
+
+pub shareable service ToolHost {
+    fn specs() -> Vec<ToolSpec>
+    fn call(call: ToolCall, cancel: std.tasks.CancelSource) -> ToolOutcome
+}
+
+@derive(Eq, Show)
+pub enum AgentEvent {
+    Stream(StreamEvent)
+    ToolStarted(ToolCall)
+    ToolFinished { call_id: str, outcome: ToolOutcome }
+    StepLimit
+    TurnFinished
+}
+
+pub const MAX_TOOL_RESULT: u64 = 24_000
+
+priv const LAST_STEP: str = "\n\n[Focus] No tool call is left for this answer. Do not call any tool: answer the user now in Markdown with what you found, and say what remains to be checked."
+
+pub fn run_turn(
+    client: Client, mut messages: Vec<Message>, max_steps: u32, cancel: std.tasks.CancelSource, on_event: (AgentEvent) -> (),
+) -> Usage needs { ToolHost, focus.http.Http, std.sys.Clock } fails { Error } {
+    let specs = ToolHost.specs()
+    let total = Usage {}
+    let left = std.num.max<u32>(max_steps, 1)
+    while left > 0 {
+        if cancel.is_cancelled() { fail Error.Cancelled }
+        left -= 1
+        let request = if left > 0 { ChatRequest { messages: messages.clone(), tools: specs.clone() } } else { last_request(messages, specs) }
+        let answer = client.chat_stream(request, cancel) { event =>
+            if event is .Usage(usage) { total = total.plus(usage) }
+            on_event(.Stream(event.clone()))
+        }?
+        if left == 0 && !answer.tool_calls.is_empty() {
+            answer.tool_calls = []
+            on_event(.StepLimit)
+            if answer.content.trim().is_empty() { break }
+        }
+        let calls = answer.tool_calls.clone()
+        messages.push(move answer)
+        if calls.is_empty() || run_calls(calls, mut messages, cancel, on_event)? is .Stop { break }
+    }
+    on_event(.TurnFinished)
+    total
+}
+
+priv fn last_request(messages: Vec<Message>, specs: Vec<ToolSpec>) -> ChatRequest {
+    let request = ChatRequest { messages: messages.clone() }
+    let count = request.messages.len()
+    if !specs.is_empty() && count > 0 && request.messages[count - 1].role is .Tool {
+        request.messages[count - 1].content.push(LAST_STEP)
+    }
+    request
+}
+
+@derive(Copy, Eq)
+priv enum Turn { Continue, Stop }
+
+priv fn run_calls(calls: Vec<ToolCall>, mut messages: Vec<Message>, cancel: std.tasks.CancelSource, on_event: (AgentEvent) -> ()) -> Turn
+    needs { ToolHost } fails { Error }
+{
+    let turn: Turn = .Continue
+    for call in calls {
+        if turn is .Stop {
+            messages.push(tool_message(call, "Not executed: the user refused a previous action."))
+            continue
+        }
+        if cancel.is_cancelled() { fail Error.Cancelled }
+        on_event(.ToolStarted(call.clone()))
+        let outcome = ToolHost.call(call, cancel)
+        let content = match outcome {
+            .Ok(text) => truncated(text)
+            .Error(text) => "Error: ${truncated(text)}"
+            .Denied => {
+                turn = .Stop
+                "The user refused this action. Do not repeat it unless asked."
+            }
+        }
+        messages.push(tool_message(call, content))
+        on_event(.ToolFinished { call_id: call.id.clone(), outcome: move outcome })
+    }
+    turn
+}
+
+priv fn tool_message(call: ToolCall, content: str) -> Message {
+    Message { role: .Tool, content: content.clone(), tool_call_id: .Some(call.id.clone()) }
+}
+
+priv fn truncated(text: str) -> str {
+    if text.len() <= MAX_TOOL_RESULT { return text.clone() }
+    let end = text.floor_char_boundary(MAX_TOOL_RESULT)
+    "${text[..end]}\n[result truncated: ${text.len() - end} bytes omitted of ${text.len()}]"
+}

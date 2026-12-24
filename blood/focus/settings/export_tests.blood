@@ -1,0 +1,137 @@
+namespace focus.settings
+
+priv const NONE: Option<VaultSettings> = .None
+
+priv fn cutter() -> focus.redact.Redactor fails { regex.Refused } { focus.redact.Redactor.with_key(std.crypto.SipKey.from_bytes([7; 16]))? }
+
+priv fn document(settings: str) -> str { "{\"format\":\"focus-settings\",\"version\":1,\"settings\":$settings}" }
+
+priv fn rust_document() -> str needs { std.sys.Fs } fails { Unreadable, NotFound } {
+    let old = read_document("focus/settings/fixtures/settings.json")? ?? fail NotFound {}
+    let members = members_in(member_at(old, ["ui", "settings"]) ?? fail NotFound {})
+    members.append_move(members_in(member_at(old, ["ui", "vault_settings", "/home/ada/vault"]) ?? fail NotFound {}))
+    document(json_object(members).encode())
+}
+
+priv fn names_in(text: str) -> Vec<str> fails { std.json.Bad } {
+    [name.clone() for (name, _) in members_in(member_at(json(text)?, ["settings"]) ?? .Null)]
+}
+
+test "a document of the version in Rust is read whole" {
+    let text = provide { std.sys.SystemFs } { rust_document()? }
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .Some(VaultSettings {}))
+    let read = imported(text, mut s, mut v)?
+    assert read.refused == [Refused { key: "later.version.key", value: "", why: .Kind }]
+    assert s.general.language == .Some(.English)
+    assert s.appearance.theme is .Dark
+    assert s.appearance.ui_scale == 110.0
+    assert s.files.exclude.len() == 3
+    assert s.ai.provider == .Some(.Anthropic)
+    assert !s.ai.actions.is_empty()
+    assert !s.ai.servers.is_empty()
+    assert !s.shortcuts.overrides.is_empty()
+    assert v is .Some(vault) && vault.sync.enabled
+}
+
+test "what is written is read back as it was, by a version in Rust too" {
+    let text = provide { std.sys.SystemFs } { rust_document()? }
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .Some(VaultSettings {}))
+    let _ = imported(text, mut s, mut v)?
+    let out = exported(s, v, cutter()?)
+    assert out.cut == []
+    let (ours, theirs) = (names_in(out.text)?, names_in(text)?)
+    assert [name.clone() for name in theirs if !ours.contains(name)] == ["later.version.key"]
+    let (s2, v2): (Settings, Option<VaultSettings>) = (Settings {}, .Some(VaultSettings {}))
+    assert imported(out.text, mut s2, mut v2)?.refused == []
+    assert s2 == s
+    assert v2 == v
+}
+
+test "the settings at their default are written and read back" {
+    let out = exported(Settings {}, .Some(VaultSettings {}), cutter()?)
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .Some(VaultSettings {}))
+    s.appearance.theme = .Light
+    assert imported(out.text, mut s, mut v)?.refused == []
+    assert s == Settings { general: General { language: .Some(.System) } }
+    assert v == .Some(VaultSettings {})
+}
+
+test "a document has no secret, whatever the name it hides behind" {
+    let s = Settings {}
+    let v = VaultSettings {}
+    let env: Map<str, str> = Map.new()
+    let key = "sk-proj-${"Ab3dEf7hIj".repeat(4)}"
+    env.insert("TOKEN", "s3cret-value")
+    s.ai.servers = [focus.ai.McpServer.Config { name: "docs", command: "docs", args: ["--api-key", key.clone()], env }]
+    s.ai.instructions = "Use $key when asked."
+    v.sync.repository = "https://ada:$key@git.example.org/notes.git"
+    let out = exported(s, .Some(v), cutter()?)
+    assert !out.text.contains("s3cret-value")
+    assert !out.text.contains(key)
+    assert out.text.contains("TOKEN")
+    assert out.text.contains("git.example.org")
+    assert out.cut == ["ai.preprompt", "ai.mcp_json", "sync.repository"]
+}
+
+test "a document never brings a secret in, nor the trust of a vault" {
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .None)
+    let secrets = r#""ai.key": "sk-hidden", "ai.provider_key": "sk-hidden", "sync.token": "sk-hidden", "general.trusted": ["/tmp"]"#
+    let servers = r#""ai.mcp_json": "[{\"name\":\"docs\",\"command\":\"d\",\"env\":{\"TOKEN\":\"sk-hidden\"}}]""#
+    let text = document("{$secrets, $servers}")
+    let read = imported(text, mut s, mut v)?
+    assert read.taken == 1
+    assert [r.key.clone() for r in read.refused] == ["ai.key", "ai.provider_key", "sync.token", "general.trusted"]
+    assert !"$read".contains("sk-hidden")
+    assert s.ai.servers[0].env.get("TOKEN")? == ""
+    assert s.vaults.trusted == []
+}
+
+test "a value that could not be typed is refused, and what it would change stays" {
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .None)
+    s.ops.folder = Checked.parse("Missions")?
+    let text = document(r#"{"editor.autosave": 99999, "editor.wrap": false, "appearance.theme": 9, "ops.folder": "../up", "ai.base_url": "ftp://x", "ops.library_folders": "Tools\n../up"}"#)
+    let read = imported(text, mut s, mut v)?
+    assert read.taken == 1
+    assert [r.key.clone() for r in read.refused] == ["appearance.theme", "editor.autosave", "ops.folder", "ops.library_folders[1]", "ai.base_url"]
+    assert read.refused[1].why == .Bounds { low: 200.0, high: 5000.0, unit: .Some(.Milliseconds) }
+    assert !s.editor.wrap
+    assert s.ops.folder.text() == "Missions"
+    assert s.ops.library_folders == []
+    assert s.ai.endpoint(.DeepSeek).base_url is .None
+}
+
+test "the language of the answers goes in a document and comes back, and an older version reads those it knows" {
+    for (language, reply, fixed) in [(ReplyLanguage.Question, 3u64, 0u64), (.Interface, 0, 0), (.Note, 1, 0), (.English, 2, 0), (.Chinese, 2, 3)] {
+        let s = Settings {}
+        s.ai.reply_language = language
+        let text = exported(s, NONE, cutter()?).text
+        let written = member_at(json(text)?, ["settings"]) ?? .Null
+        assert member_at(written, ["ai.reply_language"]) == .Some(std.json.Value.from_u64(reply)) && member_at(written, ["ai.reply_language_fixed"]) == .Some(std.json.Value.from_u64(fixed))
+        let (back, none) = (Settings {}, NONE)
+        let _ = imported(text, mut back, mut none)?
+        assert back.ai.reply_language == language
+    }
+    let (s, none) = (Settings {}, NONE)
+    let read = imported(document("{\"ai.reply_language\":4}"), mut s, mut none)?
+    assert read.refused.len() == 1 && s.ai.reply_language == .Question
+}
+
+test "what a document does not name stays" {
+    let (s, v): (Settings, Option<VaultSettings>) = (Settings {}, .Some(VaultSettings {}))
+    s.appearance.theme = .Light
+    s.ai.set_endpoint(Endpoint { provider: .OpenAi, model: .Some("gpt-x") })
+    let before = s.clone()
+    let read = imported(document(r#"{"ai.model": "deepseek-v9", "editor.tab_width": 2}"#), mut s, mut v)?
+    assert read.taken == 2
+    assert read.refused == []
+    assert s.appearance == before.appearance
+    assert s.ai.endpoint(.OpenAi).model == .Some("gpt-x")
+    assert s.ai.endpoint(.DeepSeek).model == .Some("deepseek-v9")
+}
+
+test "another file is not a document of settings" {
+    let (s, v) = (Settings {}, NONE)
+    for text in ["nope", "[]", "{\"hello\":1}", "{\"format\":\"focus-settings\",\"version\":2,\"settings\":{}}", "{\"format\":\"focus-settings\",\"version\":1}"] {
+        assert (try imported(text, mut s, mut v)).err() == .Some(NotAnExport {})
+    }
+}

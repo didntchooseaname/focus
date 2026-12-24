@@ -1,0 +1,123 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "List the hosts of an engagement: address, name, operating system, status, open services. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct OpsHostsList {
+    pub engagement: EngagementName
+    pub page: Paged
+}
+
+priv fn ops_hosts_list(a: OpsHostsList, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let notes = focus.ops.hosts_of(m.engagement.folder)
+    let missing = left_out(m, notes.unreadable)
+    if notes.found.is_empty() { return "No hosts\n$missing".trim_end() }
+    let page = page_of(a.page.start, a.page.limit, notes.found.len())
+    let out = std.text.Builder.from_str("${page.total} host(s)\n")
+    for h in notes.found[page.from..page.to] {
+        let services = ["${s.port}/${s.proto} ${s.name}" for s in h.services]
+        let open = if services.is_empty() { "no services" } else { told(m, std.text.join(services, ", ")) }
+        let proofs = [p.name.clone() for p in (try focus.ops.proofs_of(h.path)).ok() ?? []]
+        let found = if proofs.is_empty() { "" } else { ", proofs: ${std.text.join(proofs, " ")}" }
+        out.push_str("${h.ip} (${h.note_name()}): ${told(m, h.os ?? "unknown operating system")}, ${as_type(h.status)}, $open$found\n")
+    }
+    out.push_str(rest_of(page, "hosts", ""))
+    out.push_str(missing)
+    out.finish()
+}
+
+@derive(Arguments)
+@Arguments(about: "Import an existing nmap output (XML, grepable or normal, detected automatically) into an engagement. Known hosts keep their notes. No scan is run. Send `idempotency_key` to retry safely.")
+pub struct OpsImportNmap {
+    pub engagement: EngagementName
+    @Arguments(about: "Complete content of the nmap output.")
+    pub text: str
+    pub keyed: Keyed
+}
+
+priv const LONGEST_SCAN: u64 = 5_000_000
+
+priv fn ops_import_nmap(a: OpsImportNmap, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, focus.ops.Past, std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    if a.text.len() > LONGEST_SCAN {
+        fail Fault.new(.InvalidArgument, "nmap output too long: ${a.text.len()} bytes, at most $LONGEST_SCAN", "text", "Import the scan of fewer hosts at a time.")
+    }
+    let hosts = hosts_in(a.text)?
+    let (name, folder) = (m.engagement.name(), m.engagement.folder.clone())
+    if a.keyed.dry_run == .Dry {
+        let known: Set<str> = Set.new()
+        for h in focus.ops.hosts_of(folder).found { known.insert(h.ip.clone()) }
+        let (new, services): (u64, u64) = (0, 0)
+        for h in hosts {
+            if !known.contains(h.ip) { new += 1 }
+            services += h.services.len()
+        }
+        return dry_run(
+            "ops_import_nmap would import into $name"
+            "${hosts.len()} host(s) read: $new new, ${hosts.len() - new} already known (they keep their notes); $services service(s) in the output\n"
+        )
+    }
+    let path = std.path.join(folder, "Hosts")
+    approve(Proposal { tool: "ops_import_nmap", path: path.clone(), after: "import ${hosts.len()} host(s)" }, cancel)?
+    let done = kept(try imported(folder, hosts))?
+    look_at(t, path)
+    let (created, updated) = (std.text.join(done.created, ", "), std.text.join(done.updated, ", "))
+    "nmap import: ${hosts.len()} host(s) read, ${done.created.len()} created ($created), ${done.updated.len()} updated ($updated), ${done.services} service(s) added or changed\n${left_out(m, done.unreadable)}".trim_end()
+}
+
+priv fn hosts_in(text: str) -> Vec<focus.ops.Host> fails { Fault } {
+    let read = try focus.ops.read_scan(text)
+    let why = match read {
+        .Ok(.Hosts(hosts)) => return hosts
+        .Ok(.Issues(_)) => "these are the issues of Burp Suite"
+        .Err(.Unknown) => "not XML (-oX), grepable (-oG) or normal (-oN)"
+        .Err(.Malformed) => "it is damaged, or it stops before its end"
+        .Err(.TooDeep) => "it is nested too deep"
+        .Err(.TooLarge) => "it is too large"
+        .Err(.Entities) => "it declares entities"
+    }
+    fail Fault.new(.InvalidArgument, "unrecognized nmap output: $why", "text", "Send the whole output of nmap, as one of -oX, -oG or -oN writes it.")
+}
+
+priv fn imported(folder: str, hosts: Vec<focus.ops.Host>) -> focus.ops.Imported needs { focus.ops.Past, std.sys.Fs } fails { focus.ops.NoteProblem } {
+    focus.ops.import_hosts(folder, hosts) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        focus.ops.AlreadyThere { path } => fail .Io(std.sys.IoError { kind: .Exists, path })
+        focus.ops.Empty {} => fail nothing_to_write()
+        _ => ?
+    }
+}
+
+@derive(Arguments)
+@Arguments(about: "Set the targeted host of the engagement (host note name or address). Empty string: no target. Send `if_match` with the etag from ops_vars_get so that a change made since is not overwritten.")
+pub struct OpsSetFocus {
+    pub engagement: EngagementName
+    pub host: str
+    pub edit: Edit
+}
+
+priv fn ops_set_focus(a: OpsSetFocus, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, focus.ops.Past, std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let wanted = a.host.trim()
+    let target: Option<focus.ops.Host> = .None
+    if !wanted.is_empty() {
+        let hosts = focus.ops.hosts_of(m.engagement.folder).found
+        let at = hosts.find_index { h => h.ip == wanted || h.note_name() == wanted }
+            ?? fail Fault.new(.NotFound, "host not found: $wanted. See ops_hosts_list.", "host", "Call ops_hosts_list for the hosts.")
+        target = .Some(hosts[at].clone())
+    }
+    let name = if target is .Some(host) { host.note_name() } else { "none" }
+    let readme = readme_to_change(m, a.edit.if_match)?
+    if a.edit.dry_run == .Dry {
+        return dry_run("ops_set_focus would change the targeted host of ${m.engagement.name()}", "was ${m.engagement.focus ?? "none"}, would be $name\n")
+    }
+    approve(Proposal { tool: "ops_set_focus", path: readme.clone(), after: "target: $name" }, cancel)?
+    let _ = kept(try changed(m.engagement.folder) { mut e => e.focus = if target is .Some(host) { .Some(host.note_name()) } else { .None } })?
+    look_at(t, readme)
+    "Targeted host: $name${mark_line(m, readme)}"
+}

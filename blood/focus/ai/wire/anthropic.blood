@@ -1,0 +1,265 @@
+namespace focus.ai
+
+pub const ANTHROPIC_VERSION: str = "2026-10-21"
+pub const FALLBACK_BETA: str = "server-side-fallback-2026-07-01"
+pub const DEFAULT_MAX_TOKENS: u32 = 64_000
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Block {
+    Text { text: str }
+    Thinking { thinking: str, signature: Option<str> }
+    RedactedThinking { data: str }
+    ToolUse { id: str, name: str, @std.Json(raw: true) input: str }
+    ToolResult { tool_use_id: str, content: str }
+}
+
+@derive(std.Json)
+priv struct AnthropicBody {
+    priv model: str
+    priv max_tokens: u32
+    priv stream: bool = true
+    priv thinking: AnthropicBody.Thinking = AnthropicBody.Thinking {}
+    priv output_config: AnthropicBody.Output
+    priv messages: Vec<AnthropicBody.Turn>
+    @std.Json(omit_empty)
+    priv system: Vec<AnthropicBody.System>
+    @std.Json(omit_empty)
+    priv tools: Vec<AnthropicBody.Tool>
+    @std.Json(omit_empty)
+    priv fallbacks: Option<str>
+}
+
+@derive(std.Json)
+priv struct AnthropicBody.Thinking {
+    @std.Json(rename: "type")
+    priv kind: str = "adaptive"
+    priv display: str = "summarized"
+}
+
+@derive(std.Json)
+priv struct AnthropicBody.Output { priv effort: str }
+
+@derive(std.Json)
+priv struct AnthropicBody.Turn { priv role: Role, priv content: Vec<Block> }
+
+@derive(std.Json)
+priv struct AnthropicBody.System {
+    @std.Json(rename: "type")
+    priv kind: str = "text"
+    priv text: str
+    priv cache_control: AnthropicBody.Cache = AnthropicBody.Cache {}
+}
+
+@derive(std.Json)
+priv struct AnthropicBody.Cache {
+    @std.Json(rename: "type")
+    priv kind: str = "ephemeral"
+}
+
+@derive(std.Json)
+priv struct AnthropicBody.Tool {
+    priv name: str
+    priv description: str
+    @std.Json(raw: true)
+    priv input_schema: str
+    priv eager_input_streaming: bool = true
+}
+
+priv fn anthropic_body(config: Config, request: ChatRequest, thinking: Vec<Thinking>) -> str {
+    let system = [m.content.clone() for m in request.messages if m.role == .System]
+    std.json.encode(AnthropicBody {
+        model: config.model.clone() ?? "", max_tokens: config.max_tokens ?? DEFAULT_MAX_TOKENS,
+        output_config: AnthropicBody.Output { effort: if config.effort.thinks() { "high" } else { "low" } },
+        messages: turns_of(request.messages, thinking),
+        system: if system.is_empty() { [] } else { [AnthropicBody.System { text: std.text.join(system, "\n\n") }] },
+        tools: [AnthropicBody.Tool { name: t.name.clone(), description: t.description.clone(), input_schema: t.parameters.clone() } for t in request.tools],
+        fallbacks: if config.fallbacks { .Some("default") } else { .None },
+    })
+}
+
+priv fn turns_of(messages: Vec<Message>, thinking: Vec<Thinking>) -> Vec<AnthropicBody.Turn> {
+    let turns: Vec<AnthropicBody.Turn> = []
+    let after_result = false
+    for message in messages {
+        match message.role {
+            .System => ()
+            .User => turns.push(AnthropicBody.Turn { role: .User, content: [.Text(message.content.clone())] })
+            .Tool => {
+                let result: Block = .ToolResult { tool_use_id: message.tool_call_id.clone() ?? "", content: message.content.clone() }
+                if after_result {
+                    turns[turns.len() - 1].content.push(move result)
+                } else {
+                    turns.push(AnthropicBody.Turn { role: .User, content: [move result] })
+                }
+            }
+            .Assistant => {
+                let blocks = answer_blocks(message, thinking)
+                if !blocks.is_empty() { turns.push(AnthropicBody.Turn { role: .Assistant, content: move blocks }) }
+            }
+        }
+        if !(message.role is .System) { after_result = message.role is .Tool }
+    }
+    turns
+}
+
+priv fn answer_blocks(message: Message, thinking: Vec<Thinking>) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    if !message.tool_calls.is_empty() {
+        for kept in thinking { if kept.call == message.tool_calls[0].id { blocks = kept.blocks.clone() } }
+    }
+    if !message.content.is_empty() { blocks.push(.Text(message.content.clone())) }
+    for call in message.tool_calls {
+        let whole = (try std.json.Value.parse(call.arguments)) is .Ok(_)
+        blocks.push(.ToolUse { id: call.id.clone(), name: call.name.clone(), input: if whole { call.arguments.clone() } else { "{}" } })
+    }
+    blocks
+}
+
+@derive(std.Json)
+priv struct AnthropicEvent {
+    @std.Json(rename: "type")
+    priv kind: str = ""
+    priv message: Option<AnthropicEvent.Started>
+    @std.Json(raw: true)
+    priv content_block: str = "null"
+    priv delta: AnthropicEvent.Delta = AnthropicEvent.Delta {}
+    priv usage: Option<AnthropicEvent.Usage>
+    priv error: Option<std.json.Value>
+}
+
+@derive(Copy, std.Json)
+priv struct AnthropicEvent.Started { priv usage: Option<AnthropicEvent.Usage> }
+
+@derive(std.Json)
+priv struct AnthropicEvent.Delta {
+    @std.Json(rename: "type")
+    priv kind: str = ""
+    priv text: str = ""
+    priv thinking: str = ""
+    priv signature: str = ""
+    priv partial_json: str = ""
+    priv stop_reason: Option<str> = .None
+    priv stop_details: Option<AnthropicEvent.StopDetails> = .None
+}
+
+priv fn AnthropicEvent.Delta.category(d: AnthropicEvent.Delta) -> Option<str> {
+    if d.stop_details is .Some(details) { details.category.clone() } else { .None }
+}
+
+@derive(std.Json)
+priv struct AnthropicEvent.StopDetails { priv category: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct AnthropicEvent.Usage {
+    priv input_tokens: Option<u32>
+    priv cache_read_input_tokens: Option<u32>
+    priv cache_creation_input_tokens: Option<u32>
+    priv output_tokens: Option<u32>
+}
+
+pub struct AnthropicAccumulator {
+    priv current: Option<Block> = .None
+    priv written: str = ""
+    priv signature: str = ""
+    priv thinking: Vec<Block> = []
+    priv content: str = ""
+    priv reasoning: str = ""
+    priv calls: Vec<ToolCall> = []
+    priv usage: Usage = Usage {}
+    priv stop: Option<str> = .None
+    priv done: bool = false
+}
+
+impl Accumulator for AnthropicAccumulator {
+    fn finished(a: Self) -> bool { a.done || a.stop is .Some(_) }
+
+    fn feed(mut a: Self, data: str, mut events: Vec<StreamEvent>) -> Accumulator.Step fails { Error } {
+        if data.trim().is_empty() { return .Continue }
+        let event: AnthropicEvent = decoded(data, "invalid JSON event")?
+        if event.usage is .Some(usage) { a.count(usage) }
+        match event.kind {
+            "message_start" => if event.message is .Some(message) && message.usage is .Some(usage) { a.count(usage) }
+            "content_block_start" => {
+                a.current = try std.json.decode<Block>(event.content_block)
+                a.written = ""
+                a.signature = ""
+            }
+            "content_block_delta" => a.add(event.delta, mut events)
+            "content_block_stop" => a.end_block(mut events)
+            "message_delta" => if event.delta.stop_reason is .Some(reason) {
+                if reason == "refusal" { fail Error.Refused(event.delta.category() ?? "unspecified") }
+                a.stop = .Some(reason.clone())
+            }
+            "message_stop" => {
+                a.done = true
+                return .Done
+            }
+            "error" => {
+                let told: Option<str> = if event.error is .Some(error) { message_of(error) } else { .None }
+                fail Error.Protocol("error in the stream: ${told ?? "error without a message"}")
+            }
+            _ => ()
+        }
+        .Continue
+    }
+
+    fn thinking_to_keep(a: Self) -> Option<Thinking> {
+        if a.calls.is_empty() || a.thinking.is_empty() { return .None }
+        .Some(Thinking { call: a.calls[0].id.clone(), blocks: a.thinking.clone() })
+    }
+
+    fn finish(move a: Self, mut events: Vec<StreamEvent>) -> Message {
+        events.push(.Usage(a.usage))
+        let reason = match a.stop {
+            .Some("tool_use") => "tool_calls"
+            .Some("max_tokens" | "pause_turn") => "length"
+            .Some(_) | .None => "stop"
+        }
+        events.push(.Done(reason))
+        Message {
+            role: .Assistant, content: move a.content, reasoning: unless_empty(move a.reasoning), tool_calls: move a.calls,
+        }
+    }
+}
+
+priv fn AnthropicAccumulator.add(mut a: AnthropicAccumulator, delta: AnthropicEvent.Delta, mut events: Vec<StreamEvent>) {
+    match (a.current, delta.kind) {
+        (.Some(.Text { .. }), "text_delta") if !delta.text.is_empty() => {
+            a.content.push(delta.text)
+            events.push(.Content(delta.text.clone()))
+        }
+        (.Some(.Thinking { .. }), "thinking_delta") if !delta.thinking.is_empty() => {
+            a.written.push(delta.thinking)
+            a.reasoning.push(delta.thinking)
+            events.push(.Reasoning(delta.thinking.clone()))
+        }
+        (.Some(.Thinking { .. }), "signature_delta") => a.signature.push(delta.signature)
+        (.Some(.ToolUse { .. }), "input_json_delta") => a.written.push(delta.partial_json)
+        _ => ()
+    }
+}
+
+priv fn AnthropicAccumulator.end_block(mut a: AnthropicAccumulator, mut events: Vec<StreamEvent>) {
+    let written = std.mem.take(mut a.written)
+    match a.current.take() {
+        .Some(.Thinking { .. }) => a.thinking.push(.Thinking { thinking: move written, signature: .Some(std.mem.take(mut a.signature)) })
+        .Some(.RedactedThinking { data }) => a.thinking.push(.RedactedThinking { data: data.clone() })
+        .Some(.ToolUse { id, name, .. }) => {
+            let call = ToolCall { id: id.clone(), name: name.clone(), arguments: or_no_arguments(written) }
+            events.push(.ToolCall(call.clone()))
+            a.calls.push(move call)
+        }
+        .Some(.Text { .. } | .ToolResult { .. }) | .None => ()
+    }
+}
+
+priv fn AnthropicAccumulator.count(mut a: AnthropicAccumulator, usage: AnthropicEvent.Usage) {
+    if usage.input_tokens is .Some(fresh) {
+        let read = usage.cache_read_input_tokens ?? 0
+        a.usage.cache_hit_tokens = read
+        a.usage.cache_miss_tokens = fresh.saturating_add(usage.cache_creation_input_tokens ?? 0)
+        a.usage.prompt_tokens = a.usage.cache_miss_tokens.saturating_add(read)
+    }
+    if usage.output_tokens is .Some(written) { a.usage.completion_tokens = written }
+}

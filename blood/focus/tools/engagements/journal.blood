@@ -1,0 +1,68 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Read the latest journal entries of an engagement (timestamp, target, text). Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct OpsJournalRead {
+    pub engagement: EngagementName
+    pub start: Start
+    @Arguments(about: "Number of entries. Default 50.", least: 1)
+    pub limit: u64 = 50
+    @Arguments(about: "Restrict to the entries of one target.")
+    pub target: Option<str> = .None
+}
+
+priv fn ops_journal_read(a: OpsJournalRead, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let all = kept(try focus.ops.journal_of(m.engagement.folder))?
+    let wanted = if a.target is .Some(target) { Option.Some(target.trim()) } else { Option<str>.None }
+    let entries = [e.clone() for e in all if wanted is .None || e.target == wanted]
+    if entries.is_empty() { return "Journal is empty" }
+    let page = page_of(a.start, a.limit, entries.len())
+    let (from, to) = (page.total - page.to, page.total - page.from)
+    let shown = if to - from == page.total { "" } else if page.from == 0 { ", the last ${to - from}" } else { ", entries ${from + 1} to $to shown" }
+    let out = std.text.Builder.from_str("${page.total} entries$shown\n")
+    for e in entries[from..to] { out.push_str("${e.taken}${target_of(e.target)} ${told(m, e.text)}\n") }
+    out.push_str(rest_of(page, "older entries", "send `target` to keep the entries of one host"))
+    out.finish()
+}
+
+priv fn target_of(target: Option<str>) -> str { if target is .Some(host) { " [$host]" } else { "" } }
+
+@derive(Arguments)
+@Arguments(about: "Append a timestamped line to the journal of an engagement. Without a target, uses the targeted host of the engagement. Send `idempotency_key` to retry safely.")
+pub struct OpsJournalAppend {
+    pub engagement: EngagementName
+    @Arguments(about: "Entry text, on one line.", longest: 10000)
+    pub text: str
+    @Arguments(about: "Host the entry is about.", longest: 1000)
+    pub target: Option<str> = .None
+    pub keyed: Keyed
+}
+
+priv fn ops_journal_append(a: OpsJournalAppend, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let text = a.text.trim()
+    if text.is_empty() { fail Fault.new(.InvalidArgument, "parameter `text`: the journal entry is empty", "text", "Send the entry to write.") }
+    let target = if a.target is .Some(host) { Option.Some(host.trim()) } else { m.engagement.focus.clone() }
+    if a.keyed.dry_run == .Dry {
+        let before = if target is .Some(host) { "[$host] " } else { "" }
+        return dry_run("ops_journal_append would append one line to the journal of ${m.engagement.name()}", "$before${text.replace("\r", " ").replace("\n", " ")}\n")
+    }
+    let path = std.path.join(m.engagement.folder, "Journal.md")
+    approve(Proposal { tool: "ops_journal_append", path: path.clone(), after: a.text.clone() }, cancel)?
+    let entry = kept(try written_line(m.engagement.folder, a.text, target))?
+    look_at(t, path)
+    "Journal: ${entry.taken}${target_of(entry.target)} ${told(m, entry.text)}"
+}
+
+priv fn written_line(folder: str, text: str, target: Option<str>) -> focus.ops.JournalEntry
+    needs { std.sys.Clock, std.sys.Fs } fails { focus.ops.NoteProblem } {
+    focus.ops.write_in_journal(folder, text, target) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        focus.ops.Empty {} => fail nothing_to_write()
+        _ => ?
+    }
+}

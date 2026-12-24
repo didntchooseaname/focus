@@ -1,0 +1,213 @@
+namespace focus.ai
+
+priv fn plain_reply() -> Reply {
+    Reply.sse([
+        chunk(r#"{"content":"ok"}"#, "null", "null"),
+        chunk(r#"{"content":""}"#, "\"stop\"", r#"{"prompt_tokens":5,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":1}}"#),
+    ])
+}
+
+priv fn header_of(asked: Asked, name: str) -> Option<str> {
+    for line in asked.head.split("\r\n") {
+        let colon = line.find_byte_in(0, line.len(), ':')
+        if colon < line.len() && line[..colon].eq_ignore_ascii_case(name) { return .Some(line[colon + 1..].trim()) }
+    }
+    .None
+}
+
+test "a local server gets no thinking switch, no key header and the budget as max_tokens" {
+    let config = settings(.LmStudio, "")
+    config.max_tokens = .Some(256)
+    config.temperature = .Some(0.2)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [user("hi")], [plain_reply()])?
+        assert x.got[0].answer == .Ok(said(.Assistant, "ok"))
+        let body = x.asked[0].json()?
+        assert body.get_view("thinking") is .None
+        assert count_at(body, "max_tokens") == .Some(256)
+        assert x.asked[0].body.contains("\"temperature\":0.2,") || x.asked[0].body.ends_with("\"temperature\":0.2}")
+        assert at(body, "stream_options/include_usage") is .Some(.Bool(true))
+        assert header_of(x.asked[0], "authorization") is .None
+    }
+}
+
+test "OpenAI names the budget max_completion_tokens and gets the key, which does not leak" {
+    let config = settings(.OpenAi, "sk-live-0123456789")
+    config.max_tokens = .Some(100)
+    let refused = Reply.status(401, r#"{"error":{"message":"bad key sk-live-0123456789"}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [user("hi"), user("again")], [plain_reply(), move refused])?
+        assert x.got[0].answer is .Ok(_)
+        let usage = Usage { prompt_tokens: 5, completion_tokens: 2, reasoning_tokens: 1, cache_hit_tokens: 3, cache_miss_tokens: 2 }
+        assert x.got[0].events.contains(.Usage(usage))
+        let body = x.asked[0].json()?
+        assert body.get_view("max_tokens") is .None && body.get_view("thinking") is .None
+        assert count_at(body, "max_completion_tokens") == .Some(100)
+        assert header_of(x.asked[0], "authorization") == .Some("Bearer sk-live-0123456789")
+        assert x.got[1].answer is .Err(.InvalidKey { .. })
+    }
+}
+
+test "a provider that needs a key refuses without one and a local one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let hosted = exchange(settings(.OpenAi, ""), [user("hi")], [plain_reply()])?
+        assert hosted.got[0].answer == .Err(.MissingKey)
+        assert hosted.asked.is_empty()
+        assert exchange(settings(.Vllm, ""), [user("hi")], [plain_reply()])?.got[0].answer is .Ok(_)
+    }
+}
+
+test "the reasoning comes as reasoning or as reasoning_content" {
+    let reply = Reply.sse([
+        chunk(r#"{"reasoning":"hm "}"#, "null", "null"),
+        chunk(r#"{"reasoning_content":"ok"}"#, "null", "null"),
+        chunk(r#"{"content":"done"}"#, "\"stop\"", "null"),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(settings(.Vllm, ""), [user("hi")], [reply])?
+        assert x.got[0].answer == .Ok(Message { role: .Assistant, content: "done", reasoning: .Some("hm ok") })
+        assert x.got[0].events[0] == .Reasoning("hm ")
+    }
+}
+
+test "a local server without a model gets the first of its list, asked once" {
+    let config = settings(.LmStudio, "")
+    config.model = .None
+    let list = Reply.status(200, r#"{"data":[{"id":"qwen3-8b"},{"id":"llama3"}]}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [user("hi"), user("again")], [move list, plain_reply(), plain_reply()])?
+        assert x.got[0].answer is .Ok(_) && x.got[1].answer is .Ok(_)
+        assert x.asked.len() == 3 && x.asked[0].head.starts_with("GET /models")
+        assert text_at(x.asked[1].json()?, "model") == .Some("qwen3-8b")
+        assert text_at(x.asked[2].json()?, "model") == .Some("qwen3-8b")
+    }
+}
+
+test "no model and no list refuses before any chat request" {
+    let cases: Vec<(Provider, str, Vec<Reply>)> = [
+        (.Ollama, "", [Reply.status(404, "not found")])
+        (.Vllm, "", [Reply.status(200, r#"{"data":[]}"#)])
+        (.OpenAi, "sk-live-0123456789", [])
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        for case in cases {
+            let config = settings(case.0, case.1)
+            config.model = .Some("")
+            let x = exchange(move config, [user("hi")], case.2.clone())?
+            assert x.got[0].answer == .Err(.NoModel)
+            assert x.asked.len() == case.2.len() && x.asked.all { a => a.head.starts_with("GET ") }
+        }
+    }
+}
+
+priv fn with_tool() -> ChatRequest { ChatRequest { messages: [said(.User, "hi")], tools: [some_tool("read_note")] } }
+
+test "a local model that refuses tools is asked once more without them and stays without" {
+    let refusal = Reply.status(400, r#"{"error":{"message":"registry.ollama.ai/library/gemma:2b does not support tools"}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(settings(.Ollama, ""), [with_tool(), with_tool()], [move refusal, plain_reply(), plain_reply()])?
+        assert x.got[0].answer == .Ok(said(.Assistant, "ok"))
+        assert x.got[0].events[0] == .ToolsDisabled && x.got[0].events.len() == 4
+        assert x.got[1].answer is .Ok(_) && !x.got[1].events.contains(.ToolsDisabled)
+        assert [a.body.contains("\"tools\"") for a in x.asked] == [true, false, false]
+    }
+}
+
+test "a refusal that does not name tools, or of a hosted provider, is not asked again" {
+    let long = Reply.status(400, r#"{"error":{"message":"context length exceeded"}}"#)
+    let tools = Reply.status(400, r#"{"error":{"message":"tools are not allowed"}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let local = exchange(settings(.Ollama, ""), [with_tool()], [move long])?
+        assert local.got[0].answer is .Err(.BadRequest { status: 400, .. }) && local.asked.len() == 1
+        let hosted = exchange(settings(.OpenAi, "sk-live-0123456789"), [with_tool()], [move tools])?
+        assert hosted.got[0].answer is .Err(.BadRequest { .. }) && hosted.asked.len() == 1
+    }
+}
+
+test "OpenCode gets the chat endpoint, its session, the name of Focus and an effort" {
+    let offers: Vec<Provider> = [.OpenCode, .OpenCodeGo]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        for provider in offers {
+            let config = Config.for_provider(provider, ApiKey.parse("oc-test-0123456789"))
+            config.max_tokens = .Some(300)
+            config.effort = .Off
+            let x = exchange(move config, [user("hi"), user("again")], [plain_reply(), plain_reply()])?
+            assert x.got[0].answer is .Ok(_) && x.got[1].answer is .Ok(_)
+            let asked = x.asked[0]
+            assert asked.head.starts_with("POST /chat/completions ")
+            assert header_of(asked, "authorization") == .Some("Bearer oc-test-0123456789")
+            assert header_of(asked, "user-agent") == .Some("focus/$VERSION")
+            let session = header_of(asked, "x-opencode-session") ?? ""
+            assert session.starts_with("focus-") && session.len() > 10
+            assert header_of(x.asked[1], "x-opencode-session") == .Some(move session)
+            let body = asked.json()?
+            assert text_at(body, "model") == .Some("deepseek-v4.1-flash")
+            assert count_at(body, "max_tokens") == .Some(300)
+            assert at(body, "stream_options/include_usage") is .Some(.Bool(true))
+            assert body.get_view("thinking") is .None
+            assert text_at(body, "reasoning_effort") == .Some("none")
+        }
+    }
+}
+
+priv fn session_of(move config: Config) -> Option<str> needs { std.sys.Clock, std.sys.Process } {
+    let client = Client.new(move config)
+    defer Client.close(move client)
+    client.config.session.clone()
+}
+
+test "a conversation names its own OpenCode session and other providers get none" {
+    let config = Config.for_provider(.OpenCodeGo, ApiKey.parse("oc-x"))
+    config.session = .Some("c1765000000000")
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let named = exchange(move config, [user("hi")], [plain_reply()])?
+        assert header_of(named.asked[0], "x-opencode-session") == .Some("c1765000000000")
+        let fresh = session_of(Config.for_provider(.OpenCode, ApiKey.parse("oc-x")))
+        assert fresh is .Some(_) && fresh != session_of(Config.for_provider(.OpenCode, ApiKey.parse("oc-x")))
+        let other = exchange(deepseek(), [user("hi")], [plain_reply()])?
+        assert header_of(other.asked[0], "x-opencode-session") is .None
+        assert session_of(deepseek()) is .None
+    }
+}
+
+test "a refusal of OpenCode keeps its message" {
+    let unnamed = Reply.status(400, r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session"}}"#)
+    let unpaid = Reply.status(403, r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let config = Config.for_provider(.OpenCodeGo, ApiKey.parse("oc-test-0123456789"))
+        let x = exchange(move config, [user("hi"), user("hi")], [move unnamed, move unpaid])?
+        assert x.got[0].answer == .Err(.BadRequest { status: 400, message: "Request is missing x-opencode-session" })
+        assert x.got[1].answer == .Err(.BadRequest { status: 403, message: "OpenCode Go subscription required." })
+    }
+}
+
+priv fn stopped_reply() -> Reply {
+    Reply.sse([
+        chunk(r#"{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"create_note","arguments":"{\"path\":\"a"}}]}"#, "null", "null"),
+        chunk(r#"{"content":""}"#, "\"insufficient_system_resource\"", USAGE),
+    ])
+}
+
+test "an answer stopped for lack of resources gives none of its partial calls and is asked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let once = exchange(deepseek(), [user("write")], [stopped_reply(), ok_reply()])?
+        assert once.got[0].answer == .Ok(said(.Assistant, "ok"))
+        assert once.got[0].events[0] == .Content("ok") && once.got[0].events.len() == 3
+        let always = exchange(deepseek(), [user("write")], [stopped_reply(), stopped_reply(), stopped_reply()])?
+        assert always.got[0].answer == .Err(.Interrupted("insufficient_system_resource"))
+        assert always.got[0].events.is_empty() && always.asked.len() == 3
+    }
+}
+
+test "an answer aborted before any text is asked again, and one aborted after is reported" {
+    let aborted = chunk(r#"{"content":""}"#, "\"aborted\"", "null")
+    let partial = chunk(r#"{"content":"Hal"}"#, "null", "null")
+    let replies: Vec<Reply> = [Reply.sse([aborted.clone()]), ok_reply(), Reply.sse([move partial, move aborted])]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("one"), user("two")], move replies)?
+        assert x.got[0].answer == .Ok(said(.Assistant, "ok"))
+        assert x.got[1].answer is .Err(.Interrupted(_))
+        assert x.got[1].events == [.Content("Hal")]
+        assert x.asked.len() == 3
+    }
+}

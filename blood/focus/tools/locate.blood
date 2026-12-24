@@ -1,0 +1,79 @@
+namespace focus.tools
+
+@derive(Eq, Show)
+priv struct Named { priv id: focus.core.NoteId, priv path: str, priv exposure: Exposure }
+
+priv fn inside_path(given: str, at: str) -> str fails { Fault } {
+    let path = given.trim()
+    if path.contains("\0") { fail Fault.outside(at, "invalid path: null character") }
+    if std.path.is_abs(path) || path.starts_with("/") || path.starts_with("\\") || path.starts_with("~") {
+        fail Fault.outside(at, "path outside the vault: $given. Give a path relative to the vault root.")
+    }
+    let names: Vec<str> = []
+    for name in path.split("/") {
+        if name == ".." { fail Fault.outside(at, "path outside the vault: $given (`..` is refused)") }
+        if !name.is_empty() && name != "." { names.push(name.clone()) }
+    }
+    std.text.join(names, "/")
+}
+
+priv fn file_path(given: str, at: str) -> str fails { Fault } {
+    let path = inside_path(given, at)?
+    if path.is_empty() { fail Fault.outside(at, "empty path") }
+    path
+}
+
+priv fn new_note_path(given: str, at: str) -> str fails { Fault } {
+    let path = file_path(given, at)?
+    writable(path, at)?
+    if focus.core.is_markdown(path) { path } else { "$path.md" }
+}
+
+priv fn writable(path: str, at: str) fails { Fault } {
+    for name in path.split("/") {
+        if name.starts_with(".") || name == "node_modules" { fail Fault.from_vault(.LeftOut(path.clone()), at) }
+    }
+}
+
+priv fn note_named(t: Tools, given: NotePath, at: str) -> Named needs { std.sys.Fs } fails { Fault } {
+    let path = file_path(given.given, at)?
+    let found = t.reader.read { s =>
+        let id = s.note_at(path) ?? s.note_at("$path.md") ?? return Option<Named>.None
+        let (real, exposure) = t.guard.note(s, id) ?? return .None
+        .Some(Named { id, path: real, exposure })
+    } ?? fail not_found(t, given.given, path, at)
+    if found.exposure != .Outside { found.exposure = exposure_behind(t.guard, found.path) }
+    match found.exposure {
+        .Open | .Masked(_) => found
+        .Secret => fail Fault.new(.PathRefused, SECRET_NOTE, at, "Call ops_credentials_list, or start focus-mcp with --reveal-secrets.")
+        .Outside => fail Fault.from_vault(.OutsideVault(found.path), at)
+    }
+}
+
+priv const SECRET_NOTE: str = "engagement secrets are not served as notes: use ops_credentials_list, or start focus-mcp with --reveal-secrets"
+
+priv fn not_found(t: Tools, given: str, path: str, at: str) -> Fault {
+    let near: Vec<str> = []
+    let found = t.index.named(focus.core.stem(path).to_owned(), [], 9)
+    t.reader.read { s =>
+        for one in found {
+            if near.len() == 3 { break }
+            let (shown, exposure) = t.guard.note(s, focus.core.NoteId { raw: one.note ?? continue }) ?? continue
+            let is_told = exposure == .Open || one.text == shown || one.text == focus.core.stem(shown)
+            if exposure.is_shown() && is_told { near.push(shown) }
+        }
+    }
+    if near.is_empty() { return Fault.new(.NotFound, "note not found: $given", at, "Call search_notes or list_folder to find the note.") }
+    let similar = "Similar notes: ${std.text.join(near, ", ")}"
+    Fault.new(.NotFound, "note not found: $given. $similar", at, similar)
+}
+
+priv fn text_of(t: Tools, note: Named, at: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let read = try t.reader.text(note.id)
+    match read {
+        .Ok(text) => text
+        .Err(why) => fail Fault.from_vault(why, at)
+    }
+}
+
+priv fn path_shown(t: Tools, s: focus.core.Snapshot, id: focus.core.NoteId) -> str { t.guard.shown_path(s, id) ?? "(hidden note)" }

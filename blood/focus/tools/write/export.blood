@@ -1,0 +1,183 @@
+namespace focus.tools
+
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Format { Html, Markdown, Pdf }
+
+impl Argument for Format {
+    fn kind() -> Kind { .OneOf([format.name() for format in std.Variants.values<Format>()]) }
+    fn about() -> str { "Output format." }
+    fn from_json(value: std.json.Value, p: Parameter) -> Format fails { Fault } { named_in(value, p, std.Variants.values<Format>()) { format => format.name() }? }
+}
+
+@derive(Arguments)
+@Arguments(about: "Export a note as a standalone HTML page, as standard Markdown (wiki links converted, embeds expanded) or as PDF. Never overwrites an existing file. Without a destination, writes under the vault export folder.")
+pub struct ExportNote {
+    pub path: NotePath
+    pub format: Format
+    @Arguments(about: "File path inside the export folder, relative to it or absolute. Default `<export folder>/<note name>.<extension>`.")
+    pub destination: Option<str> = .None
+    pub dry_run: Run = .Real
+}
+
+priv fn export_note(a: ExportNote, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let extension = match a.format {
+        .Html => "html"
+        .Markdown => "md"
+        .Pdf => "pdf"
+    }
+    let destination = export_path(t, a.destination, "${focus.core.stem(note.path)}.$extension")?
+    let text = text_of(t, note, "path")?
+    let format = a.format.name()
+    if a.dry_run == .Dry { return dry_run("export_note would export ${note.path} as $format", "Destination: $destination\n") }
+    approve(Proposal { tool: "export_note", path: destination.clone(), after: "export ${note.path} as $format" }, cancel)?
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let shown = text_through(mut lens, note.path, text) ?? fail unreadable_secrets(note, "path")
+    let file = focus.md.NoteFile { path: note.path.clone(), text: shown }
+    let page = if a.format == .Markdown { within(t.guard.root, destination) } else { Option<str>.None }
+    let made = provide { focus.md.Nearby.InVault(t.reader.share(), t.guard.share(), note.path.clone(), page) } {
+        match a.format {
+            .Markdown => bytes_of(focus.md.export_markdown(file))
+            .Html => bytes_of(focus.md.export_html(file, focus.md.HtmlOptions { title: line_through(mut lens, note.path, title_of(t, note.id)), theme: .Light }))
+            .Pdf => {
+                let options = focus.md.HtmlOptions { title: line_through(mut lens, note.path, title_of(t, note.id)), fonts: focus.faces.paper_fonts(t.options.fonts) }
+                focus.md.export_pdf(file, options) catch { focus.md.PdfError.NoFont => fail Fault.failed("a PDF needs the fonts of Focus, which were not found: export as html and print it") }
+            }
+        }
+    }
+    let written = try write_new(destination, made.file)
+    if written.err() is .Some(why) { fail if why.kind is .Exists { already_there(destination) } else { Fault.failed("$why") } }
+    look_at(t, destination)
+    let lines: Vec<str> = ["Exported: $destination (${made.file.len()} bytes)"]
+    let told = std.num.min(made.left_out.len(), MOST_LEFT_OUT)
+    for what in made.left_out[..told] { lines.push("Left out: ${left_out_words(what)}") }
+    if told < made.left_out.len() { lines.push("Left out: ${made.left_out.len() - told} more") }
+    std.text.join(lines, "\n")
+}
+
+priv fn bytes_of(move made: focus.md.Exported<str>) -> focus.md.Exported<Vec<u8>> {
+    let focus.md.Exported { file, left_out } = move made
+    focus.md.Exported { file: std.bytes.of_str(file), left_out: move left_out }
+}
+
+priv const MOST_LEFT_OUT: u64 = 20
+
+priv const MOST_LETTERS: u64 = 80
+
+priv fn left_out_words(what: focus.md.LeftOut) -> str {
+    match what {
+        .Picture { address, why } => "the picture $address (${match why {
+            .NotFound => "not found"
+            .Unreadable => "unreadable"
+            .Elsewhere => "on another machine"
+            .TooLarge => "too large"
+        }})"
+        .Note { name, why } => "the note $name (${match why {
+            .NotFound => "not found"
+            .NoSuchPart => "no such heading or block"
+            .InItself => "it shows itself"
+            .TooDeep => "too deep"
+            .TooLarge => "too large"
+        }})"
+        .Letters(letters) => "the letters ${letters[..std.text.floor_char_boundary(letters, MOST_LETTERS)]} (no font has them)"
+        .Columns { count } => "the last $count columns of a table"
+    }
+}
+
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(focus.core.parent_dir(path).to_owned())?
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+priv fn already_there(path: str) -> Fault { Fault.new(.AlreadyExists, "already exists: $path (an export never overwrites a file)", "destination", "Choose a path that does not exist yet.") }
+
+priv fn export_path(t: Tools, requested: Option<str>, name: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let given = t.options.exports.clone()
+    let folder = resolved(std.path.normalize(std.path.join(t.guard.root, given)))
+    if !std.path.is_abs(given) && within(t.guard.root, folder) is .None {
+        fail Fault.new(.PathRefused, "the export folder $given leads outside the vault", "destination", "Remove the link that the folder is, or start focus-mcp with --export-dir.")
+    }
+    let asked = (requested ?? name).trim()
+    let whole = if std.path.is_abs(asked) { std.path.normalize(asked) } else { std.path.join(folder, file_path(asked, "destination")?) }
+    let above = resolved(focus.core.parent_dir(whole).to_owned())
+    let path = std.path.join(above, focus.core.file_name(whole).to_owned())
+    if within(folder, path) is .None {
+        fail Fault.new(.PathRefused, "destination outside the export folder ($folder): $whole", "destination", "Give a destination inside the export folder, relative to it.")
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { fail already_there(path) }
+    path
+}
+
+pub layer focus.md.Nearby.InVault(move reader: focus.core.Reader, move guard: Guard, note: str, page: Option<str>): focus.md.Nearby needs { std.sys.Fs } {
+    defer focus.core.Reader.release(move reader)
+    defer Guard.release(move guard)
+
+    fn address(from: view str, to: focus.md.Target) -> Option<str> {
+        let path = if note_near(reader, guard, from, to.note) is .Some((_, path)) { path } else { file_near(reader, guard, from, to.note)? }
+        let anchor = if to.anchor is .Some(part) { "#${focus.md.page_anchor(part)}" } else { "" }
+        if path == note && !anchor.is_empty() { return .Some(anchor) }
+        .Some("${address_from(page?, path)}$anchor")
+    }
+    fn note(from: view str, name: view str) -> Option<focus.md.NoteFile> {
+        let (id, path) = note_near(reader, guard, from, name)?
+        shown_file(reader, guard, id, path)
+    }
+    fn included(from: view str, path: view str) -> Option<focus.md.NoteFile> {
+        let whole = path_near(from, path)?
+        let id = reader.read { s => s.note_at(whole) }?
+        shown_file(reader, guard, id, whole)
+    }
+    fn picture(from: view str, target: view str) -> Option<Vec<u8>> {
+        let path = file_near(reader, guard, from, target) ?? path_near(from, target)?
+        if !exposure_behind(guard, path).is_shown() { return .None }
+        let real = std.sys.Fs.resolve(std.path.join(guard.root, path)) ?? return .None
+        let _ = within(guard.root, real)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, LARGEST_PICTURE) ?? return .None
+        .Some(std.bytes.Bytes.into_vec(move bytes))
+    }
+}
+
+priv const LARGEST_PICTURE: u64 = 32 << 20
+
+priv fn note_near(reader: focus.core.Reader, guard: Guard, from: view str, target: view str) -> Option<(focus.core.NoteId, str)> {
+    reader.read { s =>
+        let .Note(id) = s.resolve(s.note_at(from.to_owned())?, target.to_owned()) else { return .None }
+        .Some((id, guard.shown_path(s, id)?))
+    }
+}
+
+priv fn file_near(reader: focus.core.Reader, guard: Guard, from: view str, target: view str) -> Option<str> needs { std.sys.Fs } {
+    let path = reader.read({ s => file_from(s, from, target) })?
+    if exposure_behind(guard, path).is_shown() { .Some(path) } else { .None }
+}
+
+priv fn file_from(s: focus.core.Snapshot, from: view str, target: view str) -> Option<str> {
+    let .File(file) = s.resolve(s.note_at(from.to_owned())?, target.to_owned()) else { return .None }
+    .Some(s.file_path(file).to_owned())
+}
+
+priv fn shown_file(reader: focus.core.Reader, guard: Guard, id: focus.core.NoteId, path: str) -> Option<focus.md.NoteFile> needs { std.sys.Fs } {
+    let text = reader.text(id) ?? return .None
+    let lens = lens_over(guard)
+    defer drop_lens(move lens)
+    .Some(focus.md.NoteFile { path: path.clone(), text: text_through(mut lens, path, text)? })
+}
+
+priv fn path_near(from: view str, path: view str) -> Option<str> {
+    let names: Vec<str> = []
+    for name in "${focus.core.parent_dir(from)}/$path".split("/") {
+        match name {
+            "" | "." => {}
+            ".." => { let _ = names.pop() ?? return .None }
+            _ => names.push(name.clone())
+        }
+    }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, "/")) }
+}
+
+priv fn address_from(page: str, path: str) -> str {
+    focus.core.encode_link_path(focus.core.relative_path(focus.core.parent_dir(page).to_owned(), path)).replace("?", "%3F")
+}

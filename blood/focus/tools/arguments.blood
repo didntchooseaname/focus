@@ -1,0 +1,107 @@
+namespace focus.tools
+
+priv struct ArgumentAttrs {
+    priv about: str = ""
+    priv least: i64 = 0
+    priv most: i64 = 0
+    priv beyond: Beyond = .Nearest
+    priv longest: i64 = 0
+}
+
+@deriver(derive_arguments, attrs: ArgumentAttrs, uses: [Argument])
+pub trait Arguments {
+    fn about() -> str
+    fn parameters() -> Vec<Parameter>
+    fn read(given: std.json.Value) -> Self fails { Fault }
+}
+
+pub trait Argument {
+    fn kind() -> Kind
+    fn about() -> str
+    fn from_json(value: std.json.Value, p: Parameter) -> Self fails { Fault }
+}
+
+pub fn required<T: Argument>(given: std.json.Value, p: Parameter) -> T fails { Fault } {
+    let value = value_of(given, p) ?? fail Fault.from_argument(p, if p.kind is .Text { " is missing or is not text" } else { " is missing" })
+    T.from_json(value, p)?
+}
+
+pub fn update<T: Argument>(given: std.json.Value, p: Parameter, mut field: T) fails { Fault } {
+    if value_of(given, p) is .Some(value) { field = T.from_json(value, p)? }
+}
+
+priv fn value_of(given: std.json.Value, p: Parameter) -> Option<std.json.Value> {
+    let value = (try given.get(p.name)).ok()?
+    if value is .Null { .None } else { .Some(value) }
+}
+
+pub fn parameter<T: Argument>(name: str, about: str, need: Need, bounds: Bounds) -> Parameter {
+    let description = if about.is_empty() { T.about() } else { about.clone() }
+    Parameter { name: name.clone(), description, kind: T.kind(), need, bounds }
+}
+
+pub fn all_of(groups: Vec<Vec<Parameter>>) -> Vec<Parameter> {
+    let all: Vec<Parameter> = []
+    for group in groups { all.append_move(group.clone()) }
+    all
+}
+
+@budget(max_steps: 1000000)
+priv fn derive_arguments(s: std.meta.Schema) -> std.meta.DerivePlan {
+    arguments_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn arguments_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "Arguments is derived for a struct" }
+    }
+    let b = std.meta.builder(s)
+    let (this, target) = (s.trait_def, s.target)
+    let given = std.meta.param(mut b, 0)
+    let read = std.meta.local(mut b, "read")
+    let parameters: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let updates: Vec<std.meta.Step> = []
+    for f in fields {
+        let name = f.name.clone()
+        if std.meta.has_impl(s, f.ty) {
+            parameters.push(quote { $this.parameters::<$(f.ty)>() })
+            inits.push(std.meta.FieldInit { name, value: quote { $this.read::<$(f.ty)>($given)? } })
+            continue
+        }
+        let is_required = f.default is .Required
+        let said = said_of(mut b, f, is_required)?
+        parameters.push(quote { [$said] })
+        if is_required {
+            inits.push(std.meta.FieldInit { name, value: quote { focus.tools.required::<$(f.ty)>($given, $said)? } })
+        } else {
+            updates.push(.Do { expr: quote { focus.tools.update::<$(f.ty)>($given, $said, mut $read.$name)? } })
+        }
+    }
+    let ty = std.meta.named_ty(mut b, target)
+    let steps: Vec<std.meta.Step> = [.Let { name: "read", ty, value: std.meta.quote_record(mut b, target, inits) }]
+    steps.append_move(updates)
+    let about = std.meta.attr_str(std.meta.def_attrs(s, s.target), "about", "")?
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "about", overflow: .Default, body: quote { $about } }
+        std.meta.ImplFn { name: "parameters", overflow: .Default, body: quote { focus.tools.all_of([..$parameters]) } }
+        std.meta.ImplFn { name: "read", overflow: .Default, body: std.meta.seq(mut b, steps, read) }
+    ])
+}
+
+priv fn said_of(mut b: std.meta.Builder, f: std.meta.Field, is_required: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let (least, most, longest) = (bound(mut b, f, "least")?, bound(mut b, f, "most")?, bound(mut b, f, "longest")?)
+    let (name, about) = (f.name.clone(), std.meta.attr_str(f.attrs, "about", "")?)
+    let need = if is_required { quote { focus.tools.Need.Required } } else { quote { focus.tools.Need.Optional } }
+    let beyond = if std.meta.attr_variant(f.attrs, "beyond")? == .Some("Refused") { quote { focus.tools.Beyond.Refused } } else { quote { focus.tools.Beyond.Nearest } }
+    quote {
+        focus.tools.parameter::<$(f.ty)>($name, $about, $need, focus.tools.Bounds { least: $least, most: $most, beyond: $beyond, longest: $longest })
+    }
+}
+
+priv fn bound(mut b: std.meta.Builder, f: std.meta.Field, key: str) -> std.meta.Expr fails { std.meta.Refused } {
+    if !std.meta.has_attr(f.attrs, key)? { return quote { Option.None } }
+    let number = std.meta.u64_lit(mut b, std.meta.attr_int(f.attrs, key, 0)?.to_u64())
+    quote { Option.Some { value: $number } }
+}

@@ -1,0 +1,170 @@
+namespace focus.settings
+
+priv fn row_of<T: Section>(key: str) -> Row<T> fails { NotFound } {
+    let all = rows<T>()
+    let at = all.find_index { r => r.key == key } ?? fail NotFound {}
+    all[at].clone()
+}
+
+priv fn that_change<T: Section + std.Clone>(x: T) -> Vec<str> {
+    let changed: Vec<str> = []
+    for row in rows<T>() {
+        let y = Section.fresh<T>()
+        let is_taken = (try row.set(mut y, row.value(x))) is .Ok(_)
+        let (given, taken) = (Section.held(x), Section.held(y))
+        if !is_taken || given[row.at] != taken[row.at] { changed.push(row.key.clone()) }
+    }
+    changed
+}
+
+test "each setting of a page is a row with its key and its control" {
+    let all = rows<Appearance>()
+    assert [r.key.clone() for r in all] == [
+        "theme", "ui_scale_percent", "reading_size_px", "reading_leading", "measure_px", "remote_images", "reading_font"
+        "code_font", "code_colors", "reduce_motion", "density"
+    ]
+    assert all[1].control == .Number { low: 90.0, high: 120.0, unit: .Some(.Percent) }
+}
+
+test "every page has its settings, and each has a key of its own" {
+    let all = rows<Settings>()
+    let keys: Set<str> = Set.new()
+    for row in all { assert keys.insert(row.key.clone()) }
+    for page in std.Variants.values<Page>() {
+        let is_shown = if page is .Sync { rows<VaultSettings>().any { r => r.page == page } } else { all.any { r => r.page == page } }
+        assert is_shown == !(page is .Shortcuts | .About)
+    }
+}
+
+test "every setting says what it does, with its bounds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        for row in rows<Settings>() { assert !row.description(m).is_empty() }
+        for row in rows<VaultSettings>() { assert !row.description(m).is_empty() }
+        let size = row_of<Settings>("appearance.reading_size_px")?.description(m)
+        assert size.contains("13")
+        assert size.contains("20")
+    }
+}
+
+test "what a control shows can be given back to it" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    assert that_change(Settings {}) == ["general.language"]
+    assert that_change(VaultSettings {}) == []
+    assert that_change(settings_of_old(old).value) == []
+    assert that_change(vault_of_old(old, "/home/ada/vault").value) == []
+}
+
+test "a value out of the bounds leaves the setting as it was" {
+    let a = Appearance {}
+    let size = row_of<Appearance>("reading_size_px")?
+    size.set(mut a, .Number(18.5))?
+    assert a.reading_size == 18.5
+    assert (try size.set(mut a, .Number(21.0))) is .Err(.Bounds { .. })
+    assert a.reading_size == 18.5
+    size.reset(mut a)
+    assert a == Appearance {}
+}
+
+test "a number that is none is refused" {
+    let a = Appearance {}
+    for n in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+        assert (try row_of<Appearance>("reading_size_px")?.set(mut a, .Number(n))) is .Err(_)
+    }
+    assert a == Appearance {}
+}
+
+test "a text that its setting cannot be is refused, with why" {
+    let cases: Vec<(str, str, Refusal)> = [
+        ("general.templates", "../elsewhere", .VaultPath)
+        ("general.new_note_folder", "/etc", .VaultPath)
+        ("general.daily_format", "note", .DateFormat), ("general.daily_format", "../YYYY", .DateFormat), ("general.daily_format", "YYYY//DD", .DateFormat)
+        ("search.semantic_url", "https://api.openai.com/v1", .LocalAddress)
+        ("search.semantic_model", "  ", .Blank)
+        ("search.semantic_online_url", "http://vectors.example.org/v1", .SealedAddress), ("search.semantic_online_url", "https://a@b.example/v1", .SealedAddress)
+        ("search.semantic_online_model", "a b", .ModelName)
+        ("ops.interface", "tun0; id", .Interface)
+        ("ops.variables", "LPORT=1\n=x", .Variable)
+        ("ops.library_folders", "a\n../b", .VaultPath)
+    ]
+    for (key, text, why) in cases {
+        let s = Settings {}
+        assert (try row_of<Settings>(key)?.set(mut s, .Text(text.clone()))).err() == .Some(why)
+        assert s == Settings {}
+    }
+    let of_vault: Vec<(str, str, Refusal)> = [
+        ("sync.server", "http://git.example.org", .ServerAddress), ("sync.branch", "a..b", .Branch), ("sync.device", "a/b", .DeviceName)
+    ]
+    for (key, text, why) in of_vault {
+        let v = VaultSettings {}
+        assert (try row_of<VaultSettings>(key)?.set(mut v, .Text(text.clone()))).err() == .Some(why)
+    }
+    let e = Endpoint { provider: .Compatible }
+    assert (try row_of<Endpoint>("base_url")?.set(mut e, .Text("example.org"))).err() == .Some(.WebAddress)
+}
+
+test "nothing is a choice of its own, or an empty field" {
+    let s = Settings {}
+    let provider = row_of<Settings>("ai.provider")?
+    provider.set(mut s, .Choice(1))?
+    assert s.ai.provider == .Some(.OpenAi)
+    provider.set(mut s, .Choice(9))?
+    assert s.ai.provider == .None
+    assert (try provider.set(mut s, .Choice(10))).err() == .Some(.Choice)
+    row_of<Settings>("general.capture_note")?.set(mut s, .Text(" In.md "))?
+    assert s.general.capture_note is .Some(note) && note.text() == "In.md"
+    row_of<Settings>("general.capture_note")?.set(mut s, .Text(""))?
+    assert s.general.capture_note == .None
+    let v = VaultSettings {}
+    row_of<VaultSettings>("sync.interval_minutes")?.set(mut v, .Number(0.0))?
+    assert v.sync.interval == .None
+}
+
+test "an exam is shown by its own name" {
+    let .Choice(exams) = row_of<Settings>("ops.exam")?.control else { fail NotFound {} }
+    assert exams[0].label == .Text(.SettingsOptionExamNone)
+    assert exams[1].label == .Name("OSCP+")
+}
+
+test "the address of a provider is kept only when it is not its own" {
+    let ai = Ai {}
+    let e = ai.endpoint(.Ollama)
+    row_of<Endpoint>("model")?.set(mut e, .Text("llama3"))?
+    ai.set_endpoint(e)
+    assert ai.endpoint(.Ollama).model_name() == .Some("llama3")
+    assert ai.endpoint(.Ollama).address() == focus.ai.Provider.Ollama.spec().base_url
+    e.model = .None
+    ai.set_endpoint(e)
+    assert ai == Ai {}
+}
+
+test "the vaults that were opened are eight at most, the latest first" {
+    let v = Vaults {}
+    for n in 0..10u64 { v.open("/v/$n") }
+    v.open("/v/5")
+    assert v.last == .Some("/v/5")
+    assert v.recent == ["/v/5", "/v/9", "/v/8", "/v/7", "/v/6", "/v/4", "/v/3", "/v/2"]
+}
+
+test "the states of all the rows are those of each one" {
+    let s = Settings {}
+    s.appearance.theme = .Light
+    s.ai.instructions = "Be brief.\nBe kind."
+    let all = rows<Settings>()
+    let together = states(all, s)
+    assert [state.value.clone() for state in together] == [row.value(s) for row in all]
+    assert [all[i].key.clone() for i in 0..all.len() if !together[i].is_default] == ["appearance.theme", "ai.instructions"]
+}
+
+test "the instructions are a text of several lines" {
+    let row = row_of<Settings>("ai.instructions")?
+    let s = Settings {}
+    row.set(mut s, .Text("one\ntwo"))?
+    assert row.control is .Prose
+    assert s.ai.instructions == "one\ntwo"
+    assert row.value(s) == .Text("one\ntwo")
+}
+
+test "the notes of the days can be in folders of their own" {
+    for form in ["YYYY-MM-DD", "YYYY/MM/YYYY-MM-DD", "D MMMM"] { assert Checked.parse<DateFormat>(form)?.text() == form }
+}

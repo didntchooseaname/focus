@@ -1,0 +1,183 @@
+namespace focus.settings
+
+@derive(Copy)
+priv struct Hints {
+    priv low: f64 = 0.0
+    priv high: f64 = 0.0
+    priv unit: Option<Unit> = .None
+    priv commas: bool = false
+    priv long: bool = false
+    priv nothing: Option<NoChoice> = .None
+}
+
+@derive(Copy)
+priv struct NoChoice { priv label: focus.i18n.Text, priv first: bool }
+
+priv fn no_choice(label: focus.i18n.Text, first: bool) -> Option<NoChoice> { .Some(NoChoice { label, first }) }
+
+@deriver(derive_held, attrs: HeldAttrs, uses: [focus.i18n.Text])
+priv trait Held {
+    fn control(hints: Hints) -> Option<Control>
+    fn to_json(x: Self, hints: Hints) -> std.json.Value
+    fn from_json(held: std.json.Value, hints: Hints, mut odd: Vec<Refused>) -> Self fails { Refusal }
+}
+
+priv struct HeldAttrs { priv text: str = "", priv name: str = "" }
+
+@budget(max_steps: 1000000)
+priv fn derive_held(s: std.meta.Schema) -> std.meta.DerivePlan {
+    held_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn held_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { linear: false, variants } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "Held is derived for an enum; write it for another type" }
+    }
+    let b = std.meta.builder(s)
+    let text = std.meta.declared_use(s, "focus.i18n.Text")?
+    let target = s.target
+    let prefix = std.meta.attr_str(std.meta.def_attrs(s, target), "text", "SettingsOption${info.name}")?
+    let choices: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.MatchArm> = []
+    let values: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "Held expects variants without payload" } }
+        let variant = v.name.clone()
+        let label = std.meta.attr_str(v.attrs, "text", "$prefix$variant")?
+        let name = std.meta.attr_str(v.attrs, "name", std.text.camel_case(variant, '_'))?
+        choices.push(quote { focus.settings.choice($text.$label {}, $name) })
+        names.push(std.meta.arm(mut b, std.meta.variant_bind_pat(mut b, target, variant, "", []), quote { $name }))
+        values.push(std.meta.arm(mut b, std.meta.str_pat(mut b, name), quote { $target.$variant {} }))
+    }
+    let x = std.meta.param(mut b, 0)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "control", overflow: .Default, body: quote { focus.settings.choice_among([..$choices]) } }
+        std.meta.ImplFn { name: "to_json", overflow: .Default, body: quote { std.json.Value.Str { value: match $x { ..$names } } } }
+        std.meta.ImplFn {
+            name: "from_json"
+            overflow: .Default
+            body: quote { match focus.settings.name_in($x)? { ..$values, _ => fail focus.settings.Refusal.Choice } }
+        }
+    ])
+}
+
+priv fn choice(label: focus.i18n.Text, name: str) -> Choice { Choice { label: .Text(label), name: .Some(name.clone()) } }
+
+priv fn choice_among(move choices: Vec<Choice>) -> Option<Control> { .Some(.Choice(move choices)) }
+
+priv fn name_in(held: std.json.Value) -> str fails { Refusal } { held.as_str() ?? fail .Kind }
+
+impl Held for bool {
+    fn control(_hints: Hints) -> Option<Control> { .Some(.Toggle) }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { .Bool { value: x } }
+    fn from_json(held: std.json.Value, _hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } { held.as_bool() ?? fail .Kind }
+}
+
+impl Held for f64 {
+    fn control(hints: Hints) -> Option<Control> { .Some(number_control(hints)) }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { json_number(x) }
+    fn from_json(held: std.json.Value, hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } { number_in(held, hints)? }
+}
+
+impl Held for u32 {
+    fn control(hints: Hints) -> Option<Control> { .Some(number_control(hints)) }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { std.json.Value.from_u64(x.to_u64()) }
+    fn from_json(held: std.json.Value, hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } { number_in(held, hints)?.to_u32() }
+}
+
+impl Held for std.time.Duration {
+    fn control(hints: Hints) -> Option<Control> { .Some(number_control(hints)) }
+    fn to_json(x: Self, hints: Hints) -> std.json.Value { json_number(x.ns.to_f64() / nanoseconds(hints)) }
+    fn from_json(held: std.json.Value, hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } {
+        std.time.Duration { ns: std.f64.round(number_in(held, hints)? * nanoseconds(hints)).to_i64() }
+    }
+}
+
+impl Held for str {
+    fn control(hints: Hints) -> Option<Control> { .Some(if hints.long { .Prose } else { .Text }) }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { json_text(x) }
+    fn from_json(held: std.json.Value, _hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } { held.as_str() ?? fail .Kind }
+}
+
+impl<R: Rule> Held for Checked<R> {
+    fn control(_hints: Hints) -> Option<Control> { .Some(.Text) }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { json_text(x.text) }
+    fn from_json(held: std.json.Value, _hints: Hints, mut _odd: Vec<Refused>) -> Self fails { Refusal } { Checked.parse<R>(name_in(held)?)? }
+}
+
+impl<T: Held> Held for Option<T> {
+    fn control(hints: Hints) -> Option<Control> {
+        let control = T.control(hints)?
+        if control is .Choice(choices) && hints.nothing is .Some(nothing) {
+            let none = Choice { label: .Text(nothing.label), name: .None }
+            let all: Vec<Choice> = []
+            if nothing.first { all.push(none.clone()) }
+            for choice in choices { all.push(choice.clone()) }
+            if !nothing.first { all.push(none) }
+            return .Some(.Choice(move all))
+        }
+        .Some(control)
+    }
+    fn to_json(x: Self, hints: Hints) -> std.json.Value { if x is .Some(value) { T.to_json(value, hints) } else { .Null } }
+    fn from_json(held: std.json.Value, hints: Hints, mut odd: Vec<Refused>) -> Self fails { Refusal } {
+        let nothing = match held {
+            .Null => true
+            .Str { value } => value.trim().is_empty()
+            .Number { .. } => held.as_f64() == .Some(0.0)
+            .Bool { .. } | .List { .. } | .Object { .. } => false
+        }
+        if nothing { .None } else { .Some(T.from_json(held, hints, mut odd)?) }
+    }
+}
+
+priv fn number_control(hints: Hints) -> Control { .Number { low: hints.low, high: hints.high, unit: hints.unit } }
+
+priv fn number_in(held: std.json.Value, hints: Hints) -> f64 fails { Refusal } {
+    let n = held.as_f64() ?? fail .Kind
+    if n >= hints.low && n <= hints.high { n } else { fail .Bounds { low: hints.low, high: hints.high, unit: hints.unit } }
+}
+
+priv fn nanoseconds(hints: Hints) -> f64 {
+    lasting(hints.unit ?? .Seconds).ns.to_f64()
+}
+
+priv fn json_number(n: f64) -> std.json.Value {
+    let whole = std.f64.trunc(n)
+    if n == whole && std.f64.abs(n) < 1e15 { std.json.Value.from_i64(whole.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+priv trait Item {
+    fn is_line() -> bool
+    fn item_json(x: Self) -> std.json.Value
+    fn from_item(held: std.json.Value, mut odd: Vec<Refused>) -> Self fails { Refusal }
+}
+
+impl Item for str {
+    fn is_line() -> bool { true }
+    fn item_json(x: Self) -> std.json.Value { json_text(x) }
+    fn from_item(held: std.json.Value, mut _odd: Vec<Refused>) -> Self fails { Refusal } { name_in(held)? }
+}
+
+impl<R: Rule> Item for Checked<R> {
+    fn is_line() -> bool { true }
+    fn item_json(x: Self) -> std.json.Value { json_text(x.text) }
+    fn from_item(held: std.json.Value, mut _odd: Vec<Refused>) -> Self fails { Refusal } { Checked.parse<R>(name_in(held)?)? }
+}
+
+impl<T: Item> Held for Vec<T> {
+    fn control(hints: Hints) -> Option<Control> { if T.is_line() { .Some(.Lines { commas: hints.commas }) } else { .None } }
+    fn to_json(x: Self, _hints: Hints) -> std.json.Value { json_list([T.item_json(item) for item in x]) }
+    fn from_json(held: std.json.Value, _hints: Hints, mut odd: Vec<Refused>) -> Self fails { Refusal } {
+        let .List { items } = held else { fail .Kind }
+        let taken: Vec<T> = []
+        for at in 0..items.len() {
+            let parts: Vec<Refused> = []
+            try { taken.push(T.from_item(items[at], mut parts)?) } catch {
+                why => parts.push(Refused { key: "", value: items[at].encode(), why })
+            }
+            for part in parts { odd.push(Refused { key: "[$at]${part.key}", value: part.value.clone(), why: part.why }) }
+        }
+        taken
+    }
+}

@@ -1,0 +1,129 @@
+namespace focus.ai
+
+priv const MAX_TOOL_NAME: u64 = 128
+priv const MAX_DESCRIPTION: u64 = 2000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolPage {
+    pub tools: Vec<ToolPage.Listed> = []
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolPage.Listed {
+    pub name: str = ""
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub input_schema: Option<std.json.Value> = .None
+}
+
+pub fn ToolPage.Listed.as_tool(listed: ToolPage.Listed) -> Option<McpServer.Tool> {
+    if tool_prefix(listed.name) is .None { return .None }
+    let told = listed.description.clone() ?? listed.title.clone() ?? ""
+    .Some(McpServer.Tool {
+        name: listed.name.clone()
+        description: first_chars(told, MAX_DESCRIPTION).to_owned()
+        parameters: parameters_of(listed.input_schema)
+    })
+}
+
+priv fn parameters_of(schema: Option<std.json.Value>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let given: Option<view std.json.Value> = if schema is .Some(given) { .Some(given) } else { .None }
+    let typed = false
+    if given is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys[i] == "$$schema" { continue }
+            if keys[i] == "type" { typed = true }
+            w.key(keys[i])
+            w.value(values[i])
+        }
+    }
+    if !typed { w.field_str("type", "object") }
+    w.end_object()
+    (move w).finish()
+}
+
+pub fn tool_prefix(name: str) -> Option<str> {
+    let out = std.text.with_capacity(name.len())
+    let named = false
+    for (at, c) in name.char_indices() {
+        let first = name.byte(at)
+        let plain = std.text.is_ascii_alnum(first)
+        named = named || plain
+        if plain || first == '-' { out.push_char(c) } else { out.push("_") }
+    }
+    if named { .Some(move out) } else { .None }
+}
+
+pub struct ToolNames {
+    pub taken: std.SecureMap<str, u64>
+}
+
+pub fn ToolNames.give(mut names: ToolNames, server: str, tool: str) -> str {
+    let whole = "${tool_prefix(server) ?? "server"}__${tool_prefix(tool) ?? "tool"}"
+    let wanted = whole[..std.num.min<u64>(whole.len(), MAX_TOOL_NAME)].clone()
+    let count = names.taken.get(wanted) ?? 0
+    let name = wanted.clone()
+    while names.taken.contains(name) {
+        count += 1
+        let suffix = "_${count + 1}"
+        name = "${wanted[..std.num.min<u64>(wanted.len(), MAX_TOOL_NAME - suffix.len())]}$suffix"
+    }
+    names.taken.insert(wanted, count)
+    names.taken.insert(name.clone(), names.taken.get(name) ?? 0)
+    name
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CallResult {
+    priv result_type: str = "complete"
+    priv content: Vec<CallResult.Part> = []
+    priv structured_content: Option<std.json.Value> = .None
+    priv is_error: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CallResult.Part {
+    @std.Json(rename: "type")
+    priv kind: str = ""
+    priv text: Option<str> = .None
+    priv mime_type: Option<str> = .None
+    priv uri: Option<str> = .None
+    priv resource: Option<CallResult.Resource> = .None
+}
+
+@derive(std.Json)
+priv struct CallResult.Resource { priv uri: Option<str> = .None, priv text: Option<str> = .None }
+
+priv fn CallResult.Part.as_text(part: CallResult.Part) -> str {
+    match part.kind {
+        "text" => part.text.clone() ?? ""
+        "image" | "audio" => "[${part.kind} content not forwarded: ${part.mime_type.clone() ?? "unknown type"}]"
+        "resource_link" => "[resource: ${part.uri.clone() ?? "?"}]"
+        "resource" => {
+            let resource = part.resource.clone() ?? CallResult.Resource {}
+            resource.text.clone() ?? "[binary resource: ${resource.uri.clone() ?? "?"}]"
+        }
+        _ => "[unsupported content type ${part.kind}]"
+    }
+}
+
+priv fn outcome_of(raw: str) -> ToolOutcome {
+    let result = std.json.decode<CallResult>(raw) catch { bad => return .Error("unreadable result: ${bad.format_in(raw)}") }
+    if result.result_type == "input_required" {
+        return .Error("the server asks for user input during the call, which Focus does not support")
+    }
+    if result.result_type != "complete" { return .Error("unknown result type: ${result.result_type}") }
+    let text = std.text.join([part.as_text() for part in result.content], "\n")
+    if text.trim().is_empty() {
+        if result.structured_content is .Some(value) { text = std.json.encode(value) }
+    }
+    let told = truncated(text)
+    if result.is_error { .Error(move told) } else { .Ok(move told) }
+}

@@ -1,0 +1,193 @@
+namespace focus.ai
+
+pub struct Dsml.Split {
+    pub text: str
+    pub calls: Vec<ToolCall>
+}
+
+priv const WIDE_BAR: str = "｜"
+
+@derive(Copy)
+priv struct Dsml.Tag { priv from: u64, priv to: u64 }
+
+@derive(Copy, Eq)
+priv enum Dsml.Form { Text, Json }
+
+priv struct Dsml.Open {
+    priv tag: Dsml.Tag
+    priv name: str
+    priv form: Dsml.Form
+}
+
+priv struct Dsml.Element { priv open: Dsml.Open, priv close: Dsml.Tag }
+
+@derive(Copy)
+priv struct Dsml.Attribute { priv end: u64, priv from: u64, priv to: u64 }
+
+priv fn after_bar(s: str, at: u64) -> Option<u64> {
+    if s.matches_at(at, "|") { .Some(at + 1) } else if s.matches_at(at, WIDE_BAR) { .Some(at + WIDE_BAR.len()) } else { .None }
+}
+
+priv fn after_mark(s: str, at: u64, lead: str) -> Option<u64> {
+    if !s.matches_at(at, lead) { return .None }
+    let name = after_bar(s, at + lead.len())?
+    if s.matches_at(name, "DSML") { after_bar(s, name + 4) } else { .None }
+}
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && std.text.is_whitespace(std.text.Char(s.scalar_at(at))) { at += s.decode_char(at).len }
+    at
+}
+
+priv fn attribute_at(s: str, from: u64, name: str) -> Option<Dsml.Attribute> {
+    let at = skip_space(s, from)
+    if at == from || !s.matches_at(at, name) || !s.matches_at(at + name.len(), "=\"") { return .None }
+    let start = at + name.len() + 2
+    let end = s.find_byte_in(start, s.len(), '"')
+    if end == s.len() { .None } else { .Some(Dsml.Attribute { end: end + 1, from: start, to: end }) }
+}
+
+priv fn next_close(s: str, from: u64, words: [str]) -> Option<Dsml.Tag> {
+    let at = from
+    while s.find_sub_in(at, s.len(), "</") is .Some(found) {
+        if after_mark(s, found, "</") is .Some(mark) {
+            if close_named(s, mark, words) is .Some(end) { return .Some(Dsml.Tag { from: found, to: end }) }
+        }
+        at = found + 2
+    }
+    .None
+}
+
+priv fn close_named(s: str, mark: u64, words: [str]) -> Option<u64> {
+    let start = skip_space(s, mark)
+    for word in words {
+        if s.matches_at(start, word) {
+            let end = skip_space(s, start + word.len())
+            if s.matches_at(end, ">") { return .Some(end + 1) }
+        }
+    }
+    .None
+}
+
+priv fn open_at(s: str, at: u64, word: str) -> Option<Dsml.Open> {
+    let start = skip_space(s, after_mark(s, at, "<")?)
+    if !s.matches_at(start, word) { return .None }
+    let name = attribute_at(s, start + word.len(), "name")?
+    let end = name.end
+    let form: Dsml.Form = .Json
+    if word == "parameter" && attribute_at(s, end, "string") is .Some(string) {
+        let text = s[string.from..string.to] == "true"
+        if text { form = .Text }
+        if text || s[string.from..string.to] == "false" { end = string.end }
+    }
+    let close = skip_space(s, end)
+    if !s.matches_at(close, ">") { return .None }
+    .Some(Dsml.Open { tag: Dsml.Tag { from: at, to: close + 1 }, name: s[name.from..name.to].clone(), form })
+}
+
+priv fn next_element(s: str, from: u64, word: str) -> Option<Dsml.Element> {
+    let at = from
+    while s.find_sub_in(at, s.len(), "<") is .Some(found) {
+        if open_at(s, found, word) is .Some(open) {
+            let close = next_close(s, open.tag.to, [word.clone()])?
+            return .Some(Dsml.Element { open: move open, close })
+        }
+        at = found + 1
+    }
+    .None
+}
+
+priv fn first_mark(s: str) -> Option<u64> {
+    let at: u64 = 0
+    while s.find_sub_in(at, s.len(), "<") is .Some(found) {
+        if after_mark(s, found, "<") is .Some(_) { return .Some(found) }
+        at = found + 1
+    }
+    .None
+}
+
+priv fn value_of(move raw: str, form: Dsml.Form) -> std.json.Value {
+    match form {
+        .Text => .Str(move raw)
+        .Json => std.json.Value.parse(raw.trim()) ?? .Str(move raw)
+    }
+}
+
+priv fn arguments_of(body: str) -> str {
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while next_element(body, at, "parameter") is .Some(found) {
+        let value = value_of(body[found.open.tag.to..found.close.from].clone(), found.open.form)
+        match names.find_index({ name => name == found.open.name }) {
+            .Some(i) => { values[i] = move value }
+            .None => {
+                names.push(found.open.name.clone())
+                values.push(move value)
+            }
+        }
+        at = found.close.to
+    }
+    let object = std.json.object()
+    for i in 0..names.len() { object.push(names[i], values[i].clone()) }
+    object.finish().encode()
+}
+
+priv fn calls_of(block: str) -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = []
+    let at: u64 = 0
+    while next_element(block, at, "invoke") is .Some(found) {
+        calls.push(ToolCall {
+            id: "dsml_${std.sync.next_unique_id()}", name: found.open.name.trim(),
+            arguments: arguments_of(block[found.open.tag.to..found.close.from]),
+        })
+        at = found.close.to
+    }
+    calls
+}
+
+pub fn Dsml.split(content: str) -> Option<Dsml.Split> {
+    let start = first_mark(content)?
+    let block: view str = content[start..]
+    let end = block.len()
+    let at: u64 = 0
+    while next_close(block, at, ["function_calls", "tool_calls", "calls"]) is .Some(close) {
+        at = close.to
+        end = close.to
+    }
+    let before = content[..start].trim_end()
+    let after = block[end..].trim_start()
+    let text = if before.is_empty() { move after } else if after.is_empty() { move before } else { "$before\n\n$after" }
+    .Some(Dsml.Split { text: move text, calls: calls_of(block[..end]) })
+}
+
+pub struct Dsml.Gate {
+    priv held: str = ""
+    priv inside: bool = false
+}
+
+priv fn partial_mark(text: str) -> u64 {
+    let at = text.rfind("<") ?? text.len()
+    let rest: view str = text[at..]
+    if "<｜DSML｜".starts_with(rest) || "<|DSML|".starts_with(rest) { at } else { text.len() }
+}
+
+pub fn Dsml.Gate.push(mut g: Dsml.Gate, chunk: str) -> str {
+    g.held.push(chunk)
+    if g.inside { return "" }
+    let mark = first_mark(g.held)
+    g.inside = mark is .Some(_)
+    let keep = mark ?? partial_mark(g.held)
+    let shown = g.held[..keep].clone()
+    g.held = g.held[keep..].clone()
+    shown
+}
+
+pub fn Dsml.Gate.finish(move g: Dsml.Gate) -> str {
+    if !g.inside { return move g.held }
+    match Dsml.split(g.held) {
+        .Some(split) => split.text.clone()
+        .None => ""
+    }
+}

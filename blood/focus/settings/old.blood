@@ -1,0 +1,203 @@
+namespace focus.settings
+
+priv const AT_TOP: Vec<(str, Vec<str>)> = [
+    ("general.last", ["last_vault"])
+    ("general.recent", ["recent_vaults"])
+    ("general.trusted", ["trusted_vaults"])
+    ("general.language", ["language"])
+    ("appearance.reading_size", ["reading_font_size"])
+    ("appearance.measure", ["measure_px"])
+    ("appearance.hatch", ["show_hatch"])
+    ("appearance.reduce_motion", ["reduce_motion"])
+    ("editor.autosave", ["autosave_ms"])
+    ("editor.attachments_per_note", ["attachments", "per_note"])
+    ("editor.attachments_shared", ["attachments", "deduplicate"])
+    ("editor.attachments_follow", ["attachments", "follow_note"])
+    ("files.history", ["history", "enabled"])
+    ("files.history_days", ["history", "days"])
+    ("search.ai", ["ai_search"])
+    ("ai.temperature", ["ai_temperature"])
+    ("ai.preprompt", ["ai_preprompt"])
+    ("ai.write_tools", ["ai_write_tools"])
+    ("ai.redact", ["ai_redact"])
+    ("ai.redact_ips", ["ai_redact_ips"])
+    ("ops.enabled", ["ops_enabled"])
+    ("ops.folder", ["ops_folder"])
+]
+
+priv const LIVE_VIEW_VERSION: u64 = 1
+
+priv const OLD_SYSTEM_THEME: u64 = 2
+
+priv const MEBIBYTE: u64 = 1024 * 1024
+
+priv fn settings_of_old(old: std.json.Value) -> Read<Settings> { read_all<Settings>({ e => old_held(old, e) }) }
+
+priv fn old_held(old: std.json.Value, e: Entry) -> Option<std.json.Value> {
+    match e.was {
+        "general.default_view" => return .Some(old_view(old))
+        "appearance.theme" => {
+            let is_of_system = (stored(old, e.was) ?? .Null).as_u64() == .Some(OLD_SYSTEM_THEME)
+            return if is_of_system { .Some(json_text("system")) } else { present(old, ["theme"]) }
+        }
+        "files.history_size" => {
+            let bytes = (present(old, ["history", "max_bytes"]) ?? .Null).as_u64()
+            if bytes is .Some(size) { return .Some(std.json.Value.from_u64(size / MEBIBYTE)) }
+        }
+        "editor.paste_names" => return either(stored(old, e.was), present(old, ["attachments", "readable_names"]))
+        "ai.reply_language" => return present(old, ["ai_reply_language"])
+        "ai.effort" => return .Some(old_effort(old, e))
+        "ai.endpoints" => return .Some(old_endpoints(old))
+        "ai.actions" => return .Some(old_actions(old))
+        "ai.servers" => return .Some(inner_json(stored(old, "ai.mcp_json")?))
+        "shortcuts.overrides" => return .Some(old_shortcuts(inner_json(stored(old, "shortcuts.overrides")?)))
+        _ => ()
+    }
+    for (was, path) in AT_TOP { if was == e.was && present(old, path) is .Some(held) { return .Some(held) } }
+    .Some(as_now(stored(old, e.was)?, e.control))
+}
+
+priv fn present(old: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let held = member_at(old, path)?
+    if held.is_null() { .None } else { .Some(held) }
+}
+
+priv fn stored(old: std.json.Value, was: str) -> Option<std.json.Value> { present(old, ["ui", "settings", was.clone()]) }
+
+priv fn either(move first: Option<std.json.Value>, move second: Option<std.json.Value>) -> Option<std.json.Value> {
+    if first is .Some(_) { move first } else { move second }
+}
+
+priv fn as_now(held: std.json.Value, control: Option<Control>) -> std.json.Value {
+    let c = control ?? return held.clone()
+    let shown: Value = match held {
+        .Bool { value } => .Toggle(value)
+        .Number { .. } if c is .Choice(_) => .Choice(held.as_u64() ?? return held.clone())
+        .Number { .. } => .Number(held.as_f64() ?? return held.clone())
+        .Str { value } => .Text(value.clone())
+        .Null | .List { .. } | .Object { .. } => return held.clone()
+    }
+    (try held_for(shown, c)).ok() ?? held.clone()
+}
+
+priv fn old_view(old: std.json.Value) -> std.json.Value {
+    let version = (present(old, ["ui", "settings_version"]) ?? .Null).as_u64() ?? 0
+    let view = present(old, ["default_view"]) ?? json_text("live")
+    if version < LIVE_VIEW_VERSION || view.as_str() == .Some("split") { json_text("live") } else { view }
+}
+
+priv fn old_effort(old: std.json.Value, e: Entry) -> std.json.Value {
+    let chosen = as_now(stored(old, e.was) ?? .Null, e.control)
+    if chosen.is_str() { return chosen }
+    json_text(if present(old, ["ai_thinking"]) == .Some(.Bool { value: true }) { "high" } else { "off" })
+}
+
+priv fn old_endpoints(old: std.json.Value) -> std.json.Value {
+    let endpoints: Vec<std.json.Value> = []
+    for provider in focus.ai.PROVIDERS {
+        let id = provider.spec().id
+        let (url, model) = if provider is .DeepSeek {
+            (either(present(old, ["ai_base_url"]), stored(old, "ai.base_url")), either(present(old, ["ai_model"]), stored(old, "ai.model")))
+        } else {
+            (stored(old, "ai.$id.base_url"), stored(old, "ai.$id.model"))
+        }
+        let members: Vec<(str, std.json.Value)> = [("provider", json_text(id))]
+        if url is .Some(given) && given.as_str() != .Some(provider.spec().base_url) { members.push(("base_url", given)) }
+        if model is .Some(given) && given.as_str() != provider.default_model() && given.as_str() != .Some("") { members.push(("model", given)) }
+        if members.len() > 1 { endpoints.push(json_object(members)) }
+    }
+    json_list(endpoints)
+}
+
+priv fn old_actions(old: std.json.Value) -> std.json.Value {
+    let newer = inner_json(stored(old, "ai.actions_json") ?? json_text("[]"))
+    let later = if newer is .List { .. } { items_in(newer) } else { [newer.clone()].to_vec() }
+    let ids = [member_at(action, ["id"]) for action in later]
+    let older = items_in(present(old, ["ai_actions"]) ?? .Null)
+    let actions = [action.clone() for action in older if !ids.contains(member_at(action, ["id"]))]
+    actions.append_move(move later)
+    json_list(actions)
+}
+
+priv fn inner_json(held: std.json.Value) -> std.json.Value {
+    let text = held.as_str() ?? return held.clone()
+    if text.trim().is_empty() { return json_list([]) }
+    (try std.json.Value.parse(text)).ok() ?? held.clone()
+}
+
+priv fn old_shortcuts(held: std.json.Value) -> std.json.Value {
+    if !held.is_object() { return held.clone() }
+    json_list([json_object([("command", json_text(command)), ("keys", keys.clone())]) for (command, keys) in members_in(held)])
+}
+
+priv fn secrets_of_old(old: std.json.Value) -> Vec<FoundSecret> {
+    let found: Vec<FoundSecret> = []
+    find_secret(old, ["ui", "settings", "ai.key"], .Some(.ProviderKey(.DeepSeek)), mut found)
+    let chosen = settings_of_old(old).value.ai.provider
+    find_secret(old, ["ui", "settings", "ai.provider_key"], if chosen is .Some(p) { .Some(.ProviderKey(p)) } else { .None }, mut found)
+    found.append_move(server_secrets(inner_json(stored(old, "ai.mcp_json") ?? .Null), "ui.settings.ai.mcp_json"))
+    found
+}
+
+priv fn vault_of_old(old: std.json.Value, root: str) -> Read<VaultSettings> { read_all<VaultSettings>({ e => old_vault_held(old, root, e) }) }
+
+priv fn old_vault_held(old: std.json.Value, root: str, e: Entry) -> Option<std.json.Value> {
+    let name = key_of(e)
+    match name {
+        "property_types" => present(old, ["ui", name, root.clone()])
+        "bookmarks" | "recent_notes" => .Some(old_paths(present(old, ["ui", name, root.clone()])?))
+        "engagement" => old_engagement(old, root)
+        "open_folders" => .Some(old_paths(present(old_session(old, root)?, ["expanded"])?))
+        "session.first" => .Some(old_group(old_session(old, root)?))
+        "session.second" => .Some(old_group(present(old_session(old, root)?, ["second"])?))
+        "session.share" => present(old_session(old, root)?, ["share"])
+        "session.second_has_focus" => present(old_session(old, root)?, ["focus_second"])
+        "session.left" => present(old_session(old, root)?, ["left"])
+        "session.right" => present(old_session(old, root)?, ["right"])
+        "session.bottom" => present(old_session(old, root)?, ["bottom"])
+        _ => .Some(as_now(present(old, ["ui", "vault_settings", root.clone(), e.was.clone()])?, e.control))
+    }
+}
+
+priv fn old_session(old: std.json.Value, root: str) -> Option<std.json.Value> {
+    if present(old, ["last_vault"])?.as_str() == .Some(root.clone()) { present(old, ["ui", "session"]) } else { .None }
+}
+
+priv fn old_path(held: std.json.Value) -> std.json.Value {
+    if held is .Str { value } && std.path.host_flavor() is .Windows { json_text(value.replace("\\", "/")) } else { held.clone() }
+}
+
+priv fn old_paths(held: std.json.Value) -> std.json.Value {
+    if held is .List { .. } { json_list([old_path(path) for path in items_in(held)]) } else { held.clone() }
+}
+
+priv fn old_group(group: std.json.Value) -> std.json.Value {
+    let views = items_in(present(group, ["views"]) ?? .Null)
+    let pins = items_in(present(group, ["pinned"]) ?? .Null)
+    let tabs: Vec<std.json.Value> = []
+    for path in items_in(present(group, ["tabs"]) ?? .Null) {
+        let view = views.get(tabs.len()) ?? .Null
+        let pinned = pins.get(tabs.len()) ?? .Null
+        tabs.push(json_object([
+            ("path", old_path(path))
+            ("view", if view.as_str() == .Some("split") { json_text("live") } else { view })
+            ("pinned", pinned)
+        ]))
+    }
+    json_object([("tabs", json_list(tabs)), ("active", present(group, ["active"]) ?? .Null)])
+}
+
+priv fn old_engagement(old: std.json.Value, root: str) -> Option<std.json.Value> {
+    let path = present(old, ["ui", "ops_engagement"])?.as_str()?
+    let is_below = path.starts_with(root) && path.len() > root.len() + 1 && std.path.is_sep_in(std.path.host_flavor(), path.byte(root.len()))
+    if is_below { .Some(old_path(json_text(path[root.len() + 1..].clone()))) } else { .None }
+}
+
+priv fn vault_secrets_of_old(old: std.json.Value, root: str) -> Vec<FoundSecret> {
+    let found: Vec<FoundSecret> = []
+    let server = token_server(vault_of_old(old, root).value.sync)
+    let secret: Option<focus.ai.Secret> = if server is .Some(name) { .Some(.SyncToken { server: name }) } else { .None }
+    find_secret(old, ["ui", "vault_settings", root.clone(), "sync.token"], secret, mut found)
+    find_secret(old, ["ui", "settings", "sync.token"], secret, mut found)
+    found
+}

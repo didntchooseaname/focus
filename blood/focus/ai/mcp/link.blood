@@ -1,0 +1,190 @@
+namespace focus.ai
+
+priv const MAX_LINE: u64 = 16 << 20
+priv const MAX_TAIL: u64 = 2048
+priv const LISTEN: std.time.Duration = std.time.millis(20)
+
+priv const INHERITED: [str; 14] = [
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+]
+priv const INHERITED_WINDOWS: [str; 20] = [
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "HOMEDRIVE",
+    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "COMMONPROGRAMFILES", "TEMP", "TMP", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+]
+
+pub struct Link {
+    priv server: str
+    priv child: std.sys.IoChild
+    priv next_id: i64 = 1
+    priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv searched: u64 = 0
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ended: bool = false
+}
+
+priv fn is_inherited(name: str) -> bool {
+    if std.os.target() is .Windows {
+        return INHERITED.any({ known => known.eq_ignore_ascii_case(name) }) || INHERITED_WINDOWS.any({ known => known.eq_ignore_ascii_case(name) })
+    }
+    is_one_of(name, INHERITED) || name.starts_with("LC_")
+}
+
+priv fn environment_of(config: McpServer.Config) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if is_inherited(v.0) && !config.env.contains(v.0)]
+    for (name, value) in config.env.entries() { env.push("$name=$value") }
+    env
+}
+
+pub fn Link.start(config: McpServer.Config, environment: Vec<str>) -> Link needs { std.sys.Process } fails { McpError } {
+    let command = std.sys.command(config.command)
+    command.args = config.args.clone()
+    command.env = .Some(environment.clone())
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
+        error => fail McpError { server: config.name.clone(), problem: .NotStarted { command: config.command.clone(), reason: error.kind.message() } }
+    }
+    Link { server: config.name.clone(), child: move child }
+}
+
+priv fn Link.failure(l: Link, move problem: McpError.Problem) -> McpError { McpError { server: l.server.clone(), problem } }
+
+priv fn Link.last_words(l: Link) -> str { std.text.from_utf8_lossy(l.tail).trim() }
+
+priv fn Link.remember(mut l: Link, said: [u8]) {
+    l.tail.push_bytes(said)
+    if l.tail.len() > MAX_TAIL { l.tail.consume(l.tail.len() - MAX_TAIL) }
+}
+
+priv fn Link.listen(mut l: Link) {
+    let read = try l.child.read_stdout_within(mut l.heard, LISTEN.ns.to_u64())
+    match read {
+        .Ok(count) => if count == 0 { l.ended = true }
+        .Err(error) => if !(error.kind is .TimedOut) { l.ended = true }
+    }
+    if l.heard.len() - l.searched > MAX_LINE { l.ended = true }
+    l.listen_to_errors(0)
+}
+
+priv fn Link.listen_to_errors(mut l: Link, wait: u64) {
+    for _ in 0..64 {
+        let said = std.bytes.Bytes.new()
+        let read = (try l.child.read_stderr_within(mut said, wait)).ok() ?? 0
+        if read == 0 { return }
+        l.remember(said)
+    }
+}
+
+priv fn Link.next_message(mut l: Link) -> Option<jsonrpc.Message> {
+    loop {
+        let end = std.bytes.find_byte(l.heard, l.searched, l.heard.len(), '\n')
+        if end == l.heard.len() {
+            l.searched = end
+            return .None
+        }
+        let line = std.text.from_utf8_lossy(l.heard.view_range(0, end)).trim()
+        l.heard.consume(end + 1)
+        l.searched = 0
+        if line.is_empty() { continue }
+        let read = try jsonrpc.parse_message_bytes_with(line, jsonrpc.Options { max_payload_bytes: MAX_LINE })
+        match move read {
+            .Ok(message) => return .Some(move message)
+            .Err(_) => l.remember("${first_chars(line, 256)}\n")
+        }
+    }
+}
+
+priv fn Link.send(mut l: Link, line: std.bytes.Bytes, until: Deadline) -> bool needs { std.sys.Clock } {
+    let whole = line.clone()
+    whole.push_byte('\n')
+    let sent: u64 = 0
+    while sent < whole.len() {
+        let written = try l.child.write_some(whole.view_range(sent, whole.len()))
+        match written {
+            .Ok(count) => sent += count
+            .Err(error) if error.kind is .WouldBlock => {
+                if l.ended || until.passed() { return false }
+                l.listen()
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+pub fn Link.notify(mut l: Link, method: str, params: str) -> bool needs { std.sys.Clock } {
+    let line = std.bytes.Bytes.new()
+    let written = try jsonrpc.encode_notification_raw_into(method, .Some(params.clone()), mut line)
+    written is .Ok(_) && l.send(line, Deadline.after(std.time.millis(200)))
+}
+
+pub fn Link.request(mut l: Link, method: str, params: str, until: Deadline, cancel: std.tasks.CancelSource) -> jsonrpc.Outcome
+    needs { std.sys.Clock } fails { McpError }
+{
+    let id = l.next_id
+    l.next_id += 1
+    let line = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(.Int(id), method, .Some(params.clone()), mut line) catch {
+        error => fail l.failure(.Protocol(error.message.clone()))
+    }
+    if !l.send(line, until) && !until.passed() { fail l.gone() }
+    loop {
+        while l.next_message() is .Some(message) {
+            match move message {
+                .Response(response) => if response.id == .Int(id) { return response.outcome }
+                .Request(question) => l.reply(question, until)
+                .Notification(_) => ()
+            }
+        }
+        if l.ended { fail l.gone() }
+        if cancel.is_cancelled() {
+            let _ = l.notify("notifications/cancelled", "{\"requestId\":$id,\"reason\":\"cancelled by the user\"}")
+            fail l.failure(.Cancelled)
+        }
+        if until.passed() {
+            let _ = l.notify("notifications/cancelled", "{\"requestId\":$id,\"reason\":\"timed out\"}")
+            fail l.failure(.NoAnswer { method: method.clone(), within: until.patience, said: l.last_words() })
+        }
+        l.listen()
+    }
+}
+
+priv fn Link.reply(mut l: Link, question: jsonrpc.Request, until: Deadline) needs { std.sys.Clock } {
+    let line = std.bytes.Bytes.new()
+    if question.method == "ping" {
+        let written = try jsonrpc.encode_result_raw_into(question.id, "{}", mut line)
+        if written is .Err(_) { return }
+    } else {
+        jsonrpc.encode_error_into(question.id, jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found"), mut line)
+    }
+    let _ = l.send(line, until)
+}
+
+priv fn Link.gone(mut l: Link) -> McpError {
+    l.ended = true
+    let status = (try l.child.wait_within(200_000_000)).ok() ?? .None
+    l.listen_to_errors(50_000_000)
+    if l.heard.len() > MAX_LINE { return l.failure(.Protocol("a message is too long")) }
+    l.failure(.Exited { status, said: l.last_words() })
+}
+
+priv fn Link.ends_within(mut l: Link, wait: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let until = Deadline.after(wait)
+    while !until.passed() {
+        let exit = (try l.child.try_wait()).ok() ?? .None
+        if exit is .Some(_) { return true }
+        if l.ended { std.sys.Clock.sleep(std.time.millis(5)) } else { l.listen() }
+        l.heard.clear()
+    }
+    false
+}
+
+pub fn Link.stop(move l: Link) needs { std.sys.Process, std.sys.Clock } {
+    l.child.close_stdin()
+    if !l.ends_within(std.time.seconds(2)) {
+        let asked = try std.sys.Process.kill(l.child.pid().to_u64(), std.os.SIGTERM)
+        if asked is .Ok(_) { let _ = l.ends_within(std.time.seconds(1)) }
+    }
+    let Link { child, .. } = move l
+    child.abort()
+}

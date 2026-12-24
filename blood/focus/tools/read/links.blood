@@ -1,0 +1,259 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "List the notes that link to the given note, with the line of the link. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct GetBacklinks {
+    pub path: NotePath
+    pub start: Start
+    @Arguments(about: "Maximum number of results in the page. Default 100, at most 300.", least: 1, most: 300)
+    pub limit: u64 = 100
+}
+
+priv struct Backlink { priv from: focus.core.NoteId, priv path: str, priv line: u64 }
+
+priv fn links_to(t: Tools, id: focus.core.NoteId) -> Vec<Backlink> {
+    t.reader.read { s =>
+        let links: Vec<Backlink> = []
+        for from in s.linked_from(id) {
+            let (path, exposure) = t.guard.note(s, from) ?? continue
+            if !exposure.is_shown() { continue }
+            for line in s.linking_lines(from, id) { links.push(Backlink { from, path: path.clone(), line }) }
+        }
+        links.sort_by { x, y => x.path.cmp(y.path).then(x.line.cmp(y.line)) }
+        links
+    }
+}
+
+priv fn written_links(t: Tools, links: [Backlink], before: str) -> str needs { std.sys.Fs } {
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.new()
+    let open: Option<focus.core.NoteId> = .None
+    let lines: Vec<str> = []
+    for link in links {
+        if open != .Some(link.from) {
+            open = .Some(link.from)
+            let text = (try t.reader.text(link.from)).ok() ?? ""
+            lines = (text_through(mut lens, link.path, text) ?? "").lines()
+        }
+        let line = if link.line < lines.len() { lines[link.line].trim() } else { "" }
+        out.push_str("$before${link.path}: ${link.line + 1}: $line\n")
+    }
+    out.finish()
+}
+
+priv fn sources_of(links: [Backlink]) -> u64 {
+    let count: u64 = 0
+    for i in 0..links.len() { if i == 0 || links[i].from != links[i - 1].from { count += 1 } }
+    count
+}
+
+priv fn get_backlinks(a: GetBacklinks, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let links = links_to(t, note.id)
+    if links.is_empty() { return "No note links to ${note.path}" }
+    let page = page_of(a.start, a.limit, links.len())
+    "${sources_of(links)} note(s) link to ${note.path}\n${written_links(t, links[page.from..page.to], "")}${rest_of(page, "links", "")}"
+}
+
+@derive(Arguments)
+@Arguments(about: "List the neighbors of a note: the notes it points to (outgoing links, with the line of the link, unresolved links flagged) and the notes that point to it (incoming links). With `depth` 2 or 3, lists the notes reached by following links in both directions, layer by layer.")
+pub struct GetNeighbors {
+    pub path: NotePath
+    @Arguments(about: "Depth. Default 1, at most 3.", least: 1, most: 3, beyond: .Refused)
+    pub depth: u64 = 1
+}
+
+priv const MOST_LINKS: u64 = 100
+
+priv fn get_neighbors(a: GetNeighbors, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    if a.depth > 1 { return neighbors_around(t, note, a.depth) }
+    let outgoing = t.reader.read { s => [(linked.link.clone(), led_to(t, s, linked)) for linked in s.links(note.id)] }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.from_str("${note.path}\nOutgoing links (${outgoing.len()}):\n")
+    for (link, to) in outgoing[..std.num.min(outgoing.len(), MOST_LINKS)] {
+        let anchor = if link.anchor is .Some(part) { "#$part" } else { "" }
+        let target = line_through(mut lens, note.path, "${link.target}$anchor")
+        out.push_str("  ${link.line + 1}: $target${place_of(link.kind)}: $to${if to is "unresolved" || to.ends_with(")") { "" } else { anchor }}\n")
+    }
+    if outgoing.len() > MOST_LINKS { out.push_str("  [${outgoing.len() - MOST_LINKS} more links not shown: read_note lists every outgoing link of the note]\n") }
+    let incoming = links_to(t, note.id)
+    out.push_str("Incoming links (${incoming.len()}):\n")
+    out.push_str(written_links(t, incoming[..std.num.min(incoming.len(), MOST_LINKS)], "  "))
+    if incoming.len() > MOST_LINKS { out.push_str("  [${incoming.len() - MOST_LINKS} more links not shown: get_backlinks pages through them with offset]\n") }
+    out.finish()
+}
+
+priv fn led_to(t: Tools, s: focus.core.Snapshot, linked: focus.core.Linked) -> str {
+    match linked.to {
+        .Note(id) => path_shown(t, s, id)
+        .File(file) => "${s.file_path(file)} (attachment)"
+        .External => "${linked.link.target} (external)"
+        .Missing => "unresolved"
+    }
+}
+
+priv fn place_of(kind: focus.core.LinkKind) -> str {
+    match kind {
+        .Property => " (property)"
+        .Diagram => " (diagram)"
+        .Include => " (included)"
+        .Wiki | .Markdown | .Embed => ""
+    }
+}
+
+priv fn around(s: focus.core.Snapshot, id: focus.core.NoteId) -> Vec<focus.core.NoteId> {
+    let all = s.linked_to(id)
+    all.append_move(s.linked_from(id))
+    all.sort_by { a, b => a.raw.cmp(b.raw) }
+    all.dedup()
+    all
+}
+
+priv const MOST_IN_LAYER: u64 = 60
+
+priv fn neighbors_around(t: Tools, note: Named, depth: u64) -> str needs { std.sys.Fs } {
+    let held = t.reader.hold()
+    defer held.release()
+    let layers = held.read { s => layers_around(s, note.id, depth) }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.new()
+    let total: u64 = 0
+    for i in 0..layers.len() {
+        let rows = held.read { s =>
+            let rows: Vec<(str, str, str)> = []
+            for id in layers[i] {
+                let (path, exposure) = t.guard.note(s, id) ?? continue
+                if exposure.is_shown() { rows.push((path, (s.title(id) ?? "").to_owned(), if i == 0 { way_between(s, note.id, id) } else { "" })) }
+            }
+            rows.sort_by { x, y => x.0.cmp(y.0) }
+            rows
+        }
+        total += rows.len()
+        out.push_str("Depth ${i + 1} (${rows.len()}):\n")
+        for (path, title, way) in rows[..std.num.min(rows.len(), MOST_IN_LAYER)] { out.push_str("  $path: ${line_through(mut lens, path, title)}$way\n") }
+        if rows.len() > MOST_IN_LAYER { out.push_str("  [${rows.len() - MOST_IN_LAYER} more not shown: lower `depth`, or call get_neighbors on one of these notes]\n") }
+    }
+    if total == 0 { "${note.path} has no neighbors" } else { "Neighbors of ${note.path} up to depth $depth: $total note(s)\n${out.finish()}" }
+}
+
+priv fn way_between(s: focus.core.Snapshot, from: focus.core.NoteId, to: focus.core.NoteId) -> str {
+    match (s.linked_to(from).contains(to), s.linked_from(from).contains(to)) {
+        (true, true) => " (links in both directions)"
+        (true, false) => " (outgoing link)"
+        _ => " (incoming link)"
+    }
+}
+
+priv fn layers_around(s: focus.core.Snapshot, start: focus.core.NoteId, depth: u64) -> Vec<Vec<focus.core.NoteId>> {
+    let seen: Set<u32> = [start.raw]
+    let layers: Vec<Vec<focus.core.NoteId>> = []
+    let edge = [start].to_vec()
+    for _ in 0..depth {
+        let next: Vec<focus.core.NoteId> = []
+        for id in edge { for near in around(s, id) { if seen.insert(near.raw) { next.push(near) } } }
+        if next.is_empty() { break }
+        layers.push(next.clone())
+        edge = next
+    }
+    layers
+}
+
+@derive(Arguments)
+@Arguments(about: "Find the shortest chain of links between two notes, following links in both directions. Gives the direction of each link.")
+pub struct ShortestPath {
+    pub from: NotePath
+    pub to: NotePath
+}
+
+priv fn shortest_path(a: ShortestPath, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let from = note_named(t, a.from, "from")?
+    let to = note_named(t, a.to, "to")?
+    if from.id == to.id { return "${from.path} is the same note" }
+    t.reader.read { s =>
+        let chain = chain_between(s, from.id, to.id)
+        if chain.is_empty() { return "No chain of links between ${from.path} and ${to.path} (links are followed in both directions)" }
+        let out = std.text.Builder.from_str("Shortest path: ${chain.len() - 1} link(s)\n  ${from.path}\n")
+        for i in 1..chain.len() {
+            let before = path_shown(t, s, chain[i - 1])
+            let way = if s.linked_to(chain[i - 1]).contains(chain[i]) { "link from $before to this note" } else { "link from this note to $before" }
+            out.push_str("  ${path_shown(t, s, chain[i])} ($way)\n")
+        }
+        out.finish()
+    }
+}
+
+priv fn chain_between(s: focus.core.Snapshot, from: focus.core.NoteId, to: focus.core.NoteId) -> Vec<focus.core.NoteId> {
+    let next: Map<u32, focus.core.NoteId> = Map.new()
+    let queue = [to].to_vec()
+    let at: u64 = 0
+    while at < queue.len() && !next.contains(from.raw) {
+        for near in around(s, queue[at]) {
+            if near != to && !next.contains(near.raw) {
+                let _ = next.insert(near.raw, queue[at])
+                queue.push(near)
+            }
+        }
+        at += 1
+    }
+    if !next.contains(from.raw) { return [] }
+    let chain = [from].to_vec()
+    while next.get_cloned(chain[chain.len() - 1].raw) is .Some(id) { chain.push(id) }
+    chain
+}
+
+@derive(Arguments, Copy)
+@Arguments(about: "List the most referenced notes of the vault with their number of incoming notes. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct MostLinked {
+    pub start: Start
+    @Arguments(about: "Number of notes. Default 20, at most 100.", least: 1, most: 100)
+    pub limit: u64 = 20
+}
+
+priv struct Ranked { priv path: str, priv title: str, priv count: u64 }
+
+priv fn notes_by_links(t: Tools, keep: (u64, u64) -> bool) -> Vec<Ranked> {
+    t.reader.read { s =>
+        let rows: Vec<Ranked> = []
+        for id in s.notes() {
+            let incoming = s.linked_from(id).len()
+            if !keep(s.linked_to(id).len(), incoming) { continue }
+            let (path, exposure) = t.guard.note(s, id) ?? continue
+            if exposure.is_shown() { rows.push(Ranked { path, title: (s.title(id) ?? "").to_owned(), count: incoming }) }
+        }
+        rows
+    }
+}
+
+priv fn most_linked(a: MostLinked, t: Tools) -> str needs { std.sys.Fs } {
+    let ranked = notes_by_links(t) { _, incoming => incoming > 0 }
+    if ranked.is_empty() { return "No links between notes in the vault" }
+    ranked.sort_by { x, y => y.count.cmp(x.count).then(x.path.cmp(y.path)) }
+    let page = page_of(a.start, a.limit, ranked.len())
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.from_str("Most referenced notes (incoming notes: note)\n")
+    for row in ranked[page.from..page.to] { out.push_str("${row.count}: ${row.path}: ${line_through(mut lens, row.path, row.title)}\n") }
+    out.push_str(rest_of(page, "notes", ""))
+    out.finish()
+}
+
+@derive(Arguments, Copy)
+@Arguments(about: "List the notes that have no links at all, neither incoming nor outgoing. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct OrphanNotes { pub page: Paged }
+
+priv fn orphan_notes(a: OrphanNotes, t: Tools) -> str needs { std.sys.Fs } {
+    let orphans = notes_by_links(t) { outgoing, incoming => outgoing + incoming == 0 }
+    if orphans.is_empty() { return "No notes without links" }
+    orphans.sort_by { x, y => x.path.cmp(y.path) }
+    let page = page_of(a.page.start, a.page.limit, orphans.len())
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.from_str("${orphans.len()} note(s) without links\n")
+    for row in orphans[page.from..page.to] { out.push_str("${row.path}: ${line_through(mut lens, row.path, row.title)}\n") }
+    out.push_str(rest_of(page, "notes", ""))
+    out.finish()
+}

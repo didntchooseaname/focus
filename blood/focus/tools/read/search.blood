@@ -1,0 +1,89 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Search the text of the notes in the vault. Returns the matching notes with their path, title and matching lines (line number, excerpt). Syntax: words separated by spaces (all required), \"exact phrase\", a OR b, -excluded, /regex/, tag:#name, path:folder, file:name, title:word, heading:word, task:word, prop:key=value. An uppercase letter in a term makes the search case sensitive. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct SearchNotes {
+    @Arguments(about: "Query in the Focus search syntax.", longest: 2000)
+    pub query: str
+    @Arguments(about: "Maximum number of notes returned. Default 10, at most 30.", least: 1, most: 30)
+    pub limit: u64 = 10
+    pub start: Start
+    @Arguments(about: "Parts of each row to return besides the path. Default both.")
+    pub fields: Vec<HitPart> = [.Title, .Matches]
+}
+
+@derive(Copy, Eq, Show, std.Enum)
+pub enum HitPart { Title, Matches }
+
+impl Argument for HitPart {
+    fn kind() -> Kind { .OneOf([p.name() for p in std.Variants.values<HitPart>()]) }
+    fn about() -> str { "" }
+    fn from_json(value: std.json.Value, p: Parameter) -> HitPart fails { Fault } { named_in(value, p, std.Variants.values<HitPart>()) { part => part.name() }? }
+}
+
+priv const SYNTAX: str = "Syntax: words, \"exact phrase\", a OR b, -excluded, /regex/, tag:#name, path:folder, file:name, title:word, heading:word, task:word, prop:key=value."
+
+priv const PATIENCE: std.time.Duration = std.time.seconds(5)
+
+priv fn search_notes(a: SearchNotes, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    let source = a.query.trim()
+    let query = searched(source)?
+    t.index.catch_up()
+    let options = focus.search.Options { exact: t.options.exact, max_files: a.start.offset + a.limit, max_matches_per_file: 3, budget: PATIENCE }
+    let results = provide { focus.search.Notes.AsShown(t.reader.share(), t.guard.share()) } {
+        t.index.search_as_shown(t.guard.without_secrets(query), titles_shown(t), options, cancel)
+    }
+    if results.extent == .Cancelled { fail Fault.failed("search cancelled") }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let hits = t.reader.read { s =>
+        let hits: Vec<(focus.search.FileHit, str)> = []
+        for hit in results.hits {
+            let (path, exposure) = t.guard.note(s, hit.note) ?? continue
+            if exposure.is_shown() { hits.push((hit.clone(), path)) }
+        }
+        hits
+    }
+    let partial = if results.extent == .Partial { "[the search stopped after ${PATIENCE.ns / 1_000_000_000} s: more notes may match]\n" } else { "" }
+    if hits.is_empty() { return "No note matches: $source\n$partial".trim_end() }
+    let hidden = results.hits.len() - hits.len()
+    let page = page_of(a.start, a.limit, std.num.max(results.total_files - std.num.min(hidden, results.total_files), hits.len()))
+    if page.from >= hits.len() { return "No note after offset ${a.start.offset}: ${page.total} note(s) match $source" }
+    let total_matches = results.total_matches
+    if hidden > 0 {
+        total_matches = 0
+        for (hit, _) in hits { total_matches += hit.match_count }
+    }
+    let to = std.num.min(page.to, hits.len())
+    let shown = if to - page.from < page.total { " (notes ${page.from + 1} to $to shown)" } else { "" }
+    let out = std.text.Builder.from_str("${page.total} note(s), $total_matches match(es) for: $source$shown\n")
+    for (hit, path) in hits[page.from..to] {
+        let title = if a.fields.contains(.Title) { ": ${line_through(mut lens, path, title_of(t, hit.note))}" } else { "" }
+        out.push_str("$path$title (${hit.match_count} occurrence(s))\n")
+        if a.fields.contains(.Matches) { for m in hit.matches { out.push_str("  ${m.line + 1}: ${m.text.trim()}\n") } }
+    }
+    out.push_str(rest_of(Page { to, ..page }, "note(s)", "add path:, tag: or file: to the query"))
+    out.push_str(partial)
+    out.finish()
+}
+
+priv fn searched(source: str) -> focus.search.Node fails { Fault } {
+    if source.is_empty() { fail Fault.new(.InvalidArgument, "empty query", "query", SYNTAX) }
+    let query = focus.search.parse_query(source)
+    if query.diagnostics.is_empty() { return query.root }
+    fail Fault.new(.InvalidArgument, "invalid query: ${std.text.join([said_of_query(d.problem) for d in query.diagnostics], " ; ")}", "query", SYNTAX)
+}
+
+priv fn said_of_query(problem: focus.search.Problem) -> str {
+    match problem {
+        .UnclosedQuote => "unclosed quote"
+        .InvalidRegex { message } => "invalid regular expression: $message"
+        .UnknownOperator { name } => "unknown operator `$name:` (searched as text)"
+        .MissingValue { operator } => "`$operator:` needs a value"
+        .UnclosedParenthesis => "unclosed parenthesis"
+        .UnmatchedParenthesis => "unmatched parenthesis"
+    }
+}
+
+priv fn title_of(t: Tools, id: focus.core.NoteId) -> str { t.reader.read { s => (s.title(id) ?? "").to_owned() } }

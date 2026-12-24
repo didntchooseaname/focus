@@ -1,0 +1,68 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Get the context variables of the engagement (RHOST, LHOST, DOMAIN...). Values of passwords and hashes are masked unless --reveal-secrets is set. The answer ends with the etag of the engagement README: send it as `if_match` to ops_vars_set or ops_set_focus.")
+pub struct OpsVarsGet { pub engagement: EngagementName }
+
+priv fn ops_vars_get(a: OpsVarsGet, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let mark = mark_line(m, readme_of(m))
+    if m.engagement.vars.is_empty() { return "No variables$mark" }
+    let out = std.text.Builder.from_str("${m.engagement.vars.len()} variable(s)\n")
+    for (name, value) in m.engagement.vars.entries() { out.push_str("$name=${told_value(m, name, value)}\n") }
+    if m.engagement.focus is .Some(host) { out.push_str("Targeted host: $host\n") }
+    out.push_str("${mark.trim_start()}\n")
+    out.finish()
+}
+
+priv fn readme_of(m: Mission) -> str { std.path.join(m.engagement.folder, "README.md") }
+
+priv fn readme_to_change(m: Mission, expected: Expected) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = readme_of(m)
+    check_etag(expected, mark_of_file(m, path), "engagement", "Call ops_vars_get with the same `engagement` to read the variables and their Etag again, then send it as `if_match`.")?
+    path
+}
+
+@derive(Arguments)
+@Arguments(about: "Set a context variable of the engagement; an empty value deletes it. Send `if_match` with the etag from ops_vars_get so that a change made since is not overwritten.")
+pub struct OpsVarsSet {
+    pub engagement: EngagementName
+    @Arguments(about: "Variable name, for example RHOST.", longest: 1000)
+    pub name: str
+    @Arguments(longest: 1000)
+    pub value: str
+    pub edit: Edit
+}
+
+priv fn ops_vars_set(a: OpsVarsSet, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, focus.ops.Past, std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let (name, value) = (a.name.trim(), a.value.trim())
+    if name.is_empty() || name.contains("\n") || name.contains("\r") || name.contains(":") {
+        fail Fault.new(.InvalidArgument, "invalid variable name", "name", "Send a name on one line, without `:`.")
+    }
+    let readme = readme_to_change(m, a.edit.if_match)?
+    let new = if value.is_empty() { "(deleted)" } else { told_value(m, name, value) }
+    if a.edit.dry_run == .Dry {
+        let old = if focus.ops.stored_in(m.engagement.vars, focus.ops.VarName.of(name)) is .Some(held) { told_value(m, name, held) } else { "(not set)" }
+        return dry_run("ops_vars_set would change a variable of ${m.engagement.name()}", "$name: was $old, would be $new\nEtag now: ${mark_of_file(m, readme) ?? ""}\n")
+    }
+    let shown = if tells_a_secret(name) { focus.ops.MASKED } else { value }
+    approve(Proposal { tool: "ops_vars_set", path: readme.clone(), after: "$name = $shown" }, cancel)?
+    let _ = kept(try changed(m.engagement.folder) { mut e =>
+        if focus.ops.VarName.of(name) is .Standard(variable) { e.unlink(variable) }
+        focus.ops.store_in(mut e.vars, name, value)
+    })?
+    look_at(t, readme)
+    "Variable $name ${if value.is_empty() { "deleted" } else { "set" }}${mark_line(m, readme)}"
+}
+
+priv fn changed(folder: str, edit: (mut focus.ops.Engagement) -> ()) -> focus.ops.Engagement
+    needs { focus.ops.Past, std.sys.Fs } fails { focus.ops.NoteProblem } {
+    focus.ops.change_engagement(folder, edit) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        _ => ?
+    }
+}

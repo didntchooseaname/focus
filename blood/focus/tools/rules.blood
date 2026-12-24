@@ -1,0 +1,142 @@
+namespace focus.tools
+
+@derive(Copy, Eq, Show)
+pub enum Run { Real, Dry }
+
+impl Argument for Run {
+    fn kind() -> Kind { .Truth }
+    fn about() -> str { "Check the call as a real one and answer what it would change, without writing, keeping a version or reaching the application. Default false." }
+    fn from_json(value: std.json.Value, p: Parameter) -> Run fails { Fault } { if truth(value, p)? { .Dry } else { .Real } }
+}
+
+@derive(Eq, Show)
+pub enum Expected { Anything, Etag(str) }
+
+impl Argument for Expected {
+    fn kind() -> Kind { .Text }
+    fn about() -> str { "Etag of the content as read_note gave it. When it differs from the current one the call is refused with code `stale` and nothing is written." }
+    fn from_json(value: std.json.Value, p: Parameter) -> Expected fails { Fault } {
+        let etag = std.text.ascii_lower_str(filled(value, p)?)
+        let digits = etag.skip_bytes(0) { b => std.text.is_ascii_hexdigit(b) }
+        if digits < etag.len() { fail Fault.from_argument(p, ": not an etag") }
+        .Etag(etag)
+    }
+}
+
+@derive(Eq, Show)
+pub enum Retry {
+    Anew
+    Once(str)
+}
+
+impl Argument for Retry {
+    fn kind() -> Kind { .Text }
+    fn about() -> str { "Any string of at most 128 characters. A second call with the same key and arguments answers the first result and writes nothing." }
+    fn from_json(value: std.json.Value, p: Parameter) -> Retry fails { Fault } { .Once(filled(value, p)?) }
+}
+
+priv fn filled(value: std.json.Value, p: Parameter) -> str fails { Fault } {
+    let text = Argument.from_json<str>(value, p)?.trim()
+    if text.is_empty() { fail Fault.from_argument(p, " is empty: omit it, or send the value that an answer gave") }
+    text
+}
+
+@derive(Arguments)
+pub struct Keyed {
+    pub dry_run: Run = .Real
+    @Arguments(longest: 128)
+    pub idempotency_key: Retry = .Anew
+}
+
+priv const ETAG: u64 = 12
+
+pub fn etag(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text))[..ETAG].clone() }
+
+priv fn check_etag(e: Expected, current: Option<str>, argument: str, reread: str) fails { Fault } {
+    let .Etag(wanted) = e else { return }
+    if current != .Some(wanted.clone()) { fail Fault.stale(argument, reread) }
+}
+
+priv fn dry_run(summary: str, details: str) -> str { "Dry run: $summary. Nothing was written.\n$details" }
+
+priv const MOST_LINES: u64 = 200
+
+priv fn changed_lines(before: str, after: str) -> str {
+    let (old, new): (u64, u64) = (0, 0)
+    let (removed, added): (u64, u64) = (0, 0)
+    let lines: Vec<str> = []
+    for line in focus.history.diff(before, after) {
+        match line {
+            .Same(_) => {
+                old += 1
+                new += 1
+            }
+            .Removed(text) => {
+                old += 1
+                removed += 1
+                lines.push("-$old: ${text.trim_end()}\n")
+            }
+            .Added(text) => {
+                new += 1
+                added += 1
+                lines.push("+$new: ${text.trim_end()}\n")
+            }
+        }
+    }
+    if lines.is_empty() { return "No line would change.\n" }
+    let shown = std.num.min(lines.len(), MOST_LINES)
+    let rest = if shown < lines.len() { "[${lines.len() - shown} more changed lines not shown]\n" } else { "" }
+    "$removed line(s) removed, $added added\n${std.text.join(lines[..shown].to_vec(), "")}$rest"
+}
+
+priv const MOST_KEYS: u64 = 256
+
+@derive(std.Default)
+priv struct Keys { priv calls: Vec<Keys.Call> = [] }
+
+priv struct Keys.Call {
+    priv tool: str
+    priv key: str
+    priv arguments: str
+    priv answer: Option<str>
+}
+
+@derive(Eq, Show)
+priv enum Keys.Turn {
+    First
+    Again(str)
+}
+
+priv fn hash_of(tool: Tool, given: std.json.Value) -> str {
+    let written = std.text.Builder.new()
+    for p in tool.parameters {
+        if p.name is "dry_run" | "if_match" | "idempotency_key" { continue }
+        if value_of(given, p) is .Some(value) { written.push_str("${p.name}:${value.encode()}\n") }
+    }
+    std.enc.hex_32(std.crypto.sha256(written.finish()))
+}
+
+priv fn key_at(k: Keys, tool: str, key: str) -> Option<u64> { k.calls.find_index { c => c.tool == tool && c.key == key } }
+
+priv fn begin_call(mut k: Keys, tool: str, key: str, arguments: str) -> Keys.Turn fails { Fault } {
+    if key_at(k, tool, key) is .Some(at) {
+        let call = k.calls[at].clone()
+        if call.arguments != arguments {
+            fail Fault.new(.IdempotencyConflict, "this idempotency_key was used for a call with other arguments", "idempotency_key", "Use a new key for a different call, or resend the first call unchanged.")
+        }
+        if call.answer is .Some(answer) { return .Again(answer) }
+        fail Fault.new(.InProgress, "a call with this idempotency_key is still running", "idempotency_key", "Wait, then send the same call with the same key to get its result.")
+    }
+    k.calls.push(Keys.Call { tool: tool.clone(), key: key.clone(), arguments: arguments.clone(), answer: .None })
+    if k.calls.len() > MOST_KEYS && k.calls.find_index({ c => c.answer is .Some(_) }) is .Some(oldest) { let _ = (try k.calls.remove(oldest)).err() }
+    .First
+}
+
+priv fn was_done(k: Keys, tool: str, key: str, arguments: str) -> bool {
+    if key_at(k, tool, key) is .Some(at) { k.calls[at].arguments == arguments && k.calls[at].answer is .Some(_) } else { false }
+}
+
+priv fn end_call(mut k: Keys, tool: str, key: str, answer: Option<str>) {
+    let at = key_at(k, tool, key) ?? return
+    if answer is .Some(_) { k.calls[at].answer = answer.clone() } else { let _ = (try k.calls.remove(at)).err() }
+}

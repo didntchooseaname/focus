@@ -1,0 +1,308 @@
+namespace focus.settings
+
+priv const FOLDERS: Folders = Folders { config: "/config/focus", data: "/data/focus", cache: "/cache/focus" }
+priv const NEW: str = "/config/focus/focus.json"
+priv const OLD: str = "/config/focus/settings.json"
+
+priv layer InMemory = { std.sys.MemFs, std.os.Libc }
+priv layer OnDisk = { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { focus.private.write_file(path, text)? }
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+test "nothing is written before the first save" {
+    provide { InMemory } {
+        let opened = Settings.open(FOLDERS)
+        assert opened.origin is .New
+        assert opened.settings == Settings {}
+        assert !std.sys.Fs.exists("/config")?
+        opened.file.save(opened.settings)?
+        assert read(NEW)? == "{}\n"
+    }
+}
+
+test "the settings that were saved come back" {
+    provide { InMemory } {
+        write(OLD, provide { std.sys.SystemFs } { read("focus/settings/fixtures/settings.json")? })?
+        let opened = Settings.open(FOLDERS)
+        assert opened.origin is .OldFile
+        opened.file.save(opened.settings)?
+        let again = Settings.open(FOLDERS)
+        assert again.origin is .File
+        assert again.refused == []
+        assert Settings.held(again.settings) == Settings.held(opened.settings)
+        let vault = VaultSettings.open(FOLDERS, VAULT)
+        assert vault.origin is .OldFile
+        vault.file.save(vault.settings)?
+        let later = VaultSettings.open(FOLDERS, VAULT)
+        assert later.origin is .File
+        assert later.refused == []
+        assert later.settings == vault.settings
+    }
+}
+
+test "the old file is read once and stays as it is" {
+    provide { InMemory } {
+        let text = r#"{"language":"fr"}"#
+        write(OLD, text)?
+        let opened = Settings.open(FOLDERS)
+        opened.settings.general.language = .Some(.Arabic)
+        opened.file.save(opened.settings)?
+        assert read(OLD)? == text
+        assert Settings.open(FOLDERS).settings.general.language == .Some(.Arabic)
+    }
+}
+
+test "the file holds what is not as at the start, each time in its unit" {
+    provide { InMemory } {
+        let opened = Settings.open(FOLDERS)
+        opened.settings.appearance.theme = .Light
+        opened.settings.editor.autosave = std.time.millis(1200)
+        opened.settings.general.language = .Some(.Chinese)
+        opened.file.save(opened.settings)?
+        assert json(read(NEW)?)? == json(r#"{"general":{"language":"zh-CN"},"appearance":{"theme":"light"},"editor":{"autosave_ms":1200}}"#)?
+        opened.settings.appearance.theme = .Dark
+        opened.settings.editor.autosave = std.time.millis(800)
+        opened.file.save(opened.settings)?
+        assert json(read(NEW)?)? == json(r#"{"general":{"language":"zh-CN"}}"#)?
+    }
+}
+
+test "what this version does not know stays in the file" {
+    provide { InMemory } {
+        write(NEW, r#"{"later":[1,{"a":null}],"editor":{"wrap":false,"soon":"x"}}"#)?
+        let opened = Settings.open(FOLDERS)
+        assert opened.refused == []
+        assert !opened.settings.editor.wrap
+        opened.settings.editor.wrap = true
+        opened.file.save(opened.settings)?
+        assert json(read(NEW)?)? == json(r#"{"later":[1,{"a":null}],"editor":{"soon":"x"}}"#)?
+    }
+}
+
+test "a value that is refused stays in the file until its setting changes" {
+    provide { InMemory } {
+        let text = r#"{"appearance":{"theme":"sepia","reading_size_px":90}}"#
+        write(NEW, text)?
+        let opened = Settings.open(FOLDERS)
+        assert opened.settings == Settings {}
+        assert opened.refused == [
+            Refused { key: "appearance.theme", value: r#""sepia""#, why: .Choice }
+            Refused { key: "appearance.reading_size_px", value: "90", why: .Bounds { low: 13.0, high: 20.0, unit: .Some(.Pixels) } }
+        ]
+        opened.file.save(opened.settings)?
+        assert read(NEW)? == text
+        opened.settings.appearance.theme = .System
+        opened.file.save(opened.settings)?
+        assert json(read(NEW)?)? == json(r#"{"appearance":{"theme":"system","reading_size_px":90}}"#)?
+    }
+}
+
+test "a group that is no object is told" {
+    provide { InMemory } {
+        write(NEW, r#"{"editor":3,"files":{"trash":"system"}}"#)?
+        let opened = Settings.open(FOLDERS)
+        assert opened.refused == [Refused { key: "editor", value: "3", why: .Kind }]
+        assert opened.settings.files.trash is .System
+    }
+}
+
+test "a graph takes its colors from the folders, unless the file says otherwise with a word that is known" {
+    provide { InMemory } {
+        write(NEW, r#"{"graph":{"orphans":false}}"#)?
+        assert Settings.open(FOLDERS).settings.graph.colors == .Folder
+        write(NEW, r#"{"graph":{"colors":"rainbow"}}"#)?
+        let odd = Settings.open(FOLDERS)
+        assert odd.settings.graph == Graph {} && odd.refused == [Refused { key: "graph.colors", value: r#""rainbow""#, why: .Choice }]
+        odd.settings.graph.colors = .Tag
+        odd.file.save(odd.settings)?
+        assert json(read(NEW)?)? == json(r#"{"graph":{"colors":"tag"}}"#)?
+        assert Settings.open(FOLDERS).settings.graph.colors == .Tag
+    }
+}
+
+test "a save keeps what another window changed since" {
+    provide { InMemory } {
+        let (first, second) = (Settings.open(FOLDERS), Settings.open(FOLDERS))
+        first.settings.graph.tags = true
+        first.file.save(first.settings)?
+        second.settings.graph.orphans = false
+        second.file.save(second.settings)?
+        let now = Settings.open(FOLDERS).settings.graph
+        assert now.tags
+        assert !now.orphans
+    }
+}
+
+priv fn unreadable_files() -> Vec<(Vec<u8>, str)> {
+    let deep = "[".repeat(100_000)
+    let long = " ".repeat(LONGEST_FILE + 1)
+    [
+        (std.bytes.of_str(r#"{"general":"#), "json"), (std.bytes.of_str(""), "json"), (std.bytes.of_str("{\"a\":$deep"), "json")
+        (std.bytes.of_str("[]"), "settings"), (std.bytes.of_str("3"), "settings")
+        ([0x7b, 0xff, 0xfe, 0x7d], "text"), (std.bytes.of_str(long), "io")
+    ]
+}
+
+priv fn reason(origin: Origin) -> str {
+    let .Unreadable(unreadable) = origin else { return "none" }
+    match unreadable.why {
+        .Io(_) => "io"
+        .NotText => "text"
+        .NotJson(_) => "json"
+        .NotSettings => "settings"
+    }
+}
+
+test "a file that cannot be read is never written over" {
+    for (bytes, why) in unreadable_files() {
+        provide { InMemory } {
+            write(NEW, "")?
+            std.sys.Fs.write(NEW, bytes)?
+            let opened = Settings.open(FOLDERS)
+            assert reason(opened.origin) == why
+            assert opened.settings == Settings {}
+            opened.settings.graph.tags = true
+            assert (try opened.file.save(opened.settings)) is .Err(.Unreadable(_))
+            assert std.sys.Fs.read(NEW)? == bytes
+        }
+    }
+}
+
+test "a file that was repaired is saved again, with what it says" {
+    provide { InMemory } {
+        write(NEW, r#"{"graph":"#)?
+        let opened = Settings.open(FOLDERS)
+        write(NEW, r#"{"graph":{"orphans":false}}"#)?
+        opened.settings.graph.tags = true
+        opened.file.save(opened.settings)?
+        assert Settings.open(FOLDERS).settings.graph == Graph { tags: true, orphans: false }
+    }
+}
+
+test "nothing takes the place of an old file that cannot be read" {
+    provide { InMemory } {
+        write(OLD, r#"{"language":"fr""#)?
+        let opened = Settings.open(FOLDERS)
+        assert reason(opened.origin) == "json"
+        assert (try opened.file.save(opened.settings)) is .Err(.Unreadable(_))
+        assert !std.sys.Fs.exists(NEW)?
+        assert reason(VaultSettings.open(FOLDERS, VAULT).origin) == "json"
+    }
+}
+
+test "the values of the variables of a server never go to the file" {
+    provide { InMemory } {
+        let opened = Settings.open(FOLDERS)
+        let env: Map<str, str> = Map.new()
+        env.insert("TOKEN", "key-one")
+        opened.settings.ai.servers.push(focus.ai.McpServer.Config { name: "files", command: "mcp-files", env })
+        opened.file.save(opened.settings)?
+        assert !read(NEW)?.contains("key-one")
+        assert Settings.open(FOLDERS).settings.ai.servers[0].env.get_cloned("TOKEN") == .Some("")
+    }
+}
+
+test "a secret written by hand is told, and goes once it is kept elsewhere" {
+    provide { InMemory } {
+        write(NEW, r#"{"ai":{"servers":[{"name":"files","command":"x","env":{"TOKEN":"key-one"},"later":1}]}}"#)?
+        let opened = Settings.open(FOLDERS)
+        assert [s.key.clone() for s in opened.secrets] == ["ai.servers[0].env.TOKEN"]
+        opened.file.save(opened.settings)?
+        assert read(NEW)?.contains("key-one")
+        opened.file.drop_secrets()
+        opened.file.save(opened.settings)?
+        assert !read(NEW)?.contains("key-one")
+        assert read(NEW)?.contains("later")
+    }
+}
+
+test "each vault has a file, which says for which vault it is" {
+    provide { InMemory } {
+        let (one, other) = (VaultSettings.open(FOLDERS, "/v/one"), VaultSettings.open(FOLDERS, "/v/other"))
+        one.settings.visit("a.md")
+        one.file.save(one.settings)?
+        other.settings.bookmarks = .Some([])
+        other.file.save(other.settings)?
+        let names = [e.name.clone() for e in std.sys.Fs.list("/config/focus/vaults")?]
+        assert names.len() == 2
+        assert names.contains("${vault_id("/v/one")}.json")
+        assert read("/config/focus/vaults/${vault_id("/v/other")}.json")?.contains(r#""/v/other""#)
+        assert VaultSettings.open(FOLDERS, "/v/one").settings.recent_notes == ["a.md"]
+        assert VaultSettings.open(FOLDERS, "/v/other").settings.bookmarks == .Some([])
+    }
+}
+
+priv layer CutSave: std.sim.CutSweepTarget needs { std.sys.Fs, std.os.Libc } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/config/focus")?
+        std.sys.Fs.write_durable(NEW, r#"{"graph":{"tags":true}}"#, .Stable)?
+        for folder in ["/", "/config", "/config/focus"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        let opened = Settings.open(FOLDERS)
+        opened.settings.graph.orphans = false
+        if (try opened.file.save(opened.settings)) is .Err(_) { fail std.sys.io_of(std.os.EINVAL, NEW) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let opened = Settings.open(FOLDERS)
+        opened.origin is .File && opened.settings.graph.tags
+    }
+}
+
+test "wherever a save is cut, the file is the one before or the one after" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.os.Libc, CutSave } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 2
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+}
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+priv fn folders_in(folder: str) -> Folders {
+    Folders { config: std.path.join(folder, "config"), data: std.path.join(folder, "data"), cache: std.path.join(folder, "cache") }
+}
+
+test "only their owner can read the settings" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-settings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folders = folders_in(temp.path())
+        let opened = Settings.open(folders)
+        opened.file.save(opened.settings)?
+        let vault = VaultSettings.open(folders, VAULT)
+        vault.file.save(vault.settings)?
+        let file = std.path.join(folders.config, SETTINGS_FILE)
+        assert mode(folders.config)? == 0o700
+        assert mode(file)? == 0o600
+        assert mode(std.path.join(folders.config, VAULTS_FOLDER))? == 0o700
+    }
+}
+
+test "a link in place of the file is read, and what it leads to is not written" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-settings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folders = folders_in(temp.path())
+        let theirs = std.path.join(temp.path(), "theirs.json")
+        write(theirs, r#"{"graph":{"tags":true}}"#)?
+        std.sys.Fs.make_dir_all(folders.config)?
+        std.sys.Fs.symlink(theirs, std.path.join(folders.config, SETTINGS_FILE))?
+        let opened = Settings.open(folders)
+        assert opened.settings.graph.tags
+        opened.settings.graph.orphans = false
+        opened.file.save(opened.settings)?
+        assert read(theirs)? == r#"{"graph":{"tags":true}}"#
+        assert Settings.open(folders).settings.graph == Graph { tags: true, orphans: false }
+    }
+}
+
+test "a folder in place of the file is refused" {
+    provide { InMemory } {
+        std.sys.Fs.make_dir_all(NEW)?
+        let opened = Settings.open(FOLDERS)
+        assert reason(opened.origin) == "io"
+        assert (try opened.file.save(opened.settings)) is .Err(.Unreadable(_))
+    }
+}

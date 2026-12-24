@@ -1,0 +1,101 @@
+namespace focus.tools
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: Fault.Code
+    pub message: str
+    pub issue: Fault.Issue
+}
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum Fault.Code {
+    ReadOnly
+    Denied
+    Stale
+    Conflict
+    AlreadyExists
+    TextNotFound
+    AmbiguousText
+    NotFound
+    PathRefused
+    InvalidArgument
+    UnknownTool
+    IdempotencyConflict
+    InProgress
+    Failed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Fault.Issue {
+    pub path: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Json)
+priv struct WrittenFault { priv code: str, priv message: str, priv issues: Vec<Fault.Issue> }
+
+pub fn Fault.json(f: Fault) -> str {
+    std.json.encode(WrittenFault { code: f.code.name(), message: f.message.clone(), issues: [f.issue.clone()] })
+}
+
+pub fn Fault.new(code: Fault.Code, message: str, at: str, hint: str) -> Fault {
+    Fault { code, message: message[..].clone(), issue: Fault.Issue { path: at[..].clone(), message: message[..].clone(), hint: hint[..].clone() } }
+}
+
+priv fn Fault.because(move f: Fault, message: str) -> Fault {
+    f.issue.message = message[..].clone()
+    f
+}
+
+pub fn Fault.from_argument(p: Parameter, problem: str) -> Fault {
+    Fault.new(.InvalidArgument, "parameter `${p.name}`$problem", p.name, p.expected())
+}
+
+pub fn Fault.read_only() -> Fault {
+    Fault.new(.ReadOnly, "writes are disabled: this server is read-only", "tool", "Start focus-mcp with --write to enable the write tools.")
+}
+
+pub fn Fault.denied() -> Fault {
+    Fault.new(.Denied, "denied: the write was not authorized", "tool", "Do not retry the same call. Ask the user what to change.")
+        .because("the user did not approve this write")
+}
+
+pub fn Fault.stale(argument: str, reread: str) -> Fault {
+    Fault.new(.Stale, "the note changed since it was read: nothing was written", "if_match", reread)
+        .because("the etag sent for `$argument` is not the current one")
+}
+
+pub fn Fault.unknown_tool(name: str) -> Fault {
+    Fault.new(.UnknownTool, "unknown tool: $name", "tool", "Call tools/list to see the tools this server offers.")
+}
+
+pub fn Fault.failed(message: str) -> Fault {
+    Fault.new(.Failed, message, "tool", "The call was valid but could not be completed. Check the message, then retry.")
+}
+
+pub fn Fault.outside(at: str, message: str) -> Fault {
+    Fault.new(.PathRefused, message, at, "Give a path relative to the vault root, for example `Notes/Idea.md`. Call list_folder to browse the vault.")
+}
+
+pub fn Fault.from_vault(why: focus.core.VaultError, at: str) -> Fault {
+    match why {
+        .Conflict { path, copy } => {
+            let kept = if copy is .Some(there) { ". The text that came last is in $there" } else { "" }
+            Fault.new(.Conflict, "$path changed on disk since it was read: read the note again and retry$kept", at, "Call read_note to read the note again, then retry.")
+                .because("the file changed while the call ran")
+        }
+        .Exists(path) => Fault.new(.AlreadyExists, "already exists: $path", at, "Choose a path that does not exist yet.")
+        .OutsideVault(path) => Fault.outside(at, "path outside the vault: $path (symbolic link to the outside)")
+        .LeftOut(path) => Fault.new(.PathRefused, "write refused in a reserved folder: $path", at, "Folders whose name starts with a dot and node_modules are not writable: choose another folder.")
+        .UnknownNote(_) => Fault.new(.NotFound, "the note is not in the vault any more", at, "Call search_notes or list_folder to find the note.")
+        .NoTask(path, line) => Fault.new(.NotFound, "no task at line ${line + 1} of $path", at, "Call list_tasks with `path` to see the lines that hold a task.")
+        .Io(error) => Fault.failed("$error")
+        .NotAFolder(path) => Fault.failed("not a folder: $path")
+        .TooLarge(path, size) => Fault.failed("$path is too large for a note: $size bytes")
+        .NotText(path) => Fault.failed("$path is not text in UTF-8")
+        .StillLinked(path) => Fault.failed("a link to $path could not be changed, so that it stays")
+        .NotTrashed { path, why: cause } => Fault.failed("the system trash did not take $path, which stays: $cause")
+        _ => Fault.failed("the vault refused: $why")
+    }
+}

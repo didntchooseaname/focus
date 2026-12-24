@@ -1,0 +1,52 @@
+namespace focus.tools
+
+@derive(Arguments)
+pub struct Edit {
+    pub dry_run: Run = .Real
+    pub if_match: Expected = .Anything
+}
+
+priv const LONGEST_WRITE: u64 = 1_000_000
+
+priv fn bounded(text: str, at: str) fails { Fault } {
+    if text.len() > LONGEST_WRITE {
+        fail Fault.new(.InvalidArgument, "content too long: ${text.len()} bytes, at most $LONGEST_WRITE", at, "Send a shorter text, in several calls if needed.")
+    }
+}
+
+priv fn reread(path: str) -> str { "Call read_note on $path and use the etag it returns." }
+
+priv fn approve(proposal: Proposal, cancel: std.tasks.CancelToken) needs { Approval } fails { Fault } {
+    if Approval.ask(proposal, cancel) == .Refused { fail Fault.denied() }
+}
+
+priv fn done_by_vault<T>(move outcome: Result<T, focus.core.VaultError>, at: str) -> T fails { Fault } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(why) => fail Fault.from_vault(why, at)
+    }
+}
+
+priv fn text_to_change(t: Tools, note: Named, expected: Expected) -> str needs { std.sys.Fs } fails { Fault } {
+    writable(note.path, "path")?
+    let text = text_of(t, note, "path")?
+    check_etag(expected, .Some(mark_of(t.guard, note.exposure, text)), "path", reread(note.path))?
+    text
+}
+
+priv struct Draft { priv note: Named, priv before: str, priv after: str, priv done: str }
+
+priv fn settle(tool: str, t: Tools, d: Draft, run: Run, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    if run == .Dry {
+        let lens = lens_over(t.guard)
+        defer drop_lens(move lens)
+        let before = text_through(mut lens, d.note.path, d.before) ?? fail unreadable_secrets(d.note, "path")
+        let after = text_through(mut lens, d.note.path, d.after) ?? fail unreadable_secrets(d.note, "path")
+        return dry_run("$tool would change ${d.note.path}", "${changed_lines(before, after)}Etag now: ${mark_of(t.guard, d.note.exposure, d.before)}\n")
+    }
+    approve(Proposal { tool: tool.clone(), path: d.note.path.clone(), before: .Some(d.before.clone()), after: d.after.clone() }, cancel)?
+    let saved = done_by_vault(try Keeper.write(d.note.id, focus.core.TextChange { seen: d.before.clone(), text: d.after.clone() }), "path")?
+    let unkept = if saved.unkept is .Some(why) { "\nThe text before is not in the history: $why" } else { "" }
+    "${d.done}\nEtag: ${mark_of(t.guard, d.note.exposure, d.after)}$unkept"
+}

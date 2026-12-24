@@ -1,0 +1,108 @@
+namespace focus.tools
+
+priv struct Lens {
+    priv guard: Guard
+    priv known: Vec<Known> = []
+    priv last: Option<(str, Exposure)> = .None
+}
+
+priv struct Known { priv folder: str, priv secrets: Option<Vec<str>> }
+
+priv fn lens_over(g: Guard) -> Lens { Lens { guard: g.share() } }
+
+priv fn drop_lens(move l: Lens) {
+    let Lens { guard, .. } = move l
+    guard.release()
+}
+
+priv fn exposure_at(mut l: Lens, path: str) -> Exposure needs { std.sys.Fs } {
+    if l.last is .Some((known, exposure)) && known == path { return exposure.clone() }
+    let exposure = exposure_behind(l.guard, path)
+    l.last = .Some((path.clone(), exposure.clone()))
+    exposure
+}
+
+priv fn secrets_for(mut l: Lens, exposure: Exposure) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let folder = match exposure {
+        .Open | .Masked(.None) => return .Some([])
+        .Secret | .Outside => return .None
+        .Masked(.Some(folder)) => folder
+    }
+    for known in l.known { if known.folder == folder { return known.secrets.clone() } }
+    let secrets = (try focus.ops.secrets_of(std.path.join(l.guard.root, folder))).ok()
+    l.known.push(Known { folder: folder.clone(), secrets: secrets.clone() })
+    secrets
+}
+
+priv fn text_through(mut l: Lens, path: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let exposure = exposure_at(mut l, path)
+    let secrets = secrets_for(mut l, exposure)?
+    .Some(if exposure == .Open { text.clone() } else { l.guard.mask(text, secrets) })
+}
+
+priv fn line_through(mut l: Lens, path: str, line: str) -> str needs { std.sys.Fs } { text_through(mut l, path, line.trim()) ?? focus.ops.MASKED }
+
+priv fn titles_shown(t: Tools) -> Map<u32, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let shown: Map<u32, str> = Map.new()
+    let by_folder: Vec<(Option<str>, Vec<(u32, str)>)> = []
+    let notes = t.reader.read { s => s.all_notes() }
+    for note in notes {
+        if note.title == focus.core.stem(note.path) { continue }
+        match if note.outside { Exposure.Outside } else { t.guard.exposure(note.path) } {
+            .Open => {}
+            .Secret | .Outside => { let _ = shown.insert(note.id.raw, focus.ops.MASKED.clone()) }
+            .Masked(folder) => {
+                let at = by_folder.find_index { group => group.0 == folder } ?? by_folder.len()
+                if at == by_folder.len() { by_folder.push((folder, [])) }
+                by_folder[at].1.push((note.id.raw, note.title.clone()))
+            }
+        }
+    }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    for (folder, titles) in by_folder {
+        let text = std.text.join([one_line(title.1) for title in titles], "\n")
+        let masked = if secrets_for(mut lens, .Masked(folder.clone())) is .Some(secrets) { t.guard.mask(text, secrets).split("\n") } else { [] }
+        let is_whole = masked.len() == titles.len()
+        for i in 0..titles.len() { let _ = shown.insert(titles[i].0, if is_whole { masked[i].clone() } else { focus.ops.MASKED.clone() }) }
+    }
+    shown
+}
+
+priv fn one_line(text: str) -> str { text.replace("\n", " ").replace("\r", " ") }
+
+pub layer focus.search.Notes.AsShown(move reader: focus.core.Reader, move guard: Guard): focus.search.Notes needs { std.sys.Fs } {
+    defer focus.core.Reader.release(move reader)
+    let lens: Shared<Mutex<Lens>> = shared_lens(move guard)
+    defer drop_shared_lens(move lens)
+
+    fn text(note: focus.core.NoteId) -> Option<str> { shown_text(reader, lens, note) }
+    fn parsed(note: focus.core.NoteId) -> Option<focus.core.ParsedMeta> {
+        match exposure_of(reader, lens, note)? {
+            .Open => reader.read { s => s.parsed(note) }
+            _ => .Some(focus.core.parse(shown_text(reader, lens, note)?))
+        }
+    }
+    fn tagged(tag: str) -> Vec<focus.core.NoteId> { reader.read { s => s.tagged(tag) } }
+}
+
+priv fn shared_lens(move guard: Guard) -> Shared<Mutex<Lens>> { Shared.new_mutex(Lens { guard }) }
+
+priv fn drop_shared_lens(move lens: Shared<Mutex<Lens>>) { lens.release_mutex_with { move last => drop_lens(move last) } }
+
+priv fn exposure_of(reader: focus.core.Reader, lens: Shared<Mutex<Lens>>, note: focus.core.NoteId) -> Option<Exposure> needs { std.sys.Fs } {
+    let guard = lens.with_mutex { l => l.guard.share() }
+    defer guard.release()
+    let (path, exposure) = reader.read { s => guard.note(s, note) }?
+    .Some(if exposure == .Outside { exposure } else { exposure_behind(guard, path) })
+}
+
+priv fn shown_text(reader: focus.core.Reader, lens: Shared<Mutex<Lens>>, note: focus.core.NoteId) -> Option<str> needs { std.sys.Fs } {
+    let exposure = exposure_of(reader, lens, note)?
+    let secrets = lens.with_mutex { mut l => secrets_for(mut l, exposure) }?
+    let text = (try reader.text(note)).ok()?
+    if exposure == .Open { return .Some(text) }
+    let guard = lens.with_mutex { l => l.guard.share() }
+    defer guard.release()
+    .Some(guard.mask(text, secrets))
+}

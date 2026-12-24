@@ -1,0 +1,193 @@
+namespace focus.ai
+
+pub enum ReplyStep {
+    Send(str)
+    Bytes(Vec<u8>)
+    Sleep(u64)
+}
+
+pub struct Reply {
+    priv status: u16 = 200
+    priv headers: Vec<(str, str)> = []
+    priv delay_ms: u64 = 0
+    priv steps: Vec<ReplyStep>
+}
+
+pub fn Reply.status(status: u16, body: str) -> Reply {
+    Reply { status, headers: [("Content-Type", "application/json"), ("Content-Length", "${body.len()}")], steps: [.Send(body.clone())] }
+}
+
+pub fn Reply.raw(move steps: Vec<ReplyStep>) -> Reply { Reply { headers: [("Content-Type", "text/event-stream")], steps: move steps } }
+
+pub fn Reply.sse(events: Vec<str>) -> Reply {
+    let steps: Vec<ReplyStep> = [.Send("data: $e\n\n") for e in events]
+    steps.push(.Send("data: [DONE]\n\n"))
+    Reply.raw(move steps)
+}
+
+pub fn Reply.header(move reply: Reply, name: str, value: str) -> Reply {
+    reply.headers.push((name.clone(), value.clone()))
+    move reply
+}
+
+pub struct Asked { priv head: str, priv body: str }
+
+pub fn Asked.json(a: Asked) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(a.body)? }
+
+pub struct Server {
+    priv url: str
+    priv port: u16
+    priv listener: std.os.Fd
+    priv replies: Vec<Reply>
+    priv asked: Mutex<Vec<Asked>>
+    priv stopped: Atomic<bool>
+}
+
+pub fn Server.new(move replies: Vec<Reply>) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Server { url: "http://127.0.0.1:$port", port, listener: move listener, replies: move replies, asked: Mutex.new([]), stopped: Atomic.new(false) }
+}
+
+pub fn Server.requests(s: Server) -> Vec<Asked> { s.asked.with { mut l => l.clone() } }
+
+pub fn Server.stop(s: Server, move serving: std.tasks.Task<(), std.tasks.NoError>) needs { std.sys.Net, std.tasks.Tasks } {
+    s.stopped.store(true, .Release)
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    std.tasks.Task.join_ok(move serving)
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, asked, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move asked)
+}
+
+pub fn Server.serve(s: Server) needs { std.sys.Net, std.sys.Clock } {
+    let next: u64 = 0
+    while !s.stopped.load(.Acquire) {
+        let accepted = try std.sys.Net.accept(s.listener)
+        let .Ok(fd) = move accepted else { return }
+        if next < s.replies.len() && !s.stopped.load(.Acquire) {
+            let _ = try s.reply_to(fd, s.replies[next])
+            next += 1
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn Server.reply_to(s: Server, fd: std.os.Fd, reply: Reply)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Some(asked) = read_request(fd)? else { return }
+    s.asked.with { mut l => l.push(asked.clone()) }
+    s.pause(reply.delay_ms)
+    let head = "HTTP/1.1 ${reply.status} Test\r\nConnection: close\r\n"
+    for h in reply.headers { head.push("${h.0}: ${h.1}\r\n") }
+    std.sys.Net.send(fd, "$head\r\n")?
+    for step in reply.steps {
+        match step {
+            .Send(text) => std.sys.Net.send(fd, text)?
+            .Bytes(bytes) => std.sys.Net.send(fd, bytes)?
+            .Sleep(ms) => s.pause(ms)
+        }
+    }
+}
+
+priv fn Server.pause(s: Server, ms: u64) needs { std.sys.Clock } {
+    for _ in 0..ms / 5 {
+        if s.stopped.load(.Acquire) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn read_request(fd: std.os.Fd) -> Option<Asked> needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let end: u64 = 0
+    while end == 0 {
+        if std.sys.Net.recv(fd, mut data)? == 0 { return .None }
+        let at = std.bytes.find(data, 0, data.len(), b"\r\n\r\n")
+        if at < data.len() { end = at + 4 }
+    }
+    let head = std.text.from_utf8_lossy(data.view_range(0, end))
+    let length: u64 = 0
+    for line in head.split("\r\n") {
+        if line.ascii_lower_str().starts_with("content-length:") { length = line[15..].trim().parse_u64() ?? 0 }
+    }
+    while data.len() < end + length {
+        if std.sys.Net.recv(fd, mut data)? == 0 { break }
+    }
+    .Some(Asked { head, body: std.text.from_utf8_lossy(data.view_range(end, data.len())) })
+}
+
+pub fn deepseek() -> Config { Config { api_key: ApiKey.parse("sk-test-0123456789"), timeout: std.time.seconds(5) } }
+
+pub fn settings(provider: Provider, key: str) -> Config {
+    let config = Config.for_provider(provider, ApiKey.parse(key))
+    config.model = .Some("some-model")
+    config.timeout = std.time.seconds(5)
+    config
+}
+
+pub fn claude() -> Config {
+    let config = settings(.Anthropic, "sk-ant-test-0123456789")
+    config.model = .Some("claude-opus-5-5")
+    config
+}
+
+pub fn client_of(move config: Config, url: str) -> Client needs { std.sys.Clock, std.sys.Process } {
+    config.base_url = url.clone()
+    let client = Client.new(move config)
+    client.backoff = std.time.millis(10)
+    client
+}
+
+pub fn chunk(delta: str, finish: str, usage: str) -> str {
+    "{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}],\"usage\":$usage}"
+}
+
+pub fn said(role: Role, content: str) -> Message { Message { role, content: content.clone() } }
+
+pub fn user(text: str) -> ChatRequest { ChatRequest { messages: [said(.User, text)] } }
+
+pub struct Collected { priv answer: Result<Message, Error>, priv events: Vec<StreamEvent> }
+
+pub fn collect(client: Client, request: ChatRequest) -> Collected needs { focus.http.Http, std.sys.Clock } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let events: Vec<StreamEvent> = []
+    let answer = try client.chat_stream(request, cancel) { e => events.push(e.clone()) }
+    Collected { answer: move answer, events: move events }
+}
+
+pub const USAGE: str = r#"{"prompt_tokens":20,"completion_tokens":7,"total_tokens":27,"prompt_cache_hit_tokens":16,"prompt_cache_miss_tokens":4,"prompt_tokens_details":{"cached_tokens":16},"completion_tokens_details":{"reasoning_tokens":3}}"#
+
+pub struct Exchange { priv got: Vec<Collected>, priv asked: Vec<Asked> }
+
+pub fn exchange(move config: Config, requests: Vec<ChatRequest>, move replies: Vec<Reply>) -> Exchange
+    needs { focus.http.Http, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let server = Server.new(move replies)?
+    defer Server.close(move server)
+    let client = client_of(move config, server.url)
+    defer Client.close(move client)
+    if client.config.provider is .Anthropic {
+        client.learn_output_limit(client.config.model ?? "", .None)
+    }
+    let got: Vec<Collected> = []
+    scope {
+        let serving = fork { server.serve() }
+        defer Server.stop(server, move serving)
+        for request in requests { got.push(collect(client, request)) }
+    }
+    Exchange { got: move got, asked: server.requests() }
+}
+
+pub fn ok_reply() -> Reply { Reply.sse([chunk(r#"{"content":"ok"}"#, "null", "null"), chunk(r#"{"content":""}"#, "\"stop\"", USAGE)]) }
+
+pub fn at(v: std.json.Value, path: str) -> Option<view std.json.Value> from { v } { value_at(v, path.split("/")) }
+
+pub fn text_at(v: std.json.Value, path: str) -> Option<str> { at(v, path)?.as_str() }
+
+pub fn count_at(v: std.json.Value, path: str) -> Option<u64> { at(v, path)?.as_u64() }

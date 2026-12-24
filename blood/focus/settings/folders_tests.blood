@@ -1,0 +1,134 @@
+namespace focus.settings
+
+priv fn found(variables: Vec<(str, str)>) -> Option<Folders> {
+    provide { std.sys.Env.Test } {
+        for (name, value) in variables { std.sys.Env.Test.set(name, value) }
+        Folders.find()
+    }
+}
+
+test "the folders are where the system wants them" {
+    assert found([("HOME", "/home/ada")]) == .Some(Folders {
+        config: "/home/ada/.config/focus"
+        data: "/home/ada/.local/share/focus"
+        cache: "/home/ada/.cache/focus"
+        data_home: .Some("/home/ada/.local/share")
+    })
+    assert found([("HOME", "/home/ada"), ("XDG_CONFIG_HOME", "/xdg/config"), ("XDG_DATA_HOME", "/xdg/data"), ("XDG_CACHE_HOME", "/xdg/cache")])
+        == .Some(Folders { config: "/xdg/config/focus", data: "/xdg/data/focus", cache: "/xdg/cache/focus", data_home: .Some("/xdg/data") })
+}
+
+test "Windows has its own folders" {
+    let expected = Folders {
+        config: "C:\\Users\\ada\\AppData\\Roaming\\focus"
+        data: "C:\\Users\\ada\\AppData\\Local\\focus\\data"
+        cache: "C:\\Users\\ada\\AppData\\Local\\focus\\cache"
+    }
+    let system = ("OS", "Windows_NT")
+    assert found([system.clone(), ("USERPROFILE", "C:\\Users\\ada")]) == .Some(expected.clone())
+    assert found([system, ("APPDATA", "C:\\Users\\ada\\AppData\\Roaming"), ("LOCALAPPDATA", "C:\\Users\\ada\\AppData\\Local")]) == .Some(expected)
+}
+
+test "the variables of Focus go before those of the system, as they are" {
+    let own: Vec<(str, str)> = [("FOCUS_CONFIG_DIR", "here/config"), ("FOCUS_DATA_DIR", "/d"), ("FOCUS_CACHE_DIR", "/c")]
+    assert found(own) == .Some(Folders { config: "here/config", data: "/d", cache: "/c", named: ["here/config", "/d", "/c"] })
+    assert found([("HOME", "/home/ada"), ("FOCUS_CACHE_DIR", "/c")]) == .Some(Folders {
+        config: "/home/ada/.config/focus"
+        data: "/home/ada/.local/share/focus"
+        cache: "/c"
+        data_home: .Some("/home/ada/.local/share")
+        named: ["/c"]
+    })
+}
+
+test "an empty variable and a path that is not whole do not count" {
+    assert found([("HOME", "/home/ada"), ("FOCUS_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "")]) == found([("HOME", "/home/ada")])
+}
+
+test "a user without a home has no folders" { assert found([]) == .None }
+
+priv fn left_open(root: str, named: Vec<str>) -> Folders needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders = Folders { config: std.path.join(root, "config"), data: std.path.join(root, "data"), cache: std.path.join(root, "cache"), named: [std.path.join(root, name) for name in named] }
+    for folder in ["config", "config/vaults", "config/theirs", "data", "cache", "cache/07d65007b49cb218", "cache/theirs"] {
+        std.sys.Fs.create_dir_mode(std.path.join(root, folder), 0o755)?
+    }
+    folders
+}
+
+priv fn still_open(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open: Vec<str> = []
+    for folder in ["config", "config/vaults", "config/theirs", "data", "cache", "cache/07d65007b49cb218", "cache/theirs"] {
+        if std.sys.Fs.stat(std.path.join(root, folder))?.mode.to_u32() & 0o077 != 0 { open.push(folder.clone()) }
+    }
+    open
+}
+
+test "the folders of Focus are closed to the others at the start, and nothing else in them" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-folders")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        left_open(temp.path(), [])?.close_to_others()
+        assert still_open(temp.path())? == ["config/theirs", "cache/theirs"]
+    }
+}
+
+test "a folder that the reader named keeps its rights, and what Focus made in it is closed" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-folders")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        left_open(temp.path(), ["config", "cache"])?.close_to_others()
+        assert still_open(temp.path())? == ["config", "config/theirs", "cache", "cache/theirs"]
+    }
+}
+
+test "a link in place of a folder is left alone, with all that it leads to" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-folders")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folders = left_open(temp.path(), [])?
+        let before = still_open(temp.path())?
+        let links = Folders { config: std.path.join(temp.path(), "a"), data: std.path.join(temp.path(), "b"), cache: std.path.join(temp.path(), "c") }
+        std.sys.Fs.symlink(folders.config, links.config)?
+        std.sys.Fs.symlink(folders.data, links.data)?
+        std.sys.Fs.symlink(folders.cache, links.cache)?
+        links.close_to_others()
+        assert still_open(temp.path())? == before
+        let none = Folders { config: std.path.join(temp.path(), "x"), data: std.path.join(temp.path(), "y"), cache: std.path.join(temp.path(), "z") }
+        none.close_to_others()
+        assert !std.sys.Fs.exists(none.config)?
+        assert !std.sys.Fs.exists(none.data)?
+        assert !std.sys.Fs.exists(none.cache)?
+    }
+}
+
+test "a vault has the folders that the version in Rust gave it" {
+    let folders = Folders { config: "/config", data: "/data", cache: "/cache" }
+    assert folders.for_vault("/v") == Folders.OfVault {
+        cache: "/cache/07d65007b49cb218"
+        history: "/data/history/07d65007b49cb218"
+        conversations: "/data/07d65007b49cb218/conversations"
+    }
+}
+
+test "the assets are those of the archive or of the tree that the program is in" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("assets")?
+        defer temp.close_quiet()
+        let program = std.path.join(temp.path(), "bin/focus")
+        assert assets_near(program, .None) is .None
+        std.sys.Fs.make_dir_all(std.path.join(temp.path(), "bin/assets"))?
+        let installed = std.path.join(temp.path(), "share/focus/assets")
+        std.sys.Fs.make_dir_all(std.path.join(installed, "fonts"))?
+        assert assets_near(program, .None) == .Some(installed.clone())
+        std.sys.Fs.make_dir_all(std.path.join(temp.path(), "bin/assets/fonts"))?
+        assert assets_near(program, .None) == .Some(std.path.join(temp.path(), "bin/assets"))
+    }
+}
+
+test "the folder that is given comes first, and an empty one is none" {
+    provide { std.sys.Host } {
+        assert assets_near("/nowhere/focus", .Some("/elsewhere")) == .Some("/elsewhere")
+        assert assets_near("/nowhere/focus", .Some("")) is .None
+        assert assets_near("", .None) is .None
+    }
+}

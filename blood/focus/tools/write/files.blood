@@ -1,0 +1,69 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Rename or move a note. Links in other notes that pointed to it are rewritten; the result counts the links rewritten and lists the notes and canvases that changed. Send `if_match` with the etag of the note you read. Use `dry_run` to see the effect first.")
+pub struct RenameNote {
+    pub path: NotePath
+    @Arguments(about: "New path relative to the vault, including the .md extension.")
+    pub new_path: str
+    pub edit: Edit
+}
+
+priv fn rename_note(a: RenameNote, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let _ = text_to_change(t, note, a.edit.if_match)?
+    let to = new_note_path(a.new_path, "new_path")?
+    if to == note.path { fail Fault.new(.InvalidArgument, "the new path is the same as the old one", "new_path", "Choose a path that does not exist yet.") }
+    if is_taken(t, to) { fail Fault.from_vault(.Exists(to), "new_path") }
+    let there = t.guard.exposure(to)
+    if note.exposure != .Open && there != note.exposure && there != .Secret {
+        fail Fault.new(.PathRefused, "${note.path} is a note of an engagement: elsewhere its secrets would not be hidden any more", "new_path", "Give a path in the folder of the same engagement.")
+    }
+    if a.edit.dry_run == .Dry {
+        let report = done_by_vault(try t.reader.preview_rename(note.path, to), "new_path")?
+        return dry_run("rename_note would move ${note.path}", "New path: $to\n${relinked_text(t, Moved.told_by(report))}\n")
+    }
+    approve(Proposal { tool: "rename_note", path: note.path.clone(), after: "rename to $to" }, cancel)?
+    let moved = done_by_vault(try Keeper.rename(note.path, to), "new_path")?
+    let left = [if t.guard.exposure(path).is_shown() { path.clone() } else { "a file that is not shown" } for path in moved.left]
+    let out = std.text.Builder.from_str("Renamed: from ${note.path} to $to\n${relinked_text(t, moved)}")
+    for path in left { out.push_str("\nLeft in place: $path") }
+    if t.reader.read({ s => s.note_at(to) }) is .Some(id) && (try t.reader.text(id)).ok() is .Some(text) { out.push_str("\nEtag: ${mark_of(t.guard, there, text)}") }
+    out.finish()
+}
+
+priv fn relinked_text(t: Tools, moved: Moved) -> str {
+    let shown: Vec<str> = []
+    let (links, hidden_links, hidden): (u64, u64, u64) = (0, 0, 0)
+    for r in moved.relinked {
+        if t.guard.exposure(r.path).is_shown() {
+            shown.push("${r.path} (${r.links})")
+            links += r.links
+        } else {
+            hidden += 1
+            hidden_links += r.links
+        }
+    }
+    shown.sort()
+    let lines: Vec<str> = []
+    if !shown.is_empty() { lines.push("$links link(s) rewritten in ${shown.len()} file(s): ${std.text.join(shown, ", ")}") }
+    if hidden > 0 { lines.push("$hidden_links link(s) rewritten in $hidden file(s) that are not shown") }
+    if lines.is_empty() { "No links to rewrite." } else { std.text.join(lines, "\n") }
+}
+
+@derive(Arguments)
+@Arguments(about: "Move a note to the trash that the user chose, from where they can restore it. Send `if_match` with the etag of the note you read. Use `dry_run` to see the effect first.")
+pub struct TrashNote {
+    pub path: NotePath
+    pub edit: Edit
+}
+
+priv fn trash_note(a: TrashNote, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let _ = text_to_change(t, note, a.edit.if_match)?
+    if a.edit.dry_run == .Dry { return dry_run("trash_note would move ${note.path} to the trash", "Path: ${note.path}\n") }
+    approve(Proposal { tool: "trash_note", path: note.path.clone(), after: "move to trash" }, cancel)?
+    done_by_vault(try Keeper.trash(note.path), "path")?
+    "Moved to trash: ${note.path}"
+}

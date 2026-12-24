@@ -1,0 +1,165 @@
+namespace focus.ai
+
+priv layer ToolHost.Written(move outcomes: Vec<(str, ToolOutcome)>): ToolHost {
+    fn specs() -> Vec<ToolSpec> { [tool_named("search_notes"), tool_named("create_note")] }
+    fn call(call: ToolCall, cancel: std.tasks.CancelSource) -> ToolOutcome {
+        let _ = cancel
+        for outcome in outcomes { if outcome.0 == call.name { return outcome.1.clone() } }
+        .Error("not written")
+    }
+}
+
+priv fn tool_named(name: str) -> ToolSpec { ToolSpec { name: name.clone(), description: "Does it.", parameters: r#"{"type":"object","properties":{}}"# } }
+
+priv struct Played {
+    priv result: Result<Usage, Error>
+    priv messages: Vec<Message>
+    priv events: Vec<AgentEvent>
+    priv asked: Vec<Asked>
+}
+
+priv fn play(move replies: Vec<Reply>, move outcomes: Vec<(str, ToolOutcome)>, max_steps: u32) -> Played
+    needs { focus.http.Http, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let server = Server.new(move replies)?
+    defer Server.close(move server)
+    let client = client_of(deepseek(), server.url)
+    defer Client.close(move client)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let messages: Vec<Message> = [said(.User, "cherche")]
+    let events: Vec<AgentEvent> = []
+    let result: Result<Usage, Error> = .Err(.Cancelled)
+    scope {
+        let serving = fork { server.serve() }
+        defer Server.stop(server, move serving)
+        provide { ToolHost.Written(move outcomes) } {
+            result = try run_turn(client, mut messages, max_steps, cancel) { e => events.push(e.clone()) }
+        }
+    }
+    Played { result: move result, messages: move messages, events: move events, asked: server.requests() }
+}
+
+priv fn Played.called(p: Played) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in p.events { if e is .ToolStarted(call) { names.push(call.name.clone()) } }
+    names
+}
+
+priv fn Played.shown(p: Played) -> str {
+    let text = ""
+    for e in p.events { if e is .Stream(.Content(piece)) { text.push(piece) } }
+    text
+}
+
+priv fn calls_reply(calls: Vec<(str, str)>) -> Reply {
+    let events = [chunk(r#"{"role":"assistant","content":null,"reasoning_content":"je cherche"}"#, "null", "null")].to_vec()
+    for call in calls {
+        let i = events.len() - 1
+        events.push(chunk("{\"tool_calls\":[{\"index\":$i,\"id\":\"${call.0}\",\"type\":\"function\",\"function\":{\"name\":\"${call.1}\",\"arguments\":\"{}\"}}]}", "null", "null"))
+    }
+    events.push(chunk(r#"{"content":""}"#, "\"tool_calls\"", USAGE))
+    Reply.sse(events)
+}
+
+priv fn written_call_reply(before: str) -> Reply {
+    let text = "$before<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_tags\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    let events: Vec<str> = []
+    let piece = ""
+    for c in text.chars() {
+        piece.push_char(c)
+        if piece.len() >= 4 {
+            events.push(chunk("{\"content\":${std.json.encode(piece)}}", "null", "null"))
+            piece = ""
+        }
+    }
+    events.push(chunk("{\"content\":${std.json.encode(piece)}}", "\"stop\"", USAGE))
+    Reply.sse(events)
+}
+
+test "a turn runs the tools, sends their results and ends with the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let p = play([calls_reply([("a", "search_notes"), ("b", "list_tags")]), ok_reply()], [("search_notes", .Ok("result")), ("list_tags", .Error("unavailable"))], 5)?
+        assert p.result is .Ok(usage) && usage.prompt_tokens == 40 && usage.cache_hit_tokens == 32
+        let roles: Vec<Role> = [m.role for m in p.messages]
+        assert roles == [.User, .Assistant, .Tool, .Tool, .Assistant]
+        assert p.messages[2].tool_call_id == .Some("a") && p.messages[2].content == "result"
+        assert p.messages[3].content == "Error: unavailable"
+        assert p.messages[4].content == "ok"
+        assert p.called() == ["search_notes", "list_tags"]
+        assert p.events[p.events.len() - 1] is .TurnFinished
+        let second = p.asked[1].json()?
+        assert text_at(items_under(second, "messages")[1], "reasoning_content") == .Some("je cherche")
+        assert items_under(second, "tools").len() == 2
+    }
+}
+
+test "a refusal ends the turn and every call still gets an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let p = play([calls_reply([("a", "create_note"), ("b", "append_to_note")]), ok_reply()], [("create_note", .Denied), ("append_to_note", .Denied)], 5)?
+        assert p.asked.len() == 1
+        assert p.called() == ["create_note"]
+        assert p.messages.len() == 4
+        assert p.messages[2].content.contains("refused")
+        assert p.messages[3].content.starts_with("Not executed") && p.messages[3].tool_call_id == .Some("b")
+    }
+}
+
+test "a long result is cut between two characters and says so" {
+    let whole = "é".repeat(MAX_TOOL_RESULT / 2)
+    assert truncated(whole) == whole
+    let cut = truncated("a$whole")
+    assert cut.starts_with("aé") && cut.contains("é\n[result truncated: 2 bytes omitted of ${MAX_TOOL_RESULT + 1}]")
+    assert cut.len() < MAX_TOOL_RESULT + 100
+}
+
+test "the last request has no tool and keeps the reasoning" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let p = play([calls_reply([("a", "list_tags")]), ok_reply()], [("list_tags", .Ok("t"))], 2)?
+        let first = p.asked[0].json()?
+        let last = p.asked[1].json()?
+        assert first.get_view("tools") is .Some(_) && last.get_view("tools") is .None
+        let sent = items_under(last, "messages")
+        assert text_at(sent[1], "reasoning_content") == .Some("je cherche")
+        assert (text_at(sent[2], "content") ?? "").contains("Do not call any tool")
+        assert p.messages[2].content == "t"
+        assert p.messages[3].content == "ok"
+    }
+}
+
+test "calls written in the text are run as tools and never shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let p = play([written_call_reply("Je vérifie.\n"), ok_reply()], [("list_tags", .Ok("#a"))], 5)?
+        assert p.called() == ["list_tags"]
+        assert p.shown() == "Je vérifie.\nok"
+        assert p.messages[1].content == "Je vérifie."
+        assert p.messages[2].tool_call_id == .Some(p.messages[1].tool_calls[0].id.clone())
+        assert !p.asked[1].body.contains("DSML")
+    }
+}
+
+test "calls written instead of the last answer are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let p = play([calls_reply([("a", "list_tags")]), written_call_reply("")], [("list_tags", .Ok("#a"))], 2)?
+        assert p.called() == ["list_tags"]
+        assert p.events.contains(.StepLimit)
+        assert p.events[p.events.len() - 1] is .TurnFinished
+        assert p.shown().is_empty()
+        assert p.messages[p.messages.len() - 1] == Message { role: .Tool, content: "#a", tool_call_id: .Some("a") }
+    }
+}
+
+test "a cancelled turn asks nothing" {
+    provide { std.sys.Host } {
+        let client = client_of(deepseek(), "http://127.0.0.1:1")
+        defer Client.close(move client)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        let messages: Vec<Message> = [said(.User, "cherche")]
+        provide { ToolHost.Written([]), focus.http.Http.Curl([]) } {
+            assert (try run_turn(client, mut messages, 3, cancel) { _ => () }) is .Err(.Cancelled)
+        }
+        assert messages.len() == 1
+    }
+}

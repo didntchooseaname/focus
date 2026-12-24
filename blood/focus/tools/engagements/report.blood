@@ -1,0 +1,73 @@
+namespace focus.tools
+
+@derive(Copy, Eq, Show)
+pub enum Part { Included, LeftOut }
+
+impl Argument for Part {
+    fn kind() -> Kind { .Truth }
+    fn about() -> str { "" }
+    fn from_json(value: std.json.Value, p: Parameter) -> Part fails { Fault } { if truth(value, p)? { .Included } else { .LeftOut } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Output { Answer, Note }
+
+impl Argument for Output {
+    fn kind() -> Kind { .Truth }
+    fn about() -> str { "Write Report.md in the engagement folder (needs --write)." }
+    fn from_json(value: std.json.Value, p: Parameter) -> Output fails { Fault } { if truth(value, p)? { .Note } else { .Answer } }
+}
+
+@derive(Arguments)
+@Arguments(about: "Assemble the Markdown report of the engagement (summary, scope, findings, hosts, appendices) and return it. With `save`, also write it to Report.md. Secrets are masked unless --reveal-secrets is set. With `save`, send `if_match` with the etag of the Report.md you read to replace it.")
+pub struct OpsReportBuild {
+    pub engagement: EngagementName
+    @Arguments(about: "Journal appendix. Default true.")
+    pub include_journal: Part = .Included
+    @Arguments(about: "Credentials appendix. Default false.")
+    pub include_credentials: Part = .LeftOut
+    @Arguments(longest: 1000)
+    pub author: str = ""
+    pub save: Output = .Answer
+    pub edit: Edit
+}
+
+priv fn ops_report_build(a: OpsReportBuild, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, focus.ops.Past, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let options = focus.ops.ReportOptions {
+        author: a.author.trim(), journal: a.include_journal == .Included, credentials: a.include_credentials == .Included, secrets: t.guard.secrets
+    }
+    let text = report_text(m, options)?
+    if a.save == .Answer { return text }
+    if t.options.access != .Write {
+        fail Fault.new(.ReadOnly, "writing Report.md is a write: the server is read-only (--write)", "save", "Start focus-mcp with --write, or leave `save` out.")
+    }
+    let path = focus.ops.report_path(m.engagement.folder)
+    let before = mark_of_file(m, path)
+    check_etag(a.edit.if_match, before, "engagement", "Call read_note on the Report.md of the engagement, or ops_report_build with `dry_run` set, to see what is there, then send its Etag as `if_match`.")?
+    if a.edit.dry_run == .Dry {
+        return dry_run("ops_report_build would write Report.md of ${m.engagement.name()}", "${text.len()} byte(s), Report.md would be ${if before is .Some(_) { "replaced" } else { "created" }}\n")
+    }
+    approve(Proposal { tool: "ops_report_build", path: path.clone(), after: text.clone() }, cancel)?
+    let saved = try focus.ops.save_report(m.engagement.folder, text, options)
+    match saved {
+        .Ok(_) => look_at(t, path)
+        .Err(why) => fail Fault.failed("$why")
+    }
+    "Report written: $path (${text.len()} bytes)${mark_line(m, path)}"
+}
+
+priv fn report_text(m: Mission, options: focus.ops.ReportOptions) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let report = focus.ops.report_of(m.engagement, options) catch {
+        regex.Refused { .. } => fail Fault.failed("the secrets of the report cannot be looked for")
+        std.os.Errno { .. } => fail Fault.failed("the system gives no random numbers")
+        focus.ops.NoteProblem.Io(why) => fail Fault.failed("$why")
+        focus.ops.NoteProblem.NotText => fail Fault.failed("a note of the engagement ${words_of(.NotText)}")
+        focus.ops.NoteProblem.MissingKey(key) => fail Fault.failed("a note of the engagement ${words_of(.MissingKey(key))}")
+        focus.ops.NoteProblem.UnknownValue { key, value } => fail Fault.failed("a note of the engagement ${words_of(.UnknownValue { key, value })}")
+    }
+    let missing = left_out(m, report.unreadable)
+    if missing.is_empty() { report.markdown() } else { "${report.markdown()}\n$missing" }
+}

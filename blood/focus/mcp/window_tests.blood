@@ -1,0 +1,58 @@
+namespace focus.mcp
+
+priv fn hear(move listener: focus.link.Listener, answers: [focus.link.Answer]) -> Vec<focus.link.Request>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll }
+{
+    provide { std.sys.Unix.Live } {
+        let heard: Vec<focus.link.Request> = []
+        let calls: u64 = 0
+        while calls < answers.len() {
+            for descriptor in listener.descriptors() {
+                for call in move listener.ready(descriptor) {
+                    let request = call.request.clone()
+                    if listener.answer(call, answers[calls]) is .None { heard.push(request) }
+                    calls += 1
+                }
+            }
+        }
+        assert (try listener.close()) is .Ok(_)
+        heard
+    }
+}
+
+test "the window is asked what the tool asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new_in("/tmp", "window")?
+        defer temp.close_quiet()
+        let folder = temp.join("private")?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        let socket = std.path.join(folder, "s")
+        let listener = focus.link.Listener.open(socket)?
+        scope {
+            let asker = fork {
+                provide { focus.tools.Window.AtSocket(.Some(socket.clone())) } {
+                    assert (try focus.tools.Window.current_note()) == .Ok(.Some(focus.tools.OpenNote { path: "Plan.md", line: 6, column: 3, selection: "zebra" }))
+                    assert (try focus.tools.Window.open_note("Plan.md", .Some(3), .New)) is .Ok(_)
+                    assert (try focus.tools.Window.show_search("x")) is .Err(.Refused("no"))
+                    assert (try focus.tools.Window.current_note()) == .Err(NOT_UNDERSTOOD)
+                }
+            }
+            let heard = hear(listener, [
+                .CurrentNote { path: .Some("Plan.md"), selection: "zebra", line: 6, column: 3 }
+                .Done
+                .Failed { message: "no" }
+                .Done
+            ])
+            asker.join_ok()
+            assert heard == [.CurrentNote, .OpenNote { path: "Plan.md", line: .Some(3), tab: .New }, .ShowSearch { query: "x" }, .CurrentNote]
+        }
+    }
+}
+
+test "without an application the window is not open" {
+    provide { std.sys.Host } {
+        for socket in [Option<str>.None, .Some("/nowhere/at/all")] {
+            provide { focus.tools.Window.AtSocket(socket) } { assert (try focus.tools.Window.notify("x", .Info)) is .Err(.NotOpen) }
+        }
+    }
+}

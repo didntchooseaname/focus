@@ -1,0 +1,106 @@
+namespace focus.ai
+
+priv const CALL_WITHIN: std.time.Duration = std.time.seconds(60)
+
+pub shareable service ToolConsent {
+    fn review(request: ToolConsent.Request, cancel: std.tasks.CancelSource) -> Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ToolConsent.Request {
+    pub server: str
+    pub tool: str
+    pub arguments: str
+    pub standing: ToolConsent.Standing = .AskFirst
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolConsent.Standing {
+    AskFirst
+    Allowed
+}
+
+priv struct Offer {
+    priv spec: ToolSpec
+    priv server: u64
+    priv tool: str
+    priv standing: ToolConsent.Standing
+}
+
+pub struct McpServers {
+    priv offers: Vec<Offer>
+    priv running: Mutex<Vec<McpServer>>
+}
+
+pub struct McpServers.Started { pub servers: McpServers, pub failed: Vec<McpError> }
+
+pub fn McpServers.start(configs: [McpServer.Config], patience: McpServer.Patience, cancel: std.tasks.CancelSource) -> McpServers.Started
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let set = McpServers.Set { names: ToolNames { taken: std.SecureMap.new()? } }
+    let environments: Vec<Vec<str>> = [environment_of(config) for config in configs]
+    scope {
+        let starting: Vec<std.tasks.Task<McpServer, McpError>> = []
+        for i in 0..configs.len() {
+            if configs[i].enabled { starting.push(fork { McpServer.start_in(environments[i], configs[i], patience, cancel)? }) }
+        }
+        Vec.drain_with(move starting) { move task => set.add(std.tasks.Task.join(move task)) }
+    }
+    let McpServers.Set { offers, running, failed, .. } = move set
+    McpServers.Started { servers: McpServers { offers, running: Mutex.new(move running) }, failed }
+}
+
+priv struct McpServers.Set {
+    priv names: ToolNames
+    priv offers: Vec<Offer> = []
+    priv running: Vec<McpServer> = []
+    priv failed: Vec<McpError> = []
+}
+
+priv fn McpServers.Set.add(mut set: McpServers.Set, move started: Result<McpServer, McpError>) {
+    match move started {
+        .Err(error) => set.failed.push(move error)
+        .Ok(server) => {
+            for tool in server.tools {
+                let name = set.names.give(server.config.name, tool.name)
+                set.offers.push(Offer {
+                    spec: ToolSpec { name, description: tool.description.clone(), parameters: tool.parameters.clone() }
+                    server: set.running.len()
+                    tool: tool.name.clone()
+                    standing: if server.config.allowed_tools.contains(tool.name) { .Allowed } else { .AskFirst }
+                })
+            }
+            set.running.push(move server)
+        }
+    }
+}
+
+pub fn McpServers.stop(move servers: McpServers) needs { std.sys.Process, std.sys.Clock } {
+    let McpServers { running, .. } = move servers
+    Vec.drain_with(Mutex.into_inner(move running)) { move server => McpServer.stop(move server) }
+}
+
+priv fn McpServers.call(servers: McpServers, call: ToolCall, cancel: std.tasks.CancelSource) -> Option<ToolOutcome>
+    needs { ToolConsent, std.sys.Clock }
+{
+    for offer in servers.offers {
+        if offer.spec.name != call.name { continue }
+        let server = servers.running.with { mut all => all[offer.server].config.name.clone() }
+        let request = ToolConsent.Request { server, tool: offer.tool.clone(), arguments: call.arguments.clone(), standing: offer.standing }
+        let .Some(arguments) = ToolConsent.review(request, cancel) else { return .Some(.Denied) }
+        return .Some(servers.running.with { mut all => all[offer.server].call(offer.tool, arguments, CALL_WITHIN, cancel) })
+    }
+    .None
+}
+
+pub layer ToolHost.WithServers(move servers: McpServers): ToolHost needs { ToolHost, ToolConsent, std.sys.Process, std.sys.Clock } {
+    defer McpServers.stop(move servers)
+    fn specs() -> Vec<ToolSpec> {
+        let all = ToolHost.specs()
+        for offer in servers.offers { all.push(offer.spec.clone()) }
+        all
+    }
+    fn call(call: ToolCall, cancel: std.tasks.CancelSource) -> ToolOutcome {
+        if servers.call(call, cancel) is .Some(outcome) { outcome.clone() } else { ToolHost.call(call, cancel) }
+    }
+}

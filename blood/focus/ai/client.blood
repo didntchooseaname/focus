@@ -1,0 +1,224 @@
+namespace focus.ai
+
+priv const MAX_ATTEMPTS: u64 = 3
+priv const MAX_ERROR_BODY: u64 = 16 * 1024
+priv const MAX_JSON_BODY: u64 = 4 * 1024 * 1024
+
+priv struct Client.Learned {
+    priv thinking: Vec<Thinking> = []
+    priv listed_model: Option<str> = .None
+    priv tools_refused: bool = false
+    priv output_limit: Option<Client.OutputLimit> = .None
+}
+
+priv struct Client.OutputLimit { priv model: str, priv tokens: Option<u32> }
+
+pub struct Client {
+    pub config: Config
+    priv learned: Shared<Mutex<Client.Learned>>
+    pub backoff: std.time.Duration
+}
+
+pub fn Client.new(move config: Config) -> Client needs { std.sys.Clock, std.sys.Process } {
+    config.model = unless_blank(move config.model)
+    config.session = unless_blank(move config.session)
+    if config.provider.opencode() && config.session is .None { config.session = .Some(new_session()) }
+    Client { config: move config, learned: Shared.new_mutex(Client.Learned {}), backoff: std.time.seconds(1) }
+}
+
+priv fn unless_blank(move text: Option<str>) -> Option<str> {
+    if text is .Some(written) && written.trim().is_empty() { .None } else { move text }
+}
+
+pub fn Client.with_config(c: Client, move config: Config) -> Client {
+    Client { config: move config, learned: c.learned.share(), backoff: c.backoff }
+}
+
+pub fn Client.close(move c: Client) {
+    let Client { learned, .. } = move c
+    Shared.release_mutex(move learned)
+}
+
+pub fn Client.chat_stream(c: Client, request: ChatRequest, cancel: std.tasks.CancelSource, on_event: (StreamEvent) -> ()) -> Message
+    needs { focus.http.Http, std.sys.Clock } fails { Error }
+{
+    let refused = !request.tools.is_empty() && Shared.with_mutex(c.learned) { mut l => l.tools_refused }
+    if !refused {
+        let answer = try c.send(request, cancel, on_event)
+        let error = match move answer {
+            .Ok(message) => return message
+            .Err(error) => error
+        }
+        if request.tools.is_empty() || !c.refuses_tools(error) { fail error.without_key(c.config.api_key) }
+        Shared.with_mutex(c.learned) { mut l => l.tools_refused = true }
+        on_event(.ToolsDisabled)
+    }
+    let bare = ChatRequest { messages: request.messages.clone() }
+    let answer = try c.send(bare, cancel, on_event)
+    match move answer {
+        .Ok(message) => message
+        .Err(error) => fail error.without_key(c.config.api_key)
+    }
+}
+
+priv fn Client.refuses_tools(c: Client, error: Error) -> bool {
+    c.config.provider.self_hosted() && error is .BadRequest { status, message } && status == 400
+        && message.ascii_lower_str().contains("tool")
+}
+
+priv fn Client.send(c: Client, request: ChatRequest, cancel: std.tasks.CancelSource, on_event: (StreamEvent) -> ()) -> Message
+    needs { focus.http.Http, std.sys.Clock } fails { Error }
+{
+    c.require_key()?
+    let config = c.config.clone()
+    let model = match config.model {
+        .Some(model) => model.clone()
+        .None => c.model_without_setting()?
+    }
+    let anthropic = config.provider is .Anthropic
+    if anthropic && c.output_limit_of(model) is .Some(limit) {
+        config.max_tokens = .Some(std.num.min<u32>(config.max_tokens ?? DEFAULT_MAX_TOKENS, limit))
+    }
+    config.model = .Some(move model)
+    let body = if anthropic {
+        Shared.with_mutex(c.learned) { mut l => anthropic_body(config, request, l.thinking) }
+    } else {
+        chat_body(config, request)
+    }
+    let url = join_url(config.base_url, if anthropic { "/messages" } else { "/chat/completions" })
+    let sent: Request = .Stream { body }
+    let backoff = c.backoff
+    for attempt in 1..=MAX_ATTEMPTS {
+        let heard = false
+        let answer = if anthropic {
+            try c.attempt<AnthropicAccumulator>(url, sent, AnthropicAccumulator {}, cancel, mut heard, on_event)
+        } else {
+            try c.attempt<ChatAccumulator>(url, sent, ChatAccumulator {}, cancel, mut heard, on_event)
+        }
+        let error = match move answer {
+            .Ok(message) => return message
+            .Err(error) => error
+        }
+        let .Some(wait) = error.pause_before_retry(backoff) else { fail error }
+        if heard || attempt == MAX_ATTEMPTS { fail error }
+        sleep_cancellable(wait, cancel)?
+        backoff = std.time.nanos(backoff.ns.to_u64() * 2)
+    }
+    fail Error.Cancelled
+}
+
+priv const MAX_WAIT: std.time.Duration = std.time.seconds(60)
+
+priv fn Error.pause_before_retry(error: Error, backoff: std.time.Duration) -> Option<std.time.Duration> {
+    match error {
+        .RateLimited { retry_after: .Some(asked), .. } if asked > MAX_WAIT => .None
+        .RateLimited { retry_after: asked, .. } => .Some(std.num.max(asked ?? backoff, backoff))
+        .Server { .. } | .Interrupted { .. } => .Some(backoff)
+        .MissingKey | .NotAKey { .. } | .InvalidKey { .. } | .KeyInClear | .InsufficientBalance { .. } | .Refused { .. } | .NoModel | .BadRequest { .. }
+            | .Network { .. } | .Protocol { .. } | .Cancelled => .None
+    }
+}
+
+priv fn Client.attempt<A: Accumulator>(
+    c: Client, url: str, request: Request, move accumulator: A, cancel: std.tasks.CancelSource, mut heard: bool, on_event: (StreamEvent) -> (),
+) -> Message needs { focus.http.Http } fails { Error } {
+    let response = start_request(c.config, url, request, cancel)?
+    defer focus.http.Answer.close(move response)
+    if response.status >= 300 {
+        let text = read_all(mut response, cancel, MAX_ERROR_BODY)?
+        fail status_error(response.status, retry_after(response), text, c.config.api_key)
+    }
+    let parser = SseParser {}
+    let done = false
+    while !done {
+        let chunk = try next_chunk(mut response, cancel)
+        let bytes = match move chunk {
+            .Ok(.Some(bytes)) => bytes
+            .Ok(.None) => break
+            .Err(error) => {
+                if error is .Cancelled || !accumulator.finished() { fail error }
+                break
+            }
+        }
+        for data in move parser.push(bytes)? {
+            let events: Vec<StreamEvent> = []
+            let step = try accumulator.feed(data, mut events)
+            for event in move events {
+                heard = true
+                on_event(event)
+            }
+            if step? is .Done {
+                done = true
+                break
+            }
+        }
+    }
+    if !accumulator.finished() { fail Error.Network("stream interrupted before the end of the response") }
+    if accumulator.thinking_to_keep() is .Some(kept) {
+        Shared.with_mutex(c.learned) { mut l =>
+            l.thinking.retain { t => t.call != kept.call }
+            l.thinking.push(kept.clone())
+        }
+    }
+    let events: Vec<StreamEvent> = []
+    let message = (move accumulator).finish(mut events)
+    for event in move events { on_event(event) }
+    message
+}
+
+priv fn Client.require_key(c: Client) fails { Error } {
+    if c.config.api_key is .None && c.config.provider.spec().key_required { fail Error.MissingKey }
+    if c.config.exposes_key() { fail Error.KeyInClear }
+}
+
+priv fn Client.model_without_setting(c: Client) -> str needs { focus.http.Http } fails { Error } {
+    if c.config.provider.default_model() is .Some(model) { return model.clone() }
+    if !c.config.provider.self_hosted() { fail Error.NoModel }
+    let known = Shared.with_mutex(c.learned) { mut l => l.listed_model.clone() }
+    if known is .Some(model) { return model.clone() }
+    let listed = (try c.models()).ok() ?? []
+    for model in listed {
+        if !model.trim().is_empty() {
+            Shared.with_mutex(c.learned) { mut l => l.listed_model = .Some(model.clone()) }
+            return model.clone()
+        }
+    }
+    fail Error.NoModel
+}
+
+priv fn Client.output_limit_of(c: Client, model: str) -> Option<u32> needs { focus.http.Http } {
+    let known = Shared.with_mutex(c.learned) { mut l => l.output_limit.clone() }
+    if known is .Some(known) && known.model == model { return known.tokens }
+    let limit: Option<u32> = .None
+    let strange = model.find_byte_from(0) { b => !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == ':') }
+    if strange is .None {
+        if (try c.get("/models/$model")) is .Ok(text) { limit = parse_output_limit(text) }
+    }
+    c.learn_output_limit(model, limit)
+    limit
+}
+
+pub fn Client.learn_output_limit(c: Client, model: str, tokens: Option<u32>) {
+    Shared.with_mutex(c.learned) { mut l => l.output_limit = .Some(Client.OutputLimit { model: model.clone(), tokens }) }
+}
+
+pub fn Client.models(c: Client) -> Vec<str> needs { focus.http.Http } fails { Error } {
+    let models = try { parse_models(c.get("/models")?)? } catch { error => fail error.without_key(c.config.api_key) }
+    models
+}
+
+pub fn Client.balance(c: Client) -> Balance needs { focus.http.Http } fails { Error } {
+    let balance = try { decoded<Balance>(c.get("/user/balance")?, "balance")? } catch { error => fail error.without_key(c.config.api_key) }
+    balance
+}
+
+priv fn Client.get(c: Client, path: str) -> str needs { focus.http.Http } fails { Error } {
+    c.require_key()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let response = start_request(c.config, join_url(c.config.base_url, path), .Get, cancel)?
+    defer focus.http.Answer.close(move response)
+    let text = read_all(mut response, cancel, MAX_JSON_BODY)?
+    if response.status >= 300 { fail status_error(response.status, retry_after(response), text, c.config.api_key) }
+    text
+}

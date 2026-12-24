@@ -1,0 +1,164 @@
+namespace focus.tools
+
+@derive(Eq, Show)
+pub struct EngagementName { pub given: str }
+
+impl Argument for EngagementName {
+    fn kind() -> Kind { .Text }
+    fn about() -> str { "Engagement name (the folder under the engagements folder), as returned by ops_list_engagements." }
+    fn from_json(value: std.json.Value, p: Parameter) -> EngagementName fails { Fault } {
+        let given = Argument.from_json<str>(value, p)?.trim()
+        if given.is_empty() || given is "." | ".." || given.contains("/") || given.contains("\\") || given.contains("\0") {
+            fail Fault.new(.InvalidArgument, "invalid engagement name: \"$given\". Use a name returned by ops_list_engagements.", p.name, KNOWN_NAMES)
+        }
+        EngagementName { given }
+    }
+}
+
+priv const KNOWN_NAMES: str = "Call ops_list_engagements for the names."
+
+priv struct Mission { priv engagement: focus.ops.Engagement, priv veil: Veil }
+
+priv struct Veil { priv guard: Guard, priv secrets: Option<Vec<str>> }
+
+priv fn engagements_folder(t: Tools) -> str fails { Fault } {
+    t.guard.engagements.clone() ?? fail Fault.failed("Ops mode is not enabled: no engagements folder")
+}
+
+priv fn mission_named(t: Tools, name: EngagementName) -> Mission needs { std.sys.Fs } fails { Fault } {
+    let parent = engagements_folder(t)?
+    let folder = std.path.join(parent, name.given)
+    if (try std.sys.Fs.resolve(folder)).ok() != .Some(folder.clone()) { fail no_engagement(parent, name) }
+    let loaded = try focus.ops.Engagement.load(folder)
+    match loaded {
+        .Ok(engagement) => Mission { engagement, veil: veil_over(t, folder)? }
+        .Err(.Io(why)) if why.kind is .NotFound => fail no_engagement(parent, name)
+        .Err(problem) => fail Fault.failed("the README.md of ${name.given} ${words_of(problem)}")
+    }
+}
+
+priv fn no_engagement(parent: str, name: EngagementName) -> Fault needs { std.sys.Fs } {
+    let known = [e.name() for e in focus.ops.engagements_in(parent).found]
+    let names = if known.is_empty() { "none" } else { std.text.join(known, ", ") }
+    Fault.new(.NotFound, "engagement not found: ${name.given}. Engagements: $names", "engagement", KNOWN_NAMES)
+}
+
+priv fn veil_over(t: Tools, folder: str) -> Veil needs { std.sys.Fs } fails { Fault } {
+    if t.guard.secrets == .Shown { return Veil { guard: t.guard.share(), secrets: .None } }
+    let known = try focus.ops.secrets_of(folder)
+    match known {
+        .Ok(secrets) => Veil { guard: t.guard.share(), secrets: .Some(secrets) }
+        .Err(problem) => fail Fault.failed("the secrets of the engagement cannot be read, so that nothing of it is shown: a note ${words_of(problem)}")
+    }
+}
+
+priv fn drop_mission(move m: Mission) {
+    let Mission { veil: Veil { guard, .. }, .. } = move m
+    guard.release()
+}
+
+priv fn told(m: Mission, text: str) -> str { if m.veil.secrets is .Some(secrets) { m.veil.guard.mask(text, secrets) } else { text.clone() } }
+
+priv fn told_value(m: Mission, name: str, value: str) -> str {
+    let is_plain = m.veil.secrets is .None || !tells_a_secret(name) && told(m, value) == value
+    if is_plain { value.clone() } else { focus.ops.MASKED }
+}
+
+priv fn mark_of_file(m: Mission, path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    .Some(mark_of(m.veil.guard, if m.veil.secrets is .None { .Open } else { .Masked(.None) }, text))
+}
+
+priv fn mark_line(m: Mission, path: str) -> str needs { std.sys.Fs } { if mark_of_file(m, path) is .Some(mark) { "\nEtag: $mark" } else { "" } }
+
+priv fn words_of(problem: focus.ops.NoteProblem) -> str {
+    match problem {
+        .Io(why) => "cannot be read: $why"
+        .NotText => "is not text in UTF-8"
+        .MissingKey(key) => "has no `$key`"
+        .UnknownValue { key, value } => "has a `$key` that is not known: $value"
+    }
+}
+
+priv fn why_not(problem: focus.ops.NoteProblem) -> str {
+    match problem {
+        .UnknownValue { key, .. } => "has a `$key` that is not known"
+        .Io(_) => "cannot be read"
+        .NotText | .MissingKey(_) => words_of(problem)
+    }
+}
+
+priv fn left_out(m: Mission, unreadable: [focus.ops.Unreadable]) -> str {
+    let out = std.text.Builder.new()
+    for note in unreadable { out.push_str("[not counted: ${told(m, std.path.file_name(note.path) ?? "a note")} ${told(m, words_of(note.problem))}]\n") }
+    out.finish()
+}
+
+priv fn kept<T>(move outcome: Result<T, focus.ops.NoteProblem>) -> T fails { Fault } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(.Io(why)) => fail Fault.failed("$why")
+        .Err(problem) => fail Fault.failed("a note of the engagement ${words_of(problem)}")
+    }
+}
+
+priv fn nothing_to_write() -> focus.ops.NoteProblem { .Io(std.sys.IoError { kind: .Invalid, path: "" }) }
+
+priv fn look_at(t: Tools, path: str) needs { Keeper } { if within(t.guard.root, path) is .Some(inside) { Keeper.look_at([inside]) } }
+
+@derive(Arguments, Copy)
+@Arguments(about: "List the engagements: name, type, status, targeted host.")
+pub struct OpsListEngagements {}
+
+priv fn ops_list_engagements(t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let notes = focus.ops.engagements_in(engagements_folder(t)?)
+    let missing = std.text.join(["[not listed: ${std.path.file_name(std.path.parent(note.path) ?? "") ?? ""}, its README.md ${why_not(note.problem)}]\n" for note in notes.unreadable], "")
+    if notes.found.is_empty() { return "No engagements\n$missing".trim_end() }
+    let out = std.text.Builder.from_str("${notes.found.len()} engagement(s)\n")
+    for e in notes.found {
+        let target = if e.focus is .Some(host) { ", target $host" } else { "" }
+        out.push_str("${e.name()}: ${as_type(e.kind)}, ${as_type(e.status)}$target\n")
+    }
+    out.push_str(missing)
+    out.finish()
+}
+
+priv fn as_type<T: focus.ops.Named>(value: T) -> str {
+    std.text.join(["${std.text.ascii_upper_str(word[..1].clone())}${word[1..]}" for word in focus.ops.Named.text<T>(value).split("-")], "")
+}
+
+@derive(Arguments)
+@Arguments(about: "Key figures of an engagement: hosts, services, findings by severity, credentials, journal entries, checklist progress, points.")
+pub struct OpsOverview { pub engagement: EngagementName }
+
+priv fn ops_overview(a: OpsOverview, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let o = focus.ops.overview_of(m.engagement.folder)
+    let findings = ["${focus.ops.Named.text(severity)} $count" for (severity, count) in o.findings]
+    "${m.engagement.name()} (${as_type(m.engagement.kind)}, ${as_type(m.engagement.status)})
+Hosts: ${o.hosts}, ${o.owned} owned, services: ${o.services}
+Findings: ${std.text.join(findings, ", ")}
+Credentials: ${o.credentials}
+Journal: ${o.journal_entries} entries
+Checklist: ${o.tasks_done}/${o.tasks}
+Points: ${o.points}
+${left_out(m, o.unreadable)}"
+}
+
+@derive(Arguments)
+@Arguments(about: "Checklist progress of the engagement, phase by phase, with the next open task of each phase.")
+pub struct OpsChecklistProgress { pub engagement: EngagementName }
+
+priv fn ops_checklist_progress(a: OpsChecklistProgress, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let sections = kept(try focus.ops.checklist_of(m.engagement.folder))?
+    let out = std.text.Builder.new()
+    for s in sections {
+        if s.total == 0 { continue }
+        let next = if s.next is .Some(task) { ", next task (line ${task.line}): ${told(m, task.text)}" } else { "" }
+        out.push_str("${if s.title.is_empty() { "General" } else { told(m, s.title) }}: ${s.done}/${s.total}$next\n")
+    }
+    if out.is_empty() { "No checkboxes in the checklist" } else { out.finish() }
+}

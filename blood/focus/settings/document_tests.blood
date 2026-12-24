@@ -1,0 +1,83 @@
+namespace focus.settings
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv const ODD: Vec<str> = [
+    "null", "true", "-1", "0.5", "7", "1e300", "-9223372036854775808", "18446744073709551615"
+    r#""""#, r#""x""#, r#""../x""#, r#""\u0000""#, "[]", "[1]"
+    r#"["x", null]"#, "[{}]", r#"[{"path":"a","view":3}]"#, r#"[{"name":"n","command":"c","env":[]}]"#, "{}", r#"{"a":1}"#, r#"{"tabs":3}"#, r#"{"open":true}"#
+]
+
+priv fn assert_alone<T: Section>(read: Read<T>, key: str, at: u64) {
+    let (held, fresh) = (T.held(read.value), T.held(T.fresh()))
+    for other in 0..held.len() { assert other == at || held[other] == fresh[other] }
+    for refused in read.refused { assert refused.key.starts_with(key) }
+}
+
+priv fn assert_odd_alone<T: Section>() fails { std.json.Bad } {
+    let entries = T.entries()
+    for at in 0..entries.len() {
+        for text in ODD {
+            let doc = with_member(json_object([]), entries[at].path, .Some(json(text)?))
+            assert_alone(read_document_of<T>(doc), key_of(entries[at]), at)
+        }
+    }
+}
+
+test "an odd value in the file loses its own setting at most" {
+    assert_odd_alone<Settings>()?
+    assert_odd_alone<VaultSettings>()?
+}
+
+test "an odd value in the old file loses its own setting at most" {
+    let entries = Settings.entries()
+    for at in 0..entries.len() {
+        for text in ODD {
+            let old = with_member(json_object([]), ["ui", "settings", entries[at].was.clone()], .Some(json(text)?))
+            assert_alone(settings_of_old(old), key_of(entries[at]), at)
+        }
+    }
+    let paths = ["last_vault", "recent_vaults", "language", "theme", "default_view", "history", "attachments", "ai_actions", "ai_base_url", "ai_thinking", "ui"]
+    for name in paths {
+        for text in ODD {
+            let old = with_member(json_object([]), [name.clone()], .Some(json(text)?))
+            assert settings_of_old(old).refused.len() <= 3
+            assert vault_of_old(old, "/v").value == VaultSettings {}
+        }
+    }
+}
+
+test "a session of any shape is read" {
+    for name in ["tabs", "views", "pinned", "active", "left", "right", "bottom", "expanded", "second", "share", "focus_second"] {
+        for text in ODD {
+            let session = with_member(json_object([]), [name.clone()], .Some(json(text)?))
+            let old = with_member(json_object([("last_vault", json_text("/v"))]), ["ui", "session"], .Some(session))
+            for refused in vault_of_old(old, "/v").refused {
+                assert refused.key.starts_with("session.") || refused.key.starts_with("open_folders")
+            }
+        }
+    }
+}
+
+test "a tab shows a note or a screen, and one that has neither is left out" {
+    let tabs = [Tab { path: "a.md", pinned: true, top: 40, caret: 52 }, Tab { path: "", screen: .Some("hosts"), pinned: true }, Tab { path: "", screen: .Some("graph") }, Tab { path: "Work.base", table: .Some("Done") }]
+    let text = r#"{"tabs":[{"path":"a.md","pinned":true,"top":40,"caret":52},{"screen":"hosts","pinned":true},{"screen":"graph"},{"path":"Work.base","table":"Done"}],"active":1}"#
+    let group = TabGroup { tabs: tabs.to_vec(), active: .Some(1) }
+    assert Held.to_json(group, Hints {}).encode() == text
+    let odd: Vec<Refused> = []
+    assert Held.from_json<TabGroup>(json(text)?, Hints {}, mut odd)? == group
+    assert odd.is_empty()
+    for screen in ["null", "3", "\"\""] {
+        let held = json("{\"tabs\":[{\"path\":\"a.md\",\"screen\":$screen},{\"screen\":$screen}]}")?
+        assert Held.from_json<TabGroup>(held, Hints {}, mut odd)?.tabs == [Tab { path: "a.md" }]
+    }
+    assert odd.len() == 3
+}
+
+test "a member is set, replaced and removed, and the others stay in their order" {
+    let of = json(r#"{"b":1,"a":{"x":1},"b":2}"#)?
+    assert member(of, "b") is .Some(last) && last.to_owned() == std.json.Value.from_u64(2)
+    assert with_member(of, ["b"], .Some(.Null)).encode() == r#"{"b":null,"a":{"x":1}}"#
+    assert with_member(of, ["a", "x"], .None).encode() == r#"{"b":1,"b":2}"#
+    assert with_member(of, ["c", "d"], .Some(.Null)).encode() == r#"{"b":1,"a":{"x":1},"b":2,"c":{"d":null}}"#
+}

@@ -1,0 +1,253 @@
+namespace focus.settings
+
+@deriver(derive_section, attrs: SectionAttrs, uses: [Held, Unit, Page, focus.i18n.Text, focus.i18n.Message])
+pub trait Section {
+    fn fresh() -> Self
+    fn count() -> u64
+    fn entries() -> Vec<Entry>
+    fn held(x: Self) -> Vec<std.json.Value>
+    fn put(mut x: Self, at: u64, held: std.json.Value, mut odd: Vec<Refused>) fails { Refusal }
+    fn take(mut x: Self, from: Self, at: u64)
+    fn describe(at: u64, m: focus.i18n.Messages, low: str, high: str) -> str
+}
+
+pub struct Entry {
+    priv path: Vec<str>
+    priv was: str
+    priv shown: Option<Shown>
+    priv control: Option<Control>
+    priv secret: bool
+}
+
+@derive(Copy)
+priv struct Shown {
+    priv page: Page
+    priv label: focus.i18n.Text
+    priv placeholder: Option<focus.i18n.Text>
+}
+
+priv fn key_of(entry: Entry) -> str { std.text.join(entry.path, ".") }
+
+priv fn within(name: str, move entries: Vec<Entry>) -> Vec<Entry> {
+    for entry in mut entries {
+        let path = [name.clone()].to_vec()
+        path.append_move(entry.path.clone())
+        entry.path = move path
+    }
+    move entries
+}
+
+priv struct SectionAttrs {
+    priv page: Page = .General
+    priv was: str = ""
+    priv text: str = ""
+    priv low: i64 = 0
+    priv high: i64 = 0
+    priv unit: Unit = .Files
+    priv nothing: str = ""
+    priv nothing_first: bool = false
+    priv commas: bool = false
+    priv long: bool = false
+    priv placeholder: bool = false
+    priv plain: bool = false
+    priv hidden: bool = false
+    priv secret: bool = false
+}
+
+@budget(max_steps: 8000000)
+priv fn derive_section(s: std.meta.Schema) -> std.meta.DerivePlan {
+    section_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv struct Parts {
+    priv count: Vec<std.meta.Expr> = []
+    priv entries: Vec<std.meta.Expr> = []
+    priv held: Vec<std.meta.Expr> = []
+    priv put: Vec<std.meta.Expr> = []
+    priv take: Vec<std.meta.Expr> = []
+    priv describe: Vec<std.meta.Expr> = []
+}
+
+priv fn section_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "Section is derived for a struct" }
+    }
+    let b = std.meta.builder(s)
+    let page = std.meta.attr_variant(std.meta.def_attrs(s, s.target), "page")? ?? "General"
+    let parts = Parts {}
+    for f in fields {
+        if std.meta.has_impl(s, f.ty) { group_parts(mut b, s, f, mut parts) } else { setting_parts(mut b, s, f, page, mut parts)? }
+    }
+    let target = s.target
+    let (first, second, third) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (nothing, no_text) = (quote { () }, quote { "" })
+    let (counts, entries, held) = (parts.count, parts.entries, parts.held)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "fresh", overflow: .Default, body: std.meta.quote_record(mut b, target, []) }
+        std.meta.ImplFn { name: "count", overflow: .Default, body: quote { focus.settings.sum([..$counts]) } }
+        std.meta.ImplFn { name: "entries", overflow: .Default, body: quote { focus.settings.flat([..$entries]) } }
+        std.meta.ImplFn { name: "held", overflow: .Default, body: quote { focus.settings.flat([..$held]) } }
+        std.meta.ImplFn { name: "put", overflow: .Default, body: counting(mut b, second, parts.put, nothing) }
+        std.meta.ImplFn { name: "take", overflow: .Default, body: counting(mut b, third, parts.take, nothing) }
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: counting(mut b, first, parts.describe, no_text) }
+    ])
+}
+
+priv fn plain(m: focus.i18n.Messages, text: focus.i18n.Text) -> str { m.text(text).to_owned() }
+
+priv fn same<T: std.Clone>(value: T) -> T { value.clone() }
+
+priv fn sum(counts: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for n in counts { total += n }
+    total
+}
+
+priv fn flat<T: std.Clone>(lists: Vec<Vec<T>>) -> Vec<T> {
+    let all: Vec<T> = []
+    for list in lists { all.append_move(list.clone()) }
+    all
+}
+
+priv fn left(mut b: std.meta.Builder) -> std.meta.Expr { std.meta.local(mut b, "left") }
+
+priv fn counting(mut b: std.meta.Builder, at: std.meta.Expr, parts: Vec<std.meta.Expr>, end: std.meta.Expr) -> std.meta.Expr {
+    let counts = std.meta.u64_ty(mut b)
+    let body = quote { ..$parts; $end }
+    std.meta.let_expr(mut b, "left", counts, at, body)
+}
+
+priv fn group_parts(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, mut parts: Parts) {
+    let section = s.trait_def
+    let left = left(mut b)
+    let field = f.name.clone()
+    let x = std.meta.param(mut b, 0)
+    let held = std.meta.param(mut b, 2)
+    let odd = std.meta.param(mut b, 3)
+    let from = std.meta.param(mut b, 1)
+    let messages = std.meta.param(mut b, 1)
+    let low = std.meta.param(mut b, 2)
+    let high = std.meta.param(mut b, 3)
+    parts.count.push(quote { $section.count::<$(f.ty)>() })
+    parts.entries.push(quote { focus.settings.within($field, $section.entries::<$(f.ty)>()) })
+    parts.held.push(quote { $section.held($x.$field) })
+    parts.put.push(quote { if $left < $section.count::<$(f.ty)>() { $section.put(mut $x.$field, $left, $held, mut $odd)?; return () } })
+    parts.put.push(quote { $left = $left - $section.count::<$(f.ty)>() })
+    parts.take.push(quote { if $left < $section.count::<$(f.ty)>() { $section.take(mut $x.$field, $from.$field, $left); return () } })
+    parts.take.push(quote { $left = $left - $section.count::<$(f.ty)>() })
+    parts.describe.push(quote { if $left < $section.count::<$(f.ty)>() { return $section.describe::<$(f.ty)>($left, $messages, $low, $high) } })
+    parts.describe.push(quote { $left = $left - $section.count::<$(f.ty)>() })
+}
+
+priv fn setting_parts(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, page: str, mut parts: Parts) fails { std.meta.Refused } {
+    let keeper = std.meta.declared_use(s, "focus.settings.Held")?
+    let text = std.meta.declared_use(s, "focus.i18n.Text")?
+    let message = std.meta.declared_use(s, "focus.i18n.Message")?
+    let page_def = std.meta.declared_use(s, "focus.settings.Page")?
+    let left = left(mut b)
+    let field = f.name.clone()
+    let hints = hints_of(mut b, s, f)?
+    let base = if f.refined is .Some(r) { r.base } else { f.ty }
+
+    let was = std.meta.attr_str(f.attrs, "was", field)?
+    let texts = std.meta.attr_str(f.attrs, "text", "Settings$page${joined(was)}")?
+    let shown = if std.meta.attr_bool(f.attrs, "hidden")? {
+        quote { Option.None }
+    } else {
+        let label = "${texts}Label"
+        let hint = "${texts}Placeholder"
+        let has_placeholder = std.meta.attr_bool(f.attrs, "placeholder")?
+        let placeholder = if has_placeholder { quote { Option.Some { value: $text.$hint {} } } } else { quote { Option.None } }
+        let description = "${texts}Desc"
+        let messages = std.meta.param(mut b, 1)
+        let low = std.meta.param(mut b, 2)
+        let high = std.meta.param(mut b, 3)
+        let is_bounded = f.refined is .Some(_) || std.meta.has_attr(f.attrs, "high")?
+        let told = if is_bounded && !std.meta.attr_bool(f.attrs, "plain")? {
+            quote { focus.i18n.Messages.format($messages, $message.$description { min: $low, max: $high }) }
+        } else {
+            quote { focus.settings.plain($messages, $text.$description {}) }
+        }
+        parts.describe.push(quote { if $left == 0 { return $told } })
+        quote { Option.Some { value: focus.settings.Shown { page: $page_def.$page {}, label: $text.$label {}, placeholder: $placeholder } } }
+    }
+    let unit = std.meta.attr_variant(f.attrs, "unit")?
+    let name = "$field${unit_ending(unit ?? "Files")}"
+    let secret = std.meta.attr_bool(f.attrs, "secret")?
+    let was_there = "${std.text.camel_case(page, '_')}.$was"
+    parts.describe.push(quote { $left = $left - 1 })
+    parts.count.push(quote { 1u64 })
+    let control = quote { $keeper.control::<$(base)>($hints) }
+    parts.entries.push(quote { [focus.settings.Entry { path: [$name], was: $was_there, shown: $shown, control: $control, secret: $secret }] })
+
+    let x = std.meta.param(mut b, 0)
+    let given = std.meta.param(mut b, 2)
+    let odd = std.meta.param(mut b, 3)
+    parts.held.push(quote { [$keeper.to_json::<$(base)>($x.$field, $hints)] })
+    let read = quote { $keeper.from_json::<$(base)>($given, $hints, mut $odd)? }
+    let taken = if f.refined is .Some(_) && std.meta.ty_node(s, f.ty) is .Named { def, .. } { quote { $def($read) } } else { read }
+    parts.put.push(quote { if $left == 0 { $x.$field = $taken; return () } })
+    parts.put.push(quote { $left = $left - 1 })
+    let from = std.meta.param(mut b, 1)
+    parts.take.push(quote { if $left == 0 { $x.$field = focus.settings.same($from.$field); return () } })
+    parts.take.push(quote { $left = $left - 1 })
+}
+
+priv fn hints_of(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    let unit_def = std.meta.declared_use(s, "focus.settings.Unit")?
+    let text = std.meta.declared_use(s, "focus.i18n.Text")?
+    let (low, high) = if f.refined is .Some(r) {
+        let reason = "the rule of its type is not `self >= LOW && self <= HIGH`: ${r.rule}"
+        bounds_of(r.rule) ?? fail std.meta.Refused { field: f.name.clone(), reason }
+    } else {
+        (std.meta.attr_int(f.attrs, "low", 0)?.to_f64(), std.meta.attr_int(f.attrs, "high", 0)?.to_f64())
+    }
+    let low_end = std.meta.push_expr(mut b, .Lit { lit: .F64 { bits: std.f64.to_bits(low) } })
+    let high_end = std.meta.push_expr(mut b, .Lit { lit: .F64 { bits: std.f64.to_bits(high) } })
+    let unit = if std.meta.attr_variant(f.attrs, "unit")? is .Some(name) {
+        quote { Option.Some { value: $unit_def.$name {} } }
+    } else {
+        quote { Option.None }
+    }
+    let commas = std.meta.attr_bool(f.attrs, "commas")?
+    let long = std.meta.attr_bool(f.attrs, "long")?
+    let first = std.meta.attr_bool(f.attrs, "nothing_first")?
+    let none = std.meta.attr_str(f.attrs, "nothing", "")?
+    let nothing = if none.is_empty() {
+        quote { Option.None }
+    } else {
+        quote { no_choice($text.$none {}, $first) }
+    }
+    quote { Hints { low: $low_end, high: $high_end, unit: $unit, commas: $commas, long: $long, nothing: $nothing } }
+}
+
+priv fn bounds_of(rule: str) -> Option<(f64, f64)> {
+    let sides = rule.split(" && ")
+    if sides.len() != 2 || !sides[0].starts_with("self >= ") || !sides[1].starts_with("self <= ") { return .None }
+    let low = (try std.num.parse_f64(sides[0][8..])).ok()?
+    let high = (try std.num.parse_f64(sides[1][8..])).ok()?
+    .Some((low, high))
+}
+
+priv fn unit_ending(unit: str) -> str {
+    match unit {
+        "Milliseconds" => "_ms"
+        "Seconds" => "_seconds"
+        "Minutes" => "_minutes"
+        "Days" => "_days"
+        "Pixels" => "_px"
+        "Percent" => "_percent"
+        "Megabytes" => "_mb"
+        _ => ""
+    }
+}
+
+priv fn joined(name: str) -> str {
+    let out = ""
+    for part in name.split("_") {
+        let first = part[..1].clone()
+        out.push(std.text.ascii_upper_str(first))
+        out.push(part[1..])
+    }
+    out
+}

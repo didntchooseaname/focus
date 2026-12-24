@@ -1,0 +1,218 @@
+namespace focus.settings
+
+priv const VAULT: str = "/home/ada/vault"
+
+priv fn old_file() -> std.json.Value needs { std.sys.Fs } fails { Unreadable, NotFound } {
+    read_document("focus/settings/fixtures/settings.json")? ?? fail NotFound {}
+}
+
+priv fn old_with(settings: str) -> std.json.Value fails { std.json.Bad } {
+    json("{\"ui\":{\"settings_version\":1,\"settings\":$settings}}")?
+}
+
+priv fn untouched<T: Section>(x: T) -> Vec<str> {
+    let (held, fresh) = (T.held(x), T.held(T.fresh()))
+    let entries = T.entries()
+    [key_of(entries[at]) for at in 0..entries.len() if held[at] == fresh[at]]
+}
+
+test "no setting of the old file is lost" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let read = settings_of_old(old)
+    assert read.refused == []
+    assert untouched(read.value) == ["search.semantic_service", "search.semantic_online_url", "search.semantic_online_model", "search.semantic_daily_words", "graph.colors"]
+    let vault = vault_of_old(old, VAULT)
+    assert vault.refused == []
+    assert untouched(vault.value) == ["open_tags", "meaning", "session.bottom"]
+}
+
+test "the settings at the top of the old file go before those of the window" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let s = settings_of_old(old).value
+    assert s.general.language == .Some(.French)
+    assert s.general.default_view is .Reading
+    assert s.appearance.theme is .Light
+    assert s.appearance.reading_size == 17.5
+    assert s.appearance.measure == 820.0
+    assert !s.appearance.hatch
+    assert s.appearance.reduce_motion
+    assert s.editor.autosave == std.time.millis(1500)
+    assert !s.files.history
+    assert s.files.history_age == std.time.seconds(90 * 24 * 3600)
+    assert s.files.history_size == 500
+    assert !s.search.ai
+    assert !s.ai.redact
+    assert s.ai.redact_ips
+    assert !s.ai.write_tools
+    assert s.ai.temperature == 0.5
+    assert s.ai.instructions == "Be brief."
+    assert s.ai.reply_language is .Chinese
+    assert s.ops.enabled
+    assert s.ops.folder.text() == "Missions"
+    assert s.vaults == Vaults { last: .Some(VAULT), recent: [VAULT, "/home/ada/other"], trusted: ["/home/ada/other"] }
+}
+
+test "a choice of the old file is its place in the list" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let s = settings_of_old(old).value
+    assert s.general.week_start is .Sunday
+    assert s.appearance.remote_images is .Never
+    assert s.appearance.reading_font is .Sora
+    assert s.editor.link_style is .Wiki
+    assert s.editor.link_path is .Shortest
+    assert s.files.trash is .System
+    assert s.ai.provider == .Some(.Anthropic)
+    assert s.ai.effort is .Max
+    assert s.ops.exam == .Some(.Osep)
+    assert s.transfer.pdf_engine is .Native
+}
+
+test "a list that was text is a list" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let s = settings_of_old(old).value
+    assert s.files.exclude == ["drafts/**", "*.tmp", "old"]
+    assert [f.text().to_owned() for f in s.ops.library_folders] == ["Commands", "Tools", "More"]
+    assert s.ops.variables == [Variable { name: "LPORT", value: "4444" }, Variable { name: "DOMAIN", value: "corp.local" }]
+    assert s.shortcuts.overrides == [Shortcut { command: "ui-cmd-find", keys: ["ctrl-g"] }, Shortcut { command: "ui-cmd-save", keys: [] }]
+    let sync = vault_of_old(old, VAULT).value.sync
+    assert sync.leave_out == ["# mine", "*.iso", "private/**"]
+}
+
+test "an action of the user replaces the older one of the same name" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let actions = settings_of_old(old).value.ai.actions
+    assert [a.label.clone() for a in actions] == ["First", "Mine, later"]
+    assert actions[1].model == .Some("deepseek-chat")
+    assert !actions[1].enabled
+}
+
+test "each provider keeps its address and its model" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let ai = settings_of_old(old).value.ai
+    assert ai.endpoint(.DeepSeek).address() == "https://proxy.example/v1"
+    assert ai.endpoint(.DeepSeek).model_name() == .Some("deepseek-chat")
+    assert ai.endpoint(.Ollama).address() == "http://10.0.0.5:11434/v1"
+    assert ai.endpoint(.Ollama).model_name() == .Some("llama3")
+    assert ai.endpoint(.Anthropic).model_name() == .Some("claude-test")
+    assert ai.endpoint(.OpenAi) == Endpoint { provider: .OpenAi }
+    assert ai.endpoint(.OpenAi).address() == focus.ai.Provider.OpenAi.spec().base_url
+}
+
+test "an address that is refused leaves the model of its provider" {
+    let read = settings_of_old(old_with(r#"{"ai.ollama.base_url":"nowhere","ai.ollama.model":"llama3"}"#)?)
+    assert read.refused == [Refused { key: "ai.endpoints[0].base_url", value: r#""nowhere""#, why: .WebAddress }]
+    assert read.value.ai.endpoint(.Ollama) == Endpoint { provider: .Ollama, model: .Some("llama3") }
+}
+
+test "a server keeps its command and the names of its variables" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let servers = settings_of_old(old).value.ai.servers
+    assert servers.len() == 1
+    assert servers[0].command == "mcp-files"
+    assert servers[0].args == ["--root", "/srv"]
+    assert servers[0].env.get_cloned("MODE") == .Some("read")
+    assert servers[0].allowed_tools == ["list"]
+    assert !servers[0].enabled
+}
+
+test "a vault has its own synchronization, lists and engagement" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let v = vault_of_old(old, VAULT).value
+    assert v.sync.service is .Forgejo
+    assert v.sync.direction is .SendOnly
+    assert v.sync.conflicts is .KeepLocal
+    assert v.sync.confirm_deletions == 0
+    assert v.sync.interval == .None
+    assert v.sync.after_change == .Some(std.time.seconds(120))
+    assert v.bookmarks == .Some(["b/c.md", "a.md"])
+    assert v.recent_notes == ["d.md", "a.md"]
+    assert v.property_types.get_cloned("due") == .Some(.Date)
+    assert v.engagement == .Some("Missions/acme")
+}
+
+test "the session goes to the vault that was open" {
+    let old = provide { std.sys.SystemFs } { old_file()? }
+    let session = vault_of_old(old, VAULT).value.session
+    assert session == Session {
+        first: TabGroup {
+            tabs: [
+                Tab { path: "a.md", pinned: true }
+                Tab { path: "b/c.md", view: .Some(.Source) }
+                Tab { path: "d.md", view: .Some(.Live) }
+            ]
+            active: .Some(1)
+        }
+        second: .Some(TabGroup { tabs: [Tab { path: "e.md", view: .Some(.Reading) }], active: .Some(0) })
+        share: Share(0.625)
+        second_has_focus: true
+        left: .Some(Panel { open: false, size: 240.5 })
+        right: .Some(Panel { open: true, size: 300.0 })
+    }
+    let other = vault_of_old(old, "/home/ada/other").value
+    assert other == VaultSettings { bookmarks: .Some([]) }
+}
+
+test "an empty old file gives the settings of the first start" {
+    let read = settings_of_old(json("{}")?)
+    assert read.refused == []
+    assert read.value == Settings {}
+    assert vault_of_old(json("{}")?, VAULT).value == VaultSettings {}
+}
+
+test "a file from before the live view opens the notes in it" {
+    let before = json(r#"{"default_view":"source"}"#)?
+    assert settings_of_old(before).value.general.default_view is .Live
+    let after = json(r#"{"default_view":"source","ui":{"settings_version":1}}"#)?
+    assert settings_of_old(after).value.general.default_view is .Source
+}
+
+test "the theme of the system goes before the one at the top" {
+    let old = json(r#"{"theme":"dark","ui":{"settings":{"appearance.theme":2}}}"#)?
+    assert settings_of_old(old).value.appearance.theme is .System
+}
+
+test "a model that thought makes a high effort" {
+    let old = json(r#"{"ai_thinking":true}"#)?
+    assert settings_of_old(old).value.ai.effort is .High
+}
+
+test "a wrong value of the old file loses only itself" {
+    let old = old_with(r#"{"editor.tab_width":40,"editor.wrap":"no","files.trash":7,"editor.line_numbers":true}"#)?
+    let read = settings_of_old(old)
+    assert read.refused == [
+        Refused { key: "editor.wrap", value: r#""no""#, why: .Kind }
+        Refused { key: "editor.tab_width", value: "40", why: .Bounds { low: 2.0, high: 8.0, unit: .None } }
+        Refused { key: "files.trash", value: "7", why: .Kind }
+    ]
+    assert read.value.editor == Editor { line_numbers: true }
+}
+
+test "an action that cannot be read leaves the others" {
+    let read = settings_of_old(old_with(r#"{"ai.actions_json":"[{\"id\":\"x\"},{\"id\":\"y\",\"label\":\"Y\",\"prompt\":\"p\",\"scope\":\"note\",\"output\":\"chat\",\"model\":null}]"}"#)?)
+    assert [a.id.clone() for a in read.value.ai.actions] == ["y"]
+    assert [r.key.clone() for r in read.refused] == ["ai.actions[0]"]
+}
+
+test "the secrets of the old file are told, with what they open" {
+    let servers = r#"[{"name":"files","command":"x","env":{"TOKEN":"key-three","EMPTY":""}}]"#
+    let old = old_with(r#"{"ai.key":"key-one","ai.provider":1,"ai.provider_key":"key-two","ai.mcp_json":SERVERS}"#.replace("SERVERS", json_text(servers).encode()))?
+    let found = secrets_of_old(old)
+    assert [s.key.clone() for s in found] == ["ui.settings.ai.key", "ui.settings.ai.provider_key", "ui.settings.ai.mcp_json[0].env.TOKEN"]
+    assert [s.text.expose().to_owned() for s in found] == ["key-one", "key-two", "key-three"]
+    assert found[0].secret == .Some(.ProviderKey(.DeepSeek))
+    assert found[1].secret == .Some(.ProviderKey(.OpenAi))
+    assert found[2].secret == .Some(.ServerVariable { server: "files", variable: "TOKEN" })
+}
+
+test "the token of a vault is told with its server" {
+    let old = json(r#"{"ui":{"vault_settings":{"/v":{"sync.token":"key-four","sync.service":2,"sync.server":"https://git.example.org:3000/"}}}}"#)?
+    let found = vault_secrets_of_old(old, "/v")
+    assert [s.text.expose().to_owned() for s in found] == ["key-four"]
+    assert found[0].secret == .Some(.SyncToken { server: "git.example.org:3000" })
+    assert vault_secrets_of_old(old, "/home/ada/other").is_empty()
+}
+
+test "servers that cannot be read do not tell what they hold" {
+    let read = settings_of_old(old_with(r#"{"ai.mcp_json":"[{\"env\":{\"TOKEN\":\"key-five\"}}"}"#)?)
+    assert read.refused == [Refused { key: "ai.servers", value: "", why: .Kind }]
+}

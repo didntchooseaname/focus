@@ -1,0 +1,108 @@
+namespace focus.mcp
+
+priv const NOTES: [(str, str); 3] = [
+    ("Home.md", "# Home\n\nSee [[Plan]].\n")
+    ("Plan.md", "---\ntags: [work]\n---\n# The plan\n\nA zebra crosses.\n")
+    ("Red Team/Note (1).md", "# Second\n\nIt is here.\n")
+]
+
+priv layer focus.tools.Keeper.Still: focus.tools.Keeper {
+    fn create(path: str, _text: str) fails { focus.core.VaultError } { fail .LeftOut(path.clone()) }
+    fn write(note: focus.core.NoteId, _change: focus.core.TextChange) -> focus.core.Saved fails { focus.core.VaultError } { fail .UnknownNote(note) }
+    fn rename(from: str, _to: str) -> focus.tools.Moved fails { focus.core.VaultError } { fail .LeftOut(from.clone()) }
+    fn trash(path: str) fails { focus.core.VaultError } { fail .LeftOut(path.clone()) }
+    fn look_at(_paths: Vec<str>) {}
+}
+
+priv fn told(lines: Vec<str>) -> Vec<str>
+    needs { focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, focus.core.VaultError, NotStarted }
+{
+    let temp = std.test.TempDir.with_prefix("server")?
+    defer temp.close_quiet()
+    for (path, text) in NOTES {
+        let file = std.path.join(temp.path(), path)
+        std.sys.Fs.make_dir_all(focus.core.parent_dir(file).to_owned())?
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+    }
+    provide {
+        std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture
+        focus.ops.Past.Forgotten, focus.tools.Approval.Always, focus.tools.Window.Closed
+    } {
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let _ = vault.with_mutex { mut v => v.scan() }
+        let guard = focus.tools.Guard.new(temp.path(), .None, .Hidden) catch { why => fail NotStarted { why: "$why" } }
+        let index = focus.index.Index.open(vault.with_mutex { v => v.reader() }, .None)
+        index.catch_up()
+        let tools = focus.tools.Tools.new(vault.with_mutex { v => v.reader() }, index, guard, focus.tools.Options {})
+        let server = Server.new(tools, .Read, [t.clone() for t in focus.ai.builtin_templates() if t.id == "correct"], "what to know")
+        defer server.release()
+        std.sys.Stdio.Capture.feed_text(std.text.join(lines, "\n"))
+        server.listen()?
+        server.work()
+        std.sys.Stdio.Capture.stdout_text()?.trim_end().split("\n")
+    }
+}
+
+priv fn replay(name: str)
+    needs { focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, focus.core.VaultError, NotStarted }
+{
+    let lines = std.sys.Fs.read_text("focus/mcp/fixtures/$name.txt")?.split("\n")
+    let given = told([line[2..].clone() for line in lines if line.starts_with("> ")])?
+    let wanted = [line.replace("VERSION", VERSION)[2..].clone() for line in lines if line.starts_with("< ")]
+    assert given == wanted
+}
+
+test "a session goes as told" { provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } { replay("session")? } }
+
+test "a client without a session is answered as told" { provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } { replay("stateless")? } }
+
+test "what is no request is refused, and the next one is answered" { provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } { replay("hostile")? } }
+
+priv const PING: str = r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#
+
+priv fn call(id: u64) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":"list_tags","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#.replace("ID", "$id")
+}
+
+test "a call that the client gives up has no answer" {
+    provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } {
+        let given = told([call(1), call(2), r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#])?
+        assert given.len() == 1
+        assert given[0].ends_with("\"id\":2}")
+    }
+}
+
+test "more calls than can run are refused, and so is an id that is in use" {
+    provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } {
+        let calls = [call(n) for n in 0..=MOST_CALLS]
+        calls.push(call(3))
+        let given = told(calls)?
+        assert given.len() == MOST_CALLS + 2
+        assert given[0].contains("too many calls in progress")
+        assert given[1].contains("a request with this id is in progress")
+        assert [() for line in given if line.contains("\"isError\":false")].len() == MOST_CALLS
+    }
+}
+
+test "a line that is too long ends the conversation" {
+    provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } {
+        let given = told([PING, "x".repeat(LONGEST_LINE + 1), PING])?
+        assert given.len() == 2
+        assert given[1].contains("message too long")
+    }
+}
+
+test "every tool is listed with its schema" {
+    provide { std.sys.Host, std.os.Libc, focus.tools.Keeper.Still } {
+        let given = told([r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#])?
+        let list = std.json.Value.parse(given[1])?.get("result")?.get("tools")?
+        assert list.len() == focus.tools.Calls.tools<focus.tools.Call>().count({ tool => tool.family is .Notes | .Vault && tool.access != .Write })
+        let first = list.at(0)?
+        assert first.get("name")?.as_str() == .Some("search_notes")
+        assert first.get("inputSchema")?.get("type")?.as_str() == .Some("object")
+        assert first.get("annotations")?.get("readOnlyHint")?.as_bool() == .Some(true)
+    }
+}

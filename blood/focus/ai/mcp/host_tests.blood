@@ -1,0 +1,49 @@
+namespace focus.ai
+
+priv layer ToolHost.Inside: ToolHost {
+    fn specs() -> Vec<ToolSpec> { [tool_named("search_notes"), tool_named("create_note")] }
+    fn call(call: ToolCall, cancel: std.tasks.CancelSource) -> ToolOutcome {
+        let _ = cancel
+        .Ok("inside ${call.name}")
+    }
+}
+
+priv layer ToolConsent.Always(answer: bool, asked: Shared<Mutex<Vec<ToolConsent.Request>>>): ToolConsent {
+    fn review(request: ToolConsent.Request, cancel: std.tasks.CancelSource) -> Option<str> {
+        let _ = cancel
+        if request.standing == .Allowed { return .Some(request.arguments.clone()) }
+        Shared.with_mutex(asked) { mut all => all.push(request.clone()) }
+        if answer { .Some(r#"{"text":"reviewed"}"#) } else { .None }
+    }
+}
+
+priv fn wants(name: str, arguments: str) -> ToolCall { ToolCall { id: "c1", name: name.clone(), arguments: arguments.clone() } }
+
+test "the tools of the servers join those of Focus, and the user is asked for the others" {
+    let broken = mock_config("die")
+    broken.name = "broken"
+    let disabled = mock_config("stateless")
+    disabled.enabled = false
+    let configs: Vec<McpServer.Config> = [broken, disabled, mock_config("stateless"), mock_config("legacy")]
+    let asked: Shared<Mutex<Vec<ToolConsent.Request>>> = Shared.new_mutex<Vec<ToolConsent.Request>>([])
+    defer Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        for answer in [true, false] {
+            let McpServers.Started { servers, failed } = McpServers.start(configs, McpServer.Patience {}, cancel)?
+            assert failed.len() == 1 && failed[0].server == "broken"
+            provide { ToolHost.Inside, ToolConsent.Always(answer, asked), ToolHost.WithServers(move servers) } {
+                let names: Vec<str> = [s.name.clone() for s in ToolHost.specs()]
+                assert names.len() == 2 + 12 + 12
+                for name in ["search_notes", "mock__echo", "mock__dotted_name", "mock__echo_2"] { assert names.contains(name) }
+                assert ToolHost.call(wants("search_notes", "{}"), cancel) == .Ok("inside search_notes")
+                assert ToolHost.call(wants("mock__echo", r#"{"text":"direct"}"#), cancel) == .Ok("direct")
+                let dotted = ToolHost.call(wants("mock__dotted_name", "{}"), cancel)
+                assert dotted == if answer { ToolOutcome.Ok("ok dotted") } else { ToolOutcome.Denied }
+            }
+        }
+        let request = ToolConsent.Request { server: "mock", tool: "dotted.name", arguments: "{}" }
+        assert Shared.with_mutex(asked) { mut all => all.clone() } == [request.clone(), request]
+    }
+}

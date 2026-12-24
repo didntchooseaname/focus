@@ -1,0 +1,84 @@
+namespace focus.ai
+
+priv struct Embedded { priv given: Result<Vec<Vec<f32>>, Error>, priv asked: Vec<Asked> }
+
+priv fn embed_with(model: str, texts: [str], purpose: Purpose, move reply: Reply) -> Embedded
+    needs { focus.http.Http, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let server = Server.new([move reply])?
+    defer Server.close(move server)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let given: Result<Vec<Vec<f32>>, Error> = .Err(.Cancelled)
+    scope {
+        let serving = fork { server.serve() }
+        defer Server.stop(server, move serving)
+        if Embedder.local("${server.url}/v1/", model) is .Some(embedder) { given = try embedder.embed(texts, purpose, cancel) }
+    }
+    Embedded { given: move given, asked: server.requests() }
+}
+
+test "an embedder needs an address on this machine and a model" {
+    assert Embedder.local("https://api.openai.com/v1", EMBED_MODEL) is .None
+    assert Embedder.local(EMBED_BASE_URL, "  ") is .None
+    assert Embedder.local("http://localhost:11434/v1/", " nomic-embed-text ") is .Some(e)
+        && e.base_url() == "http://localhost:11434/v1" && e.model() == "nomic-embed-text"
+}
+
+test "the texts are sent and their vectors come back in order" {
+    let reply = Reply.status(200, r#"{"object":"list","model":"nomic-embed-text","data":[{"object":"embedding","index":1,"embedding":[0.0,1.0,0.5]},{"object":"embedding","index":0,"embedding":[1,0.0,-0.5]}],"usage":{"prompt_tokens":4}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = embed_with(EMBED_MODEL, ["first passage", "second"], .Document, move reply)?
+        assert x.given == .Ok([[1.0, 0.0, -0.5], [0.0, 1.0, 0.5]])
+        let head = x.asked[0].head.ascii_lower_str()
+        assert head.starts_with("post /v1/embeddings ")
+        for sent in ["content-type: application/json", "accept: application/json"] { assert head.contains(sent) }
+        assert !head.contains("authorization")
+        assert x.asked[0].body == r#"{"model":"nomic-embed-text","input":["search_document: first passage","search_document: second"]}"#
+    }
+}
+
+test "a question has its own words before it and other models want none" {
+    let models: Vec<(str, str)> = [("nomic-embed-text:v1.5", "search_query: where is the key"), ("mxbai-embed-large", "where is the key")]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        for (model, sent) in models {
+            let x = embed_with(model, ["where is the key"], .Query, Reply.status(200, r#"{"data":[{"embedding":[0.5,0.5]}]}"#))?
+            assert x.given is .Ok(_) && x.asked[0].body.contains("[\"$sent\"]")
+        }
+    }
+}
+
+test "the message of the server comes with a refusal" {
+    let reply = Reply.status(404, r#"{"error":{"message":"model \"nomic-embed-text\" not found, try pulling it first","type":"api_error"}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = embed_with(EMBED_MODEL, ["a"], .Document, move reply)?
+        assert x.given is .Err(.BadRequest { status, message }) && status == 404 && message.contains("not found")
+    }
+}
+
+test "a redirection is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let elsewhere = Server.new([Reply.status(200, r#"{"data":[]}"#)])?
+        defer Server.close(move elsewhere)
+        scope {
+            let serving = fork { elsewhere.serve() }
+            defer Server.stop(elsewhere, move serving)
+            let reply = Reply.status(307, "").header("Location", "${elsewhere.url}/v1/embeddings")
+            let x = embed_with(EMBED_MODEL, ["secret note"], .Document, move reply)?
+            assert x.given is .Err(.BadRequest { status, .. }) && status == 307
+        }
+        assert elsewhere.requests().is_empty()
+    }
+}
+
+test "answers that do not fit the texts are refused" {
+    let unfit: Vec<(str, u64)> = [
+        ("not json", 1), (r#"{"vectors":[]}"#, 1), (r#"{"data":[{"index":0,"embedding":[1.0]}]}"#, 2)
+        (r#"{"data":[{"index":0,"embedding":[1.0]},{"index":1,"embedding":[1.0,2.0]}]}"#, 2)
+        (r#"{"data":[{"index":0,"embedding":[]}]}"#, 1), (r#"{"data":[{"index":0,"embedding":["x"]}]}"#, 1)
+        (r#"{"data":[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]}"#, 2)
+        (r#"{"data":[{"index":7,"embedding":[1.0]}]}"#, 1), (r#"{"data":[{"index":0,"embedding":[1e300]}]}"#, 1)
+    ]
+    for (body, count) in unfit { assert (try read_vectors(body, count)) is .Err(.Protocol(_)) }
+    assert read_vectors(r#"{"data":[{"embedding":[1.0]},{"embedding":[2.0]}]}"#, 2)? == [[1.0], [2.0]]
+}

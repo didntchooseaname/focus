@@ -1,0 +1,229 @@
+namespace focus.ai
+
+priv const QUICK: McpServer.Patience = McpServer.Patience { probe: std.time.millis(600), startup: std.time.seconds(10) }
+priv const TEN_SECONDS: std.time.Duration = std.time.seconds(10)
+
+priv fn with_server(config: McpServer.Config, patience: McpServer.Patience, work: (mut McpServer) -> () fails E) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { McpError, E } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let server = McpServer.start(config, patience, cancel)?
+    defer McpServer.stop(move server)
+    work(mut server)?
+}
+
+priv fn start_failure(config: McpServer.Config, patience: McpServer.Patience) -> Option<McpError> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let started = try McpServer.start(config, patience, cancel)
+    match move started {
+        .Ok(server) => {
+            McpServer.stop(move server)
+            .None
+        }
+        .Err(error) => .Some(move error)
+    }
+}
+
+priv fn McpServer.ask(mut server: McpServer, tool: str, arguments: str) -> ToolOutcome needs { std.sys.Clock } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    server.call(tool, arguments, TEN_SECONDS, cancel)
+}
+
+test "a server without a session is asked for its tools, page after page" {
+    provide { std.sys.Host } {
+        with_server(mock_config("stateless"), McpServer.Patience {}) { mut server =>
+            assert server.protocol == MCP_STATELESS
+            assert server.instructions == .Some("Test mock server.")
+            let names: Vec<str> = [t.name.clone() for t in server.tools]
+            assert names == ["echo", "fail", "dotted.name", "big", "slow", "crash", "noreply", "needs_input", "env", "image", "structured", "ping_ok"]
+            assert server.ask("echo", r#"{"text":"hello é"}"#) == .Ok("hello é")
+            assert server.ask("dotted.name", "") == .Ok("ok dotted")
+        }?
+    }
+}
+
+test "an older server opens a session and its questions are answered" {
+    provide { std.sys.Host } {
+        for mode in ["legacy", "legacy-silent"] {
+            with_server(mock_config(mode), QUICK) { mut server =>
+                assert server.protocol == "2025-06-18"
+                assert server.tools.len() == 12
+                assert server.ask("echo", r#"{"text":"x"}"#) == .Ok("x")
+                assert server.ask("ping_ok", "{}") == .Ok("yes")
+            }?
+        }
+    }
+}
+
+test "a version that Focus does not speak is named" {
+    provide { std.sys.Host } {
+        for (mode, version) in [("unsupported", "2099-01-01"), ("legacy-bad-version", "1999-01-01")] {
+            assert start_failure(mock_config(mode), QUICK) is .Some(error)
+                && error.problem is .Protocol(_) && error.message().contains(version)
+        }
+    }
+}
+
+test "each kind of result reaches the model as text" {
+    provide { std.sys.Host } {
+        with_server(mock_config("stateless"), McpServer.Patience {}) { mut server =>
+            assert server.ask("fail", "{}") == .Error("intended failure")
+            assert server.ask("image", "{}") == .Ok("here\n[image content not forwarded: image/png]")
+            assert server.ask("structured", "{}") == .Ok(r#"{"n":7}"#)
+            assert server.ask("needs_input", "{}") is .Error(text) && text.contains("user input")
+            assert server.ask("big", "{}") is .Ok(big) && big.len() < MAX_TOOL_RESULT + 100 && big.contains("[result truncated")
+            assert server.ask("unknown", "{}") is .Error(text) && text.contains("Method not found")
+            for arguments in ["[1]", "{not json", "3"] { assert server.ask("echo", arguments) is .Error(text) && text.contains("JSON object") }
+        }?
+    }
+}
+
+test "a server is told its own variables and nothing of the keys of Focus" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin"), ("LC_ALL", "C"), ("HOME", "/home/x"), ("DEEPSEEK_API_KEY", "sk-secret"), ("TZ", "UTC")])?) } {
+        let config = mock_config("stateless")
+        config.env.insert("FOCUS_MOCK_VAR", "declared")
+        config.env.insert("TZ", "Asia/Tokyo")
+        assert environment_of(config) == ["PATH=/usr/bin", "LC_ALL=C", "HOME=/home/x", "FOCUS_MOCK_VAR=declared", "TZ=Asia/Tokyo"]
+    }
+    provide { std.sys.Host } {
+        let config = mock_config("stateless")
+        config.env.insert("FOCUS_MOCK_VAR", "declared")
+        with_server(config, McpServer.Patience {}) { mut server => assert server.ask("env", "{}") == .Ok("declared home") }?
+    }
+}
+
+test "no shell reads the command or its arguments" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("focus-ai-")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let marker = place.join("marker")?
+        let hostile = McpServer.Config { name: "probe", command: "true; touch $marker", args: ["$$(touch $marker)"] }
+        assert start_failure(hostile, QUICK) is .Some(error) && error.problem is .NotStarted { .. }
+        hostile.command = "echo"
+        assert start_failure(hostile, QUICK) is .Some(error) && error.problem is .Exited { .. }
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "lines that are no messages, and messages that nobody asked for, are skipped" {
+    provide { std.sys.Host } {
+        for mode in ["noise", "chatty"] {
+            with_server(mock_config(mode), McpServer.Patience {}) { mut server => assert server.ask("echo", r#"{"text":"ok"}"#) == .Ok("ok") }?
+        }
+    }
+}
+
+test "a server that dies when it starts says why" {
+    provide { std.sys.Host } {
+        let failure = start_failure(mock_config("die"), QUICK)
+        assert failure == .Some(McpError { server: "mock", problem: .Exited { status: .Some(.Code(1)), said: "boom: missing configuration" } })
+        assert failure is .Some(error) && error.message() == "MCP server \"mock\": the process exited (exit status: 1). Last stderr lines: boom: missing configuration"
+    }
+}
+
+test "a mute server is not waited for" {
+    provide { std.sys.Host } {
+        let started = std.sys.Clock.now()
+        let patience = McpServer.Patience { probe: std.time.millis(100), startup: std.time.millis(400) }
+        assert start_failure(mock_config("mute"), patience) is .Some(error) && error.problem is .NoAnswer { method, .. } && method == "initialize"
+        assert std.sys.Clock.now() - started < 3_000_000_000
+    }
+}
+
+test "settings that cannot start anything are refused" {
+    provide { std.sys.Host } {
+        let config = mock_config("stateless")
+        config.command = "/nonexistent/mcp-server"
+        assert start_failure(config, QUICK) is .Some(error) && error.problem is .NotStarted { .. }
+        config.command = " "
+        assert start_failure(config, QUICK) is .Some(error) && error.problem is .BadConfig(_)
+        for change in [McpServer.Config { name: "...", command: "x" }, McpServer.Config { name: "x", command: "x", enabled: false }] {
+            assert start_failure(change, QUICK) is .Some(error) && error.problem is .BadConfig(_)
+        }
+    }
+}
+
+test "a crash during a call is told, and the next calls fail at once" {
+    provide { std.sys.Host } {
+        with_server(mock_config("stateless"), McpServer.Patience {}) { mut server =>
+            assert server.ask("crash", "{}") is .Error(text) && text.contains("the process exited (exit status: 3)") && text.contains("simulated panic")
+            let again = std.sys.Clock.now()
+            assert server.ask("echo", "{}") is .Error(text) && text.contains("the process exited")
+            assert std.sys.Clock.now() - again < 1_000_000_000
+        }?
+    }
+}
+
+test "a call without an answer ends, and the server still serves" {
+    provide { std.sys.Host } {
+        with_server(mock_config("stateless"), McpServer.Patience {}) { mut server =>
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            assert server.call("noreply", "{}", std.time.millis(100), cancel) is .Error(text) && text.contains("no response to `tools/call`")
+            assert server.ask("echo", r#"{"text":"still here"}"#) == .Ok("still here")
+        }?
+    }
+}
+
+priv fn make_pipe(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("mkfifo")
+    command.args = [path.clone()]
+    let _ = std.sys.Process.run(command)?
+}
+
+test "a cancelled call ends at once and the server is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let place = std.r#test.TempDir.with_prefix("focus-ai-")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let (called, told) = (place.join("called")?, place.join("told")?)
+        make_pipe(called)?
+        make_pipe(told)?
+        let config = mock_config("stateless")
+        config.env.insert("MOCK_SLOW_FILE", called.clone())
+        config.env.insert("MOCK_CANCEL_FILE", told.clone())
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        with_server(config, McpServer.Patience {}) { mut server =>
+            let raised: Atomic<u64> = Atomic.new(0)
+            scope {
+                let raising = fork {
+                    let _ = (try std.sys.Fs.read(called)).ok()
+                    raised.store(std.sys.Clock.now(), .Release)
+                    cancel.cancel()
+                }
+                defer std.tasks.Task.join_ok(move raising)
+                assert server.call("slow", "{}", TEN_SECONDS, cancel) == .Error("cancelled")
+                assert std.sys.Clock.now() - raised.load(.Acquire) < 100_000_000
+            }
+            assert std.sys.Fs.read_text(told)?.contains("cancelled by the user")
+        }?
+    }
+}
+
+priv fn is_running(pid: u32) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_) }
+
+test "a stopped server is gone, even one that does not want to" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let polite = McpServer.start(mock_config("stateless"), QUICK, cancel)?
+        let pid = polite.link.child.pid()
+        assert is_running(pid)
+        let started = std.sys.Clock.now()
+        McpServer.stop(move polite)
+        assert std.sys.Clock.now() - started < 1_000_000_000
+        assert !is_running(pid)
+        let stubborn = Link.start(mock_config("stubborn"), environment_of(mock_config("stubborn")))?
+        let pid = stubborn.child.pid()
+        Link.stop(move stubborn)
+        assert !is_running(pid)
+    }
+}
+
+test "the settings of a server keep their form and hide the values of its variables" {
+    let config = std.json.decode<McpServer.Config>(r#"{"name":"fs","command":"mcp-fs","env":{"TOKEN":"sk-secret-value"}}"#)?
+    assert config.enabled && config.args.is_empty() && config.allowed_tools.is_empty()
+    assert !"$config".contains("secret-value") && "$config".contains("TOKEN")
+    assert std.json.encode(config) == r#"{"name":"fs","command":"mcp-fs","args":[],"env":{"TOKEN":"sk-secret-value"},"allowed_tools":[],"enabled":true}"#
+}

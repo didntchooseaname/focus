@@ -1,0 +1,209 @@
+namespace focus.tools
+
+priv fn answers(files: Vec<(str, str)>, options: Setting, calls: Vec<(str, str)>) -> Vec<str>
+    needs { Window, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, focus.core.VaultError, focus.ops.NoteProblem, focus.ops.AlreadyThere, focus.ops.Empty, Guard.Error } {
+    provide { focus.ops.Past.Forgotten, Approval.Always } {
+        let temp = std.test.TempDir.with_prefix("tools")?
+        defer temp.close_quiet()
+        for (path, text) in files {
+            let file = std.path.join(temp.path(), path)
+            std.sys.Fs.make_dir_all(focus.core.parent_dir(file).to_owned())?
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+        }
+        if options.tools.families.contains(.Engagements) {
+            let _ = focus.ops.create_engagement(temp.join("Engagements")?, focus.ops.NewEngagement { name: "Test mission", kind: .InternalPentest, client: "Example Company" })?
+        }
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let _ = vault.with_mutex { mut v => v.scan() }
+        let reader = vault.with_mutex { v => v.reader() }
+        let tools = Tools.new(reader.share(), focus.index.Index.open(move reader, .None), guard_with_same_key(temp.path(), options.secrets)?, options.tools)
+        defer tools.release()
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        provide { Keeper.OfVault(vault.share()) } {
+            let out: Vec<str> = []
+            for (name, arguments) in calls {
+                let answer = try tools.call(name, arguments, never.token())
+                match answer {
+                    .Ok(text) => out.push(text.replace(temp.path(), "<vault>"))
+                    .Err(fault) => out.push("${fault.code.name()}: ${fault.message}".replace(temp.path(), "<vault>"))
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn guard_with_same_key(root: str, secrets: focus.ops.Secrets) -> Guard needs { std.sys.Fs } fails { Guard.Error } {
+    provide { std.sys.Random.Fixed } { Guard.new(root, .Some("Engagements"), secrets)? }
+}
+
+priv struct Setting { priv tools: Options = Options {}, priv secrets: focus.ops.Secrets = .Hidden }
+
+priv const NOTES: [(str, str); 6] = [
+    ("Home.md", "# Home\n\nSee [[Plan]] and [[Red Team/Kerberoasting|roast]].\nAlso [[Nowhere]] and https://example.org.\n\n- [ ] call Ann\n- [x] pay\n")
+    ("Plan.md", "---\ntags: [work, work/now]\n---\n# The plan\n\nA zebra crosses.\nAnother zebra.\n## Steps\n\nBack to [[Home]].\n")
+    ("Red Team/Kerberoasting.md", "# Kerberoasting\n\n#work Ask for tickets. ![[diagram.png]]\n")
+    ("Red Team/diagram.png", "png")
+    ("Red Team/unused.png", "png")
+    ("Alone.md", "nothing here\n")
+]
+
+priv fn transcript(name: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let calls: Vec<(str, str, str)> = []
+    for piece in "\n${std.sys.Fs.read_text("focus/tools/fixtures/$name.txt")?}".split("\n$ ") {
+        let line = piece.skip_bytes(0) { b => b != '\n' }
+        let space = piece.skip_bytes(0) { b => b != ' ' }
+        if space < line { calls.push((piece[..space].clone(), piece[space + 1..line].clone(), piece[std.num.min(line + 1, piece.len())..].clone())) }
+    }
+    calls
+}
+
+priv fn replay(name: str, options: Setting) -> str
+    needs { Window, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, focus.core.VaultError, focus.ops.NoteProblem, focus.ops.AlreadyThere, focus.ops.Empty, Guard.Error } {
+    let calls = transcript(name)?
+    let given = answers(NOTES.to_vec(), options, [(c.0.clone(), c.1.clone()) for c in calls])?
+    for i in 0..calls.len() {
+        let (tool, arguments, wanted) = calls[i].clone()
+        let (lines, others) = (given[i].trim_end().split("\n"), wanted.trim_end().split("\n"))
+        for at in 0..std.num.max(lines.len(), others.len()) {
+            let (line, other) = (lines.get_cloned(at) ?? "no line", others.get_cloned(at) ?? "no line")
+            if line != other { return "$tool $arguments: $line\ninstead of $other" }
+        }
+    }
+    ""
+}
+
+priv layer Window.Told: Window {
+    fn current_note() -> Option<OpenNote> fails { Window.Error } { .Some(OpenNote { path: "Home.md", line: 3, column: 9, selection: "See [[Plan]]" }) }
+    fn open_note(path: str, line: Option<u64>, tab: Tab) fails { Window.Error } { fail .Refused("open $path at $line, $tab") }
+    fn show_search(query: str) fails { Window.Error } { fail .Refused("search $query") }
+    fn show_graph(note: Option<str>) fails { Window.Error } { fail .Refused("graph of $note") }
+    fn insert(_text: str) fails { Window.Error } {}
+    fn notify(text: str, level: Level) fails { Window.Error } { fail .Refused("$level: $text") }
+}
+
+test "the tools that read answer as told" {
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("reading", Setting {})? }) == ""
+}
+
+test "the tools that write answer as told" {
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("writing", Setting { tools: Options { access: .Write } })? }) == ""
+}
+
+test "the tools of the engagements answer as told" {
+    let tools = Options { families: [.Notes, .Vault, .Engagements], access: .Write }
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { provide { std.sys.Clock.Fixed } { replay("engagements", Setting { tools })? } }) == ""
+}
+
+test "an engagement that cannot be read is told, without what it says" {
+    let tools = Options { families: [.Engagements] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } {
+        let broken: Vec<(str, str)> = [("Engagements/Broken/README.md", "---\ntype: Sup3rS3cret\n---\n"), ("Engagements/Bare/README.md", "# Bare\n")]
+        let told = answers(broken, Setting { tools }, [("ops_list_engagements", "{}")])?
+        assert told[0].starts_with("1 engagement(s)\nTest mission: ")
+        assert !told[0].contains("Sup3rS3cret")
+        assert told[0].contains("[not listed: Broken, its README.md has a `type` that is not known]\n")
+        assert told[0].contains("[not listed: Bare, its README.md has no `type`]\n")
+    }
+}
+
+test "a letter finds the same one with an accent, unless the settings say to respect them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } {
+        let notes: Vec<(str, str)> = [("a.md", "the résumé\n"), ("b.md", "to resume\n")]
+        let asked: Vec<(str, str)> = [("search_notes", r#"{"query":"resume"}"#)]
+        assert answers(notes, Setting {}, asked)?[0].starts_with("2 note(s)")
+        let strict = Options { exact: focus.text.Exact { accents: true } }
+        let told = answers(notes, Setting { tools: strict }, asked)?
+        assert told[0].starts_with("1 note(s)")
+        assert told[0].contains("b.md")
+    }
+}
+
+test "a title with a secret is found by what is shown of it only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } {
+        let notes: Vec<(str, str)> = [
+            ("Engagements/Box/a.md", "# Login password: Zebra-Corp-77\n\nThe way in.\n")
+            ("Engagements/Box/Zebra b.md", "The way out.\n")
+            ("c.md", "# Login password: Zebra-Corp-77\n")
+        ]
+        let told = answers(notes, Setting {}, [
+            ("search_notes", r#"{"query":"title:zebra-corp"}"#)
+            ("search_notes", r#"{"query":"zebra"}"#)
+            ("search_notes", r#"{"query":"path:Engagements -title:/Zebra-\\w/"}"#)
+            ("search_notes", r#"{"query":"title:login"}"#)
+            ("read_note", r#"{"path":"Zebra-Corp"}"#)
+        ])?
+        assert told[0] == "1 note(s), 0 match(es) for: title:zebra-corp\nc.md: Login password: Zebra-Corp-77 (0 occurrence(s))\n"
+        assert told[1].starts_with("2 note(s)")
+        assert !told[1].contains("a.md")
+        assert told[2].starts_with("2 note(s)")
+        assert told[2].contains("a.md: Login password: [masked] (")
+        assert told[3].starts_with("2 note(s)")
+        assert told[3].contains("a.md: Login password: [masked] (")
+        assert !told[4].contains("a.md")
+        assert told[4].contains("c.md")
+    }
+}
+
+test "the tools of the window answer as told" {
+    let tools = Options { families: [.Window], access: .Write }
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Told } { replay("window", Setting { tools: tools.clone() })? }) == ""
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("no-window", Setting { tools })? }) == ""
+}
+
+test "a program that may not write is told so" {
+    let tools = Options { families: [.Notes, .Vault, .Engagements] }
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("read-only", Setting { tools })? }) == ""
+}
+
+test "secrets are shown when the user said so" {
+    let tools = Options { families: [.Notes, .Vault, .Engagements], access: .Write }
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("secrets-shown", Setting { tools, secrets: .Shown })? }) == ""
+}
+
+test "a link shows no more than what it leads to" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("guard")?
+        defer temp.close_quiet()
+        for folder in ["Engagements/a/Loot", "Engagements/b", "Notes"] { std.sys.Fs.make_dir_all(temp.join(folder)?)? }
+        for file in ["Engagements/a/Loot/c.md", "Engagements/a/x.md", "Notes/n.md"] { std.sys.Fs.write(temp.join(file)?, std.bytes.of_str("x"))? }
+        let guard = guard_with_same_key(temp.path(), .Hidden)?
+        defer guard.release()
+        for (link, to, exposure) in [
+            ("Notes/loot.md", "../Engagements/a/Loot/c.md", Exposure.Secret)
+            ("Notes/x.md", "../Engagements/a/x.md", .Masked(.Some("Engagements/a")))
+            ("Engagements/b/x.md", "../a/x.md", .Secret)
+            ("Engagements/b/n.md", "../../Notes/n.md", .Masked(.Some("Engagements/b")))
+            ("Notes/m.md", "n.md", .Open)
+        ] {
+            std.sys.Fs.symlink(to, temp.join(link)?)?
+            assert exposure_behind(guard, link) == exposure
+        }
+        assert exposure_behind(guard, "Notes/n.md") == .Open
+        assert exposure_behind(guard, "Notes/absent.md") == .Open
+    }
+}
+
+test "every tool says what it does and what it takes" {
+    let tools = Calls.tools<Call>()
+    assert tools.count({ tool => tool.family == .Notes }) == 10
+    assert tools.count({ tool => tool.family == .Vault }) == 10
+    assert tools.count({ tool => tool.family == .Engagements }) == 16
+    assert tools.count({ tool => tool.family == .Window }) == 6
+    for tool in tools {
+        assert tool.description.ends_with(".")
+        assert std.json.decode<std.json.Value>(tool.schema())?.is_object()
+        let is_guarded = tool.takes("if_match") || tool.takes("idempotency_key") || tool.name is "app_insert_at_cursor" | "export_note"
+        assert (tool.access != .Read) == tool.takes("dry_run")
+        assert (tool.access == .Read || is_guarded)
+    }
+}
+
+test "an export stays in its folder and shows no secret" {
+    let tools = Options { families: [.Notes, .Vault, .Engagements], access: .Write }
+    assert (provide { std.sys.Host, std.tasks.PoolTasks, Window.Closed } { replay("exports", Setting { tools })? }) == ""
+}

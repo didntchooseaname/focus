@@ -1,0 +1,132 @@
+namespace focus.ai
+
+pub fn some_tool(name: str) -> ToolSpec {
+    ToolSpec { name: name.clone(), description: "d", parameters: "{}" }
+}
+
+priv fn body_of(config: Config, request: ChatRequest) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(chat_body(config, request))?
+}
+
+test "the body of a request, byte for byte" {
+    let config = Config { api_key: ApiKey.parse("sk-x"), max_tokens: .Some(256), temperature: .Some(0.2), effort: .Off }
+    let request = ChatRequest { messages: [said(.System, "s\n\"é\""), said(.User, "q")], tools: [some_tool("t")] }
+    assert chat_body(config, request) == r#"{"model":"deepseek-flash","messages":[{"role":"system","content":"s\n\"é\""},{"role":"user","content":"q"}],"stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"},"max_tokens":256,"temperature":0.2,"tools":[{"type":"function","function":{"name":"t","description":"d","parameters":{}}}]}"#
+}
+
+test "the reasoning of a turn with tool calls goes back in every later request" {
+    let call = ToolCall { id: "c1", name: "read_note", arguments: "{}" }
+    let messages = [
+        said(.System, "s")
+        said(.User, "q")
+        Message { role: .Assistant, reasoning: .Some("raisonnement"), tool_calls: [move call] }
+        Message { role: .Tool, content: "r", tool_call_id: .Some("c1") }
+        Message { role: .Assistant, content: "answer", reasoning: .Some("conclusion") }
+        said(.User, "thanks")
+        Message { role: .Assistant, content: "you are welcome", reasoning: .Some("politesse") }
+        said(.User, "again")
+    ]
+    let config = Config { api_key: ApiKey.parse("sk-x") }
+    let with = body_of(config, ChatRequest { messages: messages.to_vec(), tools: [some_tool("read_note")] })?
+    let without = body_of(config, ChatRequest { messages: messages.to_vec() })?
+    let bodies: Vec<std.json.Value> = [with.clone(), without.clone()]
+    for body in bodies {
+        let sent = items_under(body, "messages")
+        assert [text_at(m, "reasoning_content") ?? "-" for m in sent] == ["-", "-", "raisonnement", "-", "conclusion", "-", "-", "-"]
+    }
+    let sent = items_under(with, "messages")
+    let calls = items_under(sent[2], "tool_calls")
+    assert text_at(calls[0], "function/name") == .Some("read_note")
+    assert text_at(sent[3], "tool_call_id") == .Some("c1")
+    assert text_at(items_under(with, "tools")[0], "type") == .Some("function")
+    assert without.get_view("tools") is .None
+}
+
+test "the temperature is sent only without thinking" {
+    let config = Config { api_key: ApiKey.parse("sk-x"), temperature: .Some(0.3) }
+    assert body_of(config, user("?"))?.get_view("temperature") is .None
+    config.effort = .Off
+    let body = body_of(config, user("?"))?
+    assert text_at(body, "thinking/type") == .Some("disabled")
+    assert body.get_view("temperature") is .Some(t) && t.as_f64() == .Some(0.3)
+}
+
+priv fn body_with(provider: Provider, effort: Effort) -> std.json.Value fails { std.json.Bad } {
+    let config = Config.for_provider(provider, ApiKey.parse("sk-x"))
+    config.effort = effort
+    body_of(config, user("?"))?
+}
+
+test "the effort reaches each provider in its own field" {
+    let deepseek = body_with(.DeepSeek, .Max)?
+    assert text_at(deepseek, "thinking/type") == .Some("enabled")
+    assert text_at(deepseek, "reasoning_effort") == .Some("max")
+    let off = body_with(.DeepSeek, .Off)?
+    assert text_at(off, "thinking/type") == .Some("disabled")
+    assert off.get_view("reasoning_effort") is .None
+    let offers: Vec<Provider> = [.OpenCode, .OpenCodeGo]
+    for provider in offers {
+        assert text_at(body_with(provider, .Off)?, "reasoning_effort") == .Some("none")
+        assert text_at(body_with(provider, .Low)?, "reasoning_effort") == .Some("low")
+        assert body_with(provider, .High)?.get_view("thinking") is .None
+    }
+    let others: Vec<Provider> = [.OpenAi, .Ollama, .Compatible]
+    for provider in others { assert body_with(provider, .Max)?.get_view("reasoning_effort") is .None }
+    assert [e.id() for e in EFFORTS] == ["none", "low", "high", "max"]
+}
+
+test "the reasoning goes back to DeepSeek and OpenCode only" {
+    let request = user("run it")
+    request.messages.push(Message {
+        role: .Assistant, reasoning: .Some("secret thoughts"), tool_calls: [ToolCall { id: "c1", name: "t", arguments: "{}" }],
+    })
+    request.tools = [some_tool("t")]
+    for provider in PROVIDERS {
+        let config = Config.for_provider(provider, ApiKey.parse("sk-test-0123456789"))
+        assert chat_body(config, request).contains("secret thoughts") == (provider is .DeepSeek | .OpenCode | .OpenCodeGo)
+    }
+}
+
+test "the model list of OpenCode keeps only the paid models that chat" {
+    let list = r#"{"object":"list","data":[
+        {"id":"deepseek-v4.1-flash","type":"chat","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}},"cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"featured":true}},
+        {"id":"minimax-m4","type":"chat","api":{"chat-completions":{},"messages":{}},"cost":{"text":{"input":{"price":0.3},"output":{"price":3.1}}}},
+        {"id":"beam-contributor","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+        {"id":"gpt-5.5","type":"chat","api":{"responses":{}},"cost":{"text":{"input":{"price":5},"output":{"price":30}}}},
+        {"id":"claude-opus-5-5","type":"chat","api":{"messages":{}},"cost":{"text":{"input":{"price":4},"output":{"price":20}}}},
+        {"id":"deepseek-v4.1-flash-free","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+        {"id":"big-pickle","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+        {"id":"text-embedding-3-small","type":"embedding","api":{"embeddings":{}},"cost":{"text":{"input":{"price":0.02},"output":{"price":0}}}}
+    ]}"#
+    assert parse_models(list)? == ["deepseek-v4.1-flash", "minimax-m4", "beam-contributor"]
+    let plain = r#"{"object":"list","data":[{"id":"deepseek-flash","object":"model","owned_by":"deepseek"},{"id":"deepseek-v4-pro","object":"model","owned_by":"deepseek"}]}"#
+    assert parse_models(plain)?.len() == 2
+}
+
+test "the reason of a server is kept with each refusal, wherever it writes it" {
+    let expired = r#"{"error":{"type":"authentication_error","code":"api_key_expired","message":"This API key has expired. Create a new API key."}}"#
+    assert status_error(401, .None, expired, .None) == .InvalidKey("This API key has expired. Create a new API key.")
+    assert status_error(429, .Some(std.time.seconds(3)), r#"{"error":"slow down"}"#, .None) == .RateLimited { retry_after: .Some(std.time.seconds(3)), message: "slow down" }
+    assert status_error(503, .None, r#"{"message":"overloaded"}"#, .None) == .Server { status: 503, message: "overloaded" }
+    assert status_error(422, .None, r#"{"detail":"no such model"}"#, .None) == .BadRequest { status: 422, message: "no such model" }
+    assert status_error(400, .None, r#"[{"error":{"message":"in a list"}}]"#, .None) == .BadRequest { status: 400, message: "in a list" }
+    for body in ["", "null", "[]", "{}", "<html>Unauthorized</html>", r#"{"error":{"message":7}}"#] { assert status_error(401, .None, body, .None) == .InvalidKey("") }
+}
+
+test "the reason of a server is one short line, and has no part of the key" {
+    let key = ApiKey.parse("sk-0123456789")
+    let told = status_error(401, .None, r#"{"error":{"message":" No.\n\tThe key sk-0123456789\u202e is\u0000  wrong. "}}"#, key)
+    assert told == .InvalidKey("No. The key [key] is wrong.")
+    let long = status_error(401, .None, "{\"error\":{\"message\":\"${"a".repeat(295)}sk-0123456789 ${"b".repeat(9000)}\"}}", key)
+    assert !long.told().contains("sk-") && long.told().char_count() == 301
+}
+
+test "an answer that is not the one expected is told, not guessed" {
+    for text in ["[]", "{", "{\"data\":3}", ""] { assert (try parse_models(text)) is .Err(.Protocol(_)) }
+    for text in ["{\"balance_infos\":[]}", "{\"is_available\":true}", "null"] {
+        assert (try decoded<Balance>(text, "balance")) is .Err(.Protocol(_))
+    }
+    assert status_error(418, .None, "  ", .None) == .BadRequest { status: 418, message: "empty response body" }
+    assert status_error(418, .None, "é".repeat(400), .None) == .BadRequest { status: 418, message: "${"é".repeat(300)}…" }
+    assert parse_output_limit("{\"max_tokens\":0}") is .None && parse_output_limit("{\"max_tokens\":4294967296}") is .None
+}

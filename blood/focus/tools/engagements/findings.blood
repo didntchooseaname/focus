@@ -1,0 +1,125 @@
+namespace focus.tools
+
+impl Argument for focus.ops.Severity {
+    fn kind() -> Kind { .OneOf(["info", "low", "medium", "high", "critical"]) }
+    fn about() -> str { "Severity of the finding." }
+    fn from_json(value: std.json.Value, p: Parameter) -> focus.ops.Severity fails { Fault } {
+        named_in(value, p, focus.ops.Named.all<focus.ops.Severity>()) { severity => focus.ops.Named.text(severity) }?
+    }
+}
+
+impl Argument for focus.ops.Cvss {
+    fn kind() -> Kind { .Text }
+    fn about() -> str { "CVSS vector with its `CVSS:3.1/` or `CVSS:4.0/` prefix." }
+    fn from_json(value: std.json.Value, p: Parameter) -> focus.ops.Cvss fails { Fault } {
+        let text = Argument.from_json<str>(value, p)?
+        let parsed = try focus.ops.Cvss.parse(text)
+        let why = match parsed {
+            .Ok(vector) => return vector
+            .Err(.NoPrefix) => "the vector must start with CVSS:3.1/ or CVSS:4.0/"
+            .Err(.OtherVersion(version)) => "unknown vector prefix: $version"
+            .Err(.Malformed(part)) => "malformed metric: \"$part\""
+            .Err(.Repeated(code)) => "repeated metric: $code"
+            .Err(.UnknownValue { metric, value: other }) => "unknown value for $metric: $other"
+            .Err(.Missing(code)) => "missing base metric: $code"
+        }
+        fail Fault.from_argument(p, ": $why")
+    }
+}
+
+impl Argument for focus.ops.Cwe {
+    fn kind() -> Kind { .Text }
+    fn about() -> str { "" }
+    fn from_json(value: std.json.Value, p: Parameter) -> focus.ops.Cwe fails { Fault } {
+        let text = Argument.from_json<str>(value, p)?
+        focus.ops.Cwe.parse(text) ?? fail Fault.from_argument(p, ": not a CWE identifier: $text")
+    }
+}
+
+@derive(Arguments)
+@Arguments(about: "List the findings of an engagement from most to least severe, with identifier, severity, status, score and CWE identifiers. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct OpsFindingsList {
+    pub engagement: EngagementName
+    pub page: Paged
+}
+
+priv fn ops_findings_list(a: OpsFindingsList, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let notes = focus.ops.findings_of(m.engagement.folder)
+    let missing = left_out(m, notes.unreadable)
+    if notes.found.is_empty() { return "No findings\n$missing".trim_end() }
+    let page = page_of(a.page.start, a.page.limit, notes.found.len())
+    let out = std.text.Builder.from_str("${page.total} finding(s)\n")
+    for f in notes.found[page.from..page.to] {
+        let weaknesses = if f.cwe.is_empty() { "" } else { ", ${told(m, std.text.join(f.cwe, " "))}" }
+        out.push_str("${f.id}: ${told(m, f.title)} (${focus.ops.Named.text(f.severity)}, ${as_type(f.status)}${score_of(f)}$weaknesses)\n")
+    }
+    out.push_str(rest_of(page, "findings", ""))
+    out.push_str(missing)
+    out.finish()
+}
+
+priv fn score_of(f: focus.ops.Finding) -> str { if f.score is .Some(score) { ", CVSS ${score.text()}" } else { "" } }
+
+@derive(Arguments)
+@Arguments(about: "Create the note of a finding in an engagement (empty sections to fill in) and set severity, CVSS vector, affected assets, techniques and weaknesses. Send `idempotency_key` to retry safely.")
+pub struct OpsFindingCreate {
+    pub engagement: EngagementName
+    @Arguments(about: "Title of the finding.", longest: 1000)
+    pub title: str
+    pub severity: Option<focus.ops.Severity> = .None
+    @Arguments(about: "Full CVSS 3.1 or 4.0 vector, for example `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`. The score is computed; without `severity`, the severity is derived from it.")
+    pub cvss: Option<focus.ops.Cvss> = .None
+    @Arguments(about: "Affected assets (addresses, host names).", most: 100, longest: 1000)
+    pub assets: Vec<str> = []
+    @Arguments(about: "MITRE ATT&CK technique identifiers.", most: 100, longest: 1000)
+    pub attack: Vec<str> = []
+    @Arguments(about: "CWE identifiers, for example `CWE-79` (`79` is accepted).", most: 100, longest: 1000)
+    pub cwe: Vec<focus.ops.Cwe> = []
+    pub keyed: Keyed
+}
+
+priv fn ops_finding_create(a: OpsFindingCreate, t: Tools, cancel: std.tasks.CancelToken) -> str
+    needs { Approval, Keeper, focus.ops.Past, std.sys.Fs } fails { Fault } {
+    let m = mission_named(t, a.engagement)?
+    defer drop_mission(move m)
+    let title = a.title.trim()
+    if title.is_empty() { fail Fault.new(.InvalidArgument, "parameter `title`: the finding title is empty", "title", "Send the title of the finding.") }
+    let score = if a.cvss is .Some(vector) { Option.Some(vector.score()) } else { Option<focus.ops.Score>.None }
+    let severity = a.severity ?? (if score is .Some(s) { s.severity() } else { .Info })
+    let rated = if score is .Some(s) { ", CVSS ${s.text()}" } else { "" }
+    let word = focus.ops.Named.text(severity)
+    if a.keyed.dry_run == .Dry { return dry_run("ops_finding_create would create a finding in ${m.engagement.name()}", "Title: $title\nSeverity: $word$rated\n") }
+    let folder = std.path.join(m.engagement.folder, "Findings")
+    approve(Proposal { tool: "ops_finding_create", path: folder.clone(), after: "create the finding \"$title\" ($word)" }, cancel)?
+    let finding = kept(try created(m.engagement.folder, title, severity) { mut f =>
+        if a.cvss is .Some(vector) {
+            f.rate(vector)
+            f.severity = severity
+        }
+        f.assets = a.assets.clone()
+        f.attack = a.attack.clone()
+        f.cwe = [weakness.text() for weakness in a.cwe]
+    })?
+    look_at(t, folder)
+    "Finding created: ${finding.id} ${told(m, finding.title)} ($word)$rated\nNote: ${finding.path}"
+}
+
+priv fn created(folder: str, title: str, severity: focus.ops.Severity, fill: (mut focus.ops.Finding) -> ()) -> focus.ops.Finding
+    needs { focus.ops.Past, std.sys.Fs } fails { focus.ops.NoteProblem } {
+    focus.ops.create_finding(folder, title, severity, fill) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        focus.ops.AlreadyThere { path } => fail .Io(std.sys.IoError { kind: .Exists, path })
+        focus.ops.Empty {} => fail nothing_to_write()
+    }
+}
+
+@derive(Arguments)
+@Arguments(about: "Compute the base score of a CVSS 3.1 or 4.0 vector and give its severity.")
+pub struct OpsCvssScore { pub vector: focus.ops.Cvss }
+
+priv fn ops_cvss_score(a: OpsCvssScore) -> str {
+    let score = a.vector.score()
+    "CVSS ${focus.ops.Named.text(a.vector.version)}: ${score.text()} (${focus.ops.Named.text(score.severity())})\nNormalized vector: ${a.vector.text()}"
+}

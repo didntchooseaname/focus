@@ -1,0 +1,124 @@
+namespace focus.mcp
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let started = std.sys.Clock.now()
+    let command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(usage) }
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        try {
+            let setting = Setting.of(command) { words => tell(words) }?
+            serve(setting, started)?
+            0
+        } catch {
+            NotStarted { why } => { tell(why); 1 }
+        }
+    }
+}
+
+priv fn tell(words: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$NAME: $words") }
+
+priv fn serve(setting: Setting, started: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { NotStarted }
+{
+    let guard = guard_of(setting)?
+    let vault = opened(setting) catch { why => { guard.release(); fail why } }
+    let reader = vault.reader()
+    let place = if setting.cache is .Some(folder) { Option.Some(focus.index.Place { root: setting.root.clone(), file: std.path.join(folder, INDEX) }) } else { Option<focus.index.Place>.None }
+    let index = focus.index.Index.open(vault.reader(), place)
+    defer index.release()
+    let options = focus.tools.Options { families: setting.families.clone(), access: setting.access, exports: setting.exports.clone(), fonts: setting.fonts.clone(), exact: setting.exact }
+    let server = Server.new(focus.tools.Tools.new(reader, index.share(), guard, options), setting.access, setting.prompts.clone(), instructions(setting.access))
+    defer server.release()
+    let past = if setting.access == .Write { kept_past(setting) } else { Option<focus.history.History>.None }
+    if past is .Some(_) { vault.keep_history(kept_past(setting)) }
+    let shared = Shared.new_mutex(vault)
+    defer drop_vault(move shared)
+    let socket = focus.link.socket_of(setting.root)
+    provide { focus.tools.Keeper.OfVault(shared.share()), focus.tools.Approval.Always, focus.tools.Window.AtSocket(socket) } {
+        if move past is .Some(history) {
+            provide { focus.ops.Past.InHistory(history, setting.root.clone()) } { run(server, shared, index, setting.access, started)? }
+        } else {
+            provide { focus.ops.Past.Forgotten } { run(server, shared, index, setting.access, started)? }
+        }
+    }
+}
+
+priv const INDEX: str = "server.index"
+
+priv fn guard_of(setting: Setting) -> focus.tools.Guard needs { std.sys.Fs, std.sys.Random } fails { NotStarted } {
+    focus.tools.Guard.new(setting.root, .Some(setting.engagements.clone()), setting.secrets) catch { why => fail NotStarted { why: "the vault cannot be guarded: $why" } }
+}
+
+priv fn opened(setting: Setting) -> focus.core.Vault needs { std.sys.Fs, std.os.Libc } fails { NotStarted } {
+    focus.core.Vault.open(setting.root, focus.core.VaultOptions { exclude: setting.exclude.clone(), cache: setting.cache.clone(), trash: setting.trash, desktop: setting.desktop.clone() }) catch { why => fail NotStarted { why: "the vault cannot be opened: $why" } }
+}
+
+priv fn kept_past(setting: Setting) -> Option<focus.history.History> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let .Some(place) = setting.history else { return .None }
+    let store = focus.history.History.open(place.folder.clone(), place.config) catch { why => { tell("past versions are not kept: $why"); return .None } }
+    .Some(store)
+}
+
+priv fn drop_vault(move vault: Shared<Mutex<focus.core.Vault>>) { vault.release_mutex_with { move last => last.release() } }
+
+priv fn instructions(access: focus.tools.Access) -> str {
+    let does = "Tools to read a vault of Markdown notes (search, read, outline, links, tags, graph, tasks, attachments, export), Ops mode when the engagements folder exists, and to drive the Focus application when it is open"
+    let paths = "Paths are relative to the vault root. Line numbers start at 1."
+    if access == .Write { "$does, and to write to it. $paths" } else { "$does. $paths This server is read-only." }
+}
+
+priv fn run(server: Server, vault: Shared<Mutex<focus.core.Vault>>, index: focus.index.Index, access: focus.tools.Access, started: u64)
+    needs { focus.tools.Around, std.os.Libc, std.sys.Stdio }
+    fails { NotStarted }
+{
+    let ready = std.sync.WaitFlag.new()
+    defer ready.close()
+    let heard = scope {
+        let sentry = fork {
+            let watcher = first_look(vault, index)
+            ready.notify_all()
+            let notes = vault.with_mutex { v => v.reader() }
+            tell("${notes.read { s => s.stats().notes }} notes, ready in ${(std.sys.Clock.now() - started) / 1_000_000} ms (${if access == .Write { "writes enabled" } else { "read-only" }})")
+            notes.release()
+            if move watcher is .Some(open) { follow(vault, index, open) }
+        }
+        let hands = fork { let _ = ready.wait_cancel(.None); server.work() }
+        let heard = try server.listen()
+        hands.join_ok()
+        sentry.cancel()
+        heard
+    }
+    index.save() catch {
+        std.sys.IoError { kind, path } => tell("the index is not kept: $path: $kind")
+        std.os.Errno { code } => tell("the index is not kept: error $code")
+        why => tell("the index is not kept: $why")
+    }
+    if heard is .Err(why) { fail NotStarted { why: "$why" } }
+}
+
+priv fn first_look(vault: Shared<Mutex<focus.core.Vault>>, index: focus.index.Index) -> Option<focus.core.Watcher>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let watching = vault.with_mutex { v => try v.watcher() }
+    take_in(vault, index, vault.with_mutex { mut v => v.start_scan() })
+    match move watching {
+        .Ok(watcher) => .Some(watcher)
+        .Err(why) => { tell("changes made by other programs are not followed: $why"); .None }
+    }
+}
+
+priv const TURN: std.time.Duration = std.time.millis(250)
+
+priv fn follow(vault: Shared<Mutex<focus.core.Vault>>, index: focus.index.Index, move watcher: focus.core.Watcher)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    defer watcher.close()
+    while !std.tasks.scope_cancelled() {
+        let touched = watcher.next(TURN) catch { why => { tell("changes made by other programs are not followed any more: $why"); return } }
+        if move vault.with_mutex({ mut v => v.start_look(touched) }) is .Some(scan) { take_in(vault, index, scan) }
+    }
+}
+
+priv fn take_in(vault: Shared<Mutex<focus.core.Vault>>, index: focus.index.Index, move scan: focus.core.Scan) needs { std.sys.Fs, std.tasks.Tasks } {
+    scan.run()
+    let _ = vault.with_mutex { mut v => v.finish_scan(scan) }
+    index.catch_up()
+}

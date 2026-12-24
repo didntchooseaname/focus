@@ -1,0 +1,74 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Read the Markdown content of a note, one numbered line per line (`12: text`). The numbers are not part of the text. A line range limits the read; a long note is cut at `max_chars` and the end of the result says which line to resume from. The first line ends with the etag of the note: send it as `if_match` to a write tool that changes what you read.")
+pub struct ReadNote {
+    pub path: NotePath
+    @Arguments(about: "First line to read. Default 1.", least: 1)
+    pub start_line: u64 = 1
+    @Arguments(about: "Last line to read, inclusive. Default: the end of the note.", least: 1)
+    pub end_line: Option<u64> = .None
+    @Arguments(about: "Maximum number of characters returned. Default 8000, at most 20000.", least: 1, most: 20000)
+    pub max_chars: u64 = 8000
+}
+
+priv fn read_note(a: ReadNote, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let text = text_of(t, note, "path")?
+    let version = mark_of(t.guard, note.exposure, text)
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let shown = text_through(mut lens, note.path, text) ?? fail unreadable_secrets(note, "path")
+    let lines = shown.lines()
+    let (total, first) = (lines.len(), a.start_line)
+    if total == 0 { return "${note.path}: empty note (etag $version)" }
+    if first > total { fail Fault.new(.InvalidArgument, "${note.path} has only $total line(s)", "start_line", "Send a line from 1 to $total.") }
+    let last = std.num.min(a.end_line ?? total, total)
+    if last < first { fail Fault.new(.InvalidArgument, "invalid range: $first to $last", "end_line", "Send an `end_line` that is not before `start_line`.") }
+    let (body, end) = numbered(lines[first - 1..last], first, a.max_chars)
+    let cut = if end < last { "[cut at ${a.max_chars} characters: resume with start_line=${end + 1}]\n" } else { "" }
+    "${note.path}: lines $first-$end of $total (etag $version)\n$body$cut"
+}
+
+priv fn unreadable_secrets(note: Named, at: str) -> Fault {
+    Fault.new(.PathRefused, "the secrets of the engagement cannot be read, so that ${note.path} cannot be shown without them", at, "Check that the notes of the engagement can be read.")
+}
+
+priv fn numbered(lines: [str], first: u64, most: u64) -> (str, u64) {
+    let out = std.text.Builder.new()
+    let used: u64 = 0
+    for i in 0..lines.len() {
+        let number = "${first + i}"
+        let cost = std.text.char_count(lines[i]) + number.len() + 3
+        if used + cost > most {
+            if used > 0 { return (out.finish(), first + i - 1) }
+            let kept = most - std.num.min(number.len() + 5, most)
+            out.push_str("$number: ${first_chars(lines[i], kept)}…\n")
+            return (out.finish(), first + i)
+        }
+        out.push_str("$number: ${lines[i]}\n")
+        used += cost
+    }
+    (out.finish(), first + lines.len() - 1)
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count { if at < text.len() { at += text.decode_char(at).len } }
+    text[..at].clone()
+}
+
+@derive(Arguments)
+@Arguments(about: "Return the headings of the note with their level and line number.")
+pub struct GetOutline { pub path: NotePath }
+
+priv fn get_outline(a: GetOutline, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let headings = t.reader.read { s => if s.parsed(note.id) is .Some(meta) { meta.headings } else { [] } }
+    if headings.is_empty() { return "${note.path}: no headings" }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.from_str("${note.path}: ${headings.len()} heading(s)\n")
+    for h in headings { out.push_str("${h.line + 1}: ${"#".repeat(h.level.to_u64())} ${line_through(mut lens, note.path, h.text)}\n") }
+    out.finish()
+}

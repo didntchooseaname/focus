@@ -1,0 +1,101 @@
+namespace focus.ai
+
+priv const POLL: u64 = 20
+priv const SILENCE: std.time.Duration = std.time.seconds(60)
+priv const MAX_STREAM: u64 = 256 * 1024 * 1024
+pub const USER_AGENT: str = "focus/$VERSION"
+
+pub enum Request {
+    Get
+    Stream { body: str }
+    Post { body: str }
+}
+
+priv fn join_url(base: str, path: str) -> str { "${base[..base.rskip_bytes(base.len()) { b => b == '/' }]}$path" }
+
+priv fn keys_of(config: Config) -> Vec<focus.http.Header> {
+    let keys: Vec<focus.http.Header> = []
+    if config.api_key is .Some(key) {
+        keys.push(if config.provider is .Anthropic {
+            focus.http.Header.new("x-api-key", key.expose().to_owned())
+        } else {
+            focus.http.Header.new("Authorization", "Bearer ${key.expose()}")
+        })
+    }
+    keys
+}
+
+priv fn headers_of(config: Config, request: Request) -> Vec<focus.http.Header> {
+    let headers: Vec<focus.http.Header> = [focus.http.Header.new("Accept", if request is .Stream(_) { "text/event-stream" } else { "application/json" })]
+    if config.provider is .Anthropic {
+        headers.push(focus.http.Header.new("anthropic-version", ANTHROPIC_VERSION))
+        if config.fallbacks { headers.push(focus.http.Header.new("anthropic-beta", FALLBACK_BETA)) }
+    }
+    if config.provider.opencode() && config.session is .Some(session) { headers.push(focus.http.Header.new("x-opencode-session", session.trim())) }
+    headers
+}
+
+priv fn start_request(config: Config, url: str, request: Request, cancel: std.tasks.CancelSource) -> focus.http.Answer
+    needs { focus.http.Http } fails { Error }
+{
+    let asked = focus.http.Request {
+        url: url.clone()
+        schemes: [.Https, if config.api_key is .Some(_) { .LocalHttp } else { .OpenHttp }]
+        redirects: .Refused(keys_of(config))
+        headers: headers_of(config, request)
+        json: match request {
+            .Get => .None
+            .Stream(body) | .Post(body) => .Some(body.clone())
+        }
+        agent: USER_AGENT
+        silence: config.patience()
+        limit: MAX_STREAM
+    }
+    asked.send(cancel) catch { failure => fail error_of(failure) }
+}
+
+priv fn error_of(failure: focus.http.Failure) -> Error {
+    match failure {
+        .Stopped => .Cancelled
+        .Protocol(reason) => .Protocol(reason.clone())
+        other => .Network(other.message())
+    }
+}
+
+priv fn retry_after(answer: focus.http.Answer) -> Option<std.time.Duration> {
+    let secs = (try std.num.parse_u32(answer.field("retry-after")?)).ok()?
+    .Some(std.time.seconds(secs.to_i64()))
+}
+
+priv fn next_chunk(mut answer: focus.http.Answer, cancel: std.tasks.CancelSource) -> Option<std.bytes.Bytes> needs { focus.http.Http } fails { Error } {
+    answer.next(cancel) catch { failure => fail error_of(failure) }
+}
+
+priv fn read_all(mut answer: focus.http.Answer, cancel: std.tasks.CancelSource, limit: u64) -> str needs { focus.http.Http } fails { Error } {
+    answer.silence = SILENCE
+    answer.read_start(cancel, limit) catch { failure => fail error_of(failure) }
+}
+
+@derive(Copy)
+pub struct Deadline { pub at: u64, pub patience: std.time.Duration }
+
+pub fn Deadline.after(patience: std.time.Duration) -> Deadline needs { std.sys.Clock } {
+    Deadline { at: std.sys.Clock.now().saturating_add(std.num.max(patience.ns, 0).to_u64()), patience }
+}
+
+pub fn Deadline.passed(d: Deadline) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= d.at }
+
+pub fn Deadline.at_most(d: Deadline, patience: std.time.Duration) -> Deadline needs { std.sys.Clock } {
+    let sooner = Deadline.after(patience)
+    if sooner.at < d.at { sooner } else { d }
+}
+
+priv fn sleep_cancellable(wait: std.time.Duration, cancel: std.tasks.CancelSource) needs { std.sys.Clock } fails { Error } {
+    let end = Deadline.after(wait)
+    while !cancel.is_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= end.at { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(end.at - now, POLL * 1_000_000)))
+    }
+    fail Error.Cancelled
+}

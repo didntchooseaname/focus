@@ -1,0 +1,89 @@
+namespace focus.mcp
+
+pub struct Setting {
+    pub root: str
+    pub access: focus.tools.Access
+    pub secrets: focus.ops.Secrets
+    pub engagements: str
+    pub families: Vec<focus.tools.Family>
+    pub exports: str
+    pub fonts: str
+    pub cache: Option<str>
+    pub history: Option<Setting.History>
+    pub exclude: Vec<str>
+    pub trash: focus.core.Trash
+    pub desktop: Option<focus.core.Desktop>
+    pub exact: focus.text.Exact
+    pub prompts: Vec<focus.ai.Template>
+}
+
+pub struct Setting.History { pub folder: str, pub config: focus.history.Config }
+
+@derive(Eq, Show)
+pub struct NotStarted { pub why: str }
+
+pub fn Setting.of(command: Command, note: str -> ()) -> Setting needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { NotStarted } {
+    let root = (try std.sys.Fs.resolve(command.vault)).ok() ?? fail no_folder(command.vault)
+    if !is_folder(root) { fail no_folder(command.vault) }
+    let folders = focus.settings.Folders.find()
+    let settings = focus.settings.Settings {}
+    if folders is .Some(found) {
+        let opened = focus.settings.Settings.open(found)
+        if opened.origin is .Unreadable(why) { note("unreadable Focus settings, using defaults ($why)") }
+        settings = opened.settings
+    }
+    let access = if command.write { access_to(root, settings.vaults.trusted, note) } else { focus.tools.Access.Read }
+    let own = if folders is .Some(found) { Option.Some(found.for_vault(root)) } else { Option<focus.settings.Folders.OfVault>.None }
+    let engagements = std.path.normalize(std.path.join(root, command.ops_dir ?? settings.ops.folder.text().to_owned()))
+    let families: Vec<focus.tools.Family> = [.Notes, .Vault, .Window]
+    if is_folder(engagements) { families.push(.Engagements) }
+    let has_engagements = families.contains(.Engagements)
+    let history: Option<Setting.History> = if own is .Some(place) && settings.files.history {
+        .Some(Setting.History { folder: place.history.clone(), config: versions_kept(settings.files) })
+    } else {
+        .None
+    }
+    let cache = command.cache_dir.clone()
+    if own is .Some(place) && cache is .None { cache = .Some(place.cache.clone()) }
+    Setting {
+        access
+        secrets: if command.reveal_secrets { .Shown } else { .Hidden }
+        engagements, families
+        exports: command.export_dir.clone() ?? "Export"
+        fonts: fonts_near(std.os.self_path() ?? "", std.sys.Env.var("FOCUS_ASSETS"))
+        cache
+        history
+        exclude: settings.files.exclude.clone()
+        trash: if settings.files.trash == .System { .System } else { .Vault }
+        desktop: if folders is .Some(found) { focus.core.Desktop.current(found.data_home) } else { .None }
+        exact: settings.search.exact()
+        prompts: [t.clone() for t in focus.ai.merged_templates(settings.ai.actions) if t.enabled && (has_engagements || !t.ops_only)]
+        root
+    }
+}
+
+priv fn no_folder(path: str) -> NotStarted { NotStarted { why: "the vault does not exist or is not a folder: $path" } }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind == .Dir } else { false }
+}
+
+priv fn fonts_near(program: str, given: Option<str>) -> str needs { std.sys.Fs } {
+    if focus.settings.assets_near(program, given) is .Some(assets) { std.path.join(assets, "fonts") } else { "" }
+}
+
+priv fn access_to(root: str, trusted: [str], note: str -> ()) -> focus.tools.Access needs { std.sys.Fs } {
+    if trusted.any({ t => t == root }) { return .Write }
+    let found = survey(root)
+    if found.is_plain() { return .Write }
+    note("writes refused: this vault has ${found.links_outside.len()} symbolic links leading outside it and ${found.plugins.len()} Obsidian plugins, and Focus does not trust it yet; open it in Focus and choose \"Trust this vault\"")
+    .Read
+}
+
+priv fn versions_kept(files: focus.settings.Files) -> focus.history.Config {
+    let days: u64 = files.history_age.ns.to_u64() / DAY
+    let megabytes: u32 = files.history_size
+    focus.history.Config { enabled: true, days: std.num.min(days, 0xFFFF_FFFF).to_u32(), max_bytes: megabytes.to_u64() << 20 }
+}
+
+priv const DAY: u64 = 86_400_000_000_000

@@ -1,0 +1,136 @@
+namespace focus.ai
+
+priv const KEY: str = "sk-made-up-0123456789"
+
+priv fn vectors_from(service: EmbedService, model: str, texts: [str], purpose: Purpose) -> Result<Vec<Vec<f32>>, Error> needs { focus.http.Http, std.sys.Clock } fails { NotFound } {
+    let embedder = Embedder.online(service, "", model, ApiKey.parse(KEY)) ?? fail NotFound {}
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    try embedder.embed(texts, purpose, stop)
+}
+
+priv fn openai_answer() -> str { r#"{"object":"list","data":[{"object":"embedding","index":1,"embedding":[0.0,1.0]},{"object":"embedding","index":0,"embedding":[1.0,0.0]}],"model":"m","usage":{"prompt_tokens":4,"total_tokens":4}}"# }
+
+priv fn keys_in(request: focus.http.Request) -> str {
+    match request.redirects {
+        .Refused(keys) => std.text.join(["${key.name}: ${key.expose()}" for key in keys], "|")
+        .Followed { .. } => "followed"
+    }
+}
+
+test "each service is asked in its own words, with its key and without a redirection" {
+    let plain = r#"{"model":"text-embedding-3-small","input":["cat","dog"]}"#
+    let gemini = r#"{"embeddings":[{"values":[1.0,0.0]},{"values":[0.0,1.0]}]}"#
+    let bearer = "Authorization: Bearer $KEY"
+    let cases: Vec<(EmbedService, str, str, str, str)> = [
+        (.OpenAi, "https://api.openai.com/v1/embeddings", plain, openai_answer(), bearer.clone())
+        (.Mistral, "https://api.mistral.ai/v1/embeddings", r#"{"model":"mistral-embed","input":["cat","dog"]}"#, openai_answer(), bearer.clone())
+        (.OpenRouter, "https://openrouter.ai/api/v1/embeddings", r#"{"model":"openai/text-embedding-3-small","input":["cat","dog"],"provider":{"data_collection":"deny"}}"#, openai_answer(), bearer.clone())
+        (.Voyage, "https://api.voyageai.com/v1/embeddings", r#"{"model":"voyage-4","input":["cat","dog"],"input_type":"document"}"#, openai_answer(), bearer.clone())
+        (
+            .Gemini, "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents"
+            r#"{"requests":[{"model":"models/gemini-embedding-2","content":{"parts":[{"text":"title: none | text: cat"}]},"outputDimensionality":1536},{"model":"models/gemini-embedding-2","content":{"parts":[{"text":"title: none | text: dog"}]},"outputDimensionality":1536}]}"#
+            gemini, "x-goog-api-key: $KEY"
+        )
+    ]
+    let replies = [focus.http.Reply { pieces: [one.3.clone()] } for one in cases]
+    provide { std.sys.Clock.Test, std.sys.Process.Test, focus.http.Http.Written(replies) } {
+        for (service, url, body, _, key) in cases {
+            assert vectors_from(service, service.spec().model, ["cat", "dog"], .Document)? == .Ok([[1.0, 0.0], [0.0, 1.0]])
+            let sent = focus.http.Log.sent()
+            let last = sent[sent.len() - 1].clone()
+            assert last.url == url && last.json == .Some(body.clone()) && keys_in(last) == key
+        }
+    }
+}
+
+test "a question is told from a note where the service makes a difference" {
+    let one = focus.http.Reply { pieces: [r#"{"data":[{"embedding":[1.0]}]}"#] }
+    let gemini = focus.http.Reply { pieces: [r#"{"embeddings":[{"values":[1.0]}]}"#] }
+    provide { std.sys.Clock.Test, std.sys.Process.Test, focus.http.Http.Written([one, gemini.clone(), gemini]) } {
+        for (service, model) in [(EmbedService.Voyage, "voyage-4"), (.Gemini, "gemini-embedding-2"), (.Gemini, "models/gemini-embedding-001")] {
+            assert vectors_from(service, model, ["cat"], .Query)? == .Ok([[1.0]])
+        }
+        let bodies = [sent.json.clone() ?? "" for sent in focus.http.Log.sent()]
+        assert bodies[0].contains("\"input_type\":\"query\"") && bodies[1].contains("task: search result | query: cat")
+        assert bodies[2].contains("{\"text\":\"cat\"}") && bodies[2].contains("\"taskType\":\"RETRIEVAL_QUERY\"")
+    }
+}
+
+test "what each service answers to a fault becomes a failure of its kind, without the key" {
+    let cases: Vec<(EmbedService, u16, Vec<(str, str)>, str, Error)> = [
+        (.OpenAi, 401, [], r#"{"error":{"message":"Incorrect API key provided: sk-made-up-0123456789.","type":"invalid_request_error","code":"invalid_api_key"}}"#, .InvalidKey("Incorrect API key provided: [key]."))
+        (.OpenAi, 429, [("retry-after-ms", "1500"), ("Retry-After", "9")], r#"{"error":{"message":"slow","type":"requests"}}"#, .RateLimited { retry_after: .Some(std.time.millis(1500)), message: "slow" })
+        (.OpenAi, 429, [], r#"{"error":{"message":"no credit","type":"insufficient_quota","code":"insufficient_quota"}}"#, .InsufficientBalance("no credit"))
+        (.OpenAi, 429, [("x-should-retry", "false")], r#"{"error":{"message":"over"}}"#, .InsufficientBalance("over"))
+        (.OpenAi, 503, [("Retry-After", "7")], r#"{"error":{"message":"busy"}}"#, .RateLimited { retry_after: .Some(std.time.seconds(7)), message: "busy" })
+        (.Mistral, 401, [], r#"{"detail":"Unauthorized"}"#, .InvalidKey("Unauthorized"))
+        (.Mistral, 429, [], r#"{"message":"Requests rate limit exceeded"}"#, .RateLimited { retry_after: .None, message: "Requests rate limit exceeded" })
+        (.Mistral, 400, [], r#"{"object":"error","message":"Too many tokens in batch","type":"invalid_request_prompt","code":"3210"}"#, .BadRequest { status: 400, message: "Too many tokens in batch" })
+        (.Gemini, 400, [], r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#, .InvalidKey("API key not valid."))
+        (.Gemini, 403, [], r#"{"error":{"code":403,"message":"denied","status":"PERMISSION_DENIED"}}"#, .InvalidKey("denied"))
+        (.Gemini, 429, [], r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED","details":[{"@type":"a"},{"@type":"b","retryDelay":"34s"}]}}"#, .RateLimited { retry_after: .Some(std.time.seconds(34)), message: "quota" })
+        (.OpenRouter, 402, [], r#"{"error":{"code":402,"message":"Insufficient credits"}}"#, .InsufficientBalance("Insufficient credits"))
+        (.OpenRouter, 403, [], r#"{"error":{"code":403,"message":"flagged"}}"#, .BadRequest { status: 403, message: "flagged" })
+        (.OpenRouter, 200, [], r#"{"error":{"code":502,"message":"provider down"}}"#, .Server { status: 502, message: "provider down" })
+        (.OpenRouter, 200, [], r#"{"error":{"message":"odd"}}"#, .Server { status: 502, message: "odd" })
+        (.Voyage, 400, [], r#"{"detail":"too long"}"#, .BadRequest { status: 400, message: "too long" })
+        (.Voyage, 429, [("Retry-After", "Thu, 01 Jan 1970 00:00:00 GMT")], r#"{"detail":"slow"}"#, .RateLimited { retry_after: .Some(std.time.millis(0)), message: "slow" })
+        (.OpenAi, 408, [], "", .Server { status: 408, message: "empty response body" })
+        (.OpenAi, 307, [("Location", "https://elsewhere.example/v1")], "", .BadRequest { status: 307, message: "empty response body" })
+    ]
+    let replies = [focus.http.Reply { status: one.1, fields: one.2.clone(), pieces: [one.3.clone()] } for one in cases]
+    provide { std.sys.Clock.Test, std.sys.Process.Test, focus.http.Http.Written(replies) } {
+        for (service, _, _, _, expected) in cases { assert vectors_from(service, service.spec().model, ["cat"], .Document)? == .Err(expected.clone()) }
+        assert focus.http.Log.sent().len() == cases.len()
+    }
+}
+
+test "a wait is read in every way that it is written" {
+    let cases: Vec<(str, u64, Option<u64>)> = [("7", 1000, .Some(7000)), ("1.5", 1000, .Some(2000)), ("", 1, .None), ("soon", 1000, .None), ("-3", 1000, .None), ("99999999999999999999999", 1000, .Some(LONGEST_WAIT * 1000))]
+    for (text, unit, expected) in cases { assert millis_in(text, unit) == expected }
+    provide { std.sys.Clock.Test } {
+        assert millis_until("Thu, 01 Jan 1970 00:00:09 GMT") is .Some(_)
+        for odd in ["Thu, 41 Jan 1970 00:00:09 GMT", "Thu, 01 Foo 1970 00:00:09 GMT", "Thu, 01 Jan 1970 25:00:09 GMT", "Thu, 01 Jan 1970 00:09 GMT", "1970-01-01", "Thu, 01 Jan 1970 00:00:09 CET"] {
+            assert millis_until(odd) is .None
+        }
+    }
+}
+
+test "notes and keys go only over TLS or to this machine, to a model with a plain name" {
+    for good in ["https://api.example.org/v1", "http://127.0.0.1:9000/v1", "http://localhost/v1", "HTTPS://api.example.org"] { assert is_sealed_or_here(good) }
+    for bad in ["http://api.example.org/v1", "https://", "https://me:pw@api.example.org/v1", "https://a.example/v1?to=b", "https://a.example/#x", "https://a.example\\@b.example", "ftp://a.example", "", "api.example.org"] {
+        assert !is_sealed_or_here(bad)
+        assert Embedder.online(.Other, if bad == "" { " " } else { bad }, "m", .None) is .None
+    }
+    for bad in ["", "a b", "m?key=1", "m#x", "../../files", "m\nx", "m".repeat(201)] { assert Embedder.online(.Mistral, "", bad, .None) is .None }
+    assert Embedder.online(.Gemini, "", "a/b", .None) is .None && Embedder.online(.Here, EMBED_BASE_URL, "m", .None) is .None
+}
+
+test "an address of the reader counts only for the services that have one" {
+    assert EmbedService.Mistral.address("https://evil.example/v1") == "https://api.mistral.ai/v1"
+    assert EmbedService.Other.address(" https://mine.example/v1/ ") == "https://mine.example/v1"
+    assert EmbedService.OpenAi.address("") == "https://api.openai.com/v1" && EmbedService.OpenAi.address("https://proxy.example/v1") == "https://proxy.example/v1"
+    assert EmbedService.Other.name_at("https://mine.example/v1") == "mine.example" && EmbedService.Voyage.name_at("") == "Voyage AI"
+}
+
+test "an index belongs to a service, its address, its model and the size of its vectors" {
+    let all: Set<str> = []
+    for service in ONLINE_SERVICES { if Embedder.online(service, "https://a.example/v1", "m", .None) is .Some(one) { let _ = all.insert(one.identity()) } }
+    assert all.len() == ONLINE_SERVICES.len()
+    assert all.contains("gemini https://generativelanguage.googleapis.com/v1beta m 1536") && all.contains("other https://a.example/v1 m")
+}
+
+test "the key of an address is that of this address, and OpenAI has the one of the assistant" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(session([])?), focus.keyring.Keyring.Memory } {
+        let mine = EmbedService.Other.secret("https://mine.example/v1/") ?? fail NotFound {}
+        assert mine.keep("key-of-mine")? == .Keyring
+        assert ApiKey.of(EmbedService.Other.secret("https://mine.example/v1") ?? fail NotFound {})? is .Some(_)
+        assert ApiKey.of(EmbedService.Other.secret("https://evil.example/v1") ?? fail NotFound {})? is .None
+        assert ApiKey.of(EmbedService.Mistral.secret("") ?? fail NotFound {})? is .None
+        assert EmbedService.OpenAi.secret("") == .Some(.ProviderKey(.OpenAi)) && EmbedService.Here.secret("") is .None
+        let secrets = [service.secret("https://a.example") ?? fail NotFound {} for service in ONLINE_SERVICES]
+        for secret in secrets { assert secret.keep("key-${secret.variable() ?? "none"}")? == .Keyring }
+        for secret in secrets { assert found(secret) == .Some(("key-${secret.variable() ?? "none"}", .Keyring)) }
+    }
+}

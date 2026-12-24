@@ -1,0 +1,151 @@
+namespace focus.settings
+
+priv const SETTINGS_FILE: str = "focus.json"
+priv const OLD_FILE: str = "settings.json"
+priv const VAULTS_FOLDER: str = "vaults"
+priv const LONGEST_FILE: u64 = 16 * 1024 * 1024
+
+pub struct Opened<T> {
+    pub settings: T
+    pub file: File<T>
+    pub origin: Origin
+    pub refused: Vec<Refused>
+    pub secrets: Vec<FoundSecret>
+}
+
+@derive(Eq, Show)
+pub enum Origin {
+    New
+    File
+    OldFile
+    Unreadable(Unreadable)
+}
+
+@derive(Eq)
+pub struct Unreadable {
+    pub path: str
+    pub why: Unreadable.Reason
+}
+
+@derive(Eq, Show)
+pub enum Unreadable.Reason {
+    Io(std.sys.IoError)
+    NotText
+    NotJson(std.json.Bad)
+    NotSettings
+}
+
+impl Show for Unreadable {
+    fn show(u: Unreadable, mut out: str) {
+        match u.why {
+            .Io(error) => out.push("$error")
+            .NotText => out.push("${u.path}: not UTF-8")
+            .NotJson(bad) => out.push("${u.path}: $bad")
+            .NotSettings => out.push("${u.path}: not an object")
+        }
+    }
+}
+
+pub struct File<T> {
+    priv path: str
+    priv root: Option<str>
+    priv known: T
+    priv unread: Option<Unreadable>
+    priv drops_secrets: bool = false
+}
+
+@derive(Eq, Show)
+pub enum SaveError {
+    Unreadable(Unreadable)
+    Io(std.sys.IoError)
+}
+
+pub fn Settings.open(folders: Folders) -> Opened<Settings> needs { std.sys.Fs } {
+    let old = std.path.join(folders.config, OLD_FILE)
+    open_file(std.path.join(folders.config, SETTINGS_FILE), old, .None, { doc => (settings_of_old(doc), secrets_of_old(doc)) })
+}
+
+pub fn VaultSettings.open(folders: Folders, root: str) -> Opened<VaultSettings> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(folders.config, VAULTS_FOLDER), "${vault_id(root)}.json")
+    let old = std.path.join(folders.config, OLD_FILE)
+    open_file(path, old, .Some(root.clone()), { doc => (vault_of_old(doc, root), vault_secrets_of_old(doc, root)) })
+}
+
+priv fn open_file<T: Section>(
+    path: str, old_path: str, root: Option<str>, convert: std.json.Value -> (Read<T>, Vec<FoundSecret>),
+) -> Opened<T> needs { std.sys.Fs } {
+    let file: File<T> = File { path: path.clone(), root: root.clone(), known: T.fresh(), unread: .None }
+    try {
+        if read_document(path)? is .Some(doc) {
+            let read = read_document_of<T>(doc)
+            file.known = read_document_of<T>(doc).value
+            return Opened { settings: read.value, file: move file, origin: .File, refused: read.refused, secrets: secrets_in(doc) }
+        }
+    } catch {
+        why => return Opened { settings: T.fresh(), file: move file, origin: .Unreadable(why), refused: [], secrets: [] }
+    }
+    try {
+        if read_document(old_path)? is .Some(doc) {
+            let (read, secrets) = convert(doc)
+            return Opened { settings: read.value, file: move file, origin: .OldFile, refused: read.refused, secrets }
+        }
+    } catch {
+        why => {
+            file.unread = .Some(why.clone())
+            return Opened { settings: T.fresh(), file: move file, origin: .Unreadable(why), refused: [], secrets: [] }
+        }
+    }
+    Opened { settings: T.fresh(), file: move file, origin: .New, refused: [], secrets: [] }
+}
+
+priv fn read_document_of<T: Section>(doc: std.json.Value) -> Read<T> {
+    let read = read_all<T>({ e => member_at(doc, e.path) })
+    let told: Set<str> = Set.new()
+    for e in T.entries() {
+        if e.path.len() < 2 || !told.insert(e.path[0].clone()) { continue }
+        if member(doc, e.path[0]) is .Some(group) && !group.is_object() {
+            read.refused.push(Refused { key: e.path[0].clone(), value: group.encode(), why: .Kind })
+        }
+    }
+    read
+}
+
+priv fn read_document(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Unreadable } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, LONGEST_FILE) catch {
+        error => if error.kind is .NotFound { return .None } else { fail Unreadable { path: path.clone(), why: .Io(error) } }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Unreadable { path: path.clone(), why: .NotText }
+    }
+    let doc = std.json.Value.parse(text) catch {
+        bad => fail Unreadable { path: path.clone(), why: .NotJson(bad) }
+    }
+    if doc.is_object() { .Some(doc) } else { fail Unreadable { path: path.clone(), why: .NotSettings } }
+}
+
+pub fn File.save<T: Section + std.Clone>(mut file: File<T>, settings: T) needs { std.sys.Fs } fails { SaveError } {
+    if file.unread is .Some(why) { fail .Unreadable(why.clone()) }
+    let there = read_document(file.path) catch {
+        why => fail .Unreadable(why)
+    }
+    let is_new = there is .None
+    let doc = move there ?? first_document(file.root)
+    let new = changed_from(doc, file.known, settings)
+    if file.drops_secrets { new = without_secrets(new) }
+    if is_new || new != doc {
+        write_document(file.path, new) catch {
+            error => fail .Io(error)
+        }
+    }
+    file.known = settings.clone()
+}
+
+pub fn File.drop_secrets<T>(mut file: File<T>) { file.drops_secrets = true }
+
+priv fn first_document(root: Option<str>) -> std.json.Value {
+    if root is .Some(path) { json_object([("vault", json_text(path))]) } else { json_object([]) }
+}
+
+priv fn write_document(path: str, doc: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    focus.private.write_file(path, "${std.json.encode_pretty(doc)}\n")?
+}

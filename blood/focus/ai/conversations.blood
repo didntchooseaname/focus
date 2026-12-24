@@ -1,0 +1,122 @@
+namespace focus.ai
+
+@derive(Eq, Show, std.Json)
+pub struct Conversation {
+    pub id: str
+    pub title: str
+    pub updated: u64
+    pub model: str
+    pub messages: Vec<Message>
+    pub usage: Usage = Usage {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Conversation.Summary { pub id: str, pub title: str, pub updated: u64 }
+
+@derive(Eq, Show)
+pub enum Conversation.Problem {
+    BadId { id: str }
+    Unreadable { reason: str }
+    Disk(std.sys.IoError)
+}
+
+pub struct Conversations { pub folder: str }
+
+priv const MAX_CONVERSATION: u64 = 256 << 20
+
+priv fn is_conversation_id(id: str) -> bool {
+    let bytes: [u8] = id
+    !id.is_empty() && id.len() <= 128 && bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+}
+
+priv fn Conversations.path_of(c: Conversations, id: str) -> str fails { Conversation.Problem } {
+    if !is_conversation_id(id) { fail Conversation.Problem.BadId(id.clone()) }
+    std.path.join(c.folder, "$id.json")
+}
+
+pub fn Conversations.list(c: Conversations) -> Vec<Conversation.Summary> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(c.folder)).ok() ?? []
+    let found: Vec<Conversation.Summary> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let id = entry.name[..entry.name.len() - 5].clone()
+        let read: Option<Conversation.Summary> = try c.read<Conversation.Summary>(id)
+        if read is .Some(summary) && summary.id == id { found.push(summary.clone()) }
+    }
+    found.sort_by { a, b => if a.updated == b.updated { a.id.cmp(b.id) } else { b.updated.cmp(a.updated) } }
+    found
+}
+
+pub fn Conversations.load(c: Conversations, id: str) -> Conversation
+    needs { std.sys.Fs } fails { Conversation.Problem }
+{
+    c.read<Conversation>(id)?
+}
+
+priv fn Conversations.read<T: std.Json>(c: Conversations, id: str) -> T needs { std.sys.Fs } fails { Conversation.Problem } {
+    let path = c.path_of(id)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONVERSATION) catch { why => fail .Disk(why) }
+    let text = std.text.from_utf8_lossy(bytes)
+    std.json.decode<T>(text) catch { bad => fail Conversation.Problem.Unreadable(bad.format_in(text)) }
+}
+
+pub fn Conversations.save(c: Conversations, conversation: Conversation)
+    needs { std.sys.Fs } fails { Conversation.Problem }
+{
+    let path = c.path_of(conversation.id)?
+    focus.private.write_file(path, std.json.encode_pretty(conversation)) catch { why => fail .Disk(why) }
+}
+
+pub fn Conversations.delete(c: Conversations, id: str) needs { std.sys.Fs } fails { Conversation.Problem } {
+    let path = c.path_of(id)?
+    focus.private.remove_file(path) catch { why => fail .Disk(why) }
+}
+
+pub fn Conversation.to_markdown(c: Conversation) -> str {
+    let at = std.time.utc(std.time.Timestamp { ns: std.num.min<u64>(c.updated, 1 << 33).to_i64() * 1_000_000_000 })
+    let out = "# ${c.title.trim()}\n\nModel: ${c.model}. Last updated: ${std.time.format_civil(at, "%F %H:%M")} UTC.\n"
+    if c.usage.prompt_tokens > 0 || c.usage.completion_tokens > 0 {
+        out.push("Tokens: ${c.usage.prompt_tokens} input of which ${c.usage.cache_hit_tokens} cached, ${c.usage.completion_tokens} output.\n")
+    }
+    out.push("\n")
+    for message in c.messages {
+        match message.role {
+            .System => ()
+            .User => push_said(mut out, "Question", message)
+            .Assistant => push_said(mut out, "Answer", message)
+            .Tool => {
+                out.push("Result of tool call `${message.tool_call_id.clone() ?? "?"}`:\n\n")
+                push_fenced(mut out, message.content)
+            }
+        }
+    }
+    "${out.trim_end()}\n"
+}
+
+priv fn push_said(mut out: str, heading: str, message: Message) {
+    out.push("## $heading\n\n")
+    let reasoning = (message.reasoning.clone() ?? "").trim()
+    if !reasoning.is_empty() {
+        out.push("> [!note]- Reasoning\n")
+        for line in reasoning.lines() { out.push("> $line\n") }
+        out.push("\n")
+    }
+    let content = message.content.trim()
+    if !content.is_empty() { out.push("$content\n\n") }
+    for call in message.tool_calls {
+        out.push("Tool call `${call.name}`:\n\n")
+        push_fenced(mut out, call.arguments)
+    }
+}
+
+priv fn push_fenced(mut out: str, text: str) {
+    let longest: u64 = 2
+    let run: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        run = if b == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let fence = "`".repeat(longest + 1)
+    out.push("$fence\n${text.trim_end()}\n$fence\n\n")
+}

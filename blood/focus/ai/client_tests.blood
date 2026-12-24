@@ -1,0 +1,314 @@
+namespace focus.ai
+
+priv fn answered(got: Collected, content: str) -> bool { got.answer is .Ok(message) && message.content == content }
+
+test "a plain text stream with its usage and keep-alive comments" {
+    let first = chunk(r#"{"role":"assistant","content":""}"#, "null", "null")
+    let a = chunk(r#"{"content":"Hel"}"#, "null", "null")
+    let b = chunk(r#"{"content":"lo"}"#, "null", "null")
+    let last = chunk(r#"{"content":""}"#, "\"stop\"", USAGE)
+    let reply = Reply.raw([
+        .Send(": keep-alive\n\n")
+        .Send("data: $first\n\ndata: $a\r\n\r\ndata: $b\n\n")
+        .Send(": keep-alive\n\ndata: $last\n\ndata: [DONE]\n\n")
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("hi")], [reply])?
+        assert x.got[0].answer == .Ok(said(.Assistant, "Hello"))
+        let usage = Usage { prompt_tokens: 20, completion_tokens: 7, reasoning_tokens: 3, cache_hit_tokens: 16, cache_miss_tokens: 4 }
+        assert x.got[0].events == [.Content("Hel"), .Content("lo"), .Usage(usage), .Done("stop")]
+        assert x.asked[0].head.starts_with("POST /chat/completions ")
+        assert x.asked[0].head.ascii_lower_str().contains("authorization: bearer sk-test-0123456789")
+        let body = x.asked[0].json()?
+        assert body.get_view("stream") is .Some(.Bool(true))
+        assert at(body, "stream_options/include_usage") is .Some(.Bool(true))
+        assert text_at(body, "thinking/type") == .Some("enabled")
+        assert text_at(body, "model") == .Some("deepseek-flash")
+        for absent in ["temperature", "tools", "response_format"] { assert body.get_view(absent) is .None }
+    }
+}
+
+test "the reasoning comes before the text" {
+    let reply = Reply.sse([
+        chunk(r#"{"role":"assistant","content":null,"reasoning_content":""}"#, "null", "null"),
+        chunk(r#"{"content":null,"reasoning_content":"Let me "}"#, "null", "null"),
+        chunk(r#"{"content":null,"reasoning_content":"think."}"#, "null", "null"),
+        chunk(r#"{"content":"42","reasoning_content":null}"#, "null", "null"),
+        chunk(r#"{"content":"","reasoning_content":null}"#, "\"stop\"", USAGE),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], [reply])?
+        let message = Message { role: .Assistant, content: "42", reasoning: .Some("Let me think.") }
+        assert x.got[0].answer == .Ok(move message)
+        assert x.got[0].events[0] == .Reasoning("Let me ")
+        assert x.got[0].events[2] == .Content("42")
+    }
+}
+
+test "tool calls arrive in pieces and are told once complete" {
+    let reply = Reply.sse([
+        chunk(r#"{"role":"assistant","content":null}"#, "null", "null"),
+        chunk(r#"{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"search_notes","arguments":""}}]}"#, "null", "null"),
+        chunk(r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":"}}]}"#, "null", "null"),
+        chunk(r#"{"tool_calls":[{"index":0,"function":{"arguments":"\"kerberos\"}"}}]}"#, "null", "null"),
+        chunk(r#"{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"list_tags","arguments":""}}]}"#, "null", "null"),
+        chunk(r#"{"content":""}"#, "\"tool_calls\"", USAGE),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], [reply])?
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "call_a", name: "search_notes", arguments: r#"{"query":"kerberos"}"# }
+            ToolCall { id: "call_b", name: "list_tags", arguments: "{}" }
+        ]
+        let events = x.got[0].events
+        assert events.len() == 4
+        assert events[0] == .ToolCall(calls[0].clone()) && events[1] == .ToolCall(calls[1].clone())
+        assert events[3] == .Done("tool_calls")
+        assert x.got[0].answer == .Ok(Message { role: .Assistant, tool_calls: move calls })
+    }
+}
+
+test "a character split between two reads" {
+    let a = chunk(r#"{"content":"é"}"#, "null", "null")
+    let b = chunk(r#"{"content":"😀"}"#, "null", "null")
+    let stop = chunk(r#"{"content":""}"#, "\"stop\"", "null")
+    let full = "data: $a\n\ndata: $b\n\ndata: $stop\n\ndata: [DONE]\n\n"
+    let bytes: [u8] = full
+    let accent = full.find("é")? + 1
+    let emoji = full.find("😀")? + 2
+    let reply = Reply.raw([
+        .Bytes(bytes[..accent].to_vec()), .Sleep(30), .Bytes(bytes[accent..emoji].to_vec()), .Sleep(30), .Bytes(bytes[emoji..].to_vec()),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        assert answered(exchange(deepseek(), [user("?")], [reply])?.got[0], "é😀")
+    }
+}
+
+test "a key, a balance or a request the server refuses is not asked again" {
+    let cases: Vec<(u16, str, Error)> = [
+        (401, r#"{"error":{"message":"Authentication Fails","type":"authentication_error"}}"#, .InvalidKey("Authentication Fails"))
+        (402, r#"{"error":{"message":"Insufficient Balance"}}"#, .InsufficientBalance("Insufficient Balance"))
+        (403, r#"{"error":{"message":"Your plan has no access to this model"}}"#, .BadRequest { status: 403, message: "Your plan has no access to this model" })
+        (429, r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#, .InsufficientBalance("You exceeded your current quota"))
+        (400, r#"{"error":{"message":"Invalid format: thinking","type":"invalid_request_error"}}"#, .BadRequest { status: 400, message: "Invalid format: thinking" })
+        (422, "not JSON", .BadRequest { status: 422, message: "not JSON" })
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        for case in cases {
+            let x = exchange(deepseek(), [user("?")], [Reply.status(case.0, case.1)])?
+            assert x.got[0].events.is_empty()
+            assert x.got[0].answer == .Err(case.2.clone())
+            assert x.asked.len() == 1
+        }
+    }
+}
+
+test "a redirection is not followed: the key goes to one server only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let elsewhere = Reply.status(307, "{}").header("Location", "/other")
+        let x = exchange(deepseek(), [user("?")], [elsewhere, ok_reply()])?
+        assert x.got[0].answer is .Err(.BadRequest { status: 307, .. })
+        assert x.asked.len() == 1
+    }
+}
+
+test "a rate limit then a success" {
+    let replies: Vec<Reply> = [Reply.status(429, "{}").header("Retry-After", "0"), Reply.status(429, "{}"), ok_reply()]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], move replies)?
+        assert answered(x.got[0], "ok")
+        assert x.asked.len() == 3
+    }
+}
+
+test "a rate limit is given up after three attempts" {
+    let replies: Vec<Reply> = [Reply.status(429, "{}").header("Retry-After", "0"), Reply.status(429, "{}"), Reply.status(429, "{}"), ok_reply()]
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], move replies)?
+        assert x.got[0].answer is .Err(.RateLimited { .. })
+        assert x.asked.len() == 3
+    }
+}
+
+test "a server error is retried then reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let once = exchange(deepseek(), [user("?")], [Reply.status(500, "{}"), ok_reply()])?
+        assert answered(once.got[0], "ok")
+        let always = exchange(deepseek(), [user("?")], [Reply.status(500, "{}"), Reply.status(503, "{}"), Reply.status(500, "{}")])?
+        assert always.got[0].answer == .Err(.Server { status: 500, message: "" })
+        assert always.asked.len() == 3
+    }
+}
+
+test "a connection cut in the middle of an answer is a failure, after the events that came" {
+    let a = chunk(r#"{"content":"par"}"#, "null", "null")
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], [Reply.raw([.Send("data: $a\n\ndata: {\"choi")]), ok_reply()])?
+        assert x.got[0].answer is .Err(.Network(_))
+        assert x.got[0].events == [.Content("par")]
+        assert x.asked.len() == 1
+    }
+}
+
+priv fn without_server(move config: Config) -> Collected needs { focus.http.Http, std.sys.Process, std.sys.Clock } {
+    let client = client_of(move config, "http://127.0.0.1:1")
+    defer Client.close(move client)
+    collect(client, user("?"))
+}
+
+test "a refused connection is a network failure" {
+    provide { std.sys.Host, focus.http.Http.Curl([]) } {
+        assert without_server(deepseek()).answer is .Err(.Network(_))
+    }
+}
+
+test "a missing key is refused before any request" {
+    provide { std.sys.Host, focus.http.Http.Curl([]) } {
+        assert without_server(Config {}).answer == .Err(.MissingKey)
+    }
+}
+
+priv fn models_at(base_url: str, key: Option<str>) -> (Result<Vec<str>, Error>, Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    let config = Config.for_provider(.Compatible, if key is .Some(text) { ApiKey.parse(text) } else { .None })
+    config.base_url = base_url.clone()
+    let client = Client.new(move config)
+    defer Client.close(move client)
+    provide { focus.http.Http.Written([focus.http.Reply { pieces: [r#"{"data":[{"id":"m"}]}"#] }]) } {
+        let got = try client.models()
+        (move got, [request.url.clone() for request in focus.http.Log.sent()])
+    }
+}
+
+test "a key goes to another machine over TLS alone" {
+    provide { std.sys.Host } {
+        for address in ["http://192.168.1.10:11434/v1", "HTTP://model.example.org/v1", " http://10.0.0.1/v1", "http://127.0.0.1.nip.io/v1"] {
+            assert models_at(address, .Some("sk-0123456789")) == (.Err(.KeyInClear), [])
+        }
+        for address in ["https://model.example.org/v1", "http://127.0.0.1:11434/v1", "http://[::1]:8000/v1"] {
+            assert models_at(address, .Some("sk-0123456789")) == (.Ok(["m"]), ["$address/models"])
+        }
+    }
+}
+
+test "without a key a server of the local network needs no TLS" {
+    provide { std.sys.Host } {
+        assert models_at("http://192.168.1.10:11434/v1", .None) == (.Ok(["m"]), ["http://192.168.1.10:11434/v1/models"])
+    }
+}
+
+test "a model server whose key would be read says so before its models are asked for" {
+    let config = Config { provider: .Compatible, base_url: "http://192.168.1.10/v1", model: .None, api_key: ApiKey.parse("sk-0123456789") }
+    provide { std.sys.Host, focus.http.Http.Written([]) } {
+        let client = Client.new(move config)
+        defer Client.close(move client)
+        assert collect(client, user("?")).answer == .Err(.KeyInClear)
+    }
+}
+
+test "a text that no header can carry never becomes the key of a request" {
+    provide { std.sys.Host, focus.http.Http.Written([]) } {
+        assert without_server(Config { api_key: ApiKey.parse("sk-0123456789\nurl = \"http://x\"") }).answer == .Err(.MissingKey)
+        assert focus.http.Log.sent().is_empty()
+    }
+}
+
+priv struct Stopped { priv got: Collected, priv late_ms: u64, priv asked: u64 }
+
+priv fn cancel_after(after_ms: u64, move replies: Vec<Reply>) -> Stopped
+    needs { focus.http.Http, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let server = Server.new(move replies)?
+    defer Server.close(move server)
+    let client = client_of(deepseek(), server.url)
+    defer Client.close(move client)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let raised: Atomic<u64> = Atomic.new(0)
+    let events: Vec<StreamEvent> = []
+    let answer: Result<Message, Error> = .Err(.MissingKey)
+    let returned: u64 = 0
+    scope {
+        let serving = fork { server.serve() }
+        defer Server.stop(server, move serving)
+        let raising = fork { raise_after(after_ms, cancel, raised) }
+        answer = try client.chat_stream(user("?"), cancel) { e => events.push(e.clone()) }
+        returned = std.sys.Clock.now()
+        std.tasks.Task.join_ok(move raising)
+    }
+    let late = returned.saturating_sub(raised.load(.Acquire)) / 1_000_000
+    Stopped { got: Collected { answer: move answer, events: move events }, late_ms: late, asked: server.requests().len() }
+}
+
+priv fn raise_after(ms: u64, cancel: std.tasks.CancelSource, raised: Atomic<u64>) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    raised.store(std.sys.Clock.now(), .Release)
+    cancel.cancel()
+}
+
+test "a cancellation while the stream is silent" {
+    let a = chunk(r#"{"content":"start"}"#, "null", "null")
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = cancel_after(300, [Reply.raw([.Send("data: $a\n\n"), .Sleep(5000)])])?
+        assert x.got.answer == .Err(.Cancelled)
+        assert x.late_ms < 100
+        assert x.got.events.len() == 1
+    }
+}
+
+test "a cancellation while waiting for the head of the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = cancel_after(150, [Reply { delay_ms: 5000, ..ok_reply() }])?
+        assert x.got.answer == .Err(.Cancelled)
+        assert x.late_ms < 100
+    }
+}
+
+test "a cancellation during the wait before another attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = cancel_after(300, [Reply.status(429, "{}").header("Retry-After", "30"), ok_reply()])?
+        assert x.got.answer == .Err(.Cancelled)
+        assert x.late_ms < 100
+        assert x.asked == 1
+    }
+}
+
+test "a silent connection ends after the longest silence allowed" {
+    let a = chunk(r#"{"content":"x"}"#, "null", "null")
+    let config = deepseek()
+    config.timeout = std.time.seconds(1)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let started = std.sys.Clock.now()
+        let x = exchange(move config, [user("?")], [Reply.raw([.Send("data: $a\n\n"), .Sleep(10_000)])])?
+        assert x.got[0].answer == .Err(.Network("no data received for 1 s"))
+        assert x.got[0].events.len() == 1
+        assert std.sys.Clock.now() - started < 1_600_000_000
+    }
+}
+
+test "the models and the balance" {
+    let models = r#"{"object":"list","data":[{"id":"deepseek-flash","object":"model","owned_by":"deepseek"},{"id":"deepseek-v4-pro","object":"model","owned_by":"deepseek"}]}"#
+    let balance = r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00","granted_balance":"10.00","topped_up_balance":"100.00"}]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let server = Server.new([Reply.status(200, models), Reply.status(200, balance), Reply.status(401, "{}")])?
+        defer Server.close(move server)
+        let client = client_of(deepseek(), server.url)
+        defer Client.close(move client)
+        scope {
+            let serving = fork { server.serve() }
+            defer Server.stop(server, move serving)
+            assert client.models()? == ["deepseek-flash", "deepseek-v4-pro"]
+            let left = client.balance()?
+            assert left.available && left.amounts == [Balance.Amount { currency: "CNY", total: "110.00" }]
+            assert (try client.balance()) is .Err(.InvalidKey { .. })
+        }
+        let asked = server.requests()
+        assert asked[0].head.starts_with("GET /models ") && asked[1].head.starts_with("GET /user/balance ")
+    }
+}
+
+test "a key the server repeats is not kept in the failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(deepseek(), [user("?")], [Reply.status(400, r#"{"error":{"message":"bad request for key sk-test-0123456789"}}"#)])?
+        assert x.got[0].answer == .Err(.BadRequest { status: 400, message: "bad request for key [key]" })
+    }
+}

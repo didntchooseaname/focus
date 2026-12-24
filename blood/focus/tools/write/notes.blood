@@ -1,0 +1,136 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "Create a note. Fails if the path already exists. Missing folders are created. The answer gives the etag of the new note. Send `idempotency_key` to retry safely.")
+pub struct CreateNote {
+    pub path: NotePath
+    @Arguments(about: "Complete Markdown content, frontmatter included if needed.")
+    pub content: str
+    pub keyed: Keyed
+}
+
+priv fn create_note(a: CreateNote, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    bounded(a.content, "content")?
+    let path = new_note_path(a.path.given, "path")?
+    if is_taken(t, path) {
+        fail Fault.new(.AlreadyExists, "already exists: $path. Use append_to_note or replace_in_note.", "path", "Call append_to_note or replace_in_note to change it, or choose another path.")
+    }
+    let lines = a.content.lines().len()
+    if a.keyed.dry_run == .Dry { return dry_run("create_note would create $path", "$lines line(s), ${a.content.len()} byte(s)\n") }
+    approve(Proposal { tool: "create_note", path: path.clone(), after: a.content.clone() }, cancel)?
+    done_by_vault(try Keeper.create(path, a.content), "path")?
+    "Note created: $path ($lines line(s))\nEtag: ${mark_of(t.guard, t.guard.exposure(path), a.content)}"
+}
+
+priv fn is_taken(t: Tools, path: str) -> bool needs { std.sys.Fs } {
+    t.reader.read { s => s.note_at(path) is .Some(_) } || (try std.sys.Fs.lstat(std.path.join(t.guard.root, path))) is .Ok(_)
+}
+
+@derive(Arguments)
+@Arguments(about: "Append text to the end of an existing note, on a new line. Send `if_match` when you read the note first. The answer gives the new etag.")
+pub struct AppendToNote {
+    pub path: NotePath
+    @Arguments(about: "Markdown text to append.")
+    pub content: str
+    pub keyed: Keyed
+    pub if_match: Expected = .Anything
+}
+
+priv fn append_to_note(a: AppendToNote, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    bounded(a.content, "content")?
+    let note = note_named(t, a.path, "path")?
+    let before = text_to_change(t, note, a.if_match)?
+    let done = "Appended to ${note.path}: ${a.content.lines().len()} line(s)"
+    let after = "${ended(before)}${ended(ends_as_in(before, a.content))}"
+    settle("append_to_note", t, Draft { note, before, after, done }, a.keyed.dry_run, cancel)?
+}
+
+priv fn ended(text: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "$text${ends_as_in(text, "\n")}" } }
+
+priv fn ends_as_in(note: str, text: str) -> str { if note.contains("\r\n") && !text.contains("\r") { text.replace("\n", "\r\n") } else { text.clone() } }
+
+@derive(Arguments)
+@Arguments(about: "Replace an exact piece of text in a note. Fails if `old_text` is missing or appears more than once: give enough context to make it unique. The line numbers of `read_note` are not part of the text. Always send `if_match` with the etag of the note you read, so that a change made since is not overwritten. The answer gives the new etag.")
+pub struct ReplaceInNote {
+    pub path: NotePath
+    @Arguments(about: "Current text, exactly as written.")
+    pub old_text: str
+    @Arguments(about: "Replacement text.")
+    pub new_text: str
+    pub edit: Edit
+}
+
+priv fn replace_in_note(a: ReplaceInNote, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    if a.old_text.is_empty() { fail Fault.new(.InvalidArgument, "`old_text` is empty", "old_text", "Send the text to replace as it is in the note.") }
+    bounded(a.new_text, "new_text")?
+    let note = note_named(t, a.path, "path")?
+    let before = text_to_change(t, note, a.edit.if_match)?
+    let (old, new) = (ends_as_in(before, a.old_text), ends_as_in(before, a.new_text))
+    let places = places_of(old, before, hidden_from(t, note, before)?)
+    if places.is_empty() {
+        fail Fault.new(
+            .TextNotFound
+            "text not found in ${note.path}: the comparison is exact (whitespace, line endings and case included)"
+            "old_text"
+            "Call read_note and copy the text exactly: whitespace, line endings and case count."
+        )
+    }
+    if places.len() > 1 {
+        let lines = [line_at(before, at) for at in places[..std.num.min(places.len(), 10)]]
+        fail Fault.new(
+            .AmbiguousText
+            "text appears ${places.len()} times in ${note.path} (lines ${std.text.join(["$line" for line in lines], ", ")}): add context to make it unique"
+            "old_text"
+            "Add the neighbouring lines to `old_text` so that it matches once."
+        )
+    }
+    let at = places[0]
+    let after = "${before[..at]}$new${before[at + old.len()..]}"
+    let done = "Replacement done in ${note.path}, at line ${line_at(before, at)}"
+    settle("replace_in_note", t, Draft { note, before, after, done }, a.edit.dry_run, cancel)?
+}
+
+priv fn hidden_from(t: Tools, note: Named, text: str) -> Vec<focus.redact.Redactor.Match> needs { std.sys.Fs } fails { Fault } {
+    if note.exposure == .Open { return [] }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    pieces_hidden(t.guard, text, secrets_for(mut lens, note.exposure) ?? fail unreadable_secrets(note, "path"))
+}
+
+priv fn places_of(wanted: str, text: str, hidden: [focus.redact.Redactor.Match]) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let from: u64 = 0
+    while text.find_sub_in(from, text.len(), wanted) is .Some(at) {
+        from = at + wanted.len()
+        if !hidden.any({ h => h.start < from && at < h.end }) { places.push(at) }
+    }
+    places
+}
+
+priv fn line_at(text: str, at: u64) -> u64 { std.bytes.count_byte(text[..at], '\n') + 1 }
+
+@derive(Arguments)
+@Arguments(about: "Check or uncheck the task on a line of a note and write the file. Always send `if_match` with the etag of the note you read, so that a change made since is not overwritten. The answer gives the new etag.")
+pub struct ToggleTask {
+    pub path: NotePath
+    @Arguments(about: "Line number of the task, starting at 1.", least: 1, beyond: .Refused)
+    pub line: u64
+    pub edit: Edit
+}
+
+priv fn toggle_task(a: ToggleTask, t: Tools, cancel: std.tasks.CancelToken) -> str needs { Approval, Keeper, std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let before = text_to_change(t, note, a.edit.if_match)?
+    let tasks = focus.core.parse(before).tasks
+    let none = Fault.new(.NotFound, "no task at line ${a.line} of ${note.path}", "line", "Call list_tasks with `path` to see the lines that hold a task.")
+    let task = tasks[tasks.find_index { task => task.line == a.line - 1 } ?? fail none]
+    let lines = focus.ops.lines_from(before, 0)
+    let line = lines[task.line]
+    let mark = (before.find_sub_in(line.from, line.to, "[") ?? fail none) + 1
+    let end = before.find_sub_in(mark, line.to, "]") ?? fail none
+    let after = "${before[..mark]}${if task.done { " " } else { "x" }}${before[end..]}"
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let done = "Task ${if task.done { "unchecked" } else { "checked" }}: ${note.path}:${a.line} ${line_through(mut lens, note.path, task.text)}"
+    settle("toggle_task", t, Draft { note, before, after, done }, a.edit.dry_run, cancel)?
+}

@@ -1,0 +1,54 @@
+namespace focus.ai
+
+test "names keep the characters that providers take, stay short and are never the same" {
+    provide { std.sys.Host } {
+        let names = ToolNames { taken: std.SecureMap.new()? }
+        assert names.give("my server", "read.file") == "my_server__read_file"
+        assert names.give("my server", "read file") == "my_server__read_file_2"
+        assert names.give("my server", "read_file_2") == "my_server__read_file_2_2"
+        assert names.give("my server", "read-file") == "my_server__read-file"
+        assert names.give("my server", "été 1") == "my_server___t__1"
+        let long = "x".repeat(300)
+        let first = names.give("s", long)
+        let second = names.give("s", long)
+        assert first.len() == 128 && second.len() == 128 && first != second
+        assert second.ends_with("_2")
+    }
+    assert tool_prefix("...") is .None && tool_prefix("") is .None && tool_prefix("日本") is .None
+}
+
+test "any name from a server becomes one that providers take" {
+    provide { std.sys.Host } {
+        let names = ToolNames { taken: std.SecureMap.new()? }
+        let given: Vec<str> = []
+        verify.property(verify.TrialOptions { trials: 400 }) { t =>
+            let name = names.give(t.utf8(12), t.utf8(200))
+            let bytes: [u8] = name
+            let fine = name.len() <= MAX_TOOL_NAME && bytes.all { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+            let fresh = !given.contains(name)
+            given.push(name)
+            fine && fresh
+        }
+    }
+}
+
+priv fn listed(json: str) -> Option<McpServer.Tool> fails { std.json.Bad } { std.json.decode<ToolPage.Listed>(json)?.as_tool() }
+
+test "a schema says that it is an object and loses the name of its standard" {
+    let with_standard = listed(r#"{"name":"a","inputSchema":{"$schema":"http://json-schema.org/draft-07/schema#","properties":{"x":{"type":"string"}}}}"#)?
+    assert with_standard == .Some(McpServer.Tool { name: "a", description: "", parameters: r#"{"properties":{"x":{"type":"string"}},"type":"object"}"# })
+    assert listed(r#"{"name":"b","inputSchema":null,"title":"B"}"#)? == .Some(McpServer.Tool { name: "b", description: "B", parameters: r#"{"type":"object"}"# })
+    assert listed(r#"{"name":"c","inputSchema":[1]}"#)? is .Some(tool) && tool.parameters == r#"{"type":"object"}"#
+    for nameless in [r#"{"description":"no name"}"#, r#"{"name":"..."}"#] { assert listed(nameless)? is .None }
+}
+
+test "a result becomes the text of its parts" {
+    let parts = r#"{"content":[{"type":"text","text":"a"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"resource_link","uri":"file:///x"},{"type":"resource","resource":{"uri":"u","text":"body"}},{"type":"resource","resource":{"uri":"u"}},{"type":"new"}]}"#
+    assert outcome_of(parts) == .Ok("a\n[image content not forwarded: image/png]\n[resource: file:///x]\nbody\n[binary resource: u]\n[unsupported content type new]")
+    assert outcome_of(r#"{"content":[{"type":"text","text":"x"}],"isError":true}"#) == .Error("x")
+    assert outcome_of(r#"{"content":[],"structuredContent":{"n":1}}"#) == .Ok(r#"{"n":1}"#)
+    assert outcome_of(r#"{"content":[{"type":"text","text":" "}],"structuredContent":null}"#) == .Ok(" ")
+    for strange in [r#"{"resultType":"input_required"}"#, r#"{"resultType":"other"}"#, "[]", r#"{"content":3}"#] { assert outcome_of(strange) is .Error(_) }
+    assert outcome_of("{\"content\":[{\"type\":\"text\",\"text\":\"${"é".repeat(40_000)}\"}]}") is .Ok(text)
+        && text.len() < MAX_TOOL_RESULT + 100 && text.contains("[result truncated")
+}

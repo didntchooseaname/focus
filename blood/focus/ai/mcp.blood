@@ -1,0 +1,261 @@
+namespace focus.ai
+
+@derive(Eq, std.Json)
+pub struct McpServer.Config {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
+    pub allowed_tools: Vec<str> = []
+    pub enabled: bool = true
+}
+
+impl std.Show for McpServer.Config {
+    fn show(c: Self, mut s: str) {
+        s.push("McpServer.Config { name: ${c.name}, command: ${c.command}, args: ${c.args}, env: ${c.env.keys()}, allowed_tools: ${c.allowed_tools}, enabled: ${c.enabled} }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct McpError {
+    pub server: str
+    pub problem: McpError.Problem
+}
+
+@derive(Eq, Show)
+pub enum McpError.Problem {
+    BadConfig { reason: str }
+    NotStarted { command: str, reason: str }
+    NoAnswer { method: str, within: std.time.Duration, said: str }
+    Exited { status: Option<std.sys.Exit>, said: str }
+    Protocol { reason: str }
+    Cancelled
+}
+
+pub fn McpError.message(error: McpError) -> str {
+    let told = match error.problem {
+        .BadConfig(reason) => "invalid configuration: $reason"
+        .NotStarted { command, reason } => "cannot start `$command`: $reason"
+        .NoAnswer { method, within, said } => "no response to `$method` after ${std.num.max<i64>(within.ns / 1_000_000_000, 1)} s${last_lines(said)}"
+        .Exited { status, said } => {
+            let how = match status {
+                .Some(.Code(code)) => " (exit status: $code)"
+                .Some(.Signal(number)) => " (signal: $number)"
+                .Some(.Unknown) | .None => ""
+            }
+            "the process exited$how${last_lines(said)}"
+        }
+        .Protocol(reason) => reason.clone()
+        .Cancelled => return "cancelled"
+    }
+    "MCP server \"${error.server}\": $told"
+}
+
+priv fn last_lines(said: str) -> str { if said.is_empty() { "" } else { ". Last stderr lines: $said" } }
+
+@derive(Copy)
+pub struct McpServer.Patience {
+    pub probe: std.time.Duration = std.time.seconds(5)
+    pub startup: std.time.Duration = std.time.seconds(30)
+}
+
+@derive(Eq, Show)
+pub struct McpServer.Tool {
+    pub name: str
+    pub description: str
+    pub parameters: str
+}
+
+pub struct McpServer {
+    pub config: McpServer.Config
+    pub protocol: str
+    pub instructions: Option<str>
+    pub tools: Vec<McpServer.Tool>
+    priv link: Link
+}
+
+pub const MCP_STATELESS: str = "2026-07-28"
+priv const MCP_SESSION: str = "2025-11-25"
+priv const MCP_SESSIONS: [str; 4] = [MCP_SESSION, "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const UNSUPPORTED_VERSION: i32 = -32022
+priv const MAX_TOOLS: u64 = 1000
+priv const MAX_PAGES: u64 = 50
+
+pub fn McpServer.start(config: McpServer.Config, patience: McpServer.Patience, cancel: std.tasks.CancelSource) -> McpServer
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { McpError }
+{
+    McpServer.start_in(environment_of(config), config, patience, cancel)?
+}
+
+pub fn McpServer.start_in(environment: Vec<str>, config: McpServer.Config, patience: McpServer.Patience, cancel: std.tasks.CancelSource) -> McpServer
+    needs { std.sys.Process, std.sys.Clock } fails { McpError }
+{
+    if config.fault() is .Some(reason) { fail McpError { server: config.name.clone(), problem: .BadConfig(reason) } }
+    let link = Link.start(config, environment)?
+    let server = McpServer { config: config.clone(), protocol: "", instructions: .None, tools: [], link: move link }
+    errdefer McpServer.stop(move server)
+    let until = Deadline.after(patience.startup)
+    let skills = server.greet(patience, until, cancel)?
+    if skills.tools is .Some(_) { server.learn_tools(until, cancel)? }
+    server
+}
+
+priv fn McpServer.Config.fault(config: McpServer.Config) -> Option<str> {
+    if tool_prefix(config.name) is .None { return .Some("the name must contain a letter or a digit") }
+    if config.command.trim().is_empty() { return .Some("the command is empty") }
+    if config.enabled { .None } else { .Some("the server is disabled") }
+}
+
+pub fn McpServer.stop(move server: McpServer) needs { std.sys.Process, std.sys.Clock } {
+    let McpServer { link, .. } = move server
+    Link.stop(move link)
+}
+
+@derive(std.Json)
+priv struct Meta {
+    @std.Json(rename: "io.modelcontextprotocol/protocolVersion")
+    priv version: str = MCP_STATELESS
+    @std.Json(rename: "io.modelcontextprotocol/clientInfo")
+    priv client: Meta.Client = Meta.Client {}
+    @std.Json(rename: "io.modelcontextprotocol/clientCapabilities")
+    priv capabilities: Meta.Nothing = Meta.Nothing {}
+}
+
+@derive(std.Json)
+priv struct Meta.Client { priv name: str = "focus", priv version: str = VERSION }
+
+@derive(Copy, std.Json)
+priv struct Meta.Nothing {}
+
+@derive(std.Json)
+priv struct SessionParams {
+    @std.Json(rename: "protocolVersion")
+    priv version: str = MCP_SESSION
+    priv capabilities: Meta.Nothing = Meta.Nothing {}
+    @std.Json(rename: "clientInfo")
+    priv client: Meta.Client = Meta.Client {}
+}
+
+@derive(std.Json)
+priv struct PageParams {
+    @std.Json(omit_empty)
+    priv cursor: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty)
+    priv meta: Option<Meta>
+}
+
+@derive(std.Json)
+priv struct CallParams {
+    priv name: str
+    @std.Json(raw: true)
+    priv arguments: str
+    @std.Json(rename: "_meta", omit_empty)
+    priv meta: Option<Meta>
+}
+
+@derive(std.Json)
+priv struct Skills { priv tools: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Discovery {
+    priv supported_versions: Vec<str> = []
+    priv capabilities: Skills = Skills {}
+    priv instructions: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Session {
+    priv protocol_version: str = ""
+    priv capabilities: Skills = Skills {}
+    priv instructions: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Supported { priv supported: Vec<str> = [] }
+
+priv fn McpServer.trouble(server: McpServer, reason: str) -> McpError {
+    McpError { server: server.config.name.clone(), problem: .Protocol(reason.clone()) }
+}
+
+priv fn McpServer.meta(server: McpServer) -> Option<Meta> { if server.protocol == MCP_STATELESS { .Some(Meta {}) } else { .None } }
+
+priv fn McpServer.result_of<T: std.Json>(server: McpServer, method: str, outcome: jsonrpc.Outcome) -> T fails { McpError } {
+    match outcome {
+        .Error(error) => fail server.trouble("`$method` rejected (${error.code}): ${error.message}")
+        .Result(raw) => {
+            std.json.decode<T>(raw) catch { bad => fail server.trouble("unreadable answer to `$method`: ${bad.format_in(raw)}") }
+        }
+    }
+}
+
+priv fn McpServer.greet(mut server: McpServer, patience: McpServer.Patience, until: Deadline, cancel: std.tasks.CancelSource) -> Skills
+    needs { std.sys.Clock } fails { McpError }
+{
+    let probe = try server.link.request("server/discover", std.json.encode(PageParams { meta: .Some(Meta {}) }), until.at_most(patience.probe), cancel)
+    match move probe {
+        .Ok(.Error(error)) if error.code == UNSUPPORTED_VERSION => {
+            let told: Option<Supported> = try std.json.decode<Supported>(error.data ?? "{}")
+            server.require_known((told ?? Supported {}).supported)?
+        }
+        .Ok(.Error(_)) => ()
+        .Ok(outcome) => {
+            let found: Discovery = server.result_of("server/discover", outcome)?
+            if found.supported_versions.contains(MCP_STATELESS) {
+                server.protocol = MCP_STATELESS
+                server.instructions = found.instructions.clone()
+                return found.capabilities
+            }
+            server.require_known(found.supported_versions)?
+        }
+        .Err(error) => if !(error.problem is .NoAnswer { .. }) { fail error }
+    }
+    let outcome = server.link.request("initialize", std.json.encode(SessionParams {}), until, cancel)?
+    let session: Session = server.result_of("initialize", outcome)?
+    if !is_one_of(session.protocol_version, MCP_SESSIONS) {
+        fail server.trouble("unsupported protocol version: \"${session.protocol_version}\"")
+    }
+    server.link.notify("notifications/initialized", "{}")
+    server.protocol = session.protocol_version.clone()
+    server.instructions = session.instructions.clone()
+    session.capabilities
+}
+
+priv fn McpServer.require_known(server: McpServer, versions: Vec<str>) fails { McpError } {
+    if !versions.any({ v => is_one_of(v, MCP_SESSIONS) }) {
+        fail server.trouble("unsupported protocol versions: ${std.text.join(versions, ", ")}")
+    }
+}
+
+priv fn McpServer.learn_tools(mut server: McpServer, until: Deadline, cancel: std.tasks.CancelSource)
+    needs { std.sys.Clock } fails { McpError }
+{
+    let cursor: Option<str> = .None
+    for _ in 0..MAX_PAGES {
+        let params = std.json.encode(PageParams { cursor: cursor.clone(), meta: server.meta() })
+        let outcome = server.link.request("tools/list", params, until, cancel)?
+        let page: ToolPage = server.result_of("tools/list", outcome)?
+        for listed in page.tools {
+            if server.tools.len() == MAX_TOOLS { return }
+            if listed.as_tool() is .Some(tool) { server.tools.push(tool.clone()) }
+        }
+        cursor = unless_empty(page.next_cursor.clone() ?? "")
+        if cursor is .None { return }
+    }
+}
+
+pub fn McpServer.call(mut server: McpServer, tool: str, arguments: str, within: std.time.Duration, cancel: std.tasks.CancelSource) -> ToolOutcome
+    needs { std.sys.Clock }
+{
+    let given = or_no_arguments(arguments)
+    let object = (try std.json.Value.parse(given)) is .Ok(value) && value.is_object()
+    if !object { return .Error("the arguments must be a JSON object") }
+    let params = std.json.encode(CallParams { name: tool.clone(), arguments: given, meta: server.meta() })
+    let answer = try server.link.request("tools/call", params, Deadline.after(within), cancel)
+    match move answer {
+        .Ok(.Result(raw)) => outcome_of(raw)
+        .Ok(.Error(error)) => .Error("server \"${server.config.name}\" rejected the call (${error.code}): ${error.message}")
+        .Err(error) => .Error(error.message())
+    }
+}

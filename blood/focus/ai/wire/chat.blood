@@ -1,0 +1,241 @@
+namespace focus.ai
+
+@derive(std.Json)
+priv struct Kind { @std.Json(rename: "type") priv kind: str }
+
+@derive(std.Json)
+priv struct ChatBody {
+    priv model: str
+    priv messages: Vec<ChatBody.Message>
+    priv stream: bool = true
+    priv stream_options: ChatBody.StreamOptions = ChatBody.StreamOptions {}
+    @std.Json(omit_empty)
+    priv thinking: Option<Kind>
+    @std.Json(omit_empty)
+    priv reasoning_effort: Option<str>
+    @std.Json(omit_empty)
+    priv max_tokens: Option<u32>
+    @std.Json(omit_empty)
+    priv max_completion_tokens: Option<u32>
+    @std.Json(omit_empty)
+    priv temperature: Option<f64>
+    @std.Json(omit_empty)
+    priv tools: Vec<ChatBody.Tool>
+}
+
+@derive(Copy, std.Json)
+priv struct ChatBody.StreamOptions { priv include_usage: bool = true }
+
+@derive(std.Json)
+priv struct ChatBody.Message {
+    priv role: Role
+    priv content: str
+    @std.Json(omit_empty)
+    priv reasoning_content: Option<str> = .None
+    @std.Json(omit_empty)
+    priv tool_calls: Vec<ChatBody.Call> = []
+    @std.Json(omit_empty)
+    priv tool_call_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ChatBody.Call {
+    priv id: str
+    @std.Json(rename: "type")
+    priv kind: str = "function"
+    priv function: ChatBody.Called
+}
+
+@derive(std.Json)
+priv struct ChatBody.Called { priv name: str, priv arguments: str }
+
+@derive(std.Json)
+priv struct ChatBody.Tool {
+    @std.Json(rename: "type")
+    priv kind: str = "function"
+    priv function: ToolSpec
+}
+
+priv fn chat_body(config: Config, request: ChatRequest) -> str {
+    let spec = config.provider.spec()
+    let thinks = config.effort.thinks()
+    let returned = reasoning_returned(config.provider, request.messages)
+    let (tokens, completion): (Option<u32>, Option<u32>) = match spec.budget_field {
+        .MaxTokens => (config.max_tokens, .None)
+        .MaxCompletionTokens => (.None, config.max_tokens)
+    }
+    std.json.encode(ChatBody {
+        model: config.model.clone() ?? "", max_tokens: tokens, max_completion_tokens: completion,
+        messages: [message_body(request.messages[i], returned[i]) for i in 0..request.messages.len()],
+        thinking: if spec.thinking_switch { .Some(Kind { kind: if thinks { "enabled" } else { "disabled" } }) } else { .None },
+        reasoning_effort: if spec.effort_levels && (thinks || !spec.thinking_switch) { .Some(config.effort.id()) } else { .None },
+        temperature: if spec.thinking_switch && thinks { .None } else { config.temperature },
+        tools: [ChatBody.Tool { function: tool.clone() } for tool in request.tools],
+    })
+}
+
+@derive(Copy, Eq)
+priv enum Reasoning { Returned, Kept }
+
+priv fn message_body(message: Message, reasoning: Reasoning) -> ChatBody.Message {
+    ChatBody.Message {
+        role: message.role, content: message.content.clone(), tool_call_id: message.tool_call_id.clone(),
+        reasoning_content: if reasoning is .Returned { message.reasoning.clone() } else { .None },
+        tool_calls: [ChatBody.Call { id: c.id.clone(), function: ChatBody.Called { name: c.name.clone(), arguments: c.arguments.clone() } }
+            for c in message.tool_calls],
+    }
+}
+
+priv fn reasoning_returned(provider: Provider, messages: Vec<Message>) -> Vec<Reasoning> {
+    let returned: Vec<Reasoning> = [.Kept for _ in messages]
+    if !provider.returns_reasoning() { return returned }
+    let start: u64 = 0
+    let calls = false
+    for end in 0..=messages.len() {
+        if end == messages.len() || end > start && messages[end].role == .User {
+            for i in start..end { if calls && messages[i].role == .Assistant { returned[i] = .Returned } }
+            start = end
+            calls = false
+        }
+        if end < messages.len() && !messages[end].tool_calls.is_empty() { calls = true }
+    }
+    returned
+}
+
+@derive(std.Json)
+priv struct ChatChunk {
+    priv choices: Option<Vec<ChatChunk.Choice>>
+    priv usage: Option<ChatChunk.Usage>
+    priv error: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ChatChunk.Choice { priv delta: Option<ChatChunk.Delta>, priv finish_reason: Option<str> }
+
+@derive(std.Json)
+priv struct ChatChunk.Delta {
+    priv content: Option<str>
+    priv reasoning_content: Option<str>
+    priv reasoning: Option<str>
+    priv tool_calls: Option<Vec<ChatChunk.Fragment>>
+}
+
+@derive(std.Json)
+priv struct ChatChunk.Fragment { priv index: Option<u64>, priv id: Option<str>, priv function: Option<ChatChunk.Called> }
+
+@derive(std.Json)
+priv struct ChatChunk.Called { priv name: Option<str>, priv arguments: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct ChatChunk.Usage {
+    priv prompt_tokens: Option<u32>
+    priv completion_tokens: Option<u32>
+    priv prompt_cache_hit_tokens: Option<u32>
+    priv prompt_cache_miss_tokens: Option<u32>
+    priv prompt_tokens_details: Option<ChatChunk.PromptDetails>
+    priv completion_tokens_details: Option<ChatChunk.CompletionDetails>
+}
+
+@derive(Copy, std.Json)
+priv struct ChatChunk.PromptDetails { priv cached_tokens: Option<u32> }
+
+@derive(Copy, std.Json)
+priv struct ChatChunk.CompletionDetails { priv reasoning_tokens: Option<u32> }
+
+priv fn ChatChunk.Usage.counted(u: ChatChunk.Usage) -> Usage {
+    let prompt = u.prompt_tokens ?? 0
+    let cached: Option<u32> = if u.prompt_tokens_details is .Some(details) { details.cached_tokens } else { .None }
+    let hit = u.prompt_cache_hit_tokens ?? cached ?? 0
+    Usage {
+        prompt_tokens: prompt, completion_tokens: u.completion_tokens ?? 0, cache_hit_tokens: hit,
+        cache_miss_tokens: u.prompt_cache_miss_tokens ?? prompt.saturating_sub(hit),
+        reasoning_tokens: if u.completion_tokens_details is .Some(details) { details.reasoning_tokens ?? 0 } else { 0 },
+    }
+}
+
+priv struct PendingCall { priv index: u64, priv id: str = "", priv name: str = "", priv arguments: str = "" }
+
+priv fn PendingCall.complete(call: PendingCall) -> ToolCall {
+    ToolCall {
+        id: if call.id.is_empty() { "call_${call.index}" } else { call.id.clone() }, name: call.name.clone(),
+        arguments: or_no_arguments(call.arguments),
+    }
+}
+
+pub struct ChatAccumulator {
+    priv content: str = ""
+    priv reasoning: str = ""
+    priv calls: Vec<PendingCall> = []
+    priv told: u64 = 0
+    priv finish_reason: Option<str> = .None
+    priv usage: Option<Usage> = .None
+    priv gate: Dsml.Gate = Dsml.Gate {}
+}
+
+impl Accumulator for ChatAccumulator {
+    fn finished(a: Self) -> bool { a.finish_reason is .Some(_) }
+
+    fn thinking_to_keep(_a: Self) -> Option<Thinking> { .None }
+
+    fn feed(mut a: Self, data: str, mut events: Vec<StreamEvent>) -> Accumulator.Step fails { Error } {
+        let text = data.trim()
+        if text == "[DONE]" { return .Done }
+        if text.is_empty() { return .Continue }
+        let chunk: ChatChunk = decoded(text, "invalid JSON fragment")?
+        if chunk.error is .Some(error) { fail Error.Protocol("error in the stream: ${message_of(error) ?? "error without a message"}") }
+        if chunk.usage is .Some(usage) { a.usage = .Some(usage.counted()) }
+        let choices = chunk.choices ?? []
+        if choices.is_empty() { return .Continue }
+        if choices[0].delta is .Some(delta) { a.add(delta, mut events) }
+        if choices[0].finish_reason is .Some(reason) {
+            if reason is "insufficient_system_resource" | "aborted" { fail Error.Interrupted(reason.clone()) }
+            a.finish_reason = .Some(reason.clone())
+            for i in a.told..a.calls.len() { events.push(.ToolCall(a.calls[i].complete())) }
+            a.told = a.calls.len()
+        }
+        .Continue
+    }
+
+    fn finish(move a: Self, mut events: Vec<StreamEvent>) -> Message {
+        let ChatAccumulator { content, reasoning, calls, told, finish_reason, usage, gate } = move a
+        let rest = (move gate).finish()
+        if !rest.is_empty() { events.push(.Content(move rest)) }
+        let whole = [call.complete() for call in calls]
+        if Dsml.split(content) is .Some(split) {
+            content = split.text.clone()
+            if whole.is_empty() { whole = split.calls.clone() }
+        }
+        for i in told..whole.len() { events.push(.ToolCall(whole[i].clone())) }
+        if usage is .Some(usage) { events.push(.Usage(usage)) }
+        events.push(.Done((move finish_reason) ?? "stop"))
+        Message { role: .Assistant, content: move content, reasoning: unless_empty(move reasoning), tool_calls: move whole }
+    }
+}
+
+priv fn ChatAccumulator.add(mut a: ChatAccumulator, delta: ChatChunk.Delta, mut events: Vec<StreamEvent>) {
+    let reasoning = delta.reasoning_content.clone() ?? delta.reasoning.clone() ?? ""
+    if !reasoning.is_empty() {
+        a.reasoning.push(reasoning)
+        events.push(.Reasoning(move reasoning))
+    }
+    if delta.content is .Some(text) {
+        a.content.push(text)
+        let shown = a.gate.push(text)
+        if !shown.is_empty() { events.push(.Content(move shown)) }
+    }
+    for fragment in delta.tool_calls ?? [] {
+        let index = fragment.index ?? 0
+        let at = match a.calls.find_index({ call => call.index == index }) {
+            .Some(at) => at
+            .None => {
+                a.calls.push(PendingCall { index })
+                a.calls.len() - 1
+            }
+        }
+        if fragment.id is .Some(id) { a.calls[at].id.push(id) }
+        if fragment.function is .Some(called) {
+            if called.name is .Some(name) { a.calls[at].name.push(name) }
+            if called.arguments is .Some(arguments) { a.calls[at].arguments.push(arguments) }
+        }
+    }
+}

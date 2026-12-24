@@ -1,0 +1,177 @@
+namespace focus.ai
+
+priv fn event(kind: str, data: str) -> str { if data.is_empty() { "{\"type\":\"$kind\"}" } else { "{\"type\":\"$kind\",$data}" } }
+
+priv fn text_reply(text: str) -> Reply {
+    Reply.sse([
+        event("message_start", r#""message":{"usage":{"input_tokens":1,"output_tokens":1}}"#),
+        event("content_block_start", r#""index":0,"content_block":{"type":"text","text":""}"#),
+        event("content_block_delta", "\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}"),
+        event("content_block_stop", "\"index\":0"),
+        event("message_delta", r#""delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}"#),
+        event("message_stop", ""),
+    ])
+}
+
+priv fn tool_use_reply() -> Reply {
+    Reply.sse([
+        event("message_start", r#""message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":5,"output_tokens":1}}"#),
+        event("content_block_start", r#""index":0,"content_block":{"type":"thinking","thinking":""}"#),
+        event("content_block_delta", r#""index":0,"delta":{"type":"thinking_delta","thinking":"Let me look."}"#),
+        event("content_block_delta", r#""index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}"#),
+        event("content_block_stop", "\"index\":0"),
+        event("content_block_start", r#""index":1,"content_block":{"type":"text","text":""}"#),
+        event("content_block_delta", r#""index":1,"delta":{"type":"text_delta","text":"Checking"}"#),
+        event("content_block_stop", "\"index\":1"),
+        event("content_block_start", r#""index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"search_notes","input":{}}"#),
+        event("content_block_delta", r#""index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}"#),
+        event("content_block_delta", r#""index":2,"delta":{"type":"input_json_delta","partial_json":"\"kerberos\"}"}"#),
+        event("content_block_stop", "\"index\":2"),
+        event("message_delta", r#""delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}"#),
+        event("message_stop", ""),
+    ])
+}
+
+test "a request to Anthropic has its own headers and body, and no sampling parameters" {
+    let config = claude()
+    config.temperature = .Some(0.3)
+    config.max_tokens = .Some(2000)
+    let request = ChatRequest { messages: [said(.System, "You are Focus."), said(.User, "find it")], tools: [some_tool("search_notes")] }
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [request], [tool_use_reply()])?
+        let head = x.asked[0].head.ascii_lower_str()
+        assert head.starts_with("post /messages")
+        for line in ["x-api-key: sk-ant-test-0123456789", "anthropic-version: 2026-10-21", "anthropic-beta: server-side-fallback-2026-07-01"] {
+            assert head.contains(line)
+        }
+        assert !head.contains("authorization")
+        assert x.asked[0].body == r#"{"model":"claude-opus-5-5","max_tokens":2000,"stream":true,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":[{"type":"text","text":"find it"}]}],"system":[{"type":"text","text":"You are Focus.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_notes","description":"d","input_schema":{},"eager_input_streaming":true}],"fallbacks":"default"}"#
+        let call = ToolCall { id: "toolu_1", name: "search_notes", arguments: r#"{"query":"kerberos"}"# }
+        let message = Message { role: .Assistant, content: "Checking", reasoning: .Some("Let me look."), tool_calls: [call.clone()] }
+        assert x.got[0].answer == .Ok(move message)
+        let usage = Usage { prompt_tokens: 45, cache_hit_tokens: 30, cache_miss_tokens: 15, completion_tokens: 42 }
+        assert x.got[0].events == [.Reasoning("Let me look."), .Content("Checking"), .ToolCall(move call), .Usage(usage), .Done("tool_calls")]
+    }
+}
+
+test "the thinking of a tool loop and all its results go back in one user message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let server = Server.new([tool_use_reply(), text_reply("done")])?
+        defer Server.close(move server)
+        let client = client_of(claude(), server.url)
+        defer Client.close(move client)
+        client.learn_output_limit("claude-opus-5-5", .None)
+        scope {
+            let serving = fork { server.serve() }
+            defer Server.stop(server, move serving)
+            let request = user("find it")
+            request.tools = [some_tool("search_notes")]
+            let first = collect(client, request)
+            let .Ok(answer) = first.answer.clone() else {
+                assert false
+                return
+            }
+            answer.tool_calls.push(ToolCall { id: "toolu_2", name: "read_note", arguments: "{}" })
+            request.messages.push(move answer)
+            for id in ["toolu_1", "toolu_2"] {
+                request.messages.push(Message { role: .Tool, content: "result $id", tool_call_id: .Some(id.clone()) })
+            }
+            assert collect(client, request).answer == .Ok(said(.Assistant, "done"))
+        }
+        let body = server.requests()[1].json()?
+        let messages = items_under(body, "messages")
+        assert messages.len() == 3
+        let blocks = items_under(messages[1], "content")
+        assert [text_at(b, "type") ?? "" for b in blocks] == ["thinking", "text", "tool_use", "tool_use"]
+        assert text_at(blocks[0], "signature") == .Some("sig-abc")
+        let results = items_under(messages[2], "content")
+        assert results.len() == 2 && text_at(results[1], "tool_use_id") == .Some("toolu_2")
+    }
+}
+
+test "a refusal is a failure read before any content, and an overload is retried" {
+    let refusal = Reply.sse([
+        event("message_start", r#""message":{"usage":{"input_tokens":1,"output_tokens":0}}"#),
+        event("message_delta", r#""delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}},"usage":{"output_tokens":0}"#),
+        event("message_stop", ""),
+    ])
+    let overload = Reply.status(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(claude(), [user("hi")], [move overload, move refusal])?
+        assert x.got[0].answer == .Err(.Refused("cyber"))
+        assert x.asked.len() == 2
+    }
+}
+
+test "a rejected key is told without its text, and the fallback can be turned off" {
+    let rejected = Reply.status(401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key sk-ant-test-0123456789"}}"#)
+    let config = claude()
+    config.fallbacks = false
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [user("hi"), user("hi")], [move rejected, text_reply("ok")])?
+        assert x.got[0].answer is .Err(.InvalidKey { .. })
+        assert x.got[1].answer is .Ok(_)
+        assert !x.asked[1].head.ascii_lower_str().contains("anthropic-beta") && !x.asked[1].body.contains("fallbacks")
+    }
+}
+
+test "the model list has the headers of Anthropic" {
+    let list = r#"{"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","max_input_tokens":1000000,"max_tokens":128000},{"id":"claude-haiku-5-5"}],"has_more":false}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let server = Server.new([Reply.status(200, list)])?
+        defer Server.close(move server)
+        let client = client_of(claude(), server.url)
+        defer Client.close(move client)
+        scope {
+            let serving = fork { server.serve() }
+            defer Server.stop(server, move serving)
+            assert client.models()? == ["claude-opus-5-5", "claude-haiku-5-5"]
+        }
+        let head = server.requests()[0].head.ascii_lower_str()
+        assert head.starts_with("get /models") && head.contains("x-api-key:") && head.contains("anthropic-version: 2026-10-21")
+    }
+}
+
+test "without a model, Anthropic is asked for claude-opus-5-5" {
+    let config = claude()
+    config.model = .None
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let x = exchange(move config, [user("hi")], [Reply.status(404, "{}"), text_reply("ok")])?
+        assert x.got[0].answer is .Ok(_)
+        assert text_at(x.asked[1].json()?, "model") == .Some("claude-opus-5-5")
+    }
+}
+
+priv fn asked_limits(limits: Vec<Option<u32>>, move replies: Vec<Reply>) -> (Vec<u64>, Vec<Asked>)
+    needs { focus.http.Http, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad }
+{
+    let server = Server.new(move replies)?
+    defer Server.close(move server)
+    let client = client_of(claude(), server.url)
+    defer Client.close(move client)
+    scope {
+        let serving = fork { server.serve() }
+        defer Server.stop(server, move serving)
+        for limit in limits {
+            client.config.max_tokens = limit
+            let _ = collect(client, user("hi"))
+        }
+    }
+    let asked = server.requests()
+    ([count_at(a.json()?, "max_tokens") ?? 0 for a in asked if !a.body.is_empty()], move asked)
+}
+
+test "the longest answer is bounded by what the model can give, asked once" {
+    let capacity = Reply.status(200, r#"{"id":"claude-opus-5-5","max_input_tokens":1000000,"max_tokens":32000}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let (limits, asked) = asked_limits([.None, .Some(8000)], [move capacity, text_reply("ok"), text_reply("ok")])?
+        assert asked.len() == 3 && asked[0].head.starts_with("GET /models/claude-opus-5-5")
+        assert limits == [32_000, 8_000]
+    }
+}
+
+test "the longest answer stays at 64000 when the capacity cannot be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        assert asked_limits([.None], [Reply.status(404, "{}"), text_reply("ok")])?.0 == [64_000]
+    }
+}

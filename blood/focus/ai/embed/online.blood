@@ -1,0 +1,183 @@
+namespace focus.ai
+
+pub fn Embedder.online(service: EmbedService, own_address: str, model: str, move key: Option<ApiKey>) -> Option<Embedder> {
+    let address = service.address(own_address)
+    let name = model.trim()
+    if service == .Gemini { name = (try name.strip_prefix("models/")).ok() ?? name }
+    if !service.is_online() || !is_sealed_or_here(address) || !is_model_name(name) || (service == .Gemini && name.contains("/")) { return .None }
+    let config = Config.for_provider(.Compatible, move key)
+    config.base_url = address
+    config.model = .Some(name)
+    config.timeout = EMBED_WITHIN
+    .Some(Embedder { config: move config, service })
+}
+
+@derive(std.Json)
+priv struct OnlineBody {
+    priv model: str
+    priv input: Vec<str>
+    @std.Json(omit_empty)
+    priv input_type: Option<str> = .None
+    @std.Json(omit_empty)
+    priv provider: Option<RouterRule> = .None
+}
+
+@derive(std.Json)
+priv struct RouterRule { priv data_collection: str = "deny" }
+
+@derive(std.Json)
+priv struct GeminiBody { priv requests: Vec<GeminiBody.One> }
+
+@derive(std.Json)
+priv struct GeminiBody.One {
+    priv model: str
+    priv content: GeminiBody.Content
+    @std.Json(rename: "taskType", omit_empty)
+    priv task: Option<str>
+    @std.Json(rename: "outputDimensionality", omit_empty)
+    priv numbers: Option<u32>
+}
+
+@derive(std.Json)
+priv struct GeminiBody.Content { priv parts: Vec<GeminiBody.Text> }
+
+@derive(std.Json)
+priv struct GeminiBody.Text { priv text: str }
+
+@derive(std.Json)
+priv struct GeminiReply { priv embeddings: Vec<GeminiReply.Vector> }
+
+@derive(std.Json)
+priv struct GeminiReply.Vector { priv values: Vec<f64> }
+
+priv const FIRST_GEMINI: str = "gemini-embedding-001"
+
+priv fn Embedder.online_url(e: Embedder) -> str {
+    join_url(e.config.base_url, if e.service == .Gemini { "/models/${e.model()}:batchEmbedContents" } else { "/embeddings" })
+}
+
+priv fn Embedder.online_body(e: Embedder, texts: [str], purpose: Purpose) -> str {
+    match e.service {
+        .Gemini => e.gemini_body(texts, purpose)
+        .Voyage => std.json.encode(OnlineBody { model: e.model(), input: texts.to_vec(), input_type: .Some(if purpose == .Query { "query" } else { "document" }) })
+        .OpenRouter => std.json.encode(OnlineBody { model: e.model(), input: texts.to_vec(), provider: .Some(RouterRule {}) })
+        .Here | .OpenAi | .Mistral | .Other => {
+            let lead = lead_of(e.model(), purpose)
+            std.json.encode(OnlineBody { model: e.model(), input: ["$lead$text" for text in texts] })
+        }
+    }
+}
+
+priv fn Embedder.gemini_body(e: Embedder, texts: [str], purpose: Purpose) -> str {
+    let takes_task = e.model() == FIRST_GEMINI
+    let task: Option<str> = if !takes_task { .None } else if purpose == .Query { .Some("RETRIEVAL_QUERY") } else { .Some("RETRIEVAL_DOCUMENT") }
+    let lead = if takes_task { "" } else if purpose == .Query { "task: search result | query: " } else { "title: none | text: " }
+    std.json.encode(GeminiBody { requests: [
+        GeminiBody.One { model: "models/${e.model()}", content: GeminiBody.Content { parts: [GeminiBody.Text { text: "$lead$text" }] }, task: task.clone(), numbers: e.service.spec().numbers }
+        for text in texts
+    ] })
+}
+
+priv fn Embedder.online_keys(e: Embedder) -> Vec<focus.http.Header> {
+    let .Some(key) = e.config.api_key else { return [] }
+    [if e.service == .Gemini { focus.http.Header.new("x-goog-api-key", key.expose().to_owned()) } else { focus.http.Header.new("Authorization", "Bearer ${key.expose()}") }]
+}
+
+priv fn embed_online(e: Embedder, texts: [str], purpose: Purpose, cancel: std.tasks.CancelSource) -> Vec<Vec<f32>>
+    needs { focus.http.Http, std.sys.Clock } fails { Error }
+{
+    let request = focus.http.Request {
+        url: e.online_url()
+        schemes: [.Https, .LocalHttp]
+        redirects: .Refused(e.online_keys())
+        headers: [focus.http.Header.new("Accept", "application/json")]
+        json: .Some(e.online_body(texts, purpose))
+        agent: USER_AGENT
+        silence: e.config.patience()
+        limit: MAX_VECTORS
+    }
+    let answer = request.send(cancel) catch { failure => fail error_of(failure).without_key(e.config.api_key) }
+    defer focus.http.Answer.close(move answer)
+    let text = read_all(mut answer, cancel, MAX_VECTORS)?
+    let told = Told { status: answer.status, wait: wait_in(answer, text), again: answer.field("x-should-retry") != .Some("false") }
+    if answer.status < 200 || answer.status > 299 { fail e.online_error(told, text) }
+    let read = try { if e.service == .Gemini { gemini_vectors(text, texts.len())? } else { read_vectors(text, texts.len())? } }
+    match move read {
+        .Ok(vectors) => vectors
+        .Err(why) => fail if hidden_failure(text) is .Some(status) { e.online_error(Told { status, ..told }, text) } else { why.without_key(e.config.api_key) }
+    }
+}
+
+priv fn gemini_vectors(text: str, count: u64) -> Vec<Vec<f32>> fails { Error } {
+    let reply = decoded<GeminiReply>(text, "embeddings")?
+    checked_vectors([EmbeddedText { index: .None, embedding: one.values.clone() } for one in reply.embeddings], count)?
+}
+
+@derive(Copy)
+priv struct Told { priv status: u16, priv wait: Option<std.time.Duration>, priv again: bool }
+
+priv fn hidden_failure(text: str) -> Option<u16> {
+    let whole = (try std.json.Value.parse(text)).ok()?
+    let error = whole.get_view("error")?
+    if !error.is_object() { return .None }
+    let code = if error.get_view("code") is .Some(code) { code.as_u64() ?? 0 } else { 0 }
+    .Some(if code >= 400 && code <= 599 { code.to_u16() } else { 502 })
+}
+
+priv fn Embedder.online_error(e: Embedder, told: Told, text: str) -> Error {
+    match status_error(told.status, told.wait, text, e.config.api_key) {
+        .RateLimited { message, .. } if !told.again => .InsufficientBalance(message.clone())
+        .Server { message, .. } if told.wait is .Some(_) => .RateLimited { retry_after: told.wait, message: message.clone() }
+        .BadRequest { status, message } if status == 408 => .Server { status, message: message.clone() }
+        .BadRequest { status, message } if status == 403 && e.service != .OpenRouter => .InvalidKey(message.clone())
+        .BadRequest { status, message } if status == 400 && e.service == .Gemini && text.contains("API_KEY_INVALID") => .InvalidKey(message.clone())
+        other => other.clone()
+    }
+}
+
+priv const LONGEST_WAIT: u64 = 86_400_000
+
+priv fn wait_in(answer: focus.http.Answer, text: str) -> Option<std.time.Duration> needs { std.sys.Clock } {
+    if answer.status < 400 && hidden_failure(text) is .None { return .None }
+    let told = answer.field("retry-after") ?? ""
+    let ms = millis_in(answer.field("retry-after-ms") ?? "", 1) ?? millis_in(told, 1000) ?? millis_until(told) ?? delay_in_body(text) ?? return .None
+    .Some(std.time.millis(std.num.min(ms, LONGEST_WAIT).to_i64()))
+}
+
+priv fn millis_in(text: str, unit: u64) -> Option<u64> {
+    let whole = text.skip_bytes(0) { b => std.text.is_ascii_digit(b) }
+    let rest = text[whole..].skip_bytes(0) { b => std.text.is_ascii_digit(b) || b == '.' }
+    if whole == 0 || whole + rest != text.len() { return .None }
+    let units = (try std.num.parse_u64(text[..whole])).ok() ?? LONGEST_WAIT
+    let part: u64 = if rest > 1 { unit } else { 0 }
+    .Some(units.saturating_mul(unit).saturating_add(part))
+}
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+priv fn millis_until(text: str) -> Option<u64> needs { std.sys.Clock } {
+    let parts = text.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[2].len() != 3 || parts[3].len() != 4 { return .None }
+    let place = MONTHS.find_sub_in(0, MONTHS.len(), parts[2])?
+    let month = place / 3 + 1
+    let date = (try std.time.parse_date("${parts[3]}-${if month < 10 { "0" } else { "" }}$month-${parts[1]}")).ok()?
+    let clock = [(try std.num.parse_u32(part)).ok() for part in parts[4].split(":")]
+    if clock.len() != 3 { return .None }
+    let (hour, minute, second) = (clock[0]?, clock[1]?, clock[2]?)
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let at = std.time.days_from_civil(date) * 86_400 + (hour * 3600 + minute * 60 + second).to_i64()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    .Some(if at > now { (at - now).to_u64().saturating_mul(1000) } else { 0 })
+}
+
+priv const MOST_DETAILS: u64 = 16
+
+priv fn delay_in_body(text: str) -> Option<u64> {
+    let whole = (try std.json.Value.parse(text)).ok()?
+    let details = whole.get_view("error")?.get_view("details")?
+    for i in 0..MOST_DETAILS {
+        let detail = details.at_view(i) ?? return .None
+        if detail.get_view("retryDelay") is .Some(delay) && delay.as_str() is .Some(told) && told.ends_with("s") { return millis_in(told[..told.len() - 1], 1000) }
+    }
+    .None
+}

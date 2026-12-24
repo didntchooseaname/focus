@@ -1,0 +1,243 @@
+namespace focus.mcp
+
+pub const MOST_CALLS: u64 = 16
+pub const LONGEST_LINE: u64 = 16 << 20
+
+priv const UNSUPPORTED_VERSION: i32 = -32022
+
+pub struct Server {
+    priv tools: focus.tools.Tools
+    priv access: focus.tools.Access
+    priv prompts: Vec<focus.ai.Template>
+    priv instructions: str
+    priv out: Shared<Mutex<Outlet>>
+    priv jobs: std.sync.Channel<Job>
+    priv running: Shared<Mutex<Vec<Running>>>
+}
+
+priv struct Running { priv id: jsonrpc.Id, priv source: std.tasks.CancelSource }
+
+priv struct Job {
+    priv id: jsonrpc.Id
+    priv dialect: Dialect
+    priv ask: Ask
+}
+
+priv enum Ask {
+    Call { name: str, arguments: str }
+    ListNotes { from: u64 }
+    ReadNote { uri: str }
+    Prompt { name: str, about: PromptArguments }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Session { None, Started }
+
+pub fn Server.new(move tools: focus.tools.Tools, access: focus.tools.Access, move prompts: Vec<focus.ai.Template>, move instructions: str) -> Server {
+    Server {
+        tools, access, prompts, instructions
+        out: Shared.new_mutex(Outlet.Open)
+        jobs: std.sync.Channel.new(MOST_CALLS)
+        running: Shared.new_mutex([])
+    }
+}
+
+pub fn Server.release(move s: Server) {
+    let Server { tools, out, jobs, running, .. } = move s
+    tools.release()
+    out.release_mutex()
+    jobs.release()
+    running.release_mutex_with { move left => for r in move left { r.source.close() } }
+}
+
+pub fn Server.listen(s: Server) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    defer s.jobs.close()
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(LONGEST_LINE))
+    let session = Session.None
+    loop {
+        let line = lines.next_line_bytes() catch {
+            std.io.TooLong { .. } => { s.refuse(.Null, jsonrpc.RpcError.invalid_request_msg("message too long")); return }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if line is .Some(bytes) { s.hear(bytes, mut session) } else { return }
+    }
+}
+
+pub fn Server.work(s: Server) needs { focus.tools.Around, std.sys.Stdio } {
+    std.tasks.parallel_for(MOST_CALLS) { _ =>
+        loop {
+            let job = s.jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+            s.do_job(job)
+        }
+    }
+}
+
+priv fn Server.hear(s: Server, line: [u8], mut session: Session) needs { std.sys.Stdio } {
+    if line.all({ b => b == ' ' || b == '\t' || b == '\r' }) { return }
+    let message = jsonrpc.parse_message_bytes(line) catch { why => { s.refuse(.Null, not_a_message(why)); return } }
+    match message {
+        .Request { request } => {
+            let outcome = try s.answer(request, mut session)
+            if outcome is .Err(why) { s.refuse(request.id, why) }
+        }
+        .Notification { notification } => if notification.method == "notifications/cancelled" { s.cancel(notification.params ?? "{}") }
+        .Response { .. } => ()
+    }
+}
+
+priv fn Server.answer(s: Server, request: jsonrpc.Request, mut session: Session) needs { std.sys.Stdio } fails { jsonrpc.RpcError } {
+    let id = request.id
+    let dialect = dialect_of(request)?
+    match request.method {
+        "ping" => s.reply(id, Empty {})
+        "initialize" => {
+            session = .Started
+            let asked: Greeting = params_of(request)?
+            s.reply(id, Welcome { version: agreed_version(asked.version), server: about_server(), instructions: s.instructions.clone() })
+        }
+        "server/discover" => s.reply(id, Discovery { versions: supported_versions(), instructions: s.instructions.clone(), meta: DiscoveryMeta { server: about_server() } })
+        "tools/list" | "tools/call" | "resources/list" | "resources/read" | "prompts/list" | "prompts/get" if dialect == .Session && session == .None =>
+            fail jsonrpc.RpcError.invalid_params("request without `_meta.io.modelcontextprotocol/protocolVersion` and no prior `initialize`")
+        "tools/list" => s.reply_written(id, tool_list(s.tools.offered(), s.access, dialect))?
+        "prompts/list" => s.reply(id, PromptList { prompts: prompts_of(s), result_type: result_type(dialect) })
+        "tools/call" => {
+            let asked: ToCall = params_of(request)?
+            let name = asked.name ?? fail missing("name")
+            if !s.tools.offered().any({ tool => tool.name == name }) { fail jsonrpc.RpcError.invalid_params("Unknown tool: $name") }
+            let arguments = match asked.arguments {
+                .None | .Some(.Null) => "{}"
+                .Some(given) => if given.is_object() { given.encode() } else { fail jsonrpc.RpcError.invalid_params("`arguments` must be an object") }
+            }
+            s.hand_over(id, dialect, .Call { name, arguments })?
+        }
+        "resources/list" => {
+            let asked: Page = params_of(request)?
+            s.hand_over(id, dialect, .ListNotes { from: page_start(asked.cursor)? })?
+        }
+        "resources/read" => {
+            let asked: ToRead = params_of(request)?
+            s.hand_over(id, dialect, .ReadNote { uri: asked.uri ?? fail missing("uri") })?
+        }
+        "prompts/get" => {
+            let asked: ToPrompt = params_of(request)?
+            s.hand_over(id, dialect, .Prompt { name: asked.name ?? fail missing("name"), about: asked.arguments })?
+        }
+        other => fail jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found: $other")
+    }
+}
+
+priv fn missing(parameter: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params("parameter `$parameter` is missing") }
+
+priv fn about_server() -> ServerInfo { ServerInfo { name: NAME, version: VERSION } }
+
+priv fn dialect_of(request: jsonrpc.Request) -> Dialect fails { jsonrpc.RpcError } {
+    let spoken: Spoken = params_of(request)?
+    let .Some(version) = spoken.meta.version else { return .Session }
+    if version != STATELESS {
+        fail jsonrpc.RpcError.with_data(UNSUPPORTED_VERSION, "Unsupported protocol version", NoVersion { supported: supported_versions(), requested: version })
+    }
+    .Stateless
+}
+
+priv fn params_of<P: std.Json>(request: jsonrpc.Request) -> P fails { jsonrpc.RpcError } {
+    std.json.decode<P>(request.params ?? "{}") catch {
+        std.json.Bad { field, .. } => fail jsonrpc.RpcError.invalid_params(if field is .Some(name) { "parameter `$name` has another type than expected" } else { "the parameters must be an object" })
+    }
+}
+
+priv fn page_start(given: Option<str>) -> u64 fails { jsonrpc.RpcError } {
+    let .Some(cursor) = given else { return 0 }
+    std.text.parse_u64(cursor) ?? fail jsonrpc.RpcError.invalid_params("unknown cursor: $cursor")
+}
+
+priv fn not_a_message(why: jsonrpc.Error) -> jsonrpc.RpcError {
+    if why.kind is .ParseError { jsonrpc.RpcError.new(jsonrpc.ERR_PARSE_ERROR, "invalid JSON: ${why.message}") } else { jsonrpc.RpcError.invalid_request_msg("invalid request: ${why.message}") }
+}
+
+priv fn Server.hand_over(s: Server, id: jsonrpc.Id, dialect: Dialect, move ask: Ask) fails { jsonrpc.RpcError } {
+    let taken = s.running.with_mutex { mut running =>
+        if running.any({ r => r.id == id }) { return Taken.Twice }
+        if running.len() >= MOST_CALLS { return .Full }
+        running.push(Running { id: id.clone(), source: std.tasks.CancelSource.new() })
+        .Kept
+    }
+    match taken {
+        .Twice => fail jsonrpc.RpcError.invalid_request_msg("a request with this id is in progress")
+        .Full => fail jsonrpc.RpcError.invalid_request_msg("too many calls in progress: wait for an answer")
+        .Kept => ()
+    }
+    if s.jobs.send(Job { id: id.clone(), dialect, ask }) is .Err(_) { fail jsonrpc.RpcError.internal_error("the server stops") }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Taken { Kept, Twice, Full }
+
+priv fn Server.cancel(s: Server, params: str) {
+    let .Ok(asked) = try std.json.decode<ToCancel>(params) else { return }
+    s.running.with_mutex { running => for r in running { if r.id == asked.id { r.source.cancel() } } }
+}
+
+priv fn Server.do_job(s: Server, job: Job) needs { focus.tools.Around, std.sys.Stdio } {
+    let source = s.running.with_mutex({ running => shared_source(running, job.id) }) ?? return
+    defer source.close()
+    let line = s.done(job, source.token()) catch { why => error_line(job.id, why) }
+    s.running.with_mutex { mut running => forget(mut running, job.id) }
+    if !source.is_cancelled() { put_line(s.out, line) }
+}
+
+priv fn forget(mut running: Vec<Running>, id: jsonrpc.Id) {
+    let at = running.find_index({ r => r.id == id }) ?? return
+    let done = running.remove(at) ?? return
+    done.source.close()
+}
+
+priv fn shared_source(running: [Running], id: jsonrpc.Id) -> Option<std.tasks.CancelSource> {
+    for r in running { if r.id == id { return .Some(r.source.share()) } }
+    .None
+}
+
+priv fn Server.done(s: Server, job: Job, cancel: std.tasks.CancelToken) -> std.bytes.Bytes needs { focus.tools.Around } fails { jsonrpc.RpcError } {
+    let result_type = result_type(job.dialect)
+    match job.ask {
+        .Call { name, arguments } => {
+            let outcome = try s.tools.call(name, arguments, cancel)
+            let is_error = outcome is .Err(_)
+            let text = match outcome { .Ok(text) => text, .Err(fault) => fault.json() }
+            result_line(job.id, CallResult { content: [.Text { text }], is_error, result_type })
+        }
+        .ListNotes { from } => {
+            let (resources, next) = resources_from(s, from)
+            result_line(job.id, ResourceList { resources, next, result_type })
+        }
+        .ReadNote { uri } => {
+            let text = resource_text(s, uri)?
+            result_line(job.id, ResourceRead { contents: [ResourceText { uri: uri.clone(), text }], result_type })
+        }
+        .Prompt { name, about } => {
+            let (description, text) = prompt_text(s, name, about)?
+            result_line(job.id, PromptText { description, messages: [Said { role: .User, content: .Text { text } }], result_type })
+        }
+    }
+}
+
+priv fn result_line<R: std.Json>(id: jsonrpc.Id, result: R) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, result, mut line)
+    line
+}
+
+priv fn error_line(id: jsonrpc.Id, why: jsonrpc.RpcError) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, why, mut line)
+    line
+}
+
+priv fn Server.reply<R: std.Json>(s: Server, id: jsonrpc.Id, result: R) needs { std.sys.Stdio } { put_line(s.out, result_line(id, result)) }
+
+priv fn Server.reply_written(s: Server, id: jsonrpc.Id, result: str) needs { std.sys.Stdio } fails { jsonrpc.RpcError } {
+    let line = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, result, mut line) catch { why => fail jsonrpc.RpcError.internal_error(why.message) }
+    put_line(s.out, line)
+}
+
+priv fn Server.refuse(s: Server, id: jsonrpc.Id, why: jsonrpc.RpcError) needs { std.sys.Stdio } { put_line(s.out, error_line(id, why)) }

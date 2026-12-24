@@ -1,0 +1,146 @@
+namespace focus.tools
+
+@derive(Arguments)
+@Arguments(about: "List the notes and direct subfolders of a vault folder, with the title of each note. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct ListFolder {
+    @Arguments(about: "Folder relative to the root; empty string for the root.")
+    pub path: str
+    pub start: Start
+    @Arguments(about: "Maximum number of results in the page. Default 300, at most 300.", least: 1, most: 300)
+    pub limit: u64 = 300
+}
+
+priv struct FolderRow { priv path: str, priv after: str, priv note: Option<focus.core.NoteId> = .None }
+
+priv fn list_folder(a: ListFolder, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let folder = inside_path(a.path, "path")?
+    let rows = t.reader.read { s => rows_of_folder(t, s, folder) }
+        ?? fail Fault.new(.NotFound, "folder not found: ${a.path}", "path", "Call list_folder with an empty `path` to browse from the root.")
+    if rows.is_empty() { return "${if folder.is_empty() { "(root)" } else { folder }}: empty folder" }
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let page = page_of(a.start, a.limit, rows.len())
+    let out = std.text.Builder.new()
+    for row in rows[page.from..page.to] {
+        let after = if row.note is .Some(id) { ": ${line_through(mut lens, row.path, title_of(t, id))}" } else { row.after }
+        out.push_str("${row.path}$after\n")
+    }
+    out.push_str(rest_of(page, "entries", "call list_folder on a subfolder, or search_notes with path:<folder>"))
+    out.finish()
+}
+
+priv fn rows_of_folder(t: Tools, s: focus.core.Snapshot, folder: str) -> Option<Vec<FolderRow>> {
+    let tree = s.tree()
+    let parent: Option<u64> = if folder.is_empty() {
+        .None
+    } else {
+        .Some(tree.find_index { n => n.kind == .Folder && n.reach == .Inside && s.node_path(n) == folder }?)
+    }
+    let rows: Vec<FolderRow> = []
+    let (from, to) = if parent is .Some(at) { (at + 1, tree[at].subtree_end.to_u64()) } else { (0u64, tree.len()) }
+    for node in tree[from..to] {
+        if node.parent.map({ move p => p.to_u64() }) != parent || node.reach != .Inside { continue }
+        let path = s.node_path(node).to_owned()
+        match node.kind {
+            .Folder => rows.push(FolderRow { path, after: "/ (${node.note_count} note(s))" })
+            .Note => if node.note is .Some(id) && t.guard.exposure(path).is_shown() { rows.push(FolderRow { path, after: "", note: .Some(id) }) }
+            .Attachment => if t.guard.exposure(path).is_shown() { rows.push(FolderRow { path, after: " (attachment)" }) }
+            .Other => {}
+        }
+    }
+    .Some(rows)
+}
+
+@derive(Arguments, Copy)
+@Arguments(about: "List the tags of the vault with the number of notes that carry them (descendants included), from most to least frequent. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct ListTags { pub page: Paged }
+
+priv fn list_tags(a: ListTags, t: Tools) -> str {
+    let tags = t.reader.read { s => s.tags() }
+    if tags.is_empty() { return "No tags in the vault" }
+    tags.sort_by { x, y => y.notes.cmp(x.notes).then(x.tag.cmp(y.tag)) }
+    let page = page_of(a.page.start, a.page.limit, tags.len())
+    let out = std.text.Builder.new()
+    for tag in tags[page.from..page.to] { out.push_str("#${tag.tag} (${tag.notes})\n") }
+    out.push_str(rest_of(page, "tags", "search_notes with tag:#name lists the notes of one tag"))
+    out.finish()
+}
+
+impl Argument for focus.core.Tasks {
+    fn kind() -> Kind { .Truth }
+    fn about() -> str { "Include completed tasks. Default false." }
+    fn from_json(value: std.json.Value, p: Parameter) -> focus.core.Tasks fails { Fault } { if truth(value, p)? { .OpenAndDone } else { .Open } }
+}
+
+@derive(Arguments)
+@Arguments(about: "List the checkbox tasks of the vault (`- [ ] text`) with their note and line number. Open tasks only by default. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct ListTasks {
+    pub include_done: focus.core.Tasks = .Open
+    @Arguments(about: "Restrict to one note.")
+    pub path: Option<NotePath> = .None
+    pub page: Paged
+}
+
+priv struct TaskRow { priv path: str, priv task: focus.core.TaskLine }
+
+priv fn list_tasks(a: ListTasks, t: Tools) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let only = if a.path is .Some(path) { Option.Some(note_named(t, path, "path")?.id) } else { Option<focus.core.NoteId>.None }
+    let held = t.reader.hold()
+    defer held.release()
+    let all = held.read { s => s.tasks(a.include_done) }
+    let rows = held.read { s =>
+        let rows: Vec<TaskRow> = []
+        for item in all {
+            if only is .Some(id) && id != item.note { continue }
+            let (path, exposure) = t.guard.note(s, item.note) ?? continue
+            if exposure.is_shown() { rows.push(TaskRow { path, task: item.task.clone() }) }
+        }
+        rows
+    }
+    if rows.is_empty() { return "No tasks" }
+    rows.sort_by { x, y => x.path.cmp(y.path).then(x.task.line.cmp(y.task.line)) }
+    let page = page_of(a.page.start, a.page.limit, rows.len())
+    let lens = lens_over(t.guard)
+    defer drop_lens(move lens)
+    let out = std.text.Builder.from_str("${rows.len()} task(s)\n")
+    for row in rows[page.from..page.to] {
+        out.push_str("${row.path}:${row.task.line + 1} [${if row.task.done { "x" } else { " " }}] ${line_through(mut lens, row.path, row.task.text)}\n")
+    }
+    out.push_str(rest_of(page, "tasks", "send `path` to list the tasks of one note"))
+    out.finish()
+}
+
+@derive(Arguments)
+@Arguments(about: "List the attachments (images, PDFs) that a note references.")
+pub struct ListAttachments { pub path: NotePath }
+
+priv fn list_attachments(a: ListAttachments, t: Tools) -> str needs { std.sys.Fs } fails { Fault } {
+    let note = note_named(t, a.path, "path")?
+    let files = t.reader.read { s =>
+        let files: Vec<str> = []
+        for linked in s.links(note.id) {
+            let .File(file) = linked.to else { continue }
+            let path = s.file_path(file).to_owned()
+            if t.guard.exposure(path).is_shown() && !files.contains(path) { files.push(path) }
+        }
+        files
+    }
+    if files.is_empty() { return "${note.path} references no attachments" }
+    "${files.len()} attachment(s) in ${note.path}\n${std.text.join(files, "\n")}\n"
+}
+
+@derive(Arguments, Copy)
+@Arguments(about: "List the attachments of the vault that no note references. Answers one page: when results remain, the end says how many and which `offset` to send for the next page.")
+pub struct OrphanAttachments { pub page: Paged }
+
+priv fn orphan_attachments(a: OrphanAttachments, t: Tools) -> str {
+    let files = t.reader.read { s => [s.node_path(n).to_owned() for n in s.tree() if n.kind == .Attachment && n.reach == .Inside && is_forgotten(t, s, s.node_path(n))] }
+    if files.is_empty() { return "No orphan attachments" }
+    let page = page_of(a.page.start, a.page.limit, files.len())
+    "${files.len()} attachment(s) that no note references\n${std.text.join(files[page.from..page.to].to_vec(), "\n")}\n${rest_of(page, "attachments", "")}"
+}
+
+priv fn is_forgotten(t: Tools, s: focus.core.Snapshot, path: view str) -> bool {
+    if focus.core.has_extension(path, "base") || focus.core.has_extension(path, "excalidraw") || !t.guard.exposure(path.to_owned()).is_shown() { return false }
+    if s.file_at(path) is .Some(file) { !s.is_used(file) } else { false }
+}

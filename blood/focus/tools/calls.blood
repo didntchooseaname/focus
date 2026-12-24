@@ -1,0 +1,70 @@
+namespace focus.tools
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub parameters: Vec<Parameter>
+    pub family: Family
+    pub access: Access
+}
+
+@derive(Copy, Eq, Show)
+pub enum Family {
+    Notes
+    Vault
+    Engagements
+    Window
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Read
+    Both
+    Write
+}
+
+pub fn Tool.schema(t: Tool) -> str { schema_of(t.parameters) }
+
+pub fn Tool.takes(t: Tool, argument: str) -> bool { t.parameters.any { p => p.name == argument } }
+
+@derive(Copy)
+priv struct CallAttrs { priv family: Family = .Notes, priv access: Access = .Read }
+
+@deriver(derive_calls, attrs: CallAttrs, uses: [Arguments, Family, Access])
+pub trait Calls {
+    fn tools() -> Vec<Tool>
+    fn read(name: str, given: std.json.Value) -> Option<Self> fails { Fault }
+}
+
+@budget(max_steps: 4000000)
+priv fn derive_calls(s: std.meta.Schema) -> std.meta.DerivePlan {
+    calls_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn calls_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "Calls is derived for an enum" }
+    }
+    let b = std.meta.builder(s)
+    let arguments = std.meta.declared_use(s, "focus.tools.Arguments")?
+    let given = std.meta.param(mut b, 1)
+    let tools: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if v.fields.len() != 1 { fail std.meta.Refused { field: v.name.clone(), reason: "a call holds the record of its arguments" } }
+        let (name, ty) = (std.text.camel_case(v.name, '_'), v.fields[0].ty)
+        let family = std.meta.enum_unit(mut b, std.meta.declared_use(s, "focus.tools.Family")?, std.meta.attr_variant(v.attrs, "family")? ?? "Notes")
+        let access = std.meta.enum_unit(mut b, std.meta.declared_use(s, "focus.tools.Access")?, std.meta.attr_variant(v.attrs, "access")? ?? "Read")
+        tools.push(quote {
+            focus.tools.Tool { name: $name, description: $arguments.about::<$ty>(), parameters: $arguments.parameters::<$ty>(), family: $family, access: $access }
+        })
+        let call = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: "0", value: quote { $arguments.read::<$ty>($given)? } }])
+        arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, name), quote { Option.Some { value: $call } }))
+    }
+    let name = std.meta.param(mut b, 0)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "tools", overflow: .Default, body: quote { [..$tools] } }
+        std.meta.ImplFn { name: "read", overflow: .Default, body: quote { match $name { ..$arms, _ => Option.None } } }
+    ])
+}

@@ -1,0 +1,110 @@
+namespace focus.ai
+
+priv fn talk(id: str, updated: u64) -> Conversation {
+    Conversation {
+        id: id.clone(), title: "Title $id", updated, model: "deepseek-flash"
+        messages: [said(.User, "Hello"), Message { role: .Assistant, content: "Hi ```x```", reasoning: .Some("thinking it over") }]
+        usage: Usage { prompt_tokens: 10, completion_tokens: 5 }
+    }
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+test "conversations are saved, listed from the last changed, read and removed" {
+    provide { std.sys.MemFs } {
+        let all = Conversations { folder: "/data/focus/ai" }
+        assert all.list().is_empty()
+        let kept: Vec<(str, u64)> = [("a", 100), ("b", 200), ("c", 200)]
+        for (id, updated) in kept { all.save(talk(id, updated))? }
+        let ids: Vec<str> = [s.id.clone() for s in all.list()]
+        assert ids == ["b", "c", "a"]
+        assert all.load("a")? == talk("a", 100)
+        all.delete("a")?
+        all.delete("a")?
+        assert all.list().len() == 2
+    }
+}
+
+test "an identifier cannot leave the folder" {
+    provide { std.sys.MemFs } {
+        let all = Conversations { folder: "/data" }
+        for id in ["../x", "a/b", "", ".", "a\0b", "é", "x".repeat(129)] {
+            let refused = try {
+                let _ = all.load(id)?
+                false
+            } catch {
+                Conversation.Problem.BadId(named) => named == id
+                Conversation.Problem.Unreadable(_) | Conversation.Problem.Disk(_) => false
+            }
+            assert refused
+        }
+    }
+}
+
+test "a file that is not a conversation is left out of the list" {
+    provide { std.sys.MemFs } {
+        let all = Conversations { folder: "/data" }
+        all.save(talk("ok", 1))?
+        std.sys.Fs.write("/data/broken.json", b"{".to_vec())?
+        focus.private.write_file("/data/copy.json", std.json.encode(talk("ok", 1)))?
+        std.sys.Fs.write("/data/notes.txt", b"x".to_vec())?
+        assert all.list() == [Conversation.Summary { id: "ok", title: "Title ok", updated: 1 }]
+    }
+}
+
+test "a conversation saved by an older version is read" {
+    let old = r#"{"id":"x","title":"T","updated":5,"model":"m","messages":[{"role":"user","content":"q"},{"role":"assistant","content":"","reasoning":"r","tool_calls":[{"id":"1","name":"list_tags","arguments":"{}"}]},{"role":"tool","content":"t","tool_call_id":"1"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"reasoning_tokens":0,"cache_hit_tokens":0,"cache_miss_tokens":1}}"#
+    let read = std.json.decode<Conversation>(old)?
+    assert read.messages[1].tool_calls[0].name == "list_tags" && read.usage.cache_miss_tokens == 1
+    assert std.json.encode(read) == old
+}
+
+test "a conversation becomes a note" {
+    let c = talk("a", 1_794_000_000)
+    c.messages.push(Message { role: .Assistant, tool_calls: [ToolCall { id: "1", name: "list_tags", arguments: "{}" }] })
+    c.messages.push(Message { role: .Tool, content: "a\n````\nb\n", tool_call_id: .Some("1") })
+    c.messages.push(said(.System, "hidden"))
+    assert c.to_markdown() == r#"# Title a
+
+Model: deepseek-flash. Last updated: 2026-11-06 21:20 UTC.
+Tokens: 10 input of which 0 cached, 5 output.
+
+## Question
+
+Hello
+
+## Answer
+
+> [!note]- Reasoning
+> thinking it over
+
+Hi ```x```
+
+## Answer
+
+Tool call `list_tags`:
+
+```
+{}
+```
+
+Result of tool call `1`:
+
+`````
+a
+````
+b
+`````
+"#
+}
+
+test "conversations are for their owner only" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("focus-ai-")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let all = Conversations { folder: place.join("a/b")? }
+        all.save(talk("20261112-000000", 1))?
+        assert mode_of(place.join("a")?)? == 0o700 && mode_of(all.folder)? == 0o700
+        assert mode_of(place.join("a/b/20261112-000000.json")?)? == 0o600
+    }
+}

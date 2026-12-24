@@ -1,0 +1,105 @@
+namespace focus.ai
+
+priv const MAX_REASON: u64 = 300
+
+priv fn status_error(status: u16, retry_after: Option<std.time.Duration>, body: str, key: Option<ApiKey>) -> Error {
+    let value: Option<std.json.Value> = try std.json.Value.parse(body)
+    let message = in_one_line(hidden(reason_in(value) ?? "", key))
+    match status {
+        401 => .InvalidKey(message)
+        402 => .InsufficientBalance(message)
+        429 if is_out_of_credit(value) => .InsufficientBalance(message)
+        429 => .RateLimited { retry_after, message }
+        code if code >= 500 && code <= 599 => .Server { status, message }
+        _ => {
+            let sent = if message.is_empty() { in_one_line(hidden(body, key)) } else { message }
+            .BadRequest { status, message: if sent.is_empty() { "empty response body" } else { sent } }
+        }
+    }
+}
+
+priv fn hidden(text: str, key: Option<ApiKey>) -> str { if key is .Some(secret) { secret.hidden_in(text) } else { text.clone() } }
+
+priv fn reason_in(body: Option<std.json.Value>) -> Option<str> {
+    let .Some(value) = body else { return .None }
+    let one: view std.json.Value = if value.at_view(0) is .Some(first) { first } else { value }
+    if one.get_view("error") is .Some(error) && message_of(error) is .Some(text) { return .Some(text) }
+    if one.get_view("detail") is .Some(detail) && detail.as_str() is .Some(text) { return .Some(text) }
+    message_of(one)
+}
+
+priv fn is_out_of_credit(body: Option<std.json.Value>) -> bool {
+    let .Some(value) = body else { return false }
+    let .Some(error) = value.get_view("error") else { return false }
+    ["code", "type"].any { name => error.get_view(name) is .Some(word) && word.as_str() == .Some("insufficient_quota") }
+}
+
+priv fn in_one_line(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if c <= ' ' || c == '\u{7F}' || c >= '\u{80}' && c <= '\u{9F}' || c == '\u{2028}' || c == '\u{2029}' { gap = true; continue }
+        if c >= '\u{202A}' && c <= '\u{202E}' || c >= '\u{2066}' && c <= '\u{2069}' { continue }
+        if count >= MAX_REASON { return "$out…" }
+        if gap && !out.is_empty() { out.push(" "); count += 1 }
+        gap = false
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+priv fn message_of(error: std.json.Value) -> Option<str> {
+    if error.get_view("message") is .Some(message) { message.as_str() } else { error.as_str() }
+}
+
+@derive(std.Json)
+priv struct ModelList { priv data: Vec<std.json.Value> }
+
+priv fn parse_models(text: str) -> Vec<str> fails { Error } {
+    let list: ModelList = decoded(text, "model list")?
+    let models: Vec<str> = []
+    for model in list.data {
+        let .Some(id) = model.get_view("id") else { continue }
+        let .Some(id) = id.as_str() else { continue }
+        if speaks_chat(model) && !is_free(model, id) { models.push(id.clone()) }
+    }
+    models
+}
+
+priv fn speaks_chat(model: std.json.Value) -> bool {
+    let .Some(apis) = model.get_view("api") else { return true }
+    !apis.is_object() || apis.get_view("chat-completions") is .Some(_)
+}
+
+priv fn is_free(model: std.json.Value, id: str) -> bool {
+    id.ends_with("-free") || model.get_view("go") is .None && costs_nothing(model, "input") && costs_nothing(model, "output")
+}
+
+priv fn costs_nothing(model: std.json.Value, way: str) -> bool {
+    value_at(model, ["cost", "text", way.clone(), "price"]) is .Some(price) && price.as_f64() == .Some(0.0)
+}
+
+priv fn value_at(v: std.json.Value, path: [str]) -> Option<view std.json.Value> from { v } {
+    if path.is_empty() { return .Some(v) }
+    value_at(v.get_view(path[0])?, path[1..])
+}
+
+priv fn items_under(v: std.json.Value, name: str) -> Vec<view std.json.Value> from { v } {
+    let items: Vec<view std.json.Value> = []
+    let .Some(found) = v.get_view(name) else { return items }
+    while found.at_view(items.len()) is .Some(item) {
+        let kept: view std.json.Value = item
+        items.push(kept)
+    }
+    items
+}
+
+@derive(Copy, std.Json)
+priv struct ModelLimits { priv max_tokens: Option<u32> }
+
+priv fn parse_output_limit(text: str) -> Option<u32> {
+    let limits = (try std.json.decode<ModelLimits>(text)).ok()?
+    if limits.max_tokens == .Some(0) { .None } else { limits.max_tokens }
+}

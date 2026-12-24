@@ -1,0 +1,207 @@
+namespace focus.settings
+
+priv const FORMAT: str = "focus-settings"
+priv const FORMAT_VERSION: u64 = 1
+
+@derive(Eq, Show)
+pub struct Export {
+    pub text: str
+    pub cut: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotAnExport {}
+
+@derive(Eq, Show)
+pub struct Imported {
+    pub taken: u64
+    pub refused: Vec<Refused>
+}
+
+priv const CARRIED: Vec<str> = ["general.update_skipped", "appearance.hatch", "appearance.editor_font", "editor.edit_in_place", "ai.provider_reviewed", "ai.actions", "ai.servers", "ai.endpoints", "shortcuts.overrides"]
+
+priv fn Entry.is_carried(e: Entry) -> bool { e.shown is .Some(_) || CARRIED.contains(e.was) }
+
+pub fn exported(settings: Settings, vault: Option<VaultSettings>, redactor: focus.redact.Redactor) -> Export {
+    let all = carried(settings)
+    if vault is .Some(v) { all.append_move(carried(v)) }
+    for provider in focus.ai.PROVIDERS {
+        let endpoint = settings.ai.endpoint(provider)
+        let (address, model) = endpoint_names(provider)
+        all.push((address, json_text(endpoint.address())))
+        all.push((model, json_text(endpoint.model_name() ?? "")))
+    }
+    let cut: Vec<str> = []
+    let members: Vec<(str, std.json.Value)> = []
+    for (name, value) in all {
+        let clean = without_hidden(value, redactor)
+        if clean != value { cut.push(name.clone()) }
+        members.push((name.clone(), clean))
+    }
+    let doc = json_object([("format", json_text(FORMAT)), ("version", std.json.Value.from_u64(FORMAT_VERSION)), ("settings", json_object(members))])
+    Export { text: "${std.json.encode_pretty(doc)}\n", cut }
+}
+
+priv fn endpoint_names(provider: focus.ai.Provider) -> (str, str) {
+    if provider is .DeepSeek { return ("ai.base_url", "ai.model") }
+    let id = provider.spec().id
+    ("ai.$id.base_url", "ai.$id.model")
+}
+
+priv fn carried<T: Section>(x: T) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let (entries, held) = (T.entries(), T.held(x))
+    for at in 0..entries.len() {
+        let e = entries[at]
+        match e.was {
+            "ai.reply_language" => {
+                let (reply, fixed) = reply_in_document(held_place(held[at], e.control))
+                out.push((e.was.clone(), std.json.Value.from_u64(reply)))
+                out.push((FIXED_REPLY_NAME, std.json.Value.from_u64(fixed)))
+            }
+            "ai.actions" => out.push(("ai.actions_json", json_text(held[at].encode())))
+            "ai.servers" => out.push(("ai.mcp_json", json_text(blank_servers(held[at]).encode())))
+            "shortcuts.overrides" => out.push((e.was.clone(), json_text(shortcuts_as_before(held[at]).encode())))
+            _ => if e.is_carried() && e.control is .Some(control) { out.push((e.was.clone(), shown_json(value_shown(held[at], control), control))) }
+        }
+    }
+    out
+}
+
+priv const FIXED_REPLY: u64 = 2
+priv const QUESTION_REPLY: u64 = 3
+priv const FIXED_REPLY_NAME: str = "ai.reply_language_fixed"
+
+priv fn reply_in_document(place: u64) -> (u64, u64) {
+    if place == 0 { (QUESTION_REPLY, 0) } else if place > FIXED_REPLY { (FIXED_REPLY, place - FIXED_REPLY - 1) } else { (place - 1, 0) }
+}
+
+priv fn reply_in_window(reply: u64, fixed: u64) -> Option<u64> {
+    if reply == QUESTION_REPLY { .Some(0) } else if reply == FIXED_REPLY { .Some(FIXED_REPLY + 1 + fixed) } else if reply < FIXED_REPLY { .Some(reply + 1) } else { .None }
+}
+
+priv fn held_place(held: std.json.Value, control: Option<Control>) -> u64 {
+    if control is .Some(c) && value_shown(held, c) is .Choice(at) { at } else { 0 }
+}
+
+priv fn shown_json(value: Value, control: Control) -> std.json.Value {
+    match value {
+        .Toggle(on) => .Bool { value: on }
+        .Choice(at) => std.json.Value.from_u64(at)
+        .Number(n) => json_number(n)
+        .Text(text) => json_text(if control is .Lines { commas } && commas { text.replace("\n", ", ") } else { text })
+    }
+}
+
+priv fn shortcuts_as_before(held: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    for shortcut in items_in(held) {
+        let command = (member_at(shortcut, ["command"]) ?? .Null).as_str() ?? continue
+        members.push((command, member_at(shortcut, ["keys"]) ?? json_list([])))
+    }
+    json_object(members)
+}
+
+priv fn without_hidden(value: std.json.Value, redactor: focus.redact.Redactor) -> std.json.Value {
+    let text = value.as_str() ?? return value.clone()
+    let inner: std.json.Value = if text.starts_with("[") || text.starts_with("{") { (try std.json.Value.parse(text)).ok() ?? .Null } else { .Null }
+    if inner.is_null() { return json_text(masked(text, redactor)) }
+    json_text(each_text(inner, { words => masked(words, redactor) }).encode())
+}
+
+priv fn masked(text: str, redactor: focus.redact.Redactor) -> str {
+    redactor.mask(text, focus.redact.Redactor.Options { secrets: true, ip_addresses: false, hostnames: false }, [], "")
+}
+
+priv fn each_text(value: std.json.Value, change: str -> str) -> std.json.Value {
+    match value {
+        .Str { value: text } => json_text(change(text))
+        .List { .. } => json_list([each_text(item, change) for item in items_in(value)])
+        .Object { .. } => json_object([(name.clone(), each_text(held, change)) for (name, held) in members_in(value)])
+        _ => value.clone()
+    }
+}
+
+pub fn imported(text: str, mut settings: Settings, mut vault: Option<VaultSettings>) -> Imported fails { NotAnExport } {
+    let doc = (try std.json.Value.parse(text)).ok() ?? fail NotAnExport {}
+    let is_ours = member_at(doc, ["format"]) == .Some(json_text(FORMAT)) && (member_at(doc, ["version"]) ?? .Null).as_u64() == .Some(FORMAT_VERSION)
+    let values = member_at(doc, ["settings"]) ?? fail NotAnExport {}
+    if !is_ours || !values.is_object() { fail NotAnExport {} }
+    let left = Arrivals { values: members_in(values) }
+    left.read(mut settings)
+    left.read_endpoints(mut settings)
+    if move std.mem.take(mut vault) is .Some(v) {
+        left.read(mut v)
+        vault = .Some(v)
+    }
+    for (name, _) in left.values { left.refused.push(Refused { key: name.clone(), value: "", why: .Kind }) }
+    Imported { taken: left.taken, refused: left.refused }
+}
+
+priv struct Arrivals {
+    priv values: Vec<(str, std.json.Value)>
+    priv taken: u64 = 0
+    priv refused: Vec<Refused> = []
+}
+
+priv fn Arrivals.pick(mut left: Arrivals, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let rest: Vec<(str, std.json.Value)> = []
+    for (key, value) in left.values { if key == name { found = .Some(value.clone()) } else { rest.push((key.clone(), value.clone())) } }
+    left.values = move rest
+    found
+}
+
+priv fn Arrivals.read<T: Section + std.Clone>(mut left: Arrivals, mut into: T) {
+    let entries = Section.entries<T>()
+    for at in 0..entries.len() {
+        let e = entries[at]
+        if !e.is_carried() { continue }
+        let (name, value) = left.arrived(e) ?? continue
+        let odd: Vec<Refused> = []
+        let changed = into.clone()
+        Section.put(mut changed, at, value, mut odd) catch { why => odd.push(Refused { key: "", value: value.encode(), why }) }
+        let is_whole = odd.is_empty() || (e.shown is .None && !odd[0].key.is_empty())
+        if is_whole {
+            into = move changed
+            left.taken += 1
+        }
+        for o in odd { left.refused.push(Refused { key: "$name${o.key}", value: if e.secret { "" } else { o.value.clone() }, why: o.why }) }
+    }
+}
+
+priv fn Arrivals.arrived(mut left: Arrivals, e: Entry) -> Option<(str, std.json.Value)> {
+    match e.was {
+        "ai.endpoints" => .None
+        "ai.actions" => .Some(("ai.actions_json", inner_json(left.pick("ai.actions_json")?)))
+        "ai.servers" => .Some(("ai.mcp_json", blank_servers(inner_json(left.pick("ai.mcp_json")?))))
+        "shortcuts.overrides" => .Some((e.was.clone(), old_shortcuts(inner_json(left.pick(e.was)?))))
+        "ai.reply_language" => {
+            let fixed = (left.pick(FIXED_REPLY_NAME) ?? .Null).as_u64() ?? 0
+            let reply = left.pick(e.was)?
+            let place = reply_in_window(reply.as_u64() ?? return .Some((e.was.clone(), reply)), fixed) ?? return .Some((e.was.clone(), reply))
+            .Some((e.was.clone(), as_now(std.json.Value.from_u64(place), e.control)))
+        }
+        _ => .Some((e.was.clone(), as_now(left.pick(e.was)?, e.control)))
+    }
+}
+
+priv fn Arrivals.read_endpoints(mut left: Arrivals, mut settings: Settings) {
+    let rows = rows<Endpoint>()
+    for provider in focus.ai.PROVIDERS {
+        let endpoint = settings.ai.endpoint(provider)
+        let (address, model) = endpoint_names(provider)
+        for row in rows {
+            let is_address = row.key == "base_url"
+            let name = if is_address { address } else { model }
+            let given = left.pick(name) ?? continue
+            let usual: Option<str> = if is_address { .Some(provider.spec().base_url) } else { provider.default_model() }
+            let text = if given.as_str() == usual { "" } else { given.as_str() ?? { left.refused.push(Refused { key: name.clone(), value: given.encode(), why: .Kind }); continue } }
+            try {
+                row.set(mut endpoint, .Text(text.clone()))?
+                left.taken += 1
+            } catch { why => left.refused.push(Refused { key: name.clone(), value: text.clone(), why }) }
+        }
+        settings.ai.set_endpoint(endpoint)
+    }
+}

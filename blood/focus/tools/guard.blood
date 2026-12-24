@@ -1,0 +1,144 @@
+namespace focus.tools
+
+@derive(Eq, Show)
+pub enum Exposure {
+    Open
+    Masked(Option<str>)
+    Secret
+    Outside
+}
+
+pub struct Guard {
+    priv root: str
+    priv engagements: Option<str>
+    priv hidden: Option<str>
+    priv secrets: focus.ops.Secrets
+    priv redactor: Shared<focus.redact.Redactor>
+    priv key: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum Guard.Error {
+    NoVault(std.sys.IoError)
+    NoKey
+    NoForms
+}
+
+pub fn Guard.new(root: str, engagements: Option<str>, secrets: focus.ops.Secrets) -> Guard
+    needs { std.sys.Fs, std.sys.Random } fails { Guard.Error } {
+    let real = std.sys.Fs.resolve(root) catch { why => fail .NoVault(why) }
+    let key = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .NoKey }
+    let redactor = focus.redact.Redactor.new() catch {
+        std.os.Errno { .. } => fail .NoKey
+        regex.Refused { .. } => fail .NoForms
+    }
+    let guard = Guard { root: real, engagements: .None, hidden: .None, secrets, redactor: Shared.new(redactor), key }
+    if engagements is .Some(given) {
+        let folder = resolved(std.path.normalize(std.path.join(guard.root, given)))
+        if secrets == .Hidden { guard.hidden = within(guard.root, folder) }
+        guard.engagements = .Some(folder)
+    }
+    guard
+}
+
+pub fn Guard.share(g: Guard) -> Guard {
+    Guard { root: g.root.clone(), engagements: g.engagements.clone(), hidden: g.hidden.clone(), secrets: g.secrets, redactor: g.redactor.share(), key: g.key.clone() }
+}
+
+pub fn Guard.release(move g: Guard) {
+    let Guard { redactor, .. } = move g
+    redactor.release()
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)).ok() is .Some(real) { return real }
+    let (.Some(above), .Some(name)) = (std.path.parent_view(path), std.path.file_name_view(path)) else { return path.clone() }
+    std.path.join(resolved(above.to_owned()), name.to_owned())
+}
+
+priv fn within(folder: str, path: str) -> Option<str> {
+    if path == folder || folder.is_empty() { return .Some(path[folder.len()..].clone()) }
+    if path.starts_with("$folder/") { .Some(path[folder.len() + 1..].clone()) } else { .None }
+}
+
+pub fn Guard.exposure(g: Guard, path: str) -> Exposure {
+    let inner = within(g.hidden ?? return .Open, path) ?? return .Open
+    if inner.split("/").any({ name => std.text.eq_ignore_ascii_case(name, "loot") }) { return .Secret }
+    let end = inner.skip_bytes(0) { b => b != '/' }
+    if end == inner.len() { return .Masked(.None) }
+    .Masked(.Some(path[..path.len() - inner.len() + end].clone()))
+}
+
+priv fn exposure_behind(g: Guard, path: str) -> Exposure needs { std.sys.Fs } {
+    let told = g.exposure(path)
+    if g.hidden is .None || !told.is_shown() { return told }
+    let whole = std.path.join(g.root, path)
+    let real = (try std.sys.Fs.resolve(whole)).ok() ?? return told
+    if real == whole { return told }
+    let behind = g.exposure(within(g.root, real) ?? return .Outside)
+    if behind == .Open || behind == told { return told }
+    if told == .Open { behind } else { .Secret }
+}
+
+priv fn mark_of(g: Guard, exposure: Exposure, text: str) -> str {
+    if exposure == .Open { return etag(text) }
+    std.enc.hex_32(std.crypto.hmac_sha256(g.key, std.bytes.of_str(text)))[..ETAG].clone()
+}
+
+pub fn Guard.note(g: Guard, s: focus.core.Snapshot, id: focus.core.NoteId) -> Option<(str, Exposure)> {
+    let note = s.note(id)?
+    let exposure = if note.outside { Exposure.Outside } else { g.exposure(note.path) }
+    .Some((note.path, exposure))
+}
+
+pub fn Exposure.is_shown(e: Exposure) -> bool { e is .Open | .Masked(_) }
+
+pub fn Guard.shown_path(g: Guard, s: focus.core.Snapshot, id: focus.core.NoteId) -> Option<str> {
+    let (path, exposure) = g.note(s, id)?
+    if exposure.is_shown() { .Some(path) } else { .None }
+}
+
+priv const TELLING: [str; 16] = [
+    "PASS", "PWD", "SECRET", "TOKEN", "HASH", "NTLM", "KEY", "CRED", "AUTH", "COOKIE", "SESSION", "BEARER", "JWT", "PRIVATE", "SEED", "PIN"
+]
+
+pub fn tells_a_secret(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name[..].clone())
+    TELLING.any { word => upper.contains(word) }
+}
+
+priv fn pieces_hidden(g: Guard, text: str, secrets: [str]) -> Vec<focus.redact.Redactor.Match> {
+    let only_secrets = focus.redact.Redactor.Options { ip_addresses: false, hostnames: false }
+    let pieces = g.redactor.with { r => r.hidden(text, only_secrets, secrets) }
+    for line in focus.ops.lines_from(text, 0) {
+        if named_secret(text[line.from..line.to]) is .Some((from, to)) {
+            pieces.push(focus.redact.Redactor.Match { start: line.from + from, end: line.from + to, kind: .Secret, priority: 0 })
+        }
+    }
+    focus.redact.apart(focus.redact.outermost(mut pieces))
+}
+
+priv fn named_secret(line: view str) -> Option<(u64, u64)> {
+    let name = line.skip_bytes(0) { b => b != ':' && b != '=' }
+    if name == line.len() || !tells_a_secret(line[..name]) { return .None }
+    let plain = line.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b is '_' | '-' | ' ' | '\t' | '*' | '`' | '>' | '+' }
+    if plain < name { return .None }
+    let from = line.skip_bytes(name + 1) { b => b is ' ' | '\t' | '*' | '`' }
+    let to = line.rskip_bytes(line.len()) { b => b is ' ' | '\t' | '\r' }
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+pub fn Guard.mask(g: Guard, text: str, secrets: [str]) -> str { focus.redact.with_mask(text, pieces_hidden(g, text, secrets), focus.ops.MASKED) }
+
+priv fn escaped(text: str) -> str {
+    let out = text.clone()
+    for sign in ["\\", ".", "+", "*", "?", "(", ")", "[", "]", "{", "}", "^", "$", "|"] { out = out.replace(sign, "\\$sign") }
+    out
+}
+
+pub fn Guard.without_secrets(g: Guard, move query: focus.search.Node) -> focus.search.Node {
+    let folder = g.hidden ?? return query
+    let above = if folder.is_empty() { "" } else { "${escaped(folder)}/" }
+    let hidden = focus.search.Node.Term { field: .Path, pattern: .Regex("^$above(?:.*/)?(?i:loot)(?:/|$)") }
+    .And([query, .Not(Box.new(hidden))])
+}
