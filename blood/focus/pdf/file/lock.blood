@@ -1,0 +1,202 @@
+namespace focus.pdf
+
+@derive(Copy, Eq)
+priv enum Cipher {
+    None
+    Rc4
+    Aes
+    AesWhole
+}
+
+priv struct Lock {
+    priv key: Vec<u8>
+    priv texts: Cipher
+    priv streams: Cipher
+}
+
+priv const FILL: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+]
+
+pub fn Document.unlock(mut d: Document, t: Trailer, password: str) fails { Refusal } {
+    let dict = d.under(t.dict, "Encrypt")
+    if dict is .Null { return }
+    if !d.is_under(dict, "Filter", "Standard") { fail .UnknownCipher }
+    let version = d.count_under(dict, "V") ?? 0
+    let (texts, streams): (Cipher, Cipher) = match version {
+        1 | 2 | 3 => (.Rc4, .Rc4)
+        4 | 5 => (d.cipher_of(dict, "StrF"), d.cipher_of(dict, "StmF"))
+        _ => fail .UnknownCipher
+    }
+    if texts == .None && streams == .None { return }
+    let revision = d.count_under(dict, "R") ?? 0
+    let size = d.key_size(dict, version, texts, streams)
+    let key = if version == 5 { d.long_key(dict, revision, password) } else { d.short_key(t, dict, size, revision, password) }
+    if key is .None && version < 5 { key = d.short_key(t, dict, size, revision, one_byte_each(password)) }
+    d.lock = .Some(Lock { key: key ?? fail .Protected, texts, streams })
+    let own = d.link_under(t.dict, "Encrypt")
+    for i in 0..d.known.len() { if own != .Some(i.to_u32()) { d.known[i] = .Unread } }
+}
+
+priv fn Document.key_size(mut d: Document, dict: Obj, version: u64, texts: Cipher, streams: Cipher) -> u64 {
+    if version == 1 { return 5 }
+    if texts == .Aes || streams == .Aes { return 16 }
+    let named = d.names_under(dict, ["StmF"]).get_cloned(0) ?? ""
+    let filters = d.under(dict, "CF")
+    let filter = d.under(filters, named)
+    let bits = d.count_under(dict, "Length") ?? (if version == 4 { d.count_under(filter, "Length") ?? 128 } else { 40 })
+    std.num.clamp(if bits < 40 { bits } else { bits / 8 }, 5, 16)
+}
+
+priv fn one_byte_each(password: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in password.chars() { out.push(if c < 256 { c.to_u8() } else { '?' }) }
+    out
+}
+
+priv fn Document.cipher_of(mut d: Document, dict: Obj, key: str) -> Cipher {
+    let name = d.names_under(dict, [key.clone()]).get_cloned(0) ?? "Identity"
+    if name == "Identity" { return .None }
+    let filters = d.under(dict, "CF")
+    let filter = d.under(filters, name)
+    match d.names_under(filter, ["CFM"]).get_cloned(0) ?? "None" {
+        "V2" => .Rc4
+        "AESV2" => .Aes
+        "AESV3" => .AesWhole
+        _ => .None
+    }
+}
+
+priv fn Document.bytes_under(mut d: Document, dict: Obj, key: str) -> Vec<u8> { if d.under(dict, key) is .Text(text) { d.heap.text(text).to_vec() } else { [] } }
+
+priv fn Document.short_key(mut d: Document, t: Trailer, dict: Obj, size: u64, revision: u64, password: [u8]) -> Option<Vec<u8>> {
+    let (owner, user) = (d.bytes_under(dict, "O"), d.bytes_under(dict, "U"))
+    if owner.len() < 32 || user.len() < 16 { return .None }
+    let rights = d.number_under(dict, "P") ?? 0.0
+    let ids = d.under(t.dict, "ID")
+    let id = if d.values_of(ids).get_view(0) is .Some(.Text(text)) { d.heap.text(text).to_vec() } else { [] }
+    let is_plain = d.under(dict, "EncryptMetadata") == .Is(false)
+    let input: Vec<u8> = []
+    push_filled(mut input, password)
+    input.push_bytes(owner[..32])
+    let bits = if rights < 0.0 { (rights + 4_294_967_296.0).to_u64() } else { rights.to_u64() }
+    for i in 0..4 { input.push(((bits >> (8 * i)) & 255).to_u8()) }
+    input.push_bytes(id)
+    if revision >= 4 && is_plain { for _ in 0..4 { input.push(255) } }
+    let sum = std.crypto.md5(input)
+    if revision >= 3 { for _ in 0..50 { sum = std.crypto.md5(sum[..size]) } }
+    let key = sum[..size].to_vec()
+    let known: Vec<u8> = []
+    if revision < 3 {
+        push_filled(mut known, "")
+        rc4(mut known, key)
+        return if std.bytes.eq(known, user[..std.num.min(user.len(), 32)]) { .Some(key) } else { .None }
+    }
+    let seed: Vec<u8> = []
+    push_filled(mut seed, "")
+    seed.push_bytes(id)
+    known.push_bytes(std.crypto.md5(seed))
+    for turn in 0u8..20 {
+        let turned: Vec<u8> = [b ^ turn for b in key]
+        rc4(mut known, turned)
+    }
+    if std.bytes.eq(known, user[..16]) { .Some(key) } else { .None }
+}
+
+priv fn push_filled(mut out: Vec<u8>, own: [u8]) {
+    let count = std.num.min(own.len(), 32)
+    out.push_bytes(own[..count])
+    out.push_bytes(FILL[..32 - count])
+}
+
+priv fn Document.long_key(mut d: Document, dict: Obj, revision: u64, password: str) -> Option<Vec<u8>> {
+    let (user, sealed) = (d.bytes_under(dict, "U"), d.bytes_under(dict, "UE"))
+    let (owner, owner_sealed) = (d.bytes_under(dict, "O"), d.bytes_under(dict, "OE"))
+    let own: [u8] = password
+    let typed = own[..std.num.min(own.len(), 127)]
+    if user.len() < 48 || sealed.len() < 32 { return .None }
+    let none: [u8; 16] = [0; 16]
+    if std.bytes.eq(hash_of(typed, user[32..40], [], revision), user[..32]) { return .Some(aes_open(sealed[..32], hash_of(typed, user[40..48], [], revision), none, .Whole)) }
+    if owner.len() < 48 || owner_sealed.len() < 32 || !std.bytes.eq(hash_of(typed, owner[32..40], user[..48], revision), owner[..32]) { return .None }
+    .Some(aes_open(owner_sealed[..32], hash_of(typed, owner[40..48], user[..48], revision), none, .Whole))
+}
+
+priv fn hash_of(password: [u8], salt: [u8], more: [u8], revision: u64) -> Vec<u8> {
+    let input = password.to_vec()
+    input.push_bytes(salt)
+    input.push_bytes(more)
+    let sum = std.crypto.sha256(input).to_vec()
+    if revision < 6 { return sum }
+    let round: u64 = 0
+    while true {
+        let one = password.to_vec()
+        one.push_bytes(sum)
+        one.push_bytes(more)
+        let text: Vec<u8> = []
+        for _ in 0..64 { text.push_bytes(one) }
+        aes_seal(mut text, sum[..16], sum[16..32])
+        let rest: u64 = 0
+        for b in text[..16] { rest += b.to_u64() }
+        sum = match rest % 3 {
+            0 => std.crypto.sha256(text).to_vec()
+            1 => std.crypto.sha384(text).to_vec()
+            _ => std.crypto.sha512(text).to_vec()
+        }
+        round += 1
+        if round >= 64 && text[text.len() - 1].to_u64() + 32 <= round { break }
+    }
+    sum.truncate(32)
+    sum
+}
+
+priv fn key_for(lock: Lock, cipher: Cipher, own: Owner) -> Vec<u8> {
+    if cipher == .AesWhole { return lock.key.clone() }
+    let input = lock.key.clone()
+    for i in 0u32..3 { input.push(((own.number >> (8 * i)) & 255).to_u8()) }
+    for i in 0u32..2 { input.push(((own.generation >> (8 * i)) & 255).to_u8()) }
+    if cipher == .Aes { input.push_bytes("sAlT") }
+    std.crypto.md5(input)[..std.num.min(lock.key.len() + 5, 16)].to_vec()
+}
+
+priv fn opened(lock: Lock, cipher: Cipher, own: Owner, move bytes: Vec<u8>) -> Vec<u8> {
+    let out = move bytes
+    match cipher {
+        .None => out
+        .Rc4 => {
+            rc4(mut out, key_for(lock, cipher, own))
+            out
+        }
+        .Aes | .AesWhole => if out.len() < 32 { [] } else { aes_open(out[16..], key_for(lock, cipher, own), out[..16], .Padded) }
+    }
+}
+
+pub fn Document.unlocked_data(d: Document, move bytes: Vec<u8>, own: Owner) -> Vec<u8> { if d.lock is .Some(lock) { opened(lock, lock.streams, own, move bytes) } else { bytes } }
+
+pub fn Document.unlocked(mut d: Document, value: Obj, own: Owner) -> Obj {
+    let .Some(lock) = d.lock else { return value }
+    if lock.texts == .None { return value }
+    let todo: Vec<Obj> = [value]
+    let count: u64 = 0
+    while todo.try_pop() is .Some(one) {
+        count += 1
+        if count > MOST_VALUES { break }
+        match one {
+            .List(cut) => for i in cut.from.to_u64()..cut.to.to_u64() {
+                if d.heap.list[i] is .Text(text) { d.heap.list[i] = .Text(open_text(mut d.heap, lock, own, text)) } else { todo.push(d.heap.list[i]) }
+            }
+            .Dict(cut) | .Stream { dict: cut, .. } => for i in cut.from.to_u64()..cut.to.to_u64() {
+                if d.heap.pairs[i].value is .Text(text) { d.heap.pairs[i].value = .Text(open_text(mut d.heap, lock, own, text)) } else { todo.push(d.heap.pairs[i].value) }
+            }
+            _ => {}
+        }
+    }
+    if value is .Text(text) { .Text(open_text(mut d.heap, lock, own, text)) } else { value }
+}
+
+priv fn open_text(mut h: Heap, lock: Lock, own: Owner, at: Cut) -> Cut {
+    let out = opened(lock, lock.texts, own, h.text(at).to_vec())
+    let from = at.from.to_u64()
+    for i in 0..out.len() { h.bytes[from + i] = out[i] }
+    cut(from, from + out.len())
+}

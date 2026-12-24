@@ -1,0 +1,260 @@
+namespace focus.scans
+
+@derive(Copy, Eq)
+pub enum PaletteUse { Applied, Skipped }
+
+@derive(Copy)
+pub struct PictureWish {
+    pub step: u64 = 1
+    pub palette: PaletteUse = .Applied
+}
+
+@derive(Copy, Eq, Show)
+pub enum Covering { Opaque, Apart, Mixed }
+
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    pub inks: u64
+    pub samples: Vec<u8>
+    pub colors: PictureColors
+    pub covering: Covering = .Opaque
+    pub cover: Vec<u8> = []
+}
+
+priv const MOST_SAMPLES: u64 = 67_108_864
+
+@derive(Copy, Eq)
+priv enum Depth { Numbers, Shades }
+
+pub struct Plane {
+    priv area: Field
+    priv depth: u64
+    priv kept: Depth
+    priv bytes: Vec<u8>
+}
+
+pub fn jpeg2000(bytes: [u8], wish: PictureWish) -> Picture fails { Refusal } {
+    let wrapping = unwrapped(bytes)?
+    let body = bytes[wrapping.from..wrapping.to]
+    let code = read_code(body)?
+    let halvings = code.halvings(body, wish.step)?
+    if wish.palette is .Skipped { wrapping.channels = [Channel { part: 0, place: 0 }] }
+    if wrapping.channels.is_empty() { wrapping.channels = [Channel { part: i, place: i } for i in 0..code.parts.len()] }
+    let planes: Vec<Plane> = []
+    for i in 0..code.parts.len() {
+        let is_numbered = wish.palette is .Skipped || wrapping.channels.any({ one => one.part == i && one.column is .Some(_) })
+        let area = code.area_of(i).halved(halvings)
+        planes.push(Plane { area, depth: code.parts[i].depth, kept: if is_numbered { .Numbers } else { .Shades }, bytes: Vec.filled(area.w() * area.h(), 0) })
+    }
+    code.read_tiles(body, halvings, mut planes)?
+    picture_of(wrapping, code.parts, planes)?
+}
+
+pub fn Code.area_of(code: Code, which: u64) -> Field {
+    let part = code.parts[which]
+    Field {
+        x0: (code.x0 + part.across - 1) / part.across, y0: (code.y0 + part.down - 1) / part.down
+        x1: (code.x1 + part.across - 1) / part.across, y1: (code.y1 + part.down - 1) / part.down
+    }
+}
+
+priv fn Code.halvings(code: Code, bytes: [u8], step: u64) -> u64 fails { Refusal } {
+    let fewest = code.facts.styles.fold(MOST_LEVELS, { least, one => std.num.min(least, one.levels) })
+    for piece in code.pieces {
+        let at = piece.head
+        while at + 2 < piece.from {
+            let mark = number_at(bytes, at, 2)
+            let place: u64 = if mark == MARK_STYLE { 9 } else { 5 + (if code.parts.len() < 257 { 1 } else { 2 }) }
+            if mark == MARK_STYLE || mark == MARK_OWN_STYLE { fewest = std.num.min(fewest, byte_at(bytes, at + place)) }
+            at += 2 + std.num.max(number_at(bytes, at + 2, 2), 2)
+        }
+    }
+    let own: u64 = 0
+    while own < fewest && (2u64 << own) <= step { own += 1 }
+    while true {
+        let total: u64 = 0
+        for i in 0..code.parts.len() {
+            let area = code.area_of(i).halved(own)
+            if area.w() > MOST_SAMPLES || area.h() > MOST_SAMPLES { total = MOST_SAMPLES * MOST_PARTS } else { total += std.num.min(area.w() * area.h(), MOST_SAMPLES * MOST_PARTS) }
+        }
+        if total <= MOST_SAMPLES { return own }
+        if own >= fewest { fail .TooLarge }
+        own += 1
+    }
+    own
+}
+
+priv fn Code.read_tiles(code: Code, bytes: [u8], halvings: u64, mut planes: Vec<Plane>) fails { Refusal } {
+    let places: Vec<u64> = [i for i in 0..code.pieces.len()]
+    std.slice.sort_by_key(mut places, { i => (code.pieces[i].tile, i) })
+    let (from, shown): (u64, u64) = (0, 0)
+    let first: Option<Refusal> = .None
+    let b = BlockReader {}
+    while from < places.len() {
+        let to = from + 1
+        while to < places.len() && code.pieces[places[to]].tile == code.pieces[places[from]].tile { to += 1 }
+        match try code.read_tile(bytes, places[from..to], halvings, mut b, mut planes) {
+            .Ok(_) => shown += 1
+            .Err(error) => first = .Some(first ?? error)
+        }
+        from = to
+    }
+    if shown == 0 { if first is .Some(error) { fail error } }
+}
+
+priv fn Code.read_tile(code: Code, bytes: [u8], places: [u64], halvings: u64, mut b: BlockReader, mut planes: Vec<Plane>) fails { Refusal } {
+    let (facts, heads): (TileFacts, Vec<(u64, u64, u64)>) = (code.facts.clone(), [])
+    let packed: Vec<u8> = []
+    for place in places {
+        let piece = code.pieces[place]
+        packed.push_bytes(code.packed[piece.packed_from..piece.packed_to])
+        let at = piece.head
+        while at + 2 < piece.from {
+            let (mark, size) = (number_at(bytes, at, 2), number_at(bytes, at + 2, 2))
+            let data = part_of(bytes, at + 4, size - 2)
+            if mark == MARK_OWN_HEADS && data.len() > 1 {
+                heads.push((data[0].to_u64(), at + 5, at + 2 + size))
+            } else {
+                facts.read_mark(mark, data, code.parts.len(), 1)?
+            }
+            at += 2 + size
+        }
+    }
+    if !heads.is_empty() { packed = joined_heads(bytes, heads) }
+    let joined: Vec<u8> = []
+    if places.len() > 1 { for place in places { joined.push_bytes(bytes[code.pieces[place].from..code.pieces[place].to]) } }
+    let first = code.pieces[places[0]]
+    let body = if places.len() > 1 { joined[..] } else { bytes[first.from..first.to] }
+    let t = tile_of(code, facts, first.tile)?
+    t.read_packets(facts, body, packed)?
+    t.draw(code, facts, body, halvings, mut b, mut planes)
+}
+
+priv fn Tile.draw(t: Tile, code: Code, facts: TileFacts, body: [u8], halvings: u64, mut b: BlockReader, mut planes: Vec<Plane>) {
+    let (wholes, reals): (Vec<Vec<i32>>, Vec<Vec<f32>>) = ([], [])
+    for i in 0..code.parts.len() {
+        let own = t.fields[i].halved(halvings)
+        let count = own.w() * own.h()
+        let is_whole = facts.styles[i].is_whole
+        wholes.push(Vec.filled(if is_whole { count } else { 0 }, 0))
+        reals.push(Vec.filled(if is_whole { 0 } else { count }, 0.0))
+    }
+    for which in 0..t.blocks.len() {
+        let own = t.blocks[which]
+        let band = t.bands[own.band]
+        if !own.is_in || band.level + halvings > facts.styles[band.part].levels { continue }
+        if !t.read_block(mut b, which, facts.styles[band.part], facts.shifts[band.part], body) { continue }
+        let line = t.fields[band.part].halved(halvings).w()
+        let from = own.top.to_u64() * line + own.left.to_u64()
+        if facts.styles[band.part].is_whole { b.lay_whole(mut wholes[band.part], from, line) } else {
+            b.lay_real(mut reals[band.part], from, line, band.share * two_to(code.parts[band.part].depth, 1))
+        }
+    }
+    for i in 0..code.parts.len() {
+        let levels = facts.styles[i].levels
+        let line = t.fields[i].halved(halvings).w()
+        for level in 1..levels - halvings + 1 {
+            let own = t.fields[i].halved(levels - level)
+            if own.is_empty() { continue }
+            if facts.styles[i].is_whole { joined_whole(mut wholes[i], line, own) } else { joined_real(mut reals[i], line, own) }
+        }
+    }
+    if facts.is_mixed && code.parts.len() >= 3 {
+        unmix_whole(mut wholes)
+        unmix_real(mut reals)
+    }
+    for i in 0..code.parts.len() {
+        let own = t.fields[i].halved(halvings)
+        if facts.styles[i].is_whole { planes[i].put_whole(wholes[i], own) } else { planes[i].put_real(reals[i], own) }
+    }
+}
+
+@overflow(wrap)
+pub fn BlockReader.lay_whole(b: BlockReader, mut plane: Vec<i32>, from: u64, line: u64) {
+    for y in 0..b.h {
+        let (own, to): ([i32], u64) = (b.values[y * b.w..(y + 1) * b.w], from + y * line)
+        for x in 0..b.w { plane[to + x] = if own[x] < 0 { 0 - ((0 - own[x]) >> 1) } else { own[x] >> 1 } }
+    }
+}
+
+pub fn BlockReader.lay_real(b: BlockReader, mut plane: Vec<f32>, from: u64, line: u64, share: f32) {
+    for y in 0..b.h {
+        let (own, to): ([i32], u64) = (b.values[y * b.w..(y + 1) * b.w], from + y * line)
+        for x in 0..b.w { plane[to + x] = own[x].to_f32() * share }
+    }
+}
+
+@overflow(wrap)
+priv fn unmix_whole(mut planes: Vec<Vec<i32>>) {
+    let (first, second, third) = (std.mem.take(mut planes[0]), std.mem.take(mut planes[1]), std.mem.take(mut planes[2]))
+    let count = first.len()
+    if second.len() == count && third.len() == count {
+        for i in 0..count {
+            let (y, u, v) = (first[i], second[i], third[i])
+            let green = y - ((u + v) >> 2)
+            first[i] = v + green
+            second[i] = green
+            third[i] = u + green
+        }
+    }
+    planes[0] = first
+    planes[1] = second
+    planes[2] = third
+}
+
+priv fn unmix_real(mut planes: Vec<Vec<f32>>) {
+    let (first, second, third) = (std.mem.take(mut planes[0]), std.mem.take(mut planes[1]), std.mem.take(mut planes[2]))
+    let count = first.len()
+    if second.len() == count && third.len() == count {
+        for i in 0..count {
+            let (y, u, v) = (first[i], second[i], third[i])
+            first[i] = y + 1.402 * v
+            second[i] = y - 0.344136 * u - 0.714136 * v
+            third[i] = y + 1.772 * u
+        }
+    }
+    planes[0] = first
+    planes[1] = second
+    planes[2] = third
+}
+
+priv struct Shading {
+    priv half: i32
+    priv most: i32
+    priv lost: i32
+    priv shades: [u8; 256]
+}
+
+pub fn Plane.shading(p: Plane) -> Shading {
+    let depth = std.num.min(p.depth, 31).to_i32()
+    let own = Shading { half: 1i32 << (depth - 1), most: std.i32.MAX >> (31 - depth), lost: if depth > 8 { depth - 8 } else { 0 }, shades: [0; 256] }
+    for i in 0..256 { own.shades[i] = if depth >= 8 || p.kept is .Numbers { i.to_u8() } else { as_byte(i, p.depth) } }
+    own
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shade_of(s: Shading, value: i32) -> u8 {
+    let own = std.num.min(std.num.max(value, 0 - s.half), s.most - s.half) + s.half
+    s.shades[((own >> s.lost) & 255).to_u64()]
+}
+
+pub fn Plane.put_whole(mut p: Plane, values: Vec<i32>, own: Field) {
+    let (shading, line, w) = (p.shading(), p.area.w(), own.w())
+    for y in 0..own.h() {
+        let (from, to) = (y * w, (own.y0 - p.area.y0 + y) * line + own.x0 - p.area.x0)
+        for x in 0..w { p.bytes[to + x] = shade_of(shading, values[from + x]) }
+    }
+}
+
+pub fn Plane.put_real(mut p: Plane, values: Vec<f32>, own: Field) {
+    let (shading, line, w) = (p.shading(), p.area.w(), own.w())
+    for y in 0..own.h() {
+        let (from, to) = (y * w, (own.y0 - p.area.y0 + y) * line + own.x0 - p.area.x0)
+        for x in 0..w {
+            let value = values[from + x]
+            p.bytes[to + x] = shade_of(shading, (if value < 0.0 { value - 0.5 } else { value + 0.5 }).to_i32())
+        }
+    }
+}

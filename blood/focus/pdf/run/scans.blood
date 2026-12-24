@@ -1,0 +1,95 @@
+namespace focus.pdf
+
+priv fn inks_between(line: [u8], from: u64, to: u64) -> u32 {
+    let sum: u32 = 0
+    let at = from
+    while at < to {
+        let odd = at % 8
+        let count = std.num.min(to - at, 8 - odd)
+        if odd == 0 && at / 8 + 8 <= line.len() { count = std.num.min(to - at, 64) }
+        if count > 8 {
+            sum += (std.bytes.load_u64_be(line, at / 8) >> (64 - count)).popcount().to_u32()
+        } else if at / 8 < line.len() {
+            sum += ((line[at / 8].to_u32() >> (8 - odd - count).to_u32()) & ((1u32 << count.to_u32()) - 1)).popcount()
+        }
+        at += count
+    }
+    sum
+}
+
+priv fn gathered(bytes: Vec<u8>, form: PrintForm, step: u64, colors: [u32]) -> Print {
+    let (w, h, line) = (form.w, form.h, (form.w + 7) / 8)
+    let (columns, lines) = ((w + step - 1) / step, (h + step - 1) / step)
+    let pixels: Vec<u8> = Vec.filled(lines * columns * 4, 0)
+    let sums: Vec<u32> = Vec.filled(columns, 0)
+    let there = std.num.min(h, (bytes.len() + line - 1) / line)
+    for top in 0..(there + step - 1) / step {
+        let rows = std.num.min(step, there - top * step)
+        for one in mut sums { one = 0 }
+        for row in top * step..top * step + rows {
+            let own: [u8] = bytes[row * line..std.num.min((row + 1) * line, bytes.len())]
+            for x in 0..columns { sums[x] += inks_between(own, x * step, std.num.min((x + 1) * step, w)) }
+        }
+        for x in 0..columns {
+            let most = (rows * std.num.min(step, w - x * step)).to_u32()
+            let color: u32 = 0
+            for k in 0u32..4 {
+                let (low, high) = ((colors[0] >> (8 * k)) & 255, (colors[1] >> (8 * k)) & 255)
+                color |= ((low * (most - sums[x]) + high * sums[x] + most / 2) / most) << (8 * k)
+            }
+            set_point(mut pixels, 4 * (top * columns + x), color)
+        }
+    }
+    Print { w: columns, h: lines, canvas: svg.Canvas { width: columns, height: lines, pixels } }
+}
+
+pub fn Document.read_jpeg2000(mut d: Document, bytes: Vec<u8>, value: Obj, form: PrintForm, step: u64, ink: Color) -> Option<Print> {
+    let said = form.space?
+    let is_table = d.spaces[said.to_u64()].1 is .Table(_)
+    let own = (try focus.scans.jpeg2000(bytes, focus.scans.PictureWish { step, palette: if is_table { .Skipped } else { .Applied } })).ok()?
+    let is_named = !(d.under(value, "ColorSpace") is .Null) && d.inks_of(said) <= own.inks
+    let space = if is_named { said } else { space_of(own.colors, own.inks) }
+    let inks = d.inks_of(space)
+    if inks == 0 || inks > own.inks { return .None }
+    let decode = d.numbers_under(value, "Decode")
+    if decode.len() < 2 * inks { decode = if is_table { [0.0, 255.0] } else { d.range_of(space) } }
+    let samples = if inks == own.inks { std.mem.take(mut own.samples) } else { [own.samples[i / inks * own.inks + i % inks] for i in 0..own.w * own.h * inks] }
+    let rest = std.num.max(step * own.w / form.w, 1)
+    let print = d.read_print(samples, PrintForm { w: own.w, h: own.h, bits: 8, space: .Some(space), decode }, rest, ink)?
+    let covering = d.count_under(value, "SMaskInData") ?? 0
+    if covering > 0 && own.covering != .Opaque && !(d.under(value, "SMask") is .Stream { .. }) { cover_points(mut print, own, rest) }
+    .Some(print)
+}
+
+priv fn space_of(colors: focus.scans.PictureColors, inks: u64) -> u32 {
+    match colors {
+        .Gray => GRAY
+        .Rgb | .Ycc => RGB
+        .Cmyk => CMYK
+        .Unknown => if inks < 3 { GRAY } else if inks == 3 { RGB } else { CMYK }
+    }
+}
+
+priv fn cover_points(mut print: Print, own: focus.scans.Picture, step: u64) {
+    for y in 0..print.h {
+        for x in 0..print.w {
+            let (sum, count): (u64, u64) = (0, 0)
+            for row in y * step..std.num.min((y + 1) * step, own.h) {
+                for column in x * step..std.num.min((x + 1) * step, own.w) {
+                    sum += own.cover[row * own.w + column].to_u64()
+                    count += 1
+                }
+            }
+            let open = (sum / std.num.max(count, 1)).to_u32()
+            let at = 4 * (y * print.w + x)
+            let color = std.bytes.load_u32_le(print.canvas.pixels, at)
+            set_point(mut print.canvas.pixels, at, if own.covering is .Mixed { mixed_already(color, open) } else { faded(color, open) })
+        }
+    }
+}
+
+priv fn mixed_already(color: u32, open: u32) -> u32 {
+    let out = open << 24
+    for k in 0u32..3 { out |= (std.num.min((color >> (8 * k)) & 255, open) << (8 * k)) }
+    out
+}

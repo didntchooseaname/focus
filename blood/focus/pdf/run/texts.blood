@@ -1,0 +1,184 @@
+namespace focus.pdf
+
+priv struct Letter {
+    priv text: str
+    priv from: svg.Pt
+    priv to: svg.Pt
+    priv up: svg.Pt
+}
+
+priv const MOST_LETTERS: u64 = 1_000_000
+
+pub fn Document.set_type(mut d: Document, mut b: Brush, mut r: Run, h: Heap, word: str, n: Vec<Obj>) {
+    let k = number(n, 0)
+    match word {
+        "BT" => {
+            r.text = svg.tf_identity()
+            r.row = svg.tf_identity()
+        }
+        "ET" => if !r.letters.is_empty() {
+            let letters = std.mem.replace(mut r.letters, svg.path_buf_new(0))
+            let floor = if last_of(r.saved) is .Some(state) { state.masks } else { 0 }
+            r.state.clip = b.narrow(r.state.clip, letters, svg.tf_identity(), .NonZero, floor)
+        }
+        "Tc" => r.state.type.spacing = k
+        "Tw" => r.state.type.word_spacing = k
+        "Tz" => r.state.type.stretch = k / 100.0
+        "TL" => r.state.type.leading = k
+        "Ts" => r.state.type.rise = k
+        "Tr" => r.state.type.way = held(k, 0.0, 7.0).to_u64()
+        "Tf" => {
+            r.state.type.size = number(n, 1)
+            if n.get_view(0) is .Some(.Name(name)) {
+                let font = d.under(d.under(r.resources, "Font"), ascii_of(h.text(name)))
+                r.state.type.face = if font is .Null { .None } else { .Some(d.face(font)) }
+            }
+        }
+        "Td" => r.next_row(k, number(n, 1))
+        "TD" => {
+            r.state.type.leading = 0.0 - number(n, 1)
+            r.next_row(k, number(n, 1))
+        }
+        "Tm" => {
+            r.row = svg.Transform { a: k, b: number(n, 1), c: number(n, 2), d: number(n, 3), e: number(n, 4), f: number(n, 5) }
+            r.text = r.row
+        }
+        _ => r.next_row(0.0, 0.0 - r.state.type.leading)
+    }
+}
+
+pub fn Run.next_row(mut r: Run, x: f64, y: f64) {
+    r.row = svg.tf_mul(r.row, svg.tf_translate(x, y))
+    r.text = r.row
+}
+
+pub fn Document.show_text(mut d: Document, mut b: Brush, mut r: Run, h: Heap, word: str, n: Vec<Obj>) {
+    if word != "Tj" && word != "TJ" { r.next_row(0.0, 0.0 - r.state.type.leading) }
+    if word == "\"" {
+        r.state.type.word_spacing = number(n, 0)
+        r.state.type.spacing = number(n, 1)
+    }
+    let .Some(last) = last_of(n) else { return }
+    match last {
+        .Text(text) => d.write(mut b, mut r, h.text(text))
+        .List(list) => for value in h.list[list.from.to_u64()..list.to.to_u64()] {
+            match value {
+                .Text(text) => d.write(mut b, mut r, h.text(text))
+                .Number(back) => r.go_on(0.0 - back / 1_000.0 * r.state.type.size, is_upright(d, r.state.type))
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_upright(d: Document, type: Type) -> bool { type.face is .Some(i) && d.faces[i].1.map is .Some(map) && map.is_vertical }
+
+pub fn Run.go_on(mut r: Run, far: f64, is_down: bool) {
+    r.text = svg.tf_mul(r.text, if is_down { svg.tf_translate(0.0, far) } else { svg.tf_translate(far * r.state.type.stretch, 0.0) })
+}
+
+priv fn Document.write(mut d: Document, mut b: Brush, mut r: Run, bytes: [u8]) {
+    let .Some(i) = r.state.type.face else { return }
+    let is_down = is_upright(d, r.state.type)
+    let at: u64 = 0
+    while at < bytes.len() && b.spare > 0 {
+        b.steps += 1
+        let type = r.state.type
+        let sign = d.faces[i].1.next_sign(bytes, mut at)
+        let own = if is_down { svg.tf_translate(sign.width * -0.5, -0.88) } else { svg.tf_identity() }
+        let way = svg.tf_mul(r.state.way, svg.tf_mul(r.text, svg.tf_mul(svg.Transform { a: type.size * type.stretch, b: 0.0, c: 0.0, d: type.size, e: 0.0, f: type.rise }, own)))
+        let more = type.spacing + (if sign.is_space { type.word_spacing } else { 0.0 })
+        if r.hidden == 0 && way.is_finite() {
+            if r.aim == .Words { d.keep_letter(mut r, i, sign, way, is_down) } else { d.paint_letter(mut b, mut r, i, sign, way) }
+        }
+        r.go_on(if is_down { more - type.size } else { sign.width * type.size + more }, is_down)
+    }
+}
+
+priv fn Document.keep_letter(d: Document, mut r: Run, i: u64, sign: Sign, way: svg.Transform, is_down: bool) {
+    if r.signs.len() == MOST_LETTERS { return }
+    let text = d.faces[i].1.letters_of(sign) ?? "\u{FFFD}"
+    let from = way.apply(0.0, 0.0)
+    let to = if is_down { way.apply(0.0, -1.0) } else { way.apply(sign.width, 0.0) }
+    r.signs.push(Letter { text, from, to, up: svg.Pt { x: way.c, y: way.d } })
+}
+
+priv fn Document.paint_letter(mut d: Document, mut b: Brush, mut r: Run, i: u64, sign: Sign, way: svg.Transform) {
+    let type = r.state.type
+    if d.faces[i].1.shapes is .Pictures { contents, way: own, resources } {
+        if sign.code >= contents.len() || type.way == 3 { return }
+        let content = contents[sign.code]
+        if content is .Null { return }
+        return d.paint_picture_letter(mut b, r, content, svg.tf_mul(way, own), resources)
+    }
+    let near = area_of_box(way)
+    if near.meet(r.state.clip.area).is_empty() && type.way < 4 { return }
+    if !d.faces[i].1.seen.contains(sign.code) { d.read_outline(i, sign) }
+    let .Some(known) = d.faces[i].1.seen.get_view(sign.code) else { return }
+    if known.path.is_empty() { return }
+    let path = path_copy(known.path)
+    let around: Option<svg.PathBuf> = if known.around is .Some(line) { .Some(path_copy(line)) } else { .None }
+    if type.way is 0 | 2 | 4 | 6 {
+        d.fill_path(mut b, r.state, path, way, .NonZero)
+        if around is .Some(line) { d.fill_path(mut b, r.state, line, way, .NonZero) }
+    }
+    if type.way is 1 | 2 | 5 | 6 {
+        let turned = turned_path(path, way)
+        let scale = r.state.way.max_scale()
+        let s = r.state.clone()
+        s.line.width *= scale
+        d.stroke_path(mut b, s, turned, svg.tf_identity())
+    }
+    if type.way >= 4 { r.letters.cmds.append_copy(turned_path(path, way).cmds) }
+}
+
+priv fn area_of_box(way: svg.Transform) -> Area {
+    let box = svg.bbox_empty()
+    for (x, y) in [(-1.0f64, -1.5f64), (2.5, -1.5), (2.5, 2.0), (-1.0, 2.0)] { add_spot(mut box, way, x, y) }
+    if !box.valid { return Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    Area { x0: pixel(std.f64.floor(box.min_x)), y0: pixel(std.f64.floor(box.min_y)), x1: pixel(std.f64.ceil(box.max_x)), y1: pixel(std.f64.ceil(box.max_y)) }
+}
+
+priv fn turned_path(path: svg.PathBuf, way: svg.Transform) -> svg.PathBuf {
+    let out = svg.path_buf_new(path.cmds.len())
+    for one in path.cmds {
+        match one {
+            .Move { x, y } => {
+                let a = way.apply(x, y)
+                out.move_to(a.x, a.y)
+            }
+            .Line { x, y } => {
+                let a = way.apply(x, y)
+                out.line_to(a.x, a.y)
+            }
+            .Quad { cx, cy, x, y } => {
+                let (a, c) = (way.apply(x, y), way.apply(cx, cy))
+                out.quad_to(c.x, c.y, a.x, a.y)
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let (a, c, e) = (way.apply(x, y), way.apply(c1x, c1y), way.apply(c2x, c2y))
+                out.cubic_to(c.x, c.y, e.x, e.y, a.x, a.y)
+            }
+            .Close => out.close()
+        }
+    }
+    out
+}
+
+priv fn Document.read_outline(mut d: Document, i: u64, sign: Sign) {
+    let path = d.outline_of(d.faces[i].1, sign)
+    let is_bolder = d.faces[i].1.shapes is .Stand(stand) && stand.is_bold && stand.kind != .Sans
+    let around: Option<svg.PathBuf> = if is_bolder { .Some(line_around(path)) } else { .None }
+    if d.faces[i].1.seen.len() >= MOST_KEPT { d.faces[i].1.seen = Map.new() }
+    d.faces[i].1.seen.insert(sign.code, Outline { path, around })
+}
+
+priv fn Document.paint_picture_letter(mut d: Document, mut b: Brush, r: Run, content: Obj, way: svg.Transform, resources: Obj) {
+    let bytes = d.decoded(content).bytes
+    let masks = b.masks.len()
+    let inner = Run { state: State { way, ..r.state.clone() }, resources: r.resources, aim: r.aim }
+    inner.state.stroke = r.state.fill
+    d.perform(mut b, mut inner, bytes, resources)
+    b.masks.truncate(masks)
+}

@@ -1,0 +1,288 @@
+namespace focus.pdf
+
+pub struct Shading {
+    priv back: svg.Transform
+    priv form: Blending
+    priv ground: u32
+    priv room: Option<Box>
+}
+
+priv enum Blending {
+    Along { x0: f64, y0: f64, dx: f64, dy: f64, length: f64, colors: Vec<u32>, reach: Reach }
+    Around { a: Circle, b: Circle, colors: Vec<u32>, reach: Reach }
+    Place { back: svg.Transform, domain: [f64; 4], space: u32, functions: Vec<u32> }
+    Mesh(Layer)
+}
+
+@derive(Copy)
+priv struct Circle { priv x: f64, priv y: f64, priv r: f64 }
+
+@derive(Copy)
+priv struct Reach { priv before: bool, priv after: bool }
+
+priv const SHADES: u64 = 256
+
+pub fn Document.read_shading(mut d: Document, mut b: Brush, value: Obj, way: svg.Transform, area: Area) -> Option<Shading> {
+    let back = way.invert()?
+    let space = d.space(d.under(value, "ColorSpace"), .Null, 0)
+    let ground = d.numbers_under(value, "Background")
+    let under = if ground.is_empty() { 0 } else { packed(d.color(space, ground, 0), 1.0) }
+    let function = d.under(value, "Function")
+    let functions: Vec<u32> = if function is .Null { [] } else if function is .List(_) { [d.function(one, 0) for one in d.values_of(function)] } else { [d.function(function, 0)] }
+    let coords = d.numbers_under(value, "Coords")
+    let kind = d.count_under(value, "ShadingType") ?? 0
+    let form: Blending = match kind {
+        1 => {
+            let domain = d.numbers_under(value, "Domain")
+            let m = d.numbers_under(value, "Matrix")
+            let own = if m.len() >= 6 { way_from(m) } else { svg.tf_identity() }
+            .Place { back: own.invert()?, domain: if domain.len() < 4 { [0.0, 1.0, 0.0, 1.0] } else { [domain[0], domain[1], domain[2], domain[3]] }, space, functions }
+        }
+        2 | 3 => {
+            let ends = d.values_of(d.under(value, "Extend"))
+            let reach = Reach { before: ends.len() > 0 && ends[0] == .Is(true), after: ends.len() > 1 && ends[1] == .Is(true) }
+            let domain = d.numbers_under(value, "Domain")
+            if domain.len() < 2 { domain = [0.0, 1.0] }
+            let colors: Vec<u32> = [packed(d.shade(space, functions, [between(i.to_f64(), 0.0, (SHADES - 1).to_f64(), domain[0], domain[1])]), 1.0) for i in 0..SHADES]
+            if kind == 2 && coords.len() >= 4 {
+                let (dx, dy) = (coords[2] - coords[0], coords[3] - coords[1])
+                .Along { x0: coords[0], y0: coords[1], dx, dy, length: dx * dx + dy * dy, colors, reach }
+            } else if coords.len() >= 6 {
+                .Around { a: Circle { x: coords[0], y: coords[1], r: std.f64.abs(coords[2]) }, b: Circle { x: coords[3], y: coords[4], r: std.f64.abs(coords[5]) }, colors, reach }
+            } else { return .None }
+        }
+        4 | 5 | 6 | 7 => .Mesh(d.paint_mesh(mut b, value, kind, space, functions, way, area)?)
+        _ => return .None
+    }
+    let room = d.box_of(d.under(value, "BBox"))
+    .Some(Shading { back, form, ground: under, room })
+}
+
+priv fn Document.shade(d: Document, space: u32, functions: Vec<u32>, ins: [f64]) -> Color {
+    if functions.is_empty() { return d.color(space, ins, 0) }
+    let out: Vec<f64> = []
+    for one in functions { for value in d.answer(one, ins, 0) { out.push(value) } }
+    d.color(space, out, 0)
+}
+
+pub fn Shading.at(s: Shading, d: Document, x: f64, y: f64) -> u32 {
+    let at = s.back.apply(x, y)
+    if s.room is .Some(room) && (at.x < room.x0 || at.x > room.x1 || at.y < room.y0 || at.y > room.y1) { return 0 }
+    let color: Option<u32> = match s.form {
+        .Along { x0, y0, dx, dy, length, colors, reach } => color_along(colors, if length == 0.0 { 0.0 } else { ((at.x - x0) * dx + (at.y - y0) * dy) / length }, reach)
+        .Around { a, b, colors, reach } => color_around(colors, a, b, at, reach)
+        .Place { back, domain, space, functions } => {
+            let own = back.apply(at.x, at.y)
+            if own.x < domain[0] || own.x > domain[1] || own.y < domain[2] || own.y > domain[3] { .None } else { .Some(packed(d.shade(space, functions, [own.x, own.y]), 1.0)) }
+        }
+        .Mesh(layer) => {
+            let (u, v) = (pixel(x - 0.5) - layer.area.x0, pixel(y - 0.5) - layer.area.y0)
+            let px = std.bytes.load_u32_le(layer.canvas.pixels.view_of(), 4 * (v.to_u64() * layer.area.w() + u.to_u64()))
+            if px == 0 { .None } else { .Some(px) }
+        }
+    }
+    color ?? s.ground
+}
+
+priv fn color_along(colors: Vec<u32>, t: f64, reach: Reach) -> Option<u32> {
+    if (t < 0.0 && !reach.before) || (t > 1.0 && !reach.after) { return .None }
+    .Some(colors[(held(t, 0.0, 1.0) * (SHADES - 1).to_f64() + 0.5).to_u64()])
+}
+
+priv fn color_around(colors: Vec<u32>, a: Circle, b: Circle, at: svg.Pt, reach: Reach) -> Option<u32> {
+    let (dx, dy, dr) = (b.x - a.x, b.y - a.y, b.r - a.r)
+    let (px, py) = (at.x - a.x, at.y - a.y)
+    let (p, q, r) = (dx * dx + dy * dy - dr * dr, px * dx + py * dy + a.r * dr, px * px + py * py - a.r * a.r)
+    let both: [f64; 2] = if std.f64.abs(p) < 1.0e-9 {
+        if q == 0.0 { return .None }
+        [r / (2.0 * q), r / (2.0 * q)]
+    } else {
+        let inside = q * q - p * r
+        if inside < 0.0 { return .None }
+        let root = std.f64.sqrt(inside)
+        [std.f64.max((q + root) / p, (q - root) / p), std.f64.min((q + root) / p, (q - root) / p)]
+    }
+    for t in both { if a.r + t * dr >= 0.0 && color_along(colors, t, reach) is .Some(color) { return .Some(color) } }
+    .None
+}
+
+@derive(Copy)
+priv struct Corner { priv x: f64, priv y: f64, priv color: Color }
+
+pub struct MeshReader {
+    priv bits: Bits
+    priv spot: u64
+    priv ink: u64
+    priv flag: u64
+    priv decode: Vec<f64>
+    priv inks: u64
+    priv way: svg.Transform
+}
+
+pub fn MeshReader.number(mut m: MeshReader, bits: u64, k: u64) -> Option<f64> {
+    let value = m.bits.take_high(bits)?
+    .Some(between(value.to_f64(), 0.0, ((1u64 << bits) - 1).to_f64(), nth(m.decode, 2 * k), nth(m.decode, 2 * k + 1)))
+}
+
+pub fn MeshReader.place(mut m: MeshReader) -> Option<svg.Pt> {
+    let x = m.number(m.spot, 0)?
+    let y = m.number(m.spot, 1)?
+    .Some(m.way.apply(x, y))
+}
+
+pub fn MeshReader.numbers(mut m: MeshReader) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for k in 0..m.inks { out.push(m.number(m.ink, 2 + k)?) }
+    .Some(out)
+}
+
+priv const MOST_CORNERS: u64 = 400_000
+
+priv fn Document.paint_mesh(mut d: Document, mut b: Brush, value: Obj, kind: u64, space: u32, functions: Vec<u32>, way: svg.Transform, area: Area) -> Option<Layer> {
+    let (spot, ink, flag) = (d.count_under(value, "BitsPerCoordinate")?, d.count_under(value, "BitsPerComponent")?, d.count_under(value, "BitsPerFlag") ?? 0)
+    if spot == 0 || spot > 32 || ink == 0 || ink > 16 || flag > 8 { return .None }
+    let inks: u64 = if functions.is_empty() { d.inks_of(space) } else { 1 }
+    let m = MeshReader { bits: Bits { bytes: d.decoded(value).bytes }, spot, ink, flag, decode: d.numbers_under(value, "Decode"), inks, way }
+    let layer = Layer { canvas: blank_canvas(area)?, area }
+    let row = d.count_under(value, "VerticesPerRow") ?? 0
+    match kind {
+        4 => d.paint_free_mesh(mut b, mut m, mut layer, space, functions)
+        5 => d.paint_rows(mut b, mut m, mut layer, space, functions, row)
+        _ => d.paint_patches(mut b, mut m, mut layer, space, functions, if kind == 6 { 12 } else { 16 })
+    }
+    .Some(layer)
+}
+
+priv fn Document.next_corner(d: Document, mut m: MeshReader, space: u32, functions: Vec<u32>) -> Option<Corner> {
+    let at = m.place()?
+    let color = d.shade(space, functions, m.numbers()?)
+    m.bits.skip_rest()
+    .Some(Corner { x: at.x, y: at.y, color })
+}
+
+priv fn Document.paint_free_mesh(d: Document, mut b: Brush, mut m: MeshReader, mut layer: Layer, space: u32, functions: Vec<u32>) {
+    let last: Vec<Corner> = []
+    for _ in 0..MOST_CORNERS {
+        let side = m.bits.take_high(m.flag) ?? break
+        let corner = d.next_corner(mut m, space, functions) ?? break
+        if last.len() == 3 {
+            if side == 1 { last = [last[1], last[2]] } else if side == 2 { last = [last[0], last[2]] } else { last.clear() }
+        }
+        last.push(corner)
+        if last.len() == 3 { paint_triangle(mut b, mut layer, last[0], last[1], last[2]) }
+    }
+}
+
+priv fn Document.paint_rows(d: Document, mut b: Brush, mut m: MeshReader, mut layer: Layer, space: u32, functions: Vec<u32>, count: u64) {
+    if count < 2 || count > 10_000 { return }
+    let above: Vec<Corner> = []
+    for _ in 0..MOST_CORNERS / count {
+        let row: Vec<Corner> = []
+        for _ in 0..count { row.push(d.next_corner(mut m, space, functions) ?? return) }
+        if !above.is_empty() {
+            for i in 1..count {
+                paint_triangle(mut b, mut layer, above[i - 1], above[i], row[i - 1])
+                paint_triangle(mut b, mut layer, above[i], row[i - 1], row[i])
+            }
+        }
+        above = row
+    }
+}
+
+priv const PATCH_STEPS: u64 = 10
+
+priv fn Document.paint_patches(d: Document, mut b: Brush, mut m: MeshReader, mut layer: Layer, space: u32, functions: Vec<u32>, points: u64) {
+    let (spots, inks): (Vec<svg.Pt>, Vec<Vec<f64>>) = ([], [])
+    for _ in 0..MOST_CORNERS / 100 {
+        let side = m.bits.take_high(m.flag) ?? break
+        if side != 0 && spots.len() == points {
+            let from = 3 * side
+            spots = [spots[from % 12], spots[(from + 1) % 12], spots[(from + 2) % 12], spots[(from + 3) % 12]]
+            inks = [inks[side % 4].clone(), inks[(side + 1) % 4].clone()]
+        } else {
+            spots.clear()
+            inks.clear()
+        }
+        while spots.len() < points { spots.push(m.place() ?? return) }
+        while inks.len() < 4 { inks.push(m.numbers() ?? return) }
+        m.bits.skip_rest()
+        let net = net_of(spots)
+        let rows: Vec<Vec<Corner>> = []
+        for i in 0..=PATCH_STEPS {
+            let row: Vec<Corner> = []
+            for j in 0..=PATCH_STEPS {
+                let (u, v) = (i.to_f64() / PATCH_STEPS.to_f64(), j.to_f64() / PATCH_STEPS.to_f64())
+                let at = net_point(net, u, v)
+                let ins: Vec<f64> = [(1.0 - u) * ((1.0 - v) * inks[0][k] + v * inks[1][k]) + u * ((1.0 - v) * inks[3][k] + v * inks[2][k]) for k in 0..m.inks]
+                row.push(Corner { x: at.x, y: at.y, color: d.shade(space, functions, ins) })
+            }
+            rows.push(row)
+        }
+        for i in 1..rows.len() {
+            for j in 1..rows[i].len() {
+                paint_triangle(mut b, mut layer, rows[i - 1][j - 1], rows[i - 1][j], rows[i][j - 1])
+                paint_triangle(mut b, mut layer, rows[i - 1][j], rows[i][j - 1], rows[i][j])
+            }
+        }
+    }
+}
+
+priv const NET_PLACES: [u8; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9]
+
+priv fn net_of(spots: Vec<svg.Pt>) -> [svg.Pt; 16] {
+    let out: [svg.Pt; 16] = [svg.Pt { x: 0.0, y: 0.0 }; 16]
+    for i in 0..spots.len() { out[NET_PLACES[i].to_u64()] = spots[i] }
+    if spots.len() == 16 { return out }
+    for (at, near, side, other, across, up, far, away, last) in [
+        (5u64, 0u64, 1u64, 4u64, 13u64, 7u64, 3u64, 12u64, 15u64), (6, 3, 2, 7, 14, 4, 0, 15, 12), (9, 12, 13, 8, 1, 11, 15, 0, 3), (10, 15, 14, 11, 2, 8, 12, 3, 0)
+    ] {
+        out[at] = svg.Pt {
+            x: middle_of(out[near].x, out[side].x + out[other].x, out[far].x + out[away].x, out[across].x + out[up].x, out[last].x)
+            y: middle_of(out[near].y, out[side].y + out[other].y, out[far].y + out[away].y, out[across].y + out[up].y, out[last].y)
+        }
+    }
+    out
+}
+
+priv fn middle_of(near: f64, sides: f64, ends: f64, across: f64, last: f64) -> f64 { (-4.0 * near + 6.0 * sides - 2.0 * ends + 3.0 * across - last) / 9.0 }
+
+priv fn net_point(net: [svg.Pt; 16], u: f64, v: f64) -> svg.Pt {
+    let (a, c) = (weights(u), weights(v))
+    let out = svg.Pt { x: 0.0, y: 0.0 }
+    for i in 0..4 {
+        for j in 0..4 {
+            let w = a[i] * c[j]
+            out = svg.Pt { x: out.x + w * net[4 * i + j].x, y: out.y + w * net[4 * i + j].y }
+        }
+    }
+    out
+}
+
+priv fn weights(t: f64) -> [f64; 4] {
+    let s = 1.0 - t
+    [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+}
+
+priv fn paint_triangle(mut b: Brush, mut layer: Layer, p: Corner, q: Corner, r: Corner) {
+    let size = (q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)
+    if !std.f64.is_finite(size) || size == 0.0 { return }
+    let box = Area {
+        x0: pixel(std.f64.floor(std.f64.min(p.x, std.f64.min(q.x, r.x)))), y0: pixel(std.f64.floor(std.f64.min(p.y, std.f64.min(q.y, r.y))))
+        x1: pixel(std.f64.ceil(std.f64.max(p.x, std.f64.max(q.x, r.x)))), y1: pixel(std.f64.ceil(std.f64.max(p.y, std.f64.max(q.y, r.y))))
+    }
+    let area = box.meet(layer.area)
+    if area.is_empty() || !b.spend(area) { return }
+    let spare = -0.5 / std.f64.max(std.f64.sqrt(std.f64.abs(size)), 1.0)
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            let (u, v) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let s = ((q.x - u) * (r.y - v) - (r.x - u) * (q.y - v)) / size
+            let t = ((r.x - u) * (p.y - v) - (p.x - u) * (r.y - v)) / size
+            let w = 1.0 - s - t
+            if s < spare || t < spare || w < spare { continue }
+            let (i, j, k) = (s.to_f32(), t.to_f32(), w.to_f32())
+            let color = Color { r: i * p.color.r + j * q.color.r + k * r.color.r, g: i * p.color.g + j * q.color.g + k * r.color.g, b: i * p.color.b + j * q.color.b + k * r.color.b }
+            set_point(mut layer.canvas.pixels, 4 * ((y - layer.area.y0).to_u64() * layer.area.w() + (x - layer.area.x0).to_u64()), packed(color, 1.0))
+        }
+    }
+}

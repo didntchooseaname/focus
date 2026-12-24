@@ -1,0 +1,84 @@
+namespace focus.pdf
+
+priv fn rich_file() -> Vec<u8> {
+    file_of([
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 40 40] >>"
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [8 0 R] /Resources << /Font << /F 5 0 R >> /XObject << /X 6 0 R /P 7 0 R >> /Shading << /S 11 0 R >> /Pattern << /T 12 0 R >> >> >>"
+        stream_of("", "q /X Do Q q 20 0 0 20 0 0 cm /P Do Q BT /F 10 Tf 0 30 Td (some words ) Tj [(a) -100 (b)] TJ ET /S sh /Pattern cs /T scn 0 0 10 10 re f 1 0 0 rg 5 5 m 10 20 20 20 30 5 c h f* 0 0 m 40 40 l S")
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 97 /LastChar 98 /Widths [600 600] /Encoding << /Differences [97 /b /a] >> >>"
+        stream_of("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Matrix [1 0 0 1 2 2] /Resources << /XObject << /X 6 0 R >> >>", "0 1 0 rg 0 0 5 5 re f /X Do")
+        stream_of("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray", "abcd")
+        "<< /Subtype /Link /Rect [0 0 20 10] /A << /S /URI /URI (https://example.org/) >> >>"
+        "<< /First 10 0 R /Last 10 0 R /Count 1 >>", "<< /Title (First) /Dest [3 0 R /Fit] >>"
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
+        stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>", "0 0 1 rg 0 0 2 2 re f")
+    ])
+}
+
+priv fn go_through(move data: Vec<u8>) -> bool {
+    let .Ok(d) = opening(move data, "") else { return true }
+    let _ = d.outline()
+    for page in 0..std.num.min(d.page_count(), 3) {
+        let words = d.words(page)
+        for part in words.find("words") { let _ = words.frames(part) }
+        let _ = (words.place_at(10.0, 10.0), d.links(page), d.paint(page, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }))
+    }
+    true
+}
+
+test "a document with something of each kind shows it all" {
+    let d = document_in(rich_file())
+    assert d.words(0).text.trim() == "some words ba"
+    assert d.links(0).len() == 1 && d.outline().len() == 1
+    assert d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) is .Some(_)
+}
+
+test "a document that is cut anywhere stops nothing" {
+    let (whole, tries) = (rich_file(), 0u64)
+    for at in 0..whole.len() { if at % 5 == 0 && go_through(whole[..at].to_vec()) { tries += 1 } }
+    assert tries == (whole.len() + 4) / 5
+}
+
+test "a document whose bytes are changed anywhere stops nothing" {
+    let whole = rich_file()
+    verify.property(verify.TrialOptions { trials: 400 }) { tape =>
+        let data = whole.clone()
+        for _ in 0..1 + tape.pick(6) {
+            let at = tape.pick(data.len())
+            match tape.pick(4) {
+                0 => data[at] = tape.pick(256).to_u8()
+                1 => data[at] = "0123456789<>[]()/ -."[tape.pick(20)..].byte(0)
+                2 => { let _ = data.try_remove(at) }
+                _ => {
+                    let from = tape.pick(data.len())
+                    let piece = data[from..std.num.min(from + tape.pick(60), data.len())].to_vec()
+                    let rest = data[at..].to_vec()
+                    data.truncate(at)
+                    data.push_bytes(piece)
+                    data.push_bytes(rest)
+                }
+            }
+        }
+        go_through(move data)
+    }
+}
+
+test "a font that says nothing of itself is one of the app" {
+    for font in ["<< >>", "<< /Type /Font >>", "<< /BaseFont /Times-Roman /Encoding << /Differences [97 /.notdef /# /a /b] >> >>", "<< /Subtype /Type0 >>", "<< /Subtype /Type3 >>"] {
+        let d = document_in(sheet_file("BT /F 10 Tf (some words) Tj ET", "/Font << /F $font >>", []))
+        assert d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) is .Some(_)
+    }
+}
+
+test "numbers that no page has stop nothing" {
+    for number in ["99999999999999999999", "-99999999999999999999", "1e400", "4294967295", "9223372036854775807", "0.0000000000000000000001", "-0"] {
+        for place in [
+            "$number 0 0 $number 0 0 cm 0 0 1 1 re f", "0 0 $number $number re f", "BT /F $number Tf (words) Tj ET", "$number w 0 0 m 9 9 l S"
+            "[$number] $number d 0 0 m 9 9 l S", "BT /F 10 Tf $number TL $number Tz $number Tc $number Tw T* (words) Tj ET", "$number $number m $number $number $number $number $number $number c h f"
+        ] {
+            let resources = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >>"
+            assert go_through(sheet_file(place, resources, []))
+        }
+        assert go_through(file_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count $number >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $number $number] /Rotate $number /UserUnit $number >>"]))
+    }
+}

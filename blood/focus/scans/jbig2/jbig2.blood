@@ -1,0 +1,168 @@
+namespace focus.scans
+
+priv enum Kept {
+    Symbols(Vec<u32>)
+    Patterns(Vec<Sheet>)
+    Region(Sheet)
+    Table(HuffmanTable)
+}
+
+priv struct Part {
+    priv number: u64
+    priv kept: Kept
+    priv plain_states: Vec<u8> = []
+    priv refined_states: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct Segment {
+    priv number: u64 = 0
+    priv kind: u64 = 0
+    priv referred_at: u64 = 0
+    priv referred_size: u64 = 1
+    priv referred: u64 = 0
+    priv length: u64 = 0
+}
+
+pub struct Jbig2 {
+    priv page: Sheet = NO_SHEET
+    priv ground: u64 = 0
+    priv has_open_end: bool = false
+    priv symbols: Vec<Sheet> = []
+    priv parts: Vec<Part> = []
+    priv work: u64 = 0
+}
+
+priv const MOST_WORK: u64 = 1_073_741_824
+priv const OPEN_LENGTH: u64 = 0xFFFF_FFFF
+priv const FILE_MARK: [u8; 8] = [0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A]
+
+pub fn Jbig2.spend(mut b: Jbig2, count: u64) fails { Refusal } {
+    if count > MOST_WORK - b.work { fail .TooLarge }
+    b.work += count
+}
+
+pub fn Jbig2.spend_points(mut b: Jbig2, w: u64, h: u64) fails { Refusal } {
+    if w > MOST_WORK || h > MOST_WORK { fail .TooLarge }
+    b.spend(w * h + 64)?
+}
+
+pub fn jbig2(bytes: [u8], globals: [u8]) -> Sheet fails { Refusal } {
+    let b = Jbig2 {}
+    let shared = try b.follow(globals)
+    let own = try b.follow(bytes)
+    if b.page.h > 0 { return b.page }
+    shared?
+    own?
+    fail .Damaged
+}
+
+priv fn Jbig2.follow(mut b: Jbig2, bytes: [u8]) fails { Refusal } {
+    let (at, is_apart): (u64, bool) = (0, false)
+    if bytes.len() > 9 && bytes[..8] == FILE_MARK[..] {
+        is_apart = bytes[8] & 1 == 0
+        at = if bytes[8] & 2 == 0 { 13 } else { 9 }
+    }
+    let waiting: Vec<Segment> = []
+    while at < bytes.len() {
+        let (own, next) = read_segment(bytes, at)?
+        at = next
+        if is_apart {
+            waiting.push(own)
+            if own.kind == 51 { break }
+            continue
+        }
+        if own.kind == 51 { break }
+        at = b.pass_segment(bytes, own, at)?
+    }
+    for own in waiting { at = b.pass_segment(bytes, own, at)? }
+}
+
+priv fn Jbig2.pass_segment(mut b: Jbig2, bytes: [u8], own: Segment, at: u64) -> u64 fails { Refusal } {
+    let from = std.num.min(at, bytes.len())
+    let data = bytes[from..]
+    let length = if own.length != OPEN_LENGTH { own.length } else { open_length(data)? }
+    b.read_part(bytes, own, data[..std.num.min(length, data.len())])?
+    from + length
+}
+
+priv fn read_segment(bytes: [u8], at: u64) -> (Segment, u64) fails { Refusal } {
+    if at + 11 > bytes.len() { fail .Damaged }
+    let own = Segment { number: number_at(bytes, at, 4), kind: bytes[at + 4].to_u64() & 63 }
+    let page_size: u64 = if bytes[at + 4] & 64 != 0 { 4 } else { 1 }
+    let next = at + 6
+    own.referred = bytes[at + 5].to_u64() >> 5
+    if own.referred == 7 {
+        own.referred = number_at(bytes, at + 5, 4) & 0x1FFF_FFFF
+        next = at + 9 + (own.referred + 8) / 8
+    }
+    own.referred_size = if own.number <= 256 { 1 } else if own.number <= 65_536 { 2 } else { 4 }
+    own.referred_at = next
+    next += own.referred * own.referred_size + page_size
+    if next + 4 > bytes.len() { fail .Damaged }
+    own.length = number_at(bytes, next, 4)
+    (own, next + 4)
+}
+
+priv fn open_length(data: [u8]) -> u64 fails { Refusal } {
+    if data.len() < 22 { fail .Damaged }
+    let ends: [u8; 2] = if data[17] & 1 == 1 { [0, 0] } else { [0xFF, 0xAC] }
+    for i in 18..data.len() - 5 { if data[i] == ends[0] && data[i + 1] == ends[1] { return i + 6 } }
+    fail .Damaged
+}
+
+priv fn Jbig2.read_part(mut b: Jbig2, bytes: [u8], own: Segment, data: [u8]) fails { Refusal } {
+    match own.kind {
+        0 => {
+            let part = b.read_symbols(bytes, own, data)?
+            b.parts.push(part)
+        }
+        4 | 6 | 7 => {
+            let (area, rest) = read_area(data)?
+            let sheet = b.read_text(bytes, own, area, rest)?
+            b.show(own, area, sheet)?
+        }
+        16 => {
+            let patterns = b.patterns(data)?
+            b.parts.push(Part { number: own.number, kept: .Patterns(patterns) })
+        }
+        20 | 22 | 23 => {
+            let (area, rest) = read_area(data)?
+            let sheet = b.read_halftone(bytes, own, area, rest)?
+            b.show(own, area, sheet)?
+        }
+        36 | 38 | 39 => {
+            let (area, rest) = read_area(data)?
+            if own.length == OPEN_LENGTH && data.len() > 22 { area.h = std.num.min(area.h, number_at(data, data.len() - 4, 4)) }
+            let sheet = b.read_plain(area, rest)?
+            b.show(own, area, sheet)?
+        }
+        40 | 42 | 43 => {
+            let (area, rest) = read_area(data)?
+            let sheet = b.read_detail(bytes, own, area, rest)?
+            b.show(own, area, sheet)?
+        }
+        48 => b.open_page(data)?
+        50 => if data.len() >= 4 && b.has_open_end { b.page.grow(number_at(data, 0, 4) + 1, b.ground)? }
+        53 => b.parts.push(Part { number: own.number, kept: .Table(read_table(data)?) })
+        _ => {}
+    }
+}
+
+priv fn Jbig2.open_page(mut b: Jbig2, data: [u8]) fails { Refusal } {
+    if data.len() < 17 { fail .Damaged }
+    if b.page.h > 0 { return }
+    let (w, h) = (number_at(data, 0, 4), number_at(data, 4, 4))
+    if w == 0 || h == 0 { fail .Damaged }
+    b.ground = (data[16].to_u64() >> 2) & 1
+    b.has_open_end = h == OPEN_LENGTH
+    let first = if !b.has_open_end { h } else if data.len() >= 19 { std.num.max(number_at(data, 17, 2) & 0x7FFF, 1) } else { 1 }
+    b.page = filled_sheet(w, first, b.ground)?
+}
+
+priv fn Jbig2.show(mut b: Jbig2, own: Segment, area: Area, move sheet: Sheet) fails { Refusal } {
+    if own.kind & 3 == 0 { return b.parts.push(Part { number: own.number, kept: .Region(move sheet) }) }
+    if b.page.w == 0 { fail .Damaged }
+    if b.has_open_end { b.page.grow(area.y.to_u64() + sheet.h, b.ground)? }
+    b.page.lay(sheet, area.x, area.y, area.mixing)
+}

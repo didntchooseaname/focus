@@ -1,0 +1,158 @@
+namespace focus.pdf
+
+@derive(Copy)
+priv enum Pattern {
+    None
+    Tiles(Tiling)
+    Colors { shading: Obj, way: svg.Transform }
+}
+
+@derive(Copy)
+priv struct Tiling {
+    priv content: Obj
+    priv way: svg.Transform
+    priv box: Box
+    priv across: f64
+    priv down: f64
+    priv is_stencil: bool
+}
+
+priv enum Paints {
+    Tile { layer: Layer, back: svg.Transform, across: f64, down: f64 }
+    Shading(Shading)
+    Placed(Layer)
+}
+
+priv const LARGEST_TILE: f64 = 3_000.0
+
+pub fn Document.pattern(mut d: Document, value: Obj) -> Option<u32> {
+    if value is .Null { return .None }
+    for i in 0..d.patterns.len() { if d.patterns[i].0 == value { return .Some(i.to_u32()) } }
+    let m = d.numbers_under(value, "Matrix")
+    let way = if m.len() >= 6 { way_from(m) } else { svg.tf_identity() }
+    let read: Pattern = if d.count_under(value, "PatternType") == .Some(2) { .Colors { shading: d.under(value, "Shading"), way } } else if d.box_of(d.under(value, "BBox")) is .Some(box) {
+        let (across, down) = (d.number_under(value, "XStep") ?? 0.0, d.number_under(value, "YStep") ?? 0.0)
+        .Tiles(Tiling {
+            content: value, way, box, across: if across == 0.0 { box.x1 - box.x0 } else { std.f64.abs(across) }
+            down: if down == 0.0 { box.y1 - box.y0 } else { std.f64.abs(down) }, is_stencil: d.count_under(value, "PaintType") == .Some(2)
+        })
+    } else { .None }
+    d.patterns.push((value, move read))
+    .Some((d.patterns.len() - 1).to_u32())
+}
+
+pub fn Document.fill_with_pattern(mut d: Document, mut b: Brush, s: State, which: u32, path: svg.PathBuf, way: svg.Transform, rule: svg.FillRule, ink: Ink) {
+    let area = area_of(path, way).meet(s.clip.area).meet(b.layers[b.top()].area)
+    if area.is_empty() || !b.spend(area) { return }
+    let paints: Option<Paints> = match d.patterns[which.to_u64()].1 {
+        .None => .None
+        .Tiles(tiling) => if d.few_steps(tiling, area) is .Some(steps) { d.place_tiles(mut b, tiling, steps, area, ink) } else { d.paint_tile(mut b, tiling, ink) }
+        .Colors { shading, way: own } => if d.read_shading(mut b, shading, svg.tf_mul(d.base, own), area) is .Some(colors) { .Some(.Shading(colors)) } else { .None }
+    }
+    let .Some(own) = paints else { return }
+    let .Some(sheet) = blank_canvas(area) else { return }
+    svg.raster_fill_solid(mut sheet, path, onto(way, area), rule, 0xFFFF_FFFF, mut b.scratch)
+    d.color_sheet(mut sheet, area, own)
+    b.lay(Layer { canvas: sheet, area }, s.clip, Coat { alpha: ink.alpha, ..coat_of(s, ink) })
+}
+
+priv fn Document.color_sheet(d: Document, mut sheet: svg.Canvas, area: Area, paints: Paints) {
+    for i in 0..area.w() * area.h() {
+        let open = sheet.pixels[4 * i + 3].to_u32()
+        if open == 0 { continue }
+        let (x, y) = ((area.x0 + (i % area.w()).to_i64()).to_f64() + 0.5, (area.y0 + (i / area.w()).to_i64()).to_f64() + 0.5)
+        let px = match paints {
+            .Tile { layer, back, across, down } => tile_point(layer, back, across, down, x, y)
+            .Shading(shading) => shading.at(d, x, y)
+            .Placed(layer) => std.bytes.load_u32_le(layer.canvas.pixels.view_of(), 4 * i)
+        }
+        set_point(mut sheet.pixels, 4 * i, if open == 255 { px } else { faded(px, open) })
+    }
+}
+
+priv fn tile_point(layer: Layer, back: svg.Transform, across: f64, down: f64, x: f64, y: f64) -> u32 {
+    let at = back.apply(x, y)
+    let (u, v) = (pixel(std.f64.floor(at.x - std.f64.floor(at.x / across) * across)), pixel(std.f64.floor(at.y - std.f64.floor(at.y / down) * down)))
+    if u < 0 || v < 0 || u >= layer.area.x1 || v >= layer.area.y1 { return 0 }
+    std.bytes.load_u32_le(layer.canvas.pixels.view_of(), 4 * (v.to_u64() * layer.area.w() + u.to_u64()))
+}
+
+priv fn Document.paint_tile(mut d: Document, mut b: Brush, t: Tiling, ink: Ink) -> Option<Paints> {
+    if b.layers.len() >= MOST_LAYERS { return .None }
+    let whole = svg.tf_mul(d.base, t.way)
+    let sx = held(std.f64.ceil(std.f64.hypot(whole.a, whole.b) * t.across), 1.0, LARGEST_TILE) / t.across
+    let sy = held(std.f64.ceil(std.f64.hypot(whole.c, whole.d) * t.down), 1.0, LARGEST_TILE) / t.down
+    let own = svg.Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0 - t.box.x0 * sx, f: 0.0 - t.box.y0 * sy }
+    let back = svg.tf_mul(own, whole.invert()?)
+    let area = Area { x0: 0, y0: 0, x1: pixel(std.f64.ceil(t.across * sx - 0.001)), y1: pixel(std.f64.ceil(t.down * sy - 0.001)) }
+    if area.is_empty() || !b.spend(area) { return .None }
+    b.layers.push(Layer { canvas: blank_canvas(area)?, area })
+    let bytes = d.decoded(t.content).bytes
+    let (wide, high) = (held(std.f64.ceil((t.box.x1 - t.box.x0) / t.across - 0.001), 1.0, 4.0).to_u64(), held(std.f64.ceil((t.box.y1 - t.box.y0) / t.down - 0.001), 1.0, 4.0).to_u64())
+    for i in 0..wide {
+        for j in 0..high {
+            d.follow_tile(mut b, t, bytes, svg.tf_mul(own, svg.tf_translate(0.0 - i.to_f64() * t.across, 0.0 - j.to_f64() * t.down)), area, ink)
+        }
+    }
+    let layer = b.layers.try_pop()?
+    .Some(.Tile { layer, back, across: t.across * sx, down: t.down * sy })
+}
+
+priv fn Document.follow_tile(mut d: Document, mut b: Brush, t: Tiling, bytes: Vec<u8>, way: svg.Transform, area: Area, ink: Ink) {
+    if b.followed.contains(t.content) { return }
+    b.followed.push(t.content)
+    b.steps += STEPS_OF_FORM
+    let masks = b.masks.len()
+    let state = State { way, clip: Clip { area } }
+    if t.is_stencil {
+        state.fill.color = ink.color
+        state.stroke.color = ink.color
+    }
+    state.clip = b.narrow(state.clip, path_of_box(t.box), way, .NonZero, masks)
+    let run = Run { state, aim: .Paint, is_stencil: t.is_stencil }
+    let outer = d.base
+    d.base = way
+    let resources = d.under(t.content, "Resources")
+    d.perform(mut b, mut run, bytes, resources)
+    d.base = outer
+    b.masks.truncate(masks)
+    let _ = b.followed.try_pop()
+}
+
+@derive(Copy)
+priv struct Steps { priv from_x: i64, priv to_x: i64, priv from_y: i64, priv to_y: i64 }
+
+priv const FEW_STEPS: i64 = 4
+
+priv fn Document.few_steps(d: Document, t: Tiling, area: Area) -> Option<Steps> {
+    let back = svg.tf_mul(d.base, t.way).invert()?
+    let seen = svg.bbox_empty()
+    for (x, y) in [(area.x0, area.y0), (area.x1, area.y0), (area.x1, area.y1), (area.x0, area.y1)] { add_spot(mut seen, back, x.to_f64(), y.to_f64()) }
+    let out = Steps {
+        from_x: pixel(std.f64.ceil((seen.min_x - t.box.x1) / t.across)), to_x: pixel(std.f64.floor((seen.max_x - t.box.x0) / t.across))
+        from_y: pixel(std.f64.ceil((seen.min_y - t.box.y1) / t.down)), to_y: pixel(std.f64.floor((seen.max_y - t.box.y0) / t.down))
+    }
+    let (wide, high) = (out.to_x - out.from_x + 1, out.to_y - out.from_y + 1)
+    if wide <= FEW_STEPS && high <= FEW_STEPS && wide * high <= FEW_STEPS { .Some(out) } else { .None }
+}
+
+priv fn Document.place_tiles(mut d: Document, mut b: Brush, t: Tiling, steps: Steps, area: Area, ink: Ink) -> Option<Paints> {
+    if b.layers.len() >= MOST_LAYERS || !b.spend(area) { return .None }
+    b.layers.push(Layer { canvas: blank_canvas(area)?, area })
+    let whole = svg.tf_mul(d.base, t.way)
+    let bytes = d.decoded(t.content).bytes
+    for i in steps.from_x..=steps.to_x {
+        for j in steps.from_y..=steps.to_y { d.follow_tile(mut b, t, bytes, svg.tf_mul(whole, svg.tf_translate(i.to_f64() * t.across, j.to_f64() * t.down)), area, ink) }
+    }
+    .Some(.Placed(b.layers.try_pop()?))
+}
+
+pub fn Document.paint_shading(mut d: Document, mut b: Brush, s: State, value: Obj) {
+    let area = s.clip.area.meet(b.layers[b.top()].area)
+    if area.is_empty() || !b.spend(area) { return }
+    let .Some(shading) = d.read_shading(mut b, value, s.way, area) else { return }
+    let .Some(sheet) = blank_canvas(area) else { return }
+    svg.canvas_clear(mut sheet, 0xFFFF_FFFF)
+    d.color_sheet(mut sheet, area, .Shading(shading))
+    b.lay(Layer { canvas: sheet, area }, s.clip, coat_of(s, s.fill))
+}

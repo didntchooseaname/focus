@@ -1,0 +1,83 @@
+namespace focus.scans
+
+@derive(Copy, Eq)
+priv enum Corner { BottomLeft, TopLeft, BottomRight, TopRight }
+
+@derive(Copy, Eq)
+priv enum Flow { Across, Down }
+
+priv struct TextForm {
+    priv w: u64
+    priv h: u64
+    priv count: u64
+    priv strip_bits: u64 = 0
+    priv corner: Corner = .TopLeft
+    priv flow: Flow = .Across
+    priv mixing: Mixing = .Or
+    priv ground: u64 = 0
+    priv offset: i64 = 0
+    priv can_refine: bool
+    priv detail: Detail
+    priv spots: Vec<Spot>
+}
+
+pub fn Jbig2.text(mut b: Jbig2, mut v: Values, form: TextForm, known: Vec<u32>) -> Sheet fails { Refusal } {
+    let sheet = filled_sheet(form.w, form.h, form.ground)?
+    let strip = 1i64 << form.strip_bits.to_i64()
+    let (top, first, laid): (i64, i64, u64) = (0 - v.number(OF_STRIP)? * strip, 0, 0)
+    while laid < form.count {
+        top = near_place(top + v.number(OF_STRIP)? * strip)?
+        first = near_place(first + v.number(OF_FIRST)?)?
+        let at = first
+        while laid < form.count {
+            if v.is_lost() { return sheet }
+            let across = if form.strip_bits == 0 { 0 } else { v.few_bits(form.strip_bits)? }
+            let id = v.id()?
+            if id >= known.len() { fail .Damaged }
+            let place = (at, near_place(top + across)?)
+            at = if form.can_refine && v.is_refined()? {
+                let own = b.refined_symbol(mut v, form, known[id])?
+                lay_symbol(mut sheet, own, form, place)
+            } else {
+                b.spend(b.symbols[known[id]].bits.len() + 64)?
+                lay_symbol(mut sheet, b.symbols[known[id]], form, place)
+            }
+            laid += 1
+            match v.next(OF_NEXT) {
+                .Number(own) => at = near_place(at + own + form.offset)?
+                .Nothing => break
+                .Damaged => return sheet
+            }
+        }
+    }
+    sheet
+}
+
+priv const FURTHEST: i64 = 1_099_511_627_776
+
+priv fn near_place(at: i64) -> i64 fails { Refusal } { if at < FURTHEST && at > 0 - FURTHEST { at } else { fail .Damaged } }
+
+priv fn Jbig2.refined_symbol(mut b: Jbig2, mut v: Values, form: TextForm, id: u32) -> Sheet fails { Refusal } {
+    let (wider, higher) = (v.number(OF_MORE_WIDTH)?, v.number(OF_MORE_HEIGHT)?)
+    let (across, down) = (v.number(OF_ACROSS)?, v.number(OF_DOWN)?)
+    let (w, h) = (b.symbols[id].w.to_i64() + wider, b.symbols[id].h.to_i64() + higher)
+    if w < 0 || h < 0 { fail .Damaged }
+    b.spend_points(w.to_u64(), h.to_u64())?
+    let own = Refined { w: w.to_u64(), h: h.to_u64(), detail: form.detail, spots: form.spots.clone(), x: (wider >> 1) + across, y: (higher >> 1) + down }
+    v.refine(own, b.symbols[id])?
+}
+
+priv fn lay_symbol(mut sheet: Sheet, own: Sheet, form: TextForm, place: (i64, i64)) -> i64 {
+    let (at, across) = place
+    let length = (if form.flow is .Across { own.w } else { own.h }).to_i64() - 1
+    let is_from_end = match form.flow {
+        .Across => form.corner is .TopRight || form.corner is .BottomRight
+        .Down => form.corner is .BottomLeft || form.corner is .BottomRight
+    }
+    let start = if is_from_end { at + length } else { at }
+    let (x, y) = if form.flow is .Across { (start, across) } else { (across, start) }
+    let left = if form.corner is .TopRight || form.corner is .BottomRight { x - own.w.to_i64() + 1 } else { x }
+    let up = if form.corner is .BottomLeft || form.corner is .BottomRight { y - own.h.to_i64() + 1 } else { y }
+    sheet.lay(own, left, up, form.mixing)
+    at + length
+}

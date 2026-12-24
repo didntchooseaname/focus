@@ -1,0 +1,204 @@
+namespace focus.scans
+
+@derive(Copy)
+pub struct Field {
+    priv x0: u64
+    priv y0: u64
+    priv x1: u64
+    priv y1: u64
+}
+
+pub fn Field.w(f: Field) -> u64 { f.x1 - f.x0 }
+
+pub fn Field.h(f: Field) -> u64 { f.y1 - f.y0 }
+
+pub fn Field.is_empty(f: Field) -> bool { f.x1 <= f.x0 || f.y1 <= f.y0 }
+
+pub fn Field.halved(f: Field, times: u64) -> Field {
+    Field { x0: raised(f.x0, times), y0: raised(f.y0, times), x1: raised(f.x1, times), y1: raised(f.y1, times) }
+}
+
+priv fn raised(value: u64, times: u64) -> u64 { (value + (1u64 << times) - 1) >> times }
+
+@derive(Copy)
+priv struct Band {
+    priv area: Field
+    priv part: u64
+    priv level: u64
+    priv kind: u64
+    priv left: u64
+    priv top: u64
+    priv planes: u64
+    priv share: f32
+}
+
+@derive(Copy)
+priv struct Cell {
+    priv first: u64
+    priv columns: u64
+    priv rows: u64
+    priv inside: u64
+    priv empty: u64
+}
+
+@derive(Copy)
+pub struct Precinct {
+    priv part: u64
+    priv level: u64
+    priv x: u64
+    priv y: u64
+    priv first: u64
+    priv cells: u64
+    priv layers: u64 = 0
+}
+
+priv const NO_CHUNK: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Block {
+    priv band: u32
+    priv left: u32
+    priv top: u32
+    priv w: u16
+    priv h: u16
+    priv is_in: bool = false
+    priv empty: u8 = 0
+    priv length_bits: u8 = 3
+    priv passes: u32 = 0
+    priv first: u32 = NO_CHUNK
+    priv last: u32 = NO_CHUNK
+}
+
+@derive(Copy)
+priv struct Chunk {
+    priv from: u64
+    priv size: u32
+    priv passes: u32
+    priv next: u32 = NO_CHUNK
+    priv is_start: bool
+}
+
+@derive(Copy)
+priv struct TreeNode { priv value: u32 = 0xFFFF_FFFF, priv low: u32 = 0 }
+
+pub struct Tile {
+    priv area: Field
+    priv fields: Vec<Field> = []
+    priv bands: Vec<Band> = []
+    priv cells: Vec<Cell> = []
+    priv precincts: Vec<Precinct> = []
+    priv blocks: Vec<Block> = []
+    priv chunks: Vec<Chunk> = []
+    priv nodes: Vec<TreeNode> = []
+}
+
+priv const MOST_BLOCKS: u64 = 4_194_304
+
+priv fn tile_of(code: Code, facts: TileFacts, which: u64) -> Tile fails { Refusal } {
+    let (column, row) = (which % code.columns, which / code.columns)
+    let (left, top) = (code.tile_x + column * code.tile_w, code.tile_y + row * code.tile_h)
+    let area = Field {
+        x0: std.num.max(left, code.x0), y0: std.num.max(top, code.y0)
+        x1: std.num.min(left + code.tile_w, code.x1), y1: std.num.min(top + code.tile_h, code.y1)
+    }
+    let t = Tile { area }
+    for i in 0..code.parts.len() {
+        let part = code.parts[i]
+        let field = Field {
+            x0: (area.x0 + part.across - 1) / part.across, y0: (area.y0 + part.down - 1) / part.down
+            x1: (area.x1 + part.across - 1) / part.across, y1: (area.y1 + part.down - 1) / part.down
+        }
+        t.fields.push(field)
+        for level in 0..=facts.styles[i].levels { t.add_level(code, facts, i, level)? }
+    }
+    t
+}
+
+priv fn Tile.add_level(mut t: Tile, code: Code, facts: TileFacts, which: u64, level: u64) fails { Refusal } {
+    let (part, field) = (code.parts[which], t.fields[which])
+    let halvings = facts.styles[which].levels - level
+    let own = field.halved(halvings)
+    let (wide, high) = facts.styles[which].precincts[level]
+    if own.is_empty() { return }
+    let (first_x, first_y) = (own.x0 >> wide, own.y0 >> high)
+    let (columns, rows) = (raised(own.x1, wide) - first_x, raised(own.y1, high) - first_y)
+    if columns * rows > MOST_BLOCKS - std.num.min(t.precincts.len(), MOST_BLOCKS) { fail .TooLarge }
+    let first_band = t.bands.len()
+    if level == 0 {
+        t.add_band(facts, which, (0, 0, halvings), Field { x0: 0, y0: 0, x1: 0, y1: 0 })
+    } else {
+        for kind in 1..4 { t.add_band(facts, which, (level, kind, halvings + 1), field.halved(halvings + 1)) }
+    }
+    let half: u64 = if level == 0 { 0 } else { 1 }
+    let (cell_w, cell_h) = (wide - half, high - half)
+    let (block_w, block_h) = (std.num.min(facts.styles[which].block_w, cell_w), std.num.min(facts.styles[which].block_h, cell_h))
+    for y in first_y..first_y + rows {
+        for x in first_x..first_x + columns {
+            t.precincts.push(Precinct {
+                part: which, level, first: t.cells.len(), cells: t.bands.len() - first_band
+                x: std.num.max(t.area.x0, (x << (wide + halvings)) * part.across), y: std.num.max(t.area.y0, (y << (high + halvings)) * part.down)
+            })
+            for band in first_band..t.bands.len() {
+                let area = t.bands[band].area
+                let own = Field {
+                    x0: std.num.max(area.x0, x << cell_w), y0: std.num.max(area.y0, y << cell_h)
+                    x1: std.num.min(area.x1, (x + 1) << cell_w), y1: std.num.min(area.y1, (y + 1) << cell_h)
+                }
+                t.add_cell(own, band, (block_w, block_h))?
+            }
+        }
+    }
+}
+
+priv fn Tile.add_band(mut t: Tile, facts: TileFacts, part: u64, place: (u64, u64, u64), lower: Field) {
+    let (level, kind, times) = place
+    let field = t.fields[part]
+    let half = if times == 0 { 0 } else { 1u64 << (times - 1) }
+    let (across, down) = ((kind & 1) * half, (kind >> 1) * half)
+    let area = Field { x0: past(field.x0, across, times), y0: past(field.y0, down, times), x1: past(field.x1, across, times), y1: past(field.y1, down, times) }
+    let (size, more) = facts.scales[part].step(if level == 0 { 0 } else { 3 * level - 3 + kind }, level)
+    t.bands.push(Band {
+        area, part, level, kind, left: (kind & 1) * lower.w(), top: (kind >> 1) * lower.h()
+        planes: facts.scales[part].guard + size - std.num.min(facts.scales[part].guard + size, 1)
+        share: (1.0 + more.to_f64() / 2_048.0).to_f32() * two_to((kind + 1) / 2, size)
+    })
+}
+
+priv fn past(value: u64, offset: u64, times: u64) -> u64 { if value <= offset { 0 } else { raised(value - offset, times) } }
+
+priv fn two_to(more: u64, less: u64) -> f32 { ((1u64 << more).to_f64() / (1u64 << less).to_f64()).to_f32() }
+
+priv fn Tile.add_cell(mut t: Tile, own: Field, band: u64, size: (u64, u64)) fails { Refusal } {
+    if own.is_empty() { return t.cells.push(Cell { first: 0, columns: 0, rows: 0, inside: 0, empty: 0 }) }
+    let (wide, high) = size
+    let (first_x, first_y) = (own.x0 >> wide, own.y0 >> high)
+    let (columns, rows) = (raised(own.x1, wide) - first_x, raised(own.y1, high) - first_y)
+    if columns * rows > MOST_BLOCKS - std.num.min(t.blocks.len(), MOST_BLOCKS) { fail .TooLarge }
+    let cell = Cell { first: t.blocks.len(), columns, rows, inside: t.nodes.len(), empty: 0 }
+    let count = tree_size(columns, rows)
+    cell.empty = cell.inside + count
+    for _ in 0..2 * count { t.nodes.push(TreeNode {}) }
+    let (left, top) = (t.bands[band].left, t.bands[band].top)
+    let area = t.bands[band].area
+    for y in first_y..first_y + rows {
+        let (y0, y1) = (std.num.max(own.y0, y << high), std.num.min(own.y1, (y + 1) << high))
+        for x in first_x..first_x + columns {
+            let (x0, x1) = (std.num.max(own.x0, x << wide), std.num.min(own.x1, (x + 1) << wide))
+            t.blocks.push(Block {
+                band: band.to_u32(), left: (left + x0 - area.x0).to_u32(), top: (top + y0 - area.y0).to_u32()
+                w: (x1 - x0).to_u16(), h: (y1 - y0).to_u16()
+            })
+        }
+    }
+    t.cells.push(cell)
+}
+
+priv fn tree_size(columns: u64, rows: u64) -> u64 {
+    let (w, h, count) = (columns, rows, columns * rows)
+    while w * h > 1 {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        count += w * h
+    }
+    count
+}

@@ -1,0 +1,117 @@
+namespace focus.papers
+
+priv fn paper_of(pages: u64) -> str {
+    let out = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj\n"
+    let kids = ""
+    for i in 0..pages {
+        let (page, content) = (10 + 2 * i, "BT /F 10 Tf 10 50 Td (page$i common) Tj ET 1 0 0 rg 0 0 10 10 re f")
+        kids.push("$page 0 R ")
+        out.push("$page 0 obj << /Type /Page /Parent 2 0 R /Contents ${page + 1} 0 R >> endobj\n${page + 1} 0 obj << /Length ${content.len()} >>\nstream\n$content\nendstream endobj\n")
+    }
+    out.push("2 0 obj << /Type /Pages /Kids [$kids] /Count $pages /MediaBox [0 0 100 100] /Resources << /Font << /F 3 0 R >> >> >> endobj\ntrailer << /Root 1 0 R >>\n")
+    out
+}
+
+priv fn paper_in(root: str, path: str) -> Paper { Paper { root: root.clone(), path: path.clone() } }
+
+priv fn told_all(l: Library, mut shelf: Shelf) -> str needs { std.os.Libc, std.sys.Fs } {
+    while l.desk.with({ mut desk => next_job(mut desk) }) is .Some(job) { do_job(l, mut shelf, job) }
+    let out = ""
+    for one in l.news() { out.push("${one.seat} ${line_of(one.told)}\n") }
+    out
+}
+
+priv fn line_of(told: Told) -> str {
+    match told {
+        .Opened { pages, .. } => "opened ${pages.len()}"
+        .Refused(why) => "refused ${std.text.show(why)}"
+        .Painted { tile, picture } => "painted ${tile.page} ${picture.w}x${picture.h}"
+        .Words { page, words, .. } => "words $page ${words.text}"
+        .Found { query, hits, is_all } => "found $query ${[hit.page for hit in hits]} $is_all"
+    }
+}
+
+priv fn tile(page: u32) -> Tile { Tile { page, area: focus.pdf.Region { scale: 1.0, x: 0, y: 0, w: 100, h: 100 } } }
+
+test "what shows comes first, then the words, then what is looked for" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        let temp = std.test.TempDir.with_prefix("papers")?
+        defer temp.close_quiet()
+        let paper = paper_in(temp.path(), "a.pdf")
+        std.sys.Fs.write("${temp.path()}/a.pdf", std.bytes.of_str(paper_of(3)))?
+        let l = Library.new()?
+        defer l.release()
+        let shelf = Shelf {}
+        l.want(1, Want { paper: paper.clone(), tiles: [tile(1), tile(0)], words: [1], query: "COMMON", first: 1 })
+        assert told_all(l, mut shelf) == """
+1 opened 3
+1 painted 1 100x100
+1 painted 0 100x100
+1 words 1 page1 common
+1 found COMMON [1] false
+1 found COMMON [2] false
+1 found COMMON [0] true
+
+"""
+        l.want(1, Want { paper: paper.clone(), tiles: [tile(1), tile(2)], words: [1], query: "COMMON", first: 2 })
+        assert told_all(l, mut shelf) == "1 painted 2 100x100\n"
+        l.want(1, Want { paper: paper.clone(), tiles: [tile(0)], words: [], query: "page2" })
+        assert told_all(l, mut shelf) == "1 painted 0 100x100\n1 found page2 [2] true\n"
+        std.sys.Fs.write("${temp.path()}/a.pdf", std.bytes.of_str(paper_of(5)))?
+        l.want(1, Want { paper: paper.clone(), edition: 1, tiles: [tile(0)] })
+        assert told_all(l, mut shelf) == "1 opened 5\n1 painted 0 100x100\n"
+    }
+}
+
+test "each view hears of its own document, and not after it is gone" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        let temp = std.test.TempDir.with_prefix("papers")?
+        defer temp.close_quiet()
+        for (name, pages) in [("a.pdf", 1u64), ("b.pdf", 2)] { std.sys.Fs.write("${temp.path()}/$name", std.bytes.of_str(paper_of(pages)))? }
+        let l = Library.new()?
+        defer l.release()
+        let shelf = Shelf {}
+        l.want(1, Want { paper: paper_in(temp.path(), "a.pdf") })
+        l.want(2, Want { paper: paper_in(temp.path(), "b.pdf"), words: [0, 9] })
+        l.want(3, Want { paper: paper_in(temp.path(), "a.pdf") })
+        l.leave(3)
+        assert told_all(l, mut shelf) == "1 opened 1\n2 opened 2\n2 words 0 page0 common\n"
+        l.want(1, Want { paper: paper_in(temp.path(), "a.pdf"), edition: 1 })
+        if l.desk.with({ mut desk => next_job(mut desk) }) is .Some(job) { do_job(l, mut shelf, job) }
+        l.want(1, Want { paper: paper_in(temp.path(), "b.pdf") })
+        assert told_all(l, mut shelf) == "1 opened 2\n"
+    }
+}
+
+test "what is no document of the vault is refused" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        let temp = std.test.TempDir.with_prefix("papers")?
+        defer temp.close_quiet()
+        let root = "${temp.path()}/vault"
+        std.sys.Fs.make_dir_all("$root/folder.pdf")?
+        std.sys.Fs.write("${temp.path()}/out.pdf", std.bytes.of_str(paper_of(1)))?
+        std.sys.Fs.symlink("${temp.path()}/out.pdf", "$root/link.pdf")?
+        std.sys.Fs.write("$root/text.pdf", std.bytes.of_str("no document"))?
+        let l = Library.new()?
+        defer l.release()
+        let shelf = Shelf {}
+        for (path, why) in [("none.pdf", "NotFound"), ("../out.pdf", "Outside"), ("link.pdf", "Outside"), ("/etc/passwd", "Outside"), ("folder.pdf", "NotAFile"), ("text.pdf", "Damaged")] {
+            l.want(1, Want { paper: paper_in(root, path), tiles: [tile(0)], query: "a" })
+            let told = told_all(l, mut shelf).replace("Refusal.", "")
+            assert told == "1 refused $why\n"
+        }
+    }
+}
+
+test "the task ends when the library closes" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let l = Library.new()?
+        defer l.release()
+        scope {
+            let work = fork { l.serve() }
+            l.want(1, Want { paper: paper_in("/", "none.pdf") })
+            l.close()
+            work.join_ok()
+        }
+    }
+}

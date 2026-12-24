@@ -1,0 +1,252 @@
+namespace focus.pdf
+
+@derive(Copy, Eq, Show)
+pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub from: u64, pub to: u64 }
+
+pub struct Words {
+    pub text: str
+    priv signs: Vec<SignSpot>
+}
+
+@derive(Copy)
+priv struct SignSpot {
+    priv from: u32
+    priv to: u32
+    priv row: u32
+    priv x: f32
+    priv y: f32
+    priv dx: f32
+    priv dy: f32
+    priv up_x: f32
+    priv up_y: f32
+}
+
+priv const LONGEST_QUERY: u64 = 1_024
+priv const MOST_FOUND: u64 = 100_000
+
+pub fn Document.words(mut d: Document, page: u64) -> Words {
+    let empty = Words { text: "", signs: [] }
+    if page >= d.leaves.len() { return empty }
+    let leaf = d.leaves[page]
+    let b = brush_on(Area { x0: 0, y0: 0, x1: 1, y1: 1 }) ?? return empty
+    let way = way_of(leaf, 1.0)
+    let data = d.start_page(leaf, way)
+    let all = Area { x0: -1_000_000, y0: -1_000_000, x1: 1_000_000, y1: 1_000_000 }
+    let run = Run { state: State { way, clip: Clip { area: all } }, aim: .Words }
+    d.perform(mut b, mut run, data, leaf.resources)
+    let marks = Run { state: State { way, clip: Clip { area: all } }, aim: .Words }
+    d.show_marks(mut b, mut marks, leaf)
+    run.signs.append_move(std.mem.take(mut marks.signs))
+    set_in_rows(run.signs)
+}
+
+@derive(Copy, Eq)
+priv enum Joint {
+    Again
+    Close
+    Apart
+    NewRow
+}
+
+priv fn set_in_rows(letters: Vec<Letter>) -> Words {
+    let out = Words { text: "", signs: [] }
+    let row: Vec<Letter> = []
+    for one in letters {
+        if one.text.is_empty() { continue }
+        if last_of(row) is .Some(before) {
+            match joint(before, one) {
+                .Again => continue
+                .Close => {}
+                .Apart => if before.text != " " && one.text != " " { row.push(Letter { text: " ", from: before.to, to: one.from, up: before.up }) }
+                .NewRow => {
+                    end_row(mut out, row)
+                    row.clear()
+                }
+            }
+        }
+        row.push(one.clone())
+    }
+    end_row(mut out, row)
+    out
+}
+
+priv fn joint(before: Letter, one: Letter) -> Joint {
+    let size = std.f64.max(std.f64.hypot(before.up.x, before.up.y), std.f64.hypot(one.up.x, one.up.y))
+    let (fx, fy) = (before.to.x - before.from.x, before.to.y - before.from.y)
+    let length = std.f64.hypot(fx, fy)
+    let up = std.f64.max(std.f64.hypot(before.up.x, before.up.y), 1.0e-9)
+    let (ux, uy) = if length > 1.0e-6 { (fx / length, fy / length) } else { (0.0 - before.up.y / up, before.up.x / up) }
+    let (gx, gy) = (one.from.x - before.to.x, one.from.y - before.to.y)
+    let along = gx * ux + gy * uy
+    let across = std.f64.abs(gy * ux - gx * uy)
+    if one.text == before.text && std.f64.hypot(one.from.x - before.from.x, one.from.y - before.from.y) < 0.12 * size { return .Again }
+    let back = along + length + std.f64.hypot(one.to.x - one.from.x, one.to.y - one.from.y)
+    if across > 0.7 * size || (along < -0.8 * size && std.f64.abs(back) > size) { return .NewRow }
+    let gap = if along < -0.8 * size { std.f64.abs(back) } else { along }
+    if gap > 0.17 * size { .Apart } else { .Close }
+}
+
+priv fn end_row(mut out: Words, row: Vec<Letter>) {
+    if row.is_empty() { return }
+    if !out.text.is_empty() { out.text.push("\n") }
+    let number = if last_of(out.signs) is .Some(last) { last.row + 1 } else { 0 }
+    let at: u64 = 0
+    while at < row.len() {
+        let end = at
+        while end < row.len() && is_backward(row, end) { end += 1 }
+        while end > at && row[end - 1].text == " " { end -= 1 }
+        if end > at + 1 {
+            for back in at..end { add_letter(mut out, row[at + end - 1 - back], number, .Turned) }
+            at = end
+        } else {
+            add_letter(mut out, row[at], number, .Written)
+            at += 1
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Order { Written, Turned }
+
+priv fn is_backward(row: Vec<Letter>, i: u64) -> bool {
+    let one = row[i]
+    if one.text == " " { return i > 0 && i + 1 < row.len() && row[i + 1].text != " " && is_backward(row, i + 1) }
+    if !is_from_right(one.text) || one.to.x < one.from.x { return false }
+    let beside = if i + 1 < row.len() && row[i + 1].text != " " { row[i + 1].from.x - one.from.x } else if i > 0 { one.from.x - row[i - 1].from.x } else { 0.0 }
+    beside > 0.0
+}
+
+priv fn is_from_right(text: str) -> bool {
+    let c = text.decode_char(0).c
+    (c >= 0x590 && c < 0x900) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFF00)
+}
+
+priv fn add_letter(mut out: Words, one: Letter, row: u32, order: Order) {
+    let from = out.text.len().to_u32()
+    for c in one.text.chars() { push_plain(mut out.text, c) }
+    let to = out.text.len().to_u32()
+    if to == from { return }
+    let (a, b) = if order == .Turned { (one.to, one.from) } else { (one.from, one.to) }
+    out.signs.push(SignSpot {
+        from, to, row, x: a.x.to_f32(), y: a.y.to_f32(), dx: (b.x - a.x).to_f32(), dy: (b.y - a.y).to_f32(), up_x: one.up.x.to_f32(), up_y: one.up.y.to_f32()
+    })
+}
+
+priv fn push_plain(mut out: str, c: std.text.Char) {
+    let code: u32 = c
+    if code >= 0xFB00 && code <= 0xFB06 { return out.push(["ff", "fi", "fl", "ffi", "ffl", "st", "st"][(code - 0xFB00).to_u64()]) }
+    if code == 0xAD { return out.push("-") }
+    if std.text.is_whitespace(c) { return out.push(" ") }
+    if code >= 0x20 && !(code >= 0x7F && code < 0xA0) { out.push_char(c) }
+}
+
+priv fn frame_of(s: SignSpot) -> Frame {
+    let (tx, ty, lx, ly) = (s.up_x * 0.9, s.up_y * 0.9, s.up_x * -0.22, s.up_y * -0.22)
+    let (x0, x1) = (std.f32.min(0.0, s.dx) + std.f32.min(tx, lx), std.f32.max(0.0, s.dx) + std.f32.max(tx, lx))
+    let (y0, y1) = (std.f32.min(0.0, s.dy) + std.f32.min(ty, ly), std.f32.max(0.0, s.dy) + std.f32.max(ty, ly))
+    Frame { x: s.x + x0, y: s.y + y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn Words.frames(w: Words, part: Stretch) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    let row: Option<u32> = .None
+    for sign in w.signs[w.sign_from(part.from)..] {
+        if sign.from.to_u64() >= part.to { break }
+        let own = frame_of(sign)
+        if row == .Some(sign.row) && out.try_pop() is .Some(last) {
+            let (x, y) = (std.f32.min(last.x, own.x), std.f32.min(last.y, own.y))
+            out.push(Frame { x, y, w: std.f32.max(last.x + last.w, own.x + own.w) - x, h: std.f32.max(last.y + last.h, own.y + own.h) - y })
+        } else { out.push(own) }
+        row = .Some(sign.row)
+    }
+    out
+}
+
+pub fn Words.sign_from(w: Words, at: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, w.signs.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.signs[mid].to.to_u64() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Words.place_at(w: Words, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f32.MAX
+    for i in 0..w.signs.len() {
+        let f = frame_of(w.signs[i])
+        let dx = std.f32.max(std.f32.max(f.x - x, x - f.x - f.w), 0.0)
+        let dy = std.f32.max(std.f32.max(f.y - y, y - f.y - f.h), 0.0)
+        let far = dy * 1_000.0 + dx
+        if far < least {
+            least = far
+            best = .Some(i)
+        }
+    }
+    let sign = w.signs[best?]
+    let length = sign.dx * sign.dx + sign.dy * sign.dy
+    let share = if length > 0.0 { ((x - sign.x) * sign.dx + (y - sign.y) * sign.dy) / length } else { 0.0 }
+    .Some((if share > 0.5 { sign.to } else { sign.from }).to_u64())
+}
+
+pub fn Words.is_on_letters(w: Words, x: f32, y: f32) -> bool {
+    w.signs.any({ s =>
+        let f = frame_of(s)
+        x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h
+    })
+}
+
+pub fn Words.word_at(w: Words, at: u64) -> Stretch {
+    let from = w.text.floor_char_boundary(at)
+    let to = from
+    while to < w.text.len() && is_word_letter(w.text, to) { to = letter_end(w.text, to) }
+    while from > 0 && is_word_letter(w.text, w.text.floor_char_boundary(from - 1)) { from = w.text.floor_char_boundary(from - 1) }
+    if from == to && to < w.text.len() { to = letter_end(w.text, to) }
+    Stretch { from, to }
+}
+
+priv fn letter_end(text: str, at: u64) -> u64 { at + text.decode_char(at).len }
+
+priv fn is_word_letter(text: str, at: u64) -> bool {
+    let c: u32 = text.decode_char(at).c
+    c == '_' || c == '\'' || c == 0x2019 || (c >= 0x300 && c < 0x370) || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+pub fn Words.find(w: Words, query: str) -> Vec<Stretch> {
+    let needle: Vec<u32> = []
+    for word in query[..query.floor_char_boundary(LONGEST_QUERY)].words_views() {
+        if !needle.is_empty() { needle.push(' ') }
+        for c in word.chars() {
+            let folded: u32 = std.text.fold_char(c)
+            needle.push(folded)
+        }
+    }
+    let out: Vec<Stretch> = []
+    if needle.is_empty() { return out }
+    let at: u64 = 0
+    while at < w.text.len() && out.len() < MOST_FOUND {
+        if match_at(w.text, at, needle) is .Some(end) {
+            out.push(Stretch { from: at, to: end })
+            at = end
+        } else { at = letter_end(w.text, at) }
+    }
+    out
+}
+
+priv fn match_at(text: str, from: u64, needle: Vec<u32>) -> Option<u64> {
+    let at = from
+    for i in 0..needle.len() {
+        if i > 0 && needle[i] != '-' && at + 1 < text.len() && text.byte(at) == '-' && text.byte(at + 1) == '\n' { at += 2 }
+        if i > 0 && needle[i - 1] == '-' && needle[i] != ' ' && at < text.len() && text.byte(at) == '\n' { at += 1 }
+        if at >= text.len() { return .None }
+        let next = text.decode_char(at)
+        let own: u32 = if next.c == '\n' { ' ' } else { std.text.fold_char(std.text.Char(next.c)) }
+        if own != needle[i] { return .None }
+        at += next.len
+    }
+    .Some(at)
+}

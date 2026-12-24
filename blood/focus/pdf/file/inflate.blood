@@ -1,0 +1,158 @@
+namespace focus.pdf
+
+pub struct Bits {
+    priv bytes: Vec<u8>
+    priv at: u64 = 0
+    priv held: u64 = 0
+    priv count: u64 = 0
+}
+
+pub fn Bits.take(mut b: Bits, width: u64) -> Option<u64> {
+    while b.count < width && b.at < b.bytes.len() {
+        b.held |= b.bytes[b.at].to_u64() << b.count
+        b.at += 1
+        b.count += 8
+    }
+    if b.count < width { .None } else {
+        let value = b.held & ((1u64 << width) - 1)
+        b.held >>= width
+        b.count -= width
+        .Some(value)
+    }
+}
+
+pub fn Bits.take_high(mut b: Bits, width: u64) -> Option<u64> {
+    while b.count < width && b.at < b.bytes.len() {
+        b.held = ((b.held & 0xFF_FFFF_FFFF) << 8) | b.bytes[b.at].to_u64()
+        b.at += 1
+        b.count += 8
+    }
+    if b.count < width { .None } else {
+        b.count -= width
+        .Some((b.held >> b.count) & ((1u64 << width) - 1))
+    }
+}
+
+pub fn Bits.skip_rest(mut b: Bits) {
+    let odd = b.count % 8
+    b.held >>= odd
+    b.count -= odd
+}
+
+priv fn inflated(bytes: Vec<u8>, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let options = std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX, size_hint: 0 }
+    if (try std.compress.deflate.inflate_zlib_with_scratch_into(bytes, options, mut scratch, mut out)) is .Ok(_) { out } else { inflated_part(bytes.clone(), most) }
+}
+
+priv struct Codes {
+    priv counts: [u16; 16]
+    priv symbols: Vec<u16>
+}
+
+priv fn codes_of(lengths: [u8]) -> Codes {
+    let counts: [u16; 16] = [0; 16]
+    for length in lengths { counts[std.num.min(length.to_u64(), 15)] += 1 }
+    counts[0] = 0
+    let starts: [u64; 16] = [0; 16]
+    for i in 1..16 { starts[i] = starts[i - 1] + counts[i - 1].to_u64() }
+    let symbols: Vec<u16> = Vec.filled(lengths.len(), 0)
+    for i in 0..lengths.len() {
+        let length = std.num.min(lengths[i].to_u64(), 15)
+        if length == 0 { continue }
+        symbols[starts[length]] = i.to_u16()
+        starts[length] += 1
+    }
+    Codes { counts, symbols }
+}
+
+priv fn next_symbol(mut b: Bits, c: Codes) -> Option<u64> {
+    let (code, first, index): (u64, u64, u64) = (0, 0, 0)
+    for length in 1..16 {
+        code |= b.take(1)?
+        let count = c.counts[length].to_u64()
+        if code < first + count { return .Some(c.symbols[index + code - first].to_u64()) }
+        index += count
+        first = (first + count) * 2
+        code *= 2
+        if code < first { return .None }
+    }
+    .None
+}
+
+priv const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const BACK_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const BACK_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+priv fn inflated_part(move bytes: Vec<u8>, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let has_head = bytes.len() >= 2 && bytes[0] % 16 == 8 && (bytes[0].to_u64() * 256 + bytes[1].to_u64()) % 31 == 0
+    let b = Bits { bytes, at: if has_head { 2 } else { 0 } }
+    while out.len() < most {
+        let is_last = (b.take(1) ?? break) == 1
+        let kind = b.take(2) ?? break
+        let is_whole = match kind {
+            0 => copy_stored(mut b, mut out, most)
+            1 => {
+                let lengths: Vec<u8> = [if i < 144 || i > 279 { 8 } else if i < 256 { 9 } else { 7 } for i in 0u64..288]
+                inflate_block(mut b, codes_of(lengths), codes_of(Vec.filled<u8>(30, 5)), mut out, most)
+            }
+            2 => if read_codes(mut b) is .Some((words, backs)) { inflate_block(mut b, words, backs, mut out, most) } else { false }
+            _ => false
+        }
+        if is_last || !is_whole { break }
+    }
+    out
+}
+
+priv fn copy_stored(mut b: Bits, mut out: Vec<u8>, most: u64) -> bool {
+    b.skip_rest()
+    let count = b.take(16) ?? return false
+    let _ = b.take(16) ?? return false
+    for _ in 0..count {
+        if out.len() >= most { return false }
+        out.push((b.take(8) ?? return false).to_u8())
+    }
+    true
+}
+
+priv fn read_codes(mut b: Bits) -> Option<(Codes, Codes)> {
+    let (words, backs, count) = (b.take(5)? + 257, b.take(5)? + 1, b.take(4)? + 4)
+    let own: Vec<u8> = Vec.filled(19, 0)
+    for i in 0..count { own[LENGTH_ORDER[i].to_u64()] = b.take(3)?.to_u8() }
+    let codes = codes_of(own)
+    let lengths: Vec<u8> = []
+    while lengths.len() < words + backs {
+        let symbol = next_symbol(mut b, codes)?
+        let (value, again): (u8, u64) = match symbol {
+            16 => (if lengths.is_empty() { return .None } else { lengths[lengths.len() - 1] }, 3 + b.take(2)?)
+            17 => (0, 3 + b.take(3)?)
+            18 => (0, 11 + b.take(7)?)
+            _ => (symbol.to_u8(), 1)
+        }
+        for _ in 0..again { lengths.push(value) }
+    }
+    .Some((codes_of(lengths[..words]), codes_of(lengths[words..words + backs])))
+}
+
+priv fn inflate_block(mut b: Bits, words: Codes, backs: Codes, mut out: Vec<u8>, most: u64) -> bool {
+    while out.len() < most {
+        let symbol = next_symbol(mut b, words) ?? return false
+        if symbol == 256 { return true }
+        if symbol < 256 {
+            out.push(symbol.to_u8())
+            continue
+        }
+        if symbol > 285 { return false }
+        let length = LENGTH_BASE[symbol - 257].to_u64() + (b.take(LENGTH_BITS[symbol - 257].to_u64()) ?? return false)
+        let way = next_symbol(mut b, backs) ?? return false
+        if way > 29 { return false }
+        let back = BACK_BASE[way].to_u64() + (b.take(BACK_BITS[way].to_u64()) ?? return false)
+        if back > out.len() { return false }
+        for _ in 0..length { out.push(out[out.len() - back]) }
+    }
+    false
+}

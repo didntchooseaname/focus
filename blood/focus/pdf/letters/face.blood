@@ -1,0 +1,300 @@
+namespace focus.pdf
+
+priv enum Shapes {
+    None
+    True(Sfnt)
+    Compact(Compact)
+    Old(TypeOne)
+    Stand(Stand)
+    Pictures { contents: Vec<Obj>, way: svg.Transform, resources: Obj }
+}
+
+@derive(Copy, Eq)
+priv struct Stand { priv kind: StandKind, priv is_bold: bool, priv is_slanted: bool }
+
+@derive(Copy, Eq)
+priv enum StandKind { Sans, Serif, Fixed }
+
+pub struct Face {
+    priv shapes: Shapes
+    priv map: Option<CodeMap>
+    priv said: Option<CodeMap>
+    priv glyphs: Vec<u32> = []
+    priv names: Vec<str> = []
+    priv widths: Map<u64, f32> = Map.new()
+    priv width: f32 = 0.0
+    priv order: Option<Map<u64, u32>> = .None
+    priv is_unicode: bool = false
+    priv seen: Map<u64, Outline> = Map.new()
+}
+
+@derive(Copy)
+priv struct Sign { priv code: u64, priv number: u64, priv width: f64, priv is_space: bool }
+
+priv const MOST_KEPT: u64 = 8_192
+
+pub fn Document.face(mut d: Document, value: Obj) -> u64 {
+    for i in 0..d.faces.len() { if d.faces[i].0 == value { return i } }
+    let face = d.read_face(value)
+    d.faces.push((value, move face))
+    d.faces.len() - 1
+}
+
+priv fn Document.read_face(mut d: Document, value: Obj) -> Face {
+    let said = d.under(value, "ToUnicode")
+    let letters: Option<CodeMap> = if said is .Stream { .. } { .Some(read_code_map(d.decoded(said).bytes)) } else { .None }
+    if d.is_under(value, "Subtype", "Type0") { d.read_wide_face(value, move letters) } else if d.is_under(value, "Subtype", "Type3") { d.read_picture_face(value, move letters) } else {
+        d.read_plain_face(value, move letters)
+    }
+}
+
+priv fn Document.read_shapes(mut d: Document, about: Obj) -> Option<Shapes> {
+    for key in ["FontFile3", "FontFile2", "FontFile"] {
+        let file = d.under(about, key)
+        if !(file is .Stream { .. }) { continue }
+        let bytes = d.decoded(file).bytes
+        if bytes.len() < 4 { continue }
+        if bytes[0] == '%' || bytes[0] == 128 {
+            if read_type_one(bytes) is .Some(old) { return .Some(.Old(old)) }
+        } else if bytes[0] == 1 && bytes[1] == 0 && bytes[2] <= 32 {
+            if read_compact(move bytes) is .Some(compact) { return .Some(.Compact(compact)) }
+        } else if read_sfnt(move bytes) is .Some(sfnt) {
+            if sfnt.compact.len() == 0 { return .Some(.True(sfnt)) }
+            let inside = sfnt.data[sfnt.compact.from.to_u64()..sfnt.compact.to.to_u64()].to_vec()
+            if read_compact(move inside) is .Some(compact) { return .Some(.Compact(compact)) }
+        }
+    }
+    .None
+}
+
+priv fn stand_for(name: str, flags: u64) -> Stand {
+    let low = std.text.ascii_lower_str(name)
+    let kind: StandKind = if flags & 1 != 0 || has_one(low, "courier mono consol typewriter fixed") { .Fixed } else if has_one(low, "arial helvet sans verdana tahoma calibri segoe gothic") {
+        .Sans
+    } else if flags & 2 != 0 || has_one(low, "times serif roman georgia garamond cambria palatino book century minion symbol dingbat cmr cmmi cmsy") { .Serif } else { .Sans }
+    Stand { kind, is_bold: flags & 262_144 != 0 || has_one(low, "bold black heavy demi"), is_slanted: flags & 64 != 0 || has_one(low, "italic oblique") }
+}
+
+priv fn has_one(name: str, words: str) -> bool { words.words_views().any { word => name.contains(word) } }
+
+priv fn Document.read_plain_face(mut d: Document, value: Obj, move said: Option<CodeMap>) -> Face {
+    let about = d.under(value, "FontDescriptor")
+    let name = d.names_under(value, ["BaseFont"]).get_cloned(0) ?? ""
+    let flags = d.count_under(about, "Flags") ?? 0
+    let own = d.read_shapes(about)
+    let is_symbol = name.ends_with("Symbol")
+    let is_dingbats = name.contains("Dingbats")
+    let encoding = d.under(value, "Encoding")
+    let base = alphabet_named(match encoding {
+        .Name(way) => ascii_of(d.heap.text(way))
+        .Dict(_) => d.names_under(encoding, ["BaseEncoding"]).get_cloned(0) ?? ""
+        _ => ""
+    })
+    let names: Vec<str> = match own {
+        .Some(.Old(font)) if base is .None && !font.codes.is_empty() => font.codes.clone()
+        .Some(.Compact(font)) if base is .None && !font.codes.is_empty() => names_of_codes(font)
+        .Some(.True(_)) if base is .None && (flags & 4 != 0 || encoding is .Null) => Vec.filled(256, "")
+        _ => names_in(base ?? (if is_symbol { .Symbol } else if is_dingbats { .Dingbats } else { .Standard }))
+    }
+    let changes = d.under(encoding, "Differences")
+    if changes is .List(_) {
+        let at: u64 = 0
+        for one in d.values_of(changes) {
+            match one {
+                .Number(n) => at = held(n, 0.0, 256.0).to_u64()
+                .Name(letter) => {
+                    if at < 256 { names[at] = ascii_of(d.heap.text(letter)) }
+                    at += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    let glyphs: Vec<u32> = match own {
+        .Some(.True(font)) => glyphs_of_bytes(font, names, flags & 4 != 0)
+        .Some(.Compact(font)) => glyphs_of_names(font, names)
+        _ => []
+    }
+    let out = Face { shapes: .None, map: .None, said: move said, glyphs, names, width: ((d.number_under(about, "MissingWidth") ?? 0.0) / 1_000.0).to_f32() }
+    let widths = d.numbers_under(value, "Widths")
+    let first = d.count_under(value, "FirstChar") ?? 0
+    if widths.is_empty() { d.guess_widths(mut out, own, name) } else {
+        for i in 0..std.num.min(widths.len(), 256) { out.widths.insert(first + i, (widths[i] / 1_000.0).to_f32()) }
+    }
+    out.shapes = own ?? .Stand(stand_for(name, flags))
+    out
+}
+
+priv fn alphabet_named(name: str) -> Option<Alphabet> {
+    match name {
+        "WinAnsiEncoding" => .Some(.Windows)
+        "MacRomanEncoding" => .Some(.Mac)
+        "MacExpertEncoding" => .Some(.Expert)
+        "StandardEncoding" => .Some(.Standard)
+        _ => .None
+    }
+}
+
+priv fn Document.guess_widths(d: Document, mut face: Face, own: Option<Shapes>, name: str) {
+    let stand = stand_for(name, 0)
+    let table = if name.ends_with("Symbol") { SYMBOL_WIDTHS } else if name.contains("Dingbats") { DINGBAT_WIDTHS } else { TEXT_WIDTHS }
+    let column: u64 = if table.len() != TEXT_WIDTHS.len() { 0 } else {
+        (if stand.kind == .Serif { 2 } else { 0 }) + (if stand.is_bold { 1 } else { 0 }) + (if stand.kind == .Serif && stand.is_slanted { 2 } else { 0 })
+    }
+    for code in 0u64..256 {
+        let width: Option<f32> = match own {
+            .Some(.True(font)) => .Some(font.width_of(face.glyphs[code].to_u64()).to_f32())
+            .Some(.Old(font)) => if font.width_of(face.names[code]) is .Some(wide) { .Some(wide.to_f32()) } else { .None }
+            _ => if stand.kind == .Fixed { .Some(600.0) } else { width_in(table, face.names[code], column) }
+        }
+        if width is .Some(wide) { face.widths.insert(code, if own is .Some(.True(_)) || own is .Some(.Old(_)) { wide } else { wide / 1_000.0 }) }
+    }
+}
+
+priv fn names_of_codes(font: Compact) -> Vec<str> {
+    let known = names_of_all()
+    [if glyph == 0 { "" } else { font.name_of(glyph.to_u64(), known) } for glyph in font.codes]
+}
+
+priv fn glyphs_of_names(font: Compact, names: Vec<str>) -> Vec<u32> {
+    if font.is_by_number { return [i.to_u32() for i in 0u64..256] }
+    let known = names_of_all()
+    let places = Map.new()
+    for glyph in 0..std.num.min(font.glyphs.count, font.charset.len()) {
+        let name = font.name_of(glyph, known)
+        if !name.is_empty() && !places.contains(name) { places.insert(name.clone(), glyph.to_u32()) }
+    }
+    [places.get_cloned(names[code]) ?? (if code < font.codes.len() { font.codes[code].to_u32() } else { 0 }) for code in 0..256]
+}
+
+priv fn glyphs_of_bytes(font: Sfnt, names: Vec<str>, is_symbolic: bool) -> Vec<u32> {
+    let mac = names_in(.Mac)
+    let (windows, symbols, macintosh) = (font.map_for(3, 1), font.map_for(3, 0), font.map_for(1, 0))
+    let out: Vec<u32> = []
+    for code in 0u64..256 {
+        let name = names[code]
+        let glyph: u64 = 0
+        if !name.is_empty() && !(is_symbolic && symbols is .Some(_)) {
+            let letters = letters_named(name)
+            if !letters.is_empty() { glyph = font.glyph_of(letters.decode_char(0).c.to_u64()) }
+            if glyph == 0 && macintosh is .Some(map) && mac.find_index({ own => own == name }) is .Some(place) { glyph = font.glyph_in(map, place) }
+            if glyph == 0 { glyph = (font.names.get_cloned(name) ?? 0).to_u64() }
+        }
+        if glyph == 0 && symbols is .Some(map) {
+            for more in [0xF000u64, 0, 0xF100, 0xF200] { if glyph == 0 { glyph = font.glyph_in(map, more + code) } }
+        }
+        if glyph == 0 && macintosh is .Some(map) && (name.is_empty() || is_symbolic) { glyph = font.glyph_in(map, code) }
+        if glyph == 0 && windows is .Some(map) && name.is_empty() { glyph = font.glyph_in(map, code) }
+        if glyph == 0 && font.maps.is_empty() && code < font.count { glyph = code }
+        out.push(std.num.min(glyph, 65_535).to_u32())
+    }
+    out
+}
+
+priv fn Sfnt.map_for(f: Sfnt, platform: u64, alphabet: u64) -> Option<LetterMap> {
+    for map in f.maps { if map.platform == platform && map.alphabet == alphabet { return .Some(map) } }
+    .None
+}
+
+priv fn Document.read_picture_face(mut d: Document, value: Obj, move said: Option<CodeMap>) -> Face {
+    let m = d.numbers_under(value, "FontMatrix")
+    let way = if m.len() < 6 { svg.tf_scale(0.001, 0.001) } else { svg.Transform { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] } }
+    let names: Vec<str> = Vec.filled(256, "")
+    let at: u64 = 0
+    let changes = d.under(d.under(value, "Encoding"), "Differences")
+    for one in d.values_of(changes) {
+        match one {
+            .Number(n) => at = held(n, 0.0, 256.0).to_u64()
+            .Name(letter) => {
+                if at < 256 { names[at] = ascii_of(d.heap.text(letter)) }
+                at += 1
+            }
+            _ => {}
+        }
+    }
+    let list = d.under(value, "CharProcs")
+    let contents: Vec<Obj> = [if name.is_empty() { .Null } else { d.under(list, name) } for name in names]
+    let resources = d.under(value, "Resources")
+    let out = Face { shapes: .Pictures { contents, way, resources }, map: .None, said: move said, names }
+    let widths = d.numbers_under(value, "Widths")
+    let first = d.count_under(value, "FirstChar") ?? 0
+    for i in 0..std.num.min(widths.len(), 256) { out.widths.insert(first + i, (widths[i] * way.a).to_f32()) }
+    out
+}
+
+priv fn Document.read_wide_face(mut d: Document, value: Obj, move said: Option<CodeMap>) -> Face {
+    let below = d.values_of(d.under(value, "DescendantFonts"))
+    let inner: Obj = if below.is_empty() { .Null } else { below[0] }
+    let about = d.under(inner, "FontDescriptor")
+    let own = d.read_shapes(about)
+    let encoding = d.under(value, "Encoding")
+    let way = if encoding is .Name(name) { ascii_of(d.heap.text(name)) } else { "" }
+    let map = if encoding is .Stream { .. } { read_code_map(d.decoded(encoding).bytes) } else { plain_map() }
+    if encoding is .Stream { .. } && map.numbers.is_empty() && d.names_under(encoding, ["UseCMap"]).any({ name => name.starts_with("Identity") }) { map.numbers = plain_map().numbers }
+    if way.ends_with("-V") || way == "V" { map.is_vertical = true }
+    let listed = d.read_order(inner)
+    let is_listed = listed is .Some(_) && !d.is_under(inner, "Subtype", "CIDFontType0")
+    let order: Option<Map<u64, u32>> = if own is .Some(.Compact(font)) && font.is_by_number && !is_listed {
+        let places = Map.new()
+        for glyph in 0..font.charset.len() { places.insert(font.charset[glyph].to_u64(), glyph.to_u32()) }
+        .Some(places)
+    } else { listed }
+    let name = d.names_under(value, ["BaseFont"]).get_cloned(0) ?? ""
+    let shapes = own ?? .Stand(stand_for(name, d.count_under(about, "Flags") ?? 0))
+    let out = Face { shapes, map: .Some(map), said: move said, width: ((d.number_under(inner, "DW") ?? 1_000.0) / 1_000.0).to_f32(), order, is_unicode: way.starts_with("Uni") || d.names_under(value, ["ToUnicode"]).any({ name => name.starts_with("Identity") }) }
+    d.read_wide_widths(inner, mut out)
+    out
+}
+
+priv fn Document.read_order(mut d: Document, inner: Obj) -> Option<Map<u64, u32>> {
+    let list = d.under(inner, "CIDToGIDMap")
+    if !(list is .Stream { .. }) { return .None }
+    let bytes = d.decoded(list).bytes
+    let out = Map.new()
+    for i in 0..std.num.min(bytes.len() / 2, 65_536) {
+        let glyph = u16_in(bytes, 2 * i, bytes.len())
+        if glyph != 0 { out.insert(i, glyph.to_u32()) }
+    }
+    .Some(out)
+}
+
+priv fn Document.read_wide_widths(mut d: Document, inner: Obj, mut face: Face) {
+    let list = d.values_of(d.under(inner, "W"))
+    let i: u64 = 0
+    while i + 1 < list.len() && face.widths.len() < MOST_GLYPHS {
+        let .Number(first) = list[i] else { break }
+        let from = held(first, 0.0, 65_535.0).to_u64()
+        if list[i + 1] is .List(_) {
+            let own = d.numbers_of(list[i + 1])
+            for k in 0..own.len() { face.widths.insert(from + k, (own[k] / 1_000.0).to_f32()) }
+            i += 2
+        } else {
+            if i + 2 >= list.len() { break }
+            let .Number(last) = list[i + 1] else { break }
+            let .Number(width) = list[i + 2] else { break }
+            for number in from..=held(last, 0.0, 65_535.0).to_u64() { face.widths.insert(number, (width / 1_000.0).to_f32()) }
+            i += 3
+        }
+    }
+}
+
+pub fn Face.next_sign(f: Face, bytes: [u8], mut at: u64) -> Sign {
+    if f.map is .Some(map) {
+        let from = at
+        let code = map.next_code(bytes, mut at)
+        let number = number_for(map.numbers, code) ?? 0
+        return Sign { code, number, width: (f.widths.get_cloned(number) ?? f.width).to_f64(), is_space: at - from == 1 && code == 32 }
+    }
+    let code = bytes[at].to_u64()
+    at += 1
+    Sign { code, number: code, width: (f.widths.get_cloned(code) ?? f.width).to_f64(), is_space: code == 32 }
+}
+
+pub fn Face.letters_of(f: Face, sign: Sign) -> Option<str> {
+    if f.said is .Some(map) && map.letters_for(sign.code) is .Some(letters) { return .Some(letters) }
+    if f.is_unicode { return .Some(std.text.from_scalar(letter(sign.code.to_u32()))) }
+    if f.map is .Some(_) { return .None }
+    let named = if sign.code < f.names.len() { letters_named(f.names[sign.code]) } else { "" }
+    if !named.is_empty() { return .Some(named) }
+    if sign.code > 32 && sign.code < 127 { .Some(std.text.from_scalar(letter(sign.code.to_u32()))) } else { .None }
+}

@@ -1,0 +1,118 @@
+namespace focus.scans
+
+@derive(Copy, Eq)
+priv struct Spot { priv x: i64, priv y: i64 }
+
+@derive(Copy)
+priv struct Template {
+    priv keep: u32
+    priv near: u32
+    priv near_ahead: u32
+    priv far: u32
+    priv far_ahead: u32
+    priv repeated: u64
+}
+
+priv const TEMPLATES: [Template; 4] = [
+    Template { keep: 0xF7EE, near: 4, near_ahead: 3, far: 11, far_ahead: 2, repeated: 0x9B25 }
+    Template { keep: 0x1DF6, near: 3, near_ahead: 3, far: 9, far_ahead: 2, repeated: 0x0795 }
+    Template { keep: 0x037A, near: 2, near_ahead: 2, far: 7, far_ahead: 1, repeated: 0x00E5 }
+    Template { keep: 0x03EE, near: 4, near_ahead: 2, far: 16, far_ahead: 0, repeated: 0x0195 }
+]
+
+priv const NO_SPOT: (u32, i64, i64) = (0, 0, 0)
+priv const SPOTS: [[(u32, i64, i64); 4]; 4] = [
+    [(4, 3, -1), (10, -3, -1), (11, 2, -2), (15, -2, -2)]
+    [(3, 3, -1), NO_SPOT, NO_SPOT, NO_SPOT]
+    [(2, 2, -1), NO_SPOT, NO_SPOT, NO_SPOT]
+    [(4, 2, -1), NO_SPOT, NO_SPOT, NO_SPOT]
+]
+
+priv const GENERIC_STATES: u64 = 65_536
+
+priv struct Generic {
+    priv w: u64
+    priv h: u64
+    priv template: u64
+    priv spots: Vec<Spot>
+    priv has_repeats: bool = false
+}
+
+priv fn spot_count(template: u64) -> u64 { if template == 0 { 4 } else { 1 } }
+
+priv fn usual_spots(template: u64) -> Vec<Spot> {
+    [Spot { x: SPOTS[template][i].1, y: SPOTS[template][i].2 } for i in 0..spot_count(template)]
+}
+
+priv fn read_generic(mut r: ArithmeticReader, mut states: Vec<u8>, g: Generic, skipped: Sheet) -> Sheet fails { Refusal } {
+    let sheet = blank_sheet(g.w, g.h)?
+    if g.spots.any({ one => one.y > 0 || (one.y == 0 && one.x >= 0) }) || states.len() < GENERIC_STATES { fail .Damaged }
+    let t = TEMPLATES[g.template & 3]
+    let moved: Vec<(u32, i64, i64)> = []
+    for i in 0..std.num.min(g.spots.len(), spot_count(g.template)) {
+        let (place, x, y) = SPOTS[g.template & 3][i]
+        if g.spots[i] != (Spot { x, y }) { moved.push((place, g.spots[i].x, g.spots[i].y)) }
+    }
+    let is_plain = moved.is_empty() && skipped.h == 0
+    let line = sheet.line
+    let (row, near, far): (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec.filled(line + 1, 0), Vec.filled(line + 1, 0), Vec.filled(line + 1, 0))
+    let is_repeated: u32 = 0
+    for y in 0..g.h {
+        if r.is_lost() { break }
+        if g.has_repeats { is_repeated ^= r.take(mut states[t.repeated]) }
+        if is_repeated == 1 {
+            for i in 0..line { row[i] = near[i] }
+        } else if is_plain {
+            read_plain_row(mut r, mut states, t, g.w, near, far, mut row)
+        } else {
+            read_moved_row(mut r, mut states, t, moved, y, sheet, skipped, near, far, mut row)
+        }
+        for i in 0..line { sheet.bits[y * line + i] = row[i] }
+        std.mem.swap(mut far, mut near)
+        std.mem.swap(mut near, mut row)
+    }
+    sheet
+}
+
+@overflow(wrap)
+priv fn read_plain_row(mut r: ArithmeticReader, mut states: [u8], t: Template, w: u64, near: [u8], far: [u8], mut row: [u8]) {
+    let (keep, near_place, far_place) = (t.keep, t.near, t.far)
+    let (near_ahead, far_ahead) = (15 - t.near_ahead, 15 - t.far_ahead)
+    let around = first_around(t, near, far)
+    let last: u32 = 0
+    for i in 0..(w + 7) / 8 {
+        let above = (near[i].to_u32() << 8) | near[i + 1].to_u32()
+        let higher = (far[i].to_u32() << 8) | far[i + 1].to_u32()
+        let ink: u32 = 0
+        let count = std.num.min(w - i * 8, 8).to_u32()
+        for k in 0..count {
+            around = ((around << 1) & keep) | last | (((above >> (near_ahead - k)) & 1) << near_place) | (((higher >> (far_ahead - k)) & 1) << far_place)
+            last = r.take(mut states[(around & 0xFFFF).to_u64()])
+            ink = (ink << 1) | last
+        }
+        row[i] = (ink << (8 - count)).to_u8()
+    }
+}
+
+priv fn first_around(t: Template, near: [u8], far: [u8]) -> u32 {
+    ((near[0].to_u32() >> (8 - t.near_ahead)) << t.near) | ((far[0].to_u32() >> (8 - t.far_ahead)) << t.far)
+}
+
+priv fn read_moved_row(mut r: ArithmeticReader, mut states: [u8], t: Template, moved: Vec<(u32, i64, i64)>, y: u64, sheet: Sheet, skipped: Sheet, near: [u8], far: [u8], mut row: [u8]) {
+    for one in mut row { one = 0 }
+    let around = first_around(t, near, far)
+    let last: u32 = 0
+    for x in 0..sheet.w {
+        around = ((around << 1) & t.keep) | last | (ink_in(near, (x + t.near_ahead.to_u64()).to_i64()) << t.near) | (ink_in(far, (x + t.far_ahead.to_u64()).to_i64()) << t.far)
+        last = 0
+        if skipped.has_ink(x, y) { continue }
+        let own = around & 0xFFFF
+        for (place, across, up) in moved {
+            let from = y.to_i64() + up
+            let ink = if up == 0 { ink_in(row, x.to_i64() + across) } else { sheet.ink_near(x.to_i64() + across, from) }
+            own = (own & ~(1u32 << place)) | (ink << place)
+        }
+        last = r.take(mut states[own.to_u64()])
+        if last == 1 { row[x / 8] |= 128u8 >> (x % 8).to_u8() }
+    }
+}

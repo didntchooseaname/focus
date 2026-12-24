@@ -1,0 +1,236 @@
+namespace focus.pdf
+
+@derive(Copy, Eq)
+priv struct Color { priv r: f32, priv g: f32, priv b: f32 }
+
+priv const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0 }
+priv const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0 }
+
+priv enum Space {
+    Gray
+    Rgb
+    Cmyk
+    Lab { white: [f64; 3], range: [f64; 4] }
+    Measured { gamma: [f64; 3], matrix: [f64; 9], white: [f64; 3], inks: u64 }
+    Table(Vec<Color>)
+    Inks { count: u64, under: u32, function: u32 }
+    Pattern(Option<u32>)
+}
+
+priv const GRAY: u32 = 0
+priv const RGB: u32 = 1
+priv const CMYK: u32 = 2
+
+priv fn screen_spaces() -> Vec<(Obj, Space)> { [(.Null, .Gray), (.Null, .Rgb), (.Null, .Cmyk)] }
+
+priv const DEEPEST_SPACE: u64 = 6
+
+pub fn Document.space(mut d: Document, value: Obj, resources: Obj, depth: u64) -> u32 {
+    let there = d.follow(value)
+    match there {
+        .Name(name) => match ascii_of(d.heap.text(name)) {
+            "DeviceGray" | "G" | "CalGray" => return GRAY
+            "DeviceRGB" | "RGB" | "CalRGB" => return RGB
+            "DeviceCMYK" | "CMYK" | "CalCMYK" => return CMYK
+            "Pattern" => {
+                for i in 3..d.spaces.len() { if d.spaces[i].1 is .Pattern(.None) { return i.to_u32() } }
+                return d.keep_space(.Null, .Pattern(.None))
+            }
+            own => {
+                let named = d.under(d.under(resources, "ColorSpace"), own)
+                return if named is .Null || depth >= DEEPEST_SPACE { GRAY } else { d.space(named, .Null, depth + 1) }
+            }
+        }
+        .List(cut) if cut.len() > 0 => {
+            for i in 3..d.spaces.len() { if d.spaces[i].0 == there { return i.to_u32() } }
+            if depth >= DEEPEST_SPACE { return GRAY }
+            let parts = d.values_of(there)
+            let .Name(name) = parts[0] else { return GRAY }
+            let one: Obj = if parts.len() > 1 { parts[1] } else { .Null }
+            match ascii_of(d.heap.text(name)) {
+                "ICCBased" => return match d.count_under(one, "N") ?? 3 {
+                    1 => GRAY
+                    4 => CMYK
+                    _ => RGB
+                }
+                "CalRGB" => {
+                    let own = d.measured(one, 3)
+                    return if d.is_as_screen(own) { RGB } else { d.keep_space(there, own) }
+                }
+                "CalGray" => {
+                    let own = d.measured(one, 1)
+                    return if d.is_as_screen(own) { GRAY } else { d.keep_space(there, own) }
+                }
+                "Lab" => {
+                    let (white, range) = (d.numbers_under(one, "WhitePoint"), d.numbers_under(one, "Range"))
+                    if white.len() < 3 { white = [0.9505, 1.0, 1.089] }
+                    if range.len() < 4 { range = [-100.0, 100.0, -100.0, 100.0] }
+                    return d.keep_space(there, .Lab { white: [white[0], white[1], white[2]], range: [range[0], range[1], range[2], range[3]] })
+                }
+                "Indexed" | "I" => {
+                    let table = d.read_colors(parts, resources, depth)
+                    return d.keep_space(there, .Table(move table))
+                }
+                "Separation" | "DeviceN" if parts.len() >= 4 => {
+                    let count = if one is .List(names) { names.len() } else { 1 }
+                    let (under, function) = (d.space(parts[2], resources, depth + 1), d.function(parts[3], 0))
+                    return d.keep_space(there, .Inks { count, under, function })
+                }
+                "Pattern" => {
+                    let under: Option<u32> = if parts.len() > 1 { .Some(d.space(one, resources, depth + 1)) } else { .None }
+                    return d.keep_space(there, .Pattern(under))
+                }
+                _ => return d.space(parts[0], resources, depth + 1)
+            }
+        }
+        _ => return GRAY
+    }
+}
+
+priv fn Document.measured(mut d: Document, about: Obj, inks: u64) -> Space {
+    let (gamma, matrix, white) = (d.numbers_under(about, "Gamma"), d.numbers_under(about, "Matrix"), d.numbers_under(about, "WhitePoint"))
+    let one = d.number_under(about, "Gamma") ?? 1.0
+    if gamma.len() < 3 { gamma = [one, one, one] }
+    if matrix.len() < 9 { matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    if white.len() < 3 || white[0] <= 0.0 || white[1] <= 0.0 || white[2] <= 0.0 { white = [0.9505, 1.0, 1.089] }
+    .Measured {
+        gamma: [held(gamma[0], 0.01, 100.0), held(gamma[1], 0.01, 100.0), held(gamma[2], 0.01, 100.0)]
+        matrix: [matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5], matrix[6], matrix[7], matrix[8]], white: [white[0], white[1], white[2]], inks
+    }
+}
+
+priv const NEAR_COLOR: f32 = 0.03
+
+priv fn Document.is_as_screen(d: Document, space: Space) -> bool {
+    let .Measured { gamma, matrix, white, inks } = space else { return false }
+    for probe in 0u64..7 {
+        let x = if probe < 3 { 0.25 * (probe + 1).to_f64() } else { 1.0 }
+        let ins: [f64; 3] = [if probe is 5 | 6 { 0.0 } else { x }, if probe is 4 | 6 { 0.0 } else { x }, if probe is 4 | 5 { 0.0 } else { x }]
+        let own = color_of_measure(ins, gamma, matrix, white, inks)
+        let wanted = if inks == 1 { gray(ins[0]) } else { Color { r: share(ins[0]), g: share(ins[1]), b: share(ins[2]) } }
+        if std.f32.max(std.f32.abs(own.r - wanted.r), std.f32.max(std.f32.abs(own.g - wanted.g), std.f32.abs(own.b - wanted.b))) > NEAR_COLOR { return false }
+    }
+    true
+}
+
+priv fn color_of_measure(ins: [f64], gamma: [f64; 3], matrix: [f64; 9], white: [f64; 3], inks: u64) -> Color {
+    let a = std.f64.pow(held(nth(ins, 0), 0.0, 1.0), gamma[0])
+    if inks == 1 { return Color { r: screen(a), g: screen(a), b: screen(a) } }
+    let (b, c) = (std.f64.pow(held(nth(ins, 1), 0.0, 1.0), gamma[1]), std.f64.pow(held(nth(ins, 2), 0.0, 1.0), gamma[2]))
+    color_of_light([matrix[0] * a + matrix[3] * b + matrix[6] * c, matrix[1] * a + matrix[4] * b + matrix[7] * c, matrix[2] * a + matrix[5] * b + matrix[8] * c], white)
+}
+
+priv fn Document.keep_space(mut d: Document, from: Obj, move space: Space) -> u32 {
+    d.spaces.push((from, move space))
+    (d.spaces.len() - 1).to_u32()
+}
+
+priv fn Document.read_colors(mut d: Document, parts: Vec<Obj>, resources: Obj, depth: u64) -> Vec<Color> {
+    if parts.len() < 4 { return [] }
+    let under = d.space(parts[1], resources, depth + 1)
+    let last = if parts[2] is .Number(n) { held(n, 0.0, 255.0).to_u64() } else { 255 }
+    let bytes: Vec<u8> = match parts[3] {
+        .Text(text) => d.heap.text(text).to_vec()
+        .Stream { .. } => d.decoded(parts[3]).bytes
+        _ => []
+    }
+    let count = d.inks_of(under)
+    let range = d.range_of(under)
+    let out: Vec<Color> = []
+    for i in 0..=last {
+        let ins: Vec<f64> = [if i * count + k < bytes.len() { between(bytes[i * count + k].to_f64(), 0.0, 255.0, range[2 * k], range[2 * k + 1]) } else { 0.0 } for k in 0..count]
+        out.push(d.color(under, ins, 0))
+    }
+    out
+}
+
+pub fn Document.inks_of(d: Document, space: u32) -> u64 {
+    match d.spaces[space.to_u64()].1 {
+        .Gray | .Table(_) => 1
+        .Rgb | .Lab { .. } => 3
+        .Measured { inks, .. } => inks
+        .Cmyk => 4
+        .Inks { count, .. } => count
+        .Pattern(under) => if under is .Some(own) { d.inks_of(own) } else { 0 }
+    }
+}
+
+pub fn Document.range_of(d: Document, space: u32) -> Vec<f64> {
+    match d.spaces[space.to_u64()].1 {
+        .Lab { range, .. } => [0.0, 100.0, range[0], range[1], range[2], range[3]]
+        .Table(colors) => [0.0, (std.num.max(colors.len(), 1) - 1).to_f64()]
+        _ => [if i % 2 == 0 { 0.0 } else { 1.0 } for i in 0..2 * d.inks_of(space)]
+    }
+}
+
+pub fn Document.first_color(d: Document, space: u32) -> Vec<f64> {
+    match d.spaces[space.to_u64()].1 {
+        .Cmyk => [0.0, 0.0, 0.0, 1.0]
+        .Inks { count, .. } => Vec.filled(count, 1.0)
+        _ => Vec.filled(d.inks_of(space), 0.0)
+    }
+}
+
+pub fn Document.color(d: Document, space: u32, ins: [f64], depth: u64) -> Color {
+    match d.spaces[space.to_u64()].1 {
+        .Gray => gray(nth(ins, 0))
+        .Rgb => Color { r: share(nth(ins, 0)), g: share(nth(ins, 1)), b: share(nth(ins, 2)) }
+        .Cmyk => color_of_inks([share(nth(ins, 0)), share(nth(ins, 1)), share(nth(ins, 2)), share(nth(ins, 3))])
+        .Lab { white, range } => color_of_lab(nth(ins, 0), held(nth(ins, 1), range[0], range[1]), held(nth(ins, 2), range[2], range[3]), white)
+        .Measured { gamma, matrix, white, inks } => color_of_measure(ins, gamma, matrix, white, inks)
+        .Table(colors) => if colors.is_empty() { BLACK } else { colors[held(nth(ins, 0), 0.0, (colors.len() - 1).to_f64()).to_u64()] }
+        .Inks { under, function, .. } => if depth > DEEPEST_SPACE { BLACK } else { d.color(under, d.answer(function, ins, 0), depth + 1) }
+        .Pattern(_) => BLACK
+    }
+}
+
+priv fn nth(ins: [f64], k: u64) -> f64 { if k < ins.len() { ins[k] } else { 0.0 } }
+
+priv fn gray(x: f64) -> Color {
+    let y = share(x)
+    Color { r: y, g: y, b: y }
+}
+
+priv fn share(x: f64) -> f32 { held(x, 0.0, 1.0).to_f32() }
+
+priv const PRINTED: [Color; 16] = [
+    Color { r: 1.0, g: 1.0, b: 1.0 }, Color { r: 0.0, g: 0.6784, b: 0.9373 }, Color { r: 0.9255, g: 0.0, b: 0.549 }, Color { r: 0.1804, g: 0.1922, b: 0.5725 }
+    Color { r: 1.0, g: 0.949, b: 0.0 }, Color { r: 0.0, g: 0.651, b: 0.3137 }, Color { r: 0.9294, g: 0.1098, b: 0.1412 }, Color { r: 0.2118, g: 0.2119, b: 0.2235 }
+    Color { r: 0.1373, g: 0.1216, b: 0.1255 }, Color { r: 0.0, g: 0.0588, b: 0.1412 }, Color { r: 0.1412, g: 0.0, b: 0.0 }, Color { r: 0.0, g: 0.0, b: 0.0078 }
+    Color { r: 0.1098, g: 0.102, b: 0.0 }, Color { r: 0.0, g: 0.0745, b: 0.0 }, Color { r: 0.1333, g: 0.0, b: 0.0 }, Color { r: 0.0, g: 0.0, b: 0.0 }
+]
+
+priv fn color_of_inks(inks: [f32; 4]) -> Color {
+    let out = BLACK
+    for way in 0u64..16 {
+        let part: f32 = 1.0
+        for k in 0..4 { part *= if (way >> k) & 1 == 1 { inks[k] } else { 1.0 - inks[k] } }
+        let color = PRINTED[way]
+        out = Color { r: out.r + part * color.r, g: out.g + part * color.g, b: out.b + part * color.b }
+    }
+    out
+}
+
+priv fn color_of_lab(l: f64, a: f64, b: f64, white: [f64; 3]) -> Color {
+    let mid = (l + 16.0) / 116.0
+    color_of_light([white[0] * lab_part(mid + a / 500.0), white[1] * lab_part(mid), white[2] * lab_part(mid - b / 200.0)], white)
+}
+
+priv fn color_of_light(light: [f64; 3], white: [f64; 3]) -> Color {
+    let (u, v, w) = (light[0] / std.f64.max(white[0], 0.01) * 0.9505, light[1] / std.f64.max(white[1], 0.01), light[2] / std.f64.max(white[2], 0.01) * 1.089)
+    Color {
+        r: screen(3.2406 * u - 1.5372 * v - 0.4986 * w), g: screen(0.0 - 0.9689 * u + 1.8758 * v + 0.0415 * w)
+        b: screen(0.0557 * u - 0.204 * v + 1.057 * w)
+    }
+}
+
+priv fn lab_part(t: f64) -> f64 { if t >= 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) } }
+
+priv fn screen(light: f64) -> f32 { share(if light <= 0.0031308 { 12.92 * light } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 }) }
+
+priv fn packed(c: Color, alpha: f32) -> u32 {
+    let a = std.f32.max(std.f32.min(alpha, 1.0), 0.0)
+    byte_of(c.r * a) | (byte_of(c.g * a) << 8) | (byte_of(c.b * a) << 16) | (byte_of(a) << 24)
+}
+
+priv fn byte_of(x: f32) -> u32 { (std.f32.max(std.f32.min(x, 1.0), 0.0) * 255.0 + 0.5).to_u32() }

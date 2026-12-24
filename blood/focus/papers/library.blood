@@ -1,0 +1,119 @@
+namespace focus.papers
+
+@derive(Eq, Hash, Show)
+pub struct Paper { pub root: str, pub path: str }
+
+@derive(Copy, Eq, Show)
+pub struct Tile { pub page: u32, pub area: focus.pdf.Region }
+
+pub struct Password { priv words: std.Redacted<str> }
+
+pub fn Password.none() -> Password { Password.new(std.Redacted.new("")) }
+
+pub fn Password.new(move words: std.Redacted<str>) -> Password { Password { words } }
+
+pub fn Password.is_empty(p: Password) -> bool { p.words.expose().is_empty() }
+
+impl Eq for Password {
+    fn eq(a: Self, b: Self) -> bool { a.words.eq_str(b.words.expose()) }
+}
+
+impl Show for Password {
+    fn show(_p: Self, mut s: str) { s.push("[password]") }
+}
+
+@derive(Eq, Show)
+pub struct Want {
+    pub paper: Paper
+    pub password: Password = Password.none()
+    pub edition: u32 = 0
+    pub tiles: Vec<Tile> = []
+    pub words: Vec<u32> = []
+    pub query: str = ""
+    pub first: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit { pub page: u32, pub part: focus.pdf.Stretch }
+
+pub struct News { pub seat: u32, pub paper: Paper, pub told: Told }
+
+pub enum Told {
+    Opened { pages: Vec<focus.pdf.PageSize>, outline: Vec<focus.pdf.Entry> }
+    Refused(Refusal)
+    Painted { tile: Tile, picture: focus.pdf.Painted }
+    Words { page: u32, words: focus.pdf.Words, links: Vec<focus.pdf.Link> }
+    Found { query: str, hits: Vec<Hit>, is_all: bool }
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    NotFound
+    Outside
+    NotAFile
+    Protected
+    UnknownCipher
+    Damaged
+    TooLarge { most: u64 }
+    System(std.sys.IoError)
+}
+
+priv const MOST_HITS: u64 = 10_000
+
+pub struct Library {
+    priv desk: std.sync.Mutex<Desk>
+    priv turns: std.sync.Channel<u8>
+    priv news: std.sync.Channel<News>
+    priv bell: focus.wire.Bell
+}
+
+pub fn Library.new() -> Library needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Library { bell: focus.wire.Bell.new()?, desk: std.sync.Mutex.new(Desk {}), turns: std.sync.Channel.new(0), news: std.sync.Channel.new(0) }
+}
+
+pub fn Library.use_fonts(l: Library, folder: str) { l.desk.with { mut desk => desk.fonts = folder.clone() } }
+
+pub fn Library.release(move l: Library) needs { std.os.Libc } {
+    let Library { desk, turns, news, bell, .. } = move l
+    turns.close_drain { move _ => }
+    news.close_drain { move _ => }
+    let _ = desk.into_inner()
+    bell.close()
+}
+
+pub fn Library.descriptor(l: Library) -> i32 { l.bell.descriptor() }
+
+pub fn Library.news(l: Library) -> Vec<News> needs { std.os.Libc } {
+    l.bell.answer()
+    let all: Vec<News> = []
+    let _ = l.news.drain(mut all)
+    if !all.is_empty() { l.desk.with { mut desk => all.retain { one => desk.shows(one.seat, one.paper) } } }
+    all
+}
+
+pub fn Library.want(l: Library, seat: u32, want: Want) {
+    let has_work = l.desk.with { mut desk =>
+        desk.take(seat, want)
+        !desk.is_idle()
+    }
+    if has_work { let _ = l.turns.try_send(0) }
+}
+
+pub fn Library.leave(l: Library, seat: u32) {
+    l.desk.with { mut desk => desk.views.retain { one => one.seat != seat } }
+    let _ = l.turns.try_send(0)
+}
+
+pub fn Library.serve(l: Library) needs { std.os.Libc, std.sys.Fs } {
+    let shelf = Shelf {}
+    while (try l.turns.recv()) is .Ok(_) {
+        while l.desk.with({ mut desk => next_job(mut desk) }) is .Some(job) { do_job(l, mut shelf, job) }
+        let shown = l.desk.with { desk => [view.want.paper.clone() for view in desk.views] }
+        shelf.open.retain { one => shown.contains(one.paper) }
+    }
+}
+
+pub fn Library.close(l: Library) {
+    l.desk.with { mut desk => desk.views.clear() }
+    l.turns.close()
+}

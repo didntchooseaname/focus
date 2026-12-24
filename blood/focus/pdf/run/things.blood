@@ -1,0 +1,125 @@
+namespace focus.pdf
+
+pub fn Document.show_thing(mut d: Document, mut b: Brush, mut r: Run, thing: Obj) {
+    if !(thing is .Stream { .. }) || !d.shows(d.heap.under(thing, "OC")) || r.hidden > 0 { return }
+    if d.is_under(thing, "Subtype", "Image") {
+        if r.aim == .Paint { d.show_picture(mut b, r.state, thing, r.resources) }
+    } else { d.show_form(mut b, mut r, thing) }
+}
+
+priv const STEPS_OF_FORM: u64 = 50
+
+pub fn Document.show_form(mut d: Document, mut b: Brush, mut r: Run, form: Obj) {
+    if b.depth >= DEEPEST_CONTENT || b.followed.contains(form) { return }
+    b.followed.push(form)
+    b.steps += STEPS_OF_FORM
+    let m = d.numbers_under(form, "Matrix")
+    let state = r.state.clone()
+    if m.len() >= 6 { state.way = svg.tf_mul(state.way, way_from(m)) }
+    let masks = b.masks.len()
+    if d.box_of(d.under(form, "BBox")) is .Some(box) { state.clip = b.narrow(state.clip, path_of_box(box), state.way, .NonZero, masks) }
+    let group = d.under(form, "Group")
+    let is_apart = r.aim == .Paint && !(group is .Null) && (state.fill.alpha < 1.0 || state.blend != .Normal || state.soft is .Some(_)) && b.layers.len() < MOST_LAYERS
+    let coat = Coat { color: BLACK, alpha: state.fill.alpha, blend: state.blend, soft: state.soft }
+    let inner = Run { state, resources: r.resources, aim: r.aim, is_stencil: r.is_stencil, signs: std.mem.take(mut r.signs) }
+    let bytes = d.decoded(form).bytes
+    let resources = d.under(form, "Resources")
+    if is_apart {
+        inner.state = freed(inner.state)
+        let area = inner.state.clip.area.meet(b.layers[b.top()].area)
+        if !area.is_empty() && b.spend(area) && blank_canvas(area) is .Some(canvas) {
+            b.layers.push(Layer { canvas, area })
+            d.perform(mut b, mut inner, bytes, resources)
+            if b.layers.try_pop() is .Some(layer) { b.lay(layer, r.state.clip, coat) }
+        }
+    } else { d.perform(mut b, mut inner, bytes, resources) }
+    b.masks.truncate(masks)
+    let _ = b.followed.try_pop()
+    r.signs = std.mem.take(mut inner.signs)
+}
+
+priv fn freed(s: State) -> State {
+    let out = s.clone()
+    out.fill.alpha = 1.0
+    out.stroke.alpha = 1.0
+    out.blend = .Normal
+    out.soft = .None
+    out
+}
+
+priv fn path_of_box(box: Box) -> svg.PathBuf {
+    let out = svg.path_buf_new(5)
+    out.move_to(box.x0, box.y0)
+    out.line_to(box.x1, box.y0)
+    out.line_to(box.x1, box.y1)
+    out.line_to(box.x0, box.y1)
+    out.close()
+    out
+}
+
+pub fn Document.soft_mask(mut d: Document, mut b: Brush, mut r: Run, value: Obj) -> Option<u32> {
+    let form = d.under(value, "G")
+    if !(form is .Stream { .. }) || b.depth >= DEEPEST_CONTENT || b.layers.len() >= MOST_LAYERS { return .None }
+    let is_light = d.is_under(value, "S", "Luminosity")
+    let area = b.layers[b.top()].area
+    if !b.spend(area) { return .None }
+    let canvas = blank_canvas(area)?
+    let back = BLACK
+    if is_light {
+        let numbers = d.numbers_under(value, "BC")
+        if !numbers.is_empty() {
+            let space = d.space(d.under(d.under(form, "Group"), "CS"), r.resources, 0)
+            back = d.color(space, numbers, 0)
+        }
+        svg.canvas_clear(mut canvas, packed(back, 1.0))
+    }
+    b.layers.push(Layer { canvas, area })
+    let state = freed(r.state)
+    state.clip = Clip { area }
+    let inner = Run { state, resources: r.resources, aim: .Paint }
+    d.show_form(mut b, mut inner, form)
+    let layer = b.layers.try_pop()?
+    let turned = d.under(value, "TR")
+    let which: Option<u32> = if turned is .Dict(_) | .Stream { .. } { .Some(d.function(turned, 0)) } else { .None }
+    let table: Vec<u8> = [if which is .Some(own) { (share(nth(d.answer(own, [i.to_f64() / 255.0], 0), 0)) * 255.0 + 0.5).to_u8() } else { i.to_u8() } for i in 0u64..256]
+    let open: Vec<u8> = Vec.with_capacity<u8>(area.w() * area.h())
+    for i in 0..area.w() * area.h() {
+        let px = std.bytes.load_u32_le(layer.canvas.pixels.view_of(), 4 * i)
+        let light = if is_light { (77 * (px & 255) + 151 * ((px >> 8) & 255) + 28 * ((px >> 16) & 255) + 128) / 256 } else { px >> 24 }
+        open.push(table[std.num.min(light, 255).to_u64()])
+    }
+    b.keep_mask(Mask { area, open })
+}
+
+pub fn Document.shows(mut d: Document, link: Obj) -> bool {
+    if d.shut is .None { d.shut = .Some(d.shut_parts()) }
+    let .Some(shut) = d.shut else { return true }
+    if link is .Link(number) && shut.contains(number) { return false }
+    let group = d.follow(link)
+    if !d.is_under(group, "Type", "OCMD") { return true }
+    let list = d.heap.under(group, "OCGs")
+    let parts: Vec<Obj> = if list is .Link(number) && !(d.follow(list) is .List(_)) { [.Link(number)] } else if d.follow(list) is .List(cut) { d.heap.list[cut.from.to_u64()..cut.to.to_u64()].to_vec() } else { [] }
+    if parts.is_empty() { return true }
+    let shown = parts.count({ part => !(part is .Link(number) && shut.contains(number)) })
+    match d.names_under(group, ["P"]).get_cloned(0) ?? "AnyOn" {
+        "AllOn" => shown == parts.len()
+        "AnyOff" => shown < parts.len()
+        "AllOff" => shown == 0
+        _ => shown > 0
+    }
+}
+
+priv fn add_links(mut out: Set<u32>, list: Obj, h: Heap) {
+    let .List(cut) = list else { return }
+    for one in h.list[cut.from.to_u64()..cut.to.to_u64()] { if one is .Link(number) { let _ = out.insert(number) } }
+}
+
+priv fn Document.shut_parts(mut d: Document) -> Set<u32> {
+    let out = Set.new()
+    let all = d.under(d.root, "OCProperties")
+    let set = d.under(all, "D")
+    if d.is_under(set, "BaseState", "OFF") { add_links(mut out, d.under(all, "OCGs"), d.heap) }
+    add_links(mut out, d.under(set, "OFF"), d.heap)
+    if d.under(set, "ON") is .List(cut) { for one in d.heap.list[cut.from.to_u64()..cut.to.to_u64()] { if one is .Link(number) { let _ = out.remove(number) } } }
+    out
+}

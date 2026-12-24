@@ -1,0 +1,259 @@
+namespace focus.scans
+
+priv const CODE_START: u64 = 0xFF4F_FF51
+priv const MARK_OPTIONS: u64 = 0xFF50
+priv const MARK_SIZE: u64 = 0xFF51
+priv const MARK_STYLE: u64 = 0xFF52
+priv const MARK_OWN_STYLE: u64 = 0xFF53
+priv const MARK_SCALE: u64 = 0xFF5C
+priv const MARK_OWN_SCALE: u64 = 0xFF5D
+priv const MARK_REGION: u64 = 0xFF5E
+priv const MARK_ORDER: u64 = 0xFF5F
+priv const MARK_ALL_HEADS: u64 = 0xFF60
+priv const MARK_OWN_HEADS: u64 = 0xFF61
+priv const MARK_TILE: u64 = 0xFF90
+priv const MARK_PACKET: u64 = 0xFF91
+priv const MARK_HEAD_END: u64 = 0xFF92
+priv const MARK_DATA: u64 = 0xFF93
+
+priv const MOST_PARTS: u64 = 64
+priv const MOST_TILES: u64 = 65_535
+priv const MOST_LEVELS: u64 = 32
+
+priv const STYLE_PLAIN_BITS: u64 = 1
+priv const STYLE_FORGETS: u64 = 2
+priv const STYLE_ALL_END: u64 = 4
+priv const STYLE_LOOKS_UP: u64 = 8
+priv const STYLE_CHECKED: u64 = 32
+priv const STYLE_FAST_CODER: u64 = 64
+
+@derive(Copy)
+priv struct Ink { priv depth: u64, priv across: u64, priv down: u64 }
+
+priv struct Style {
+    priv levels: u64 = 0
+    priv block_w: u64 = 6
+    priv block_h: u64 = 6
+    priv flags: u64 = 0
+    priv is_whole: bool = true
+    priv precincts: Vec<(u64, u64)> = []
+    priv rank: u64 = 0
+}
+
+pub struct Scale {
+    priv guard: u64 = 0
+    priv is_derived: bool = false
+    priv steps: Vec<(u64, u64)> = []
+    priv rank: u64 = 0
+}
+
+@derive(Copy)
+priv struct Turn {
+    priv order: u64
+    priv level_from: u64 = 0
+    priv level_to: u64 = 33
+    priv part_from: u64 = 0
+    priv part_to: u64 = 16_384
+    priv layer_to: u64 = 65_535
+}
+
+pub struct TileFacts {
+    priv order: u64 = 0
+    priv layers: u64 = 0
+    priv is_mixed: bool = false
+    priv styles: Vec<Style> = []
+    priv scales: Vec<Scale> = []
+    priv shifts: Vec<u64> = []
+    priv turns: Vec<Turn> = []
+}
+
+@derive(Copy)
+priv struct TilePiece {
+    priv tile: u64
+    priv head: u64
+    priv from: u64
+    priv to: u64
+    priv packed_from: u64 = 0
+    priv packed_to: u64 = 0
+}
+
+pub struct Code {
+    priv x0: u64
+    priv y0: u64
+    priv x1: u64
+    priv y1: u64
+    priv tile_x: u64
+    priv tile_y: u64
+    priv tile_w: u64
+    priv tile_h: u64
+    priv columns: u64 = 0
+    priv rows: u64 = 0
+    priv parts: Vec<Ink> = []
+    priv facts: TileFacts = TileFacts {}
+    priv pieces: Vec<TilePiece> = []
+    priv packed: Vec<u8> = []
+}
+
+priv fn read_code(bytes: [u8]) -> Code fails { Refusal } {
+    let code = read_size(bytes)?
+    let (at, heads): (u64, Vec<(u64, u64, u64)>) = (2, [])
+    while at + 4 <= bytes.len() {
+        let mark = number_at(bytes, at, 2)
+        if mark == MARK_TILE { break }
+        let size = number_at(bytes, at + 2, 2)
+        if mark < 0xFF00 || size < 2 { fail .Damaged }
+        let data = part_of(bytes, at + 4, size - 2)
+        if mark == MARK_ALL_HEADS && data.len() > 1 {
+            heads.push((data[0].to_u64(), at + 5, at + 2 + size))
+        } else {
+            code.facts.read_mark(mark, data, code.parts.len(), 0)?
+        }
+        at += 2 + size
+    }
+    if code.facts.layers == 0 { fail .Damaged }
+    if !heads.is_empty() { code.packed = joined_heads(bytes, heads) }
+    code.find_pieces(bytes, at)?
+    code
+}
+
+priv fn part_of(bytes: [u8], from: u64, size: u64) -> [u8] {
+    let start = std.num.min(from, bytes.len())
+    bytes[start..start + std.num.min(size, bytes.len() - start)]
+}
+
+priv fn read_size(bytes: [u8]) -> Code fails { Refusal } {
+    if bytes.len() < 45 || number_at(bytes, 0, 4) != CODE_START { fail .Damaged }
+    let at = [number_at(bytes, 8 + 4 * i, 4) for i in 0..8]
+    let code = Code { x1: at[0], y1: at[1], x0: at[2], y0: at[3], tile_w: at[4], tile_h: at[5], tile_x: at[6], tile_y: at[7] }
+    let count = number_at(bytes, 40, 2)
+    if code.x1 <= code.x0 || code.y1 <= code.y0 || code.tile_w == 0 || code.tile_h == 0 || code.tile_x > code.x0 || code.tile_y > code.y0 { fail .Damaged }
+    if code.tile_x + code.tile_w <= code.x0 || code.tile_y + code.tile_h <= code.y0 || count == 0 { fail .Damaged }
+    if count > MOST_PARTS { fail .TooLarge }
+    for i in 0..count {
+        let (depth, across, down) = (byte_at(bytes, 42 + 3 * i), byte_at(bytes, 43 + 3 * i), byte_at(bytes, 44 + 3 * i))
+        if across == 0 || down == 0 || (depth & 127) > 30 { fail .Damaged }
+        code.parts.push(Ink { depth: (depth & 127) + 1, across, down })
+    }
+    code.columns = (code.x1 - code.tile_x + code.tile_w - 1) / code.tile_w
+    code.rows = (code.y1 - code.tile_y + code.tile_h - 1) / code.tile_h
+    if code.columns > MOST_TILES || code.rows > MOST_TILES || code.columns * code.rows > MOST_TILES { fail .TooLarge }
+    code.facts.styles = [Style {} for _ in 0..count]
+    code.facts.scales = [Scale {} for _ in 0..count]
+    code.facts.shifts = Vec.filled(count, 0)
+    code
+}
+
+priv fn joined_heads(bytes: [u8], heads: Vec<(u64, u64, u64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for turn in 0..256 { for (place, from, to) in heads { if place == turn { out.push_bytes(part_of(bytes, from, to - from)) } } }
+    out
+}
+
+priv fn Code.find_pieces(mut code: Code, bytes: [u8], first: u64) fails { Refusal } {
+    let (at, packed): (u64, u64) = (first, 0)
+    while at + 12 <= bytes.len() && number_at(bytes, at, 2) == MARK_TILE {
+        let (tile, size) = (number_at(bytes, at + 4, 2), number_at(bytes, at + 6, 4))
+        let end = if size == 0 { bytes.len() } else { at + std.num.min(size, bytes.len() - at) }
+        let (head, next) = (at + 12, at + 12)
+        while next + 4 <= end && number_at(bytes, next, 2) != MARK_DATA {
+            let own = number_at(bytes, next + 2, 2)
+            if own < 2 || byte_at(bytes, next) != 255 { fail .Damaged }
+            next += 2 + own
+        }
+        let piece = TilePiece { tile, head, from: std.num.min(next + 2, end), to: end }
+        if !code.packed.is_empty() {
+            let own = number_at(code.packed, packed, 4)
+            piece.packed_from = std.num.min(packed + 4, code.packed.len())
+            piece.packed_to = std.num.min(piece.packed_from + own, code.packed.len())
+            packed = piece.packed_to
+        }
+        if tile < code.columns * code.rows { code.pieces.push(piece) }
+        if size < 12 { break }
+        at = end
+    }
+    if code.pieces.is_empty() { fail .Damaged }
+}
+
+pub fn TileFacts.read_mark(mut f: TileFacts, mark: u64, data: [u8], parts: u64, tile: u64) fails { Refusal } {
+    let wide: u64 = if parts < 257 { 1 } else { 2 }
+    match mark {
+        MARK_STYLE => {
+            if data.len() < 10 { fail .Damaged }
+            f.order = data[1].to_u64()
+            f.layers = number_at(data, 2, 2)
+            f.is_mixed = data[4] == 1
+            if f.layers == 0 || f.order > 4 { fail .Damaged }
+            let own = read_style(data[5..], data[0].to_u64() & 1, 2 * tile)?
+            for one in mut f.styles { if one.rank <= own.rank { one = own.clone() } }
+        }
+        MARK_OWN_STYLE => {
+            let which = number_at(data, 0, wide)
+            if data.len() < wide + 6 || which >= parts { fail .Damaged }
+            f.styles[which] = read_style(data[wide + 1..], data[wide].to_u64() & 1, 2 * tile + 1)?
+        }
+        MARK_SCALE => {
+            let own = read_scale(data, 2 * tile)?
+            for one in mut f.scales { if one.rank <= own.rank { one = own.clone() } }
+        }
+        MARK_OWN_SCALE => {
+            let which = number_at(data, 0, wide)
+            if data.len() <= wide || which >= parts { fail .Damaged }
+            f.scales[which] = read_scale(data[wide..], 2 * tile + 1)?
+        }
+        MARK_REGION => {
+            let which = number_at(data, 0, wide)
+            if data.len() < wide + 2 || which >= parts || data[wide + 1] > 37 { fail .Damaged }
+            f.shifts[which] = data[wide + 1].to_u64()
+        }
+        MARK_ORDER => {
+            let size = 5 + 2 * wide
+            for i in 0..data.len() / size {
+                let from = i * size
+                let last = number_at(data, from + 4 + wide, wide)
+                f.turns.push(Turn {
+                    order: byte_at(data, from + 4 + 2 * wide), level_from: byte_at(data, from), part_from: number_at(data, from + 1, wide)
+                    layer_to: number_at(data, from + 1 + wide, 2), level_to: byte_at(data, from + 3 + wide), part_to: if last == 0 { 256 } else { last }
+                })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn read_style(data: [u8], has_precincts: u64, rank: u64) -> Style fails { Refusal } {
+    if data.len() < 5 { fail .Damaged }
+    let own = Style {
+        levels: data[0].to_u64(), block_w: (data[1].to_u64() & 15) + 2, block_h: (data[2].to_u64() & 15) + 2
+        flags: data[3].to_u64(), is_whole: data[4] == 1, rank
+    }
+    if own.levels > MOST_LEVELS || own.block_w > 10 || own.block_h > 10 || own.block_w + own.block_h > 12 { fail .Damaged }
+    if own.flags & STYLE_FAST_CODER != 0 { fail .UnknownForm }
+    for i in 0..=own.levels {
+        let both = if has_precincts == 1 { byte_at(data, 5 + i) } else { 0xFF }
+        if i > 0 && (both & 15 == 0 || both >> 4 == 0) { fail .Damaged }
+        own.precincts.push((both & 15, both >> 4))
+    }
+    own
+}
+
+priv fn read_scale(data: [u8], rank: u64) -> Scale fails { Refusal } {
+    if data.is_empty() { fail .Damaged }
+    let own = Scale { guard: data[0].to_u64() >> 5, is_derived: data[0] & 31 == 1, rank }
+    match data[0] & 31 {
+        0 => for i in 1..data.len() { own.steps.push((data[i].to_u64() >> 3, 0)) }
+        1 | 2 => for i in 0..(data.len() - 1) / 2 {
+            let both = number_at(data, 1 + 2 * i, 2)
+            own.steps.push((both >> 11, both & 2_047))
+        }
+        _ => fail .Damaged
+    }
+    if own.steps.is_empty() { fail .Damaged }
+    own
+}
+
+pub fn Scale.step(s: Scale, band: u64, level: u64) -> (u64, u64) {
+    if !s.is_derived { return if band < s.steps.len() { s.steps[band] } else { (0, 0) } }
+    let (size, more) = s.steps[0]
+    let lower = if level == 0 { 0 } else { level - 1 }
+    (if size > lower { size - lower } else { 0 }, more)
+}

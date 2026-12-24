@@ -1,0 +1,232 @@
+namespace focus.pdf
+
+priv struct Decoded {
+    priv bytes: Vec<u8>
+    priv form: Form = .Plain
+    priv hints: Obj = .Null
+}
+
+@derive(Copy, Eq)
+priv enum Form { Plain, Jpeg, Jpeg2000, Jbig2, Fax }
+
+priv const MOST_FILTERS: u64 = 8
+priv const STREAM_BYTES: u64 = 268_435_456
+
+pub fn Document.decoded(mut d: Document, value: Obj) -> Decoded {
+    let .Stream { data, .. } = value else { return Decoded { bytes: [] } }
+    let there = d.heap.streams[data.to_u64()]
+    let raw = d.data[there.at.from.to_u64()..there.at.to.to_u64()].to_vec()
+    let filters = d.names_under(value, ["Filter", "F"])
+    let hints = d.hints_of(value)
+    if !filters.contains("Crypt") && !d.is_under(value, "Type", "XRef") { raw = d.unlocked_data(raw, there.own) }
+    let out = d.unpacked(raw, filters, hints)
+    d.spare -= std.num.min(d.spare, out.bytes.len())
+    out
+}
+
+pub fn Document.unpacked(mut d: Document, move raw: Vec<u8>, filters: Vec<str>, hints: Vec<Obj>) -> Decoded {
+    let bytes = move raw
+    for i in 0..std.num.min(filters.len(), MOST_FILTERS) {
+        let hint: Obj = if i < hints.len() { hints[i] } else { .Null }
+        let most = std.num.min(d.spare, STREAM_BYTES)
+        match filters[i] {
+            "FlateDecode" | "Fl" => {
+                let out = inflated(bytes, most)
+                bytes = d.unpredicted(move out, hint)
+            }
+            "LZWDecode" | "LZW" => {
+                let is_early = d.number_under(hint, "EarlyChange") != .Some(0.0)
+                let out = unlzw(std.mem.take(mut bytes), most, if is_early { 1 } else { 0 })
+                bytes = d.unpredicted(move out, hint)
+            }
+            "ASCII85Decode" | "A85" => bytes = from_ascii85(bytes)
+            "ASCIIHexDecode" | "AHx" => bytes = from_hex(bytes)
+            "RunLengthDecode" | "RL" => bytes = from_runs(bytes, most)
+            "DCTDecode" | "DCT" => return Decoded { bytes, form: .Jpeg, hints: hint }
+            "JPXDecode" => return Decoded { bytes, form: .Jpeg2000, hints: hint }
+            "JBIG2Decode" => {
+                let plain = d.unjbig2(bytes, hint)
+                bytes = plain ?? return Decoded { bytes, form: .Jbig2, hints: hint }
+            }
+            "CCITTFaxDecode" | "CCF" => {
+                let plain = d.unfaxed(bytes, hint)
+                bytes = plain ?? return Decoded { bytes, form: .Fax, hints: hint }
+            }
+            _ => {}
+        }
+    }
+    Decoded { bytes }
+}
+
+pub fn Document.names_under(mut d: Document, dict: Obj, keys: [str]) -> Vec<str> {
+    for key in keys {
+        let value = d.under(dict, key)
+        if value is .Null { continue }
+        let out: Vec<str> = []
+        for one in d.values_of(value) { if one is .Name(name) { out.push(ascii_of(d.heap.text(name))) } }
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+pub fn Document.hints_of(mut d: Document, dict: Obj) -> Vec<Obj> {
+    for key in ["DecodeParms", "DP"] {
+        let value = d.under(dict, key)
+        if !(value is .Null) { return d.values_of(value) }
+    }
+    []
+}
+
+priv fn ascii_of(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    for b in bytes { out.push_byte(if b >= ' ' && b < 127 { b } else { '?' }) }
+    out
+}
+
+priv fn Document.unpredicted(mut d: Document, move bytes: Vec<u8>, hint: Obj) -> Vec<u8> {
+    let way = d.count_under(hint, "Predictor") ?? 1
+    if way < 2 { return bytes }
+    let colors = std.num.clamp(d.count_under(hint, "Colors") ?? 1, 1, 32)
+    let bits = d.count_under(hint, "BitsPerComponent") ?? 8
+    let columns = std.num.clamp(d.count_under(hint, "Columns") ?? 1, 1, 1_000_000)
+    if !(bits is 1 | 2 | 4 | 8 | 16) { return bytes }
+    let (step, line) = (std.num.max(colors * bits / 8, 1), (columns * colors * bits + 7) / 8)
+    if way == 2 { without_tiff(move bytes, step, line, bits) } else { without_png(bytes, step, line) }
+}
+
+priv fn without_tiff(move bytes: Vec<u8>, step: u64, line: u64, bits: u64) -> Vec<u8> {
+    let out = move bytes
+    if bits != 8 { return out }
+    let start: u64 = 0
+    while start < out.len() {
+        let end = std.num.min(start + line, out.len())
+        for i in start + std.num.min(step, end - start)..end { out[i] = out[i].wrapping_add(out[i - step]) }
+        start = end
+    }
+    out
+}
+
+priv fn without_png(bytes: Vec<u8>, step: u64, line: u64) -> Vec<u8> {
+    let count = (bytes.len() + line) / (line + 1)
+    let out: Vec<u8> = Vec.filled(count * line, 0)
+    for row in 0..count {
+        let (from, to) = (row * (line + 1), row * line)
+        let way = bytes[from]
+        for i in 0..std.num.min(line, bytes.len() - from - 1) {
+            let left: u32 = if i >= step { out[to + i - step].to_u32() } else { 0 }
+            let up: u32 = if row > 0 { out[to + i - line].to_u32() } else { 0 }
+            let corner: u32 = if row > 0 && i >= step { out[to + i - line - step].to_u32() } else { 0 }
+            let guess: u32 = match way {
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                4 => paeth(left, up, corner)
+                _ => 0
+            }
+            out[to + i] = ((bytes[from + 1 + i].to_u32() + guess) % 256).to_u8()
+        }
+    }
+    out
+}
+
+priv fn paeth(left: u32, up: u32, corner: u32) -> u32 {
+    let (a, b, c) = (left.to_i32(), up.to_i32(), corner.to_i32())
+    let guess = a + b - c
+    let (to_left, to_up, to_corner) = ((guess - a).abs(), (guess - b).abs(), (guess - c).abs())
+    if to_left <= to_up && to_left <= to_corner { left } else if to_up <= to_corner { up } else { corner }
+}
+
+priv fn from_hex(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for b in bytes {
+        if b == '>' { break }
+        let digit = hex_digit(b) ?? continue
+        if std.mem.take(mut half) is .Some(high) { out.push(high * 16 + digit) } else { half = .Some(digit) }
+    }
+    if half is .Some(high) { out.push(high * 16) }
+    out
+}
+
+priv fn from_ascii85(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (group, count): (u64, u64) = (0, 0)
+    for b in bytes {
+        if b == '~' { break }
+        if b == 'z' && count == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if b < '!' || b > 'u' { continue }
+        group *= 85
+        group += (b - '!').to_u64()
+        count += 1
+        if count == 5 {
+            push_group(mut out, group, 4)
+            group = 0
+            count = 0
+        }
+    }
+    if count > 1 {
+        for _ in count..5 {
+            group *= 85
+            group += 84
+        }
+        push_group(mut out, group, count - 1)
+    }
+    out
+}
+
+priv fn push_group(mut out: Vec<u8>, group: u64, count: u64) {
+    let left = std.num.min(group, 4_294_967_295)
+    let shares: [u64; 4] = [16_777_216, 65_536, 256, 1]
+    for i in 0..count { out.push((left / shares[i] % 256).to_u8()) }
+}
+
+priv fn from_runs(bytes: Vec<u8>, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] != 128 && out.len() < most {
+        let count = bytes[at].to_u64()
+        at += 1
+        if count < 128 {
+            let end = std.num.min(at + count + 1, bytes.len())
+            out.push_bytes(bytes[at..end])
+            at = end
+        } else if at < bytes.len() {
+            for _ in 0..257 - count { out.push(bytes[at]) }
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn unlzw(move bytes: Vec<u8>, most: u64, early: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let codes: Vec<Cut> = []
+    let bits = Bits { bytes }
+    let (width, last): (u64, Option<Cut>) = (9, .None)
+    while out.len() < most {
+        let code = bits.take_high(width) ?? break
+        if code == 257 { break }
+        if code == 256 {
+            codes.clear()
+            width = 9
+            last = .None
+            continue
+        }
+        let from = out.len()
+        if code < 256 { out.push(code.to_u8()) } else if code - 258 < codes.len() {
+            let piece = codes[code - 258]
+            for i in piece.from..piece.to { out.push(out[i.to_u64()]) }
+        } else if last is .Some(piece) {
+            for i in piece.from..piece.to { out.push(out[i.to_u64()]) }
+            out.push(out[piece.from.to_u64()])
+        } else { break }
+        if last is .Some(piece) && codes.len() < 4_096 - 258 { codes.push(Cut { from: piece.from, to: piece.to + 1 }) }
+        last = .Some(cut(from, out.len()))
+        let next = 258 + codes.len() + early
+        width = if next >= 2_047 + 1 { 12 } else if next >= 1_024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    out
+}

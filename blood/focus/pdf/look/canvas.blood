@@ -1,0 +1,234 @@
+namespace focus.pdf
+
+priv fn set_point(mut pixels: Vec<u8>, at: u64, color: u32) {
+    let all = pixels.slice_mut(at, at + 4)
+    std.bytes.store_u32_le_slice(mut all, 0, color)
+}
+
+@derive(Copy, Eq)
+pub struct Area { priv x0: i64, priv y0: i64, priv x1: i64, priv y1: i64 }
+
+pub fn Area.w(a: Area) -> u64 { std.num.max(a.x1 - a.x0, 0).to_u64() }
+pub fn Area.h(a: Area) -> u64 { std.num.max(a.y1 - a.y0, 0).to_u64() }
+pub fn Area.is_empty(a: Area) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+
+pub fn Area.meet(a: Area, b: Area) -> Area {
+    Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+priv fn Area.holds(a: Area, b: Area) -> bool { b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1 }
+
+pub struct Mask { priv area: Area, priv open: Vec<u8> }
+
+@derive(Copy)
+priv struct Clip { priv area: Area, priv mask: Option<u32> = .None }
+
+priv struct Layer { priv canvas: svg.Canvas, priv area: Area }
+
+@derive(Copy, Eq)
+priv enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity
+}
+
+@derive(Copy)
+priv struct Coat { priv color: Color, priv alpha: f32, priv blend: Blend, priv soft: Option<u32>, priv curve: Option<u32> = .None }
+
+priv const MOST_LAYERS: u64 = 24
+priv const PAGE_PIXELS: u64 = 2_000_000_000
+priv const MASK_BYTES: u64 = 536_870_912
+
+priv struct Curve { priv value: Obj, priv bytes: [Vec<u8>; 3] }
+
+priv const MOST_CURVES: u64 = 64
+
+pub struct Brush {
+    priv layers: Vec<Layer>
+    priv masks: Vec<Mask> = []
+    priv curves: Vec<Curve> = []
+    priv scratch: svg.RasterScratch
+    priv lines: svg.StrokeScratch
+    priv spare: u64 = PAGE_PIXELS
+    priv depth: u64 = 0
+    priv steps: u64 = 0
+    priv followed: Vec<Obj> = []
+}
+
+priv fn brush_on(area: Area) -> Option<Brush> {
+    let canvas = blank_canvas(area)?
+    svg.canvas_clear(mut canvas, 0xFFFF_FFFF)
+    .Some(Brush { layers: [Layer { canvas: move canvas, area }], scratch: svg.raster_scratch_new(area.w(), area.h()), lines: svg.stroke_scratch_new() })
+}
+
+priv fn blank_canvas(area: Area) -> Option<svg.Canvas> { (try svg.canvas_try_new(area.w(), area.h())).ok() }
+
+pub fn Brush.top(b: Brush) -> u64 { b.layers.len() - 1 }
+
+pub fn Brush.spend(mut b: Brush, area: Area) -> bool {
+    let count = area.w() * area.h() + 64
+    if count > b.spare {
+        b.spare = 0
+        return false
+    }
+    b.spare -= count
+    true
+}
+
+priv fn onto(way: svg.Transform, area: Area) -> svg.Transform { svg.Transform { e: way.e - area.x0.to_f64(), f: way.f - area.y0.to_f64(), ..way } }
+
+priv fn area_of(path: svg.PathBuf, way: svg.Transform) -> Area {
+    let box = svg.bbox_empty()
+    for one in path.cmds {
+        match one {
+            .Move { x, y } | .Line { x, y } => add_spot(mut box, way, x, y)
+            .Quad { cx, cy, x, y } => {
+                add_spot(mut box, way, cx, cy)
+                add_spot(mut box, way, x, y)
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                add_spot(mut box, way, c1x, c1y)
+                add_spot(mut box, way, c2x, c2y)
+                add_spot(mut box, way, x, y)
+            }
+            .Close => {}
+        }
+    }
+    if !box.valid { return Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    Area { x0: pixel(std.f64.floor(box.min_x)), y0: pixel(std.f64.floor(box.min_y)), x1: pixel(std.f64.ceil(box.max_x)), y1: pixel(std.f64.ceil(box.max_y)) }
+}
+
+priv fn add_spot(mut box: svg.BBox, way: svg.Transform, x: f64, y: f64) {
+    let at = way.apply(x, y)
+    svg.bbox_include(mut box, at.x, at.y)
+}
+
+priv fn pixel(x: f64) -> i64 { held(x, -1.0e9, 1.0e9).to_i64() }
+
+pub fn Brush.fill(mut b: Brush, path: svg.PathBuf, way: svg.Transform, rule: svg.FillRule, clip: Clip, coat: Coat) {
+    let color = b.bent(packed(coat.color, coat.alpha), coat.curve)
+    let own = area_of(path, way)
+    let area = own.meet(clip.area)
+    if area.is_empty() || !b.spend(area) { return }
+    let top = b.top()
+    if clip.mask is .None && coat.soft is .None && coat.blend == .Normal && (clip.area.holds(own) || clip.area == b.layers[top].area) {
+        return svg.raster_fill_solid(mut b.layers[top].canvas, path, onto(way, b.layers[top].area), rule, color, mut b.scratch)
+    }
+    let .Some(sheet) = blank_canvas(area) else { return }
+    svg.raster_fill_solid(mut sheet, path, onto(way, area), rule, color, mut b.scratch)
+    b.lay(Layer { canvas: move sheet, area }, clip, Coat { alpha: 1.0, curve: .None, ..coat })
+}
+
+pub fn Brush.bent(b: Brush, px: u32, curve: Option<u32>) -> u32 {
+    let own = b.curves.get_view((curve ?? return px).to_u64()) ?? return px
+    let open = px >> 24
+    if open == 0 { return px }
+    let out = open << 24
+    for k in 0u64..3 {
+        let by = (8 * k).to_u32()
+        let value = std.num.min(((px >> by) & 255) * 255 / open, 255)
+        out |= own.bytes[k][value.to_u64()].to_u32() * open / 255 << by
+    }
+    out
+}
+
+pub fn Brush.lay(mut b: Brush, move sheet: Layer, clip: Clip, coat: Coat) {
+    let top = b.top()
+    let area = sheet.area.meet(clip.area).meet(b.layers[top].area)
+    if area.is_empty() || coat.alpha <= 0.0 { return }
+    let strength = byte_of(coat.alpha)
+    let under = b.layers[top].area
+    for y in area.y0..area.y1 {
+        let from = ((y - sheet.area.y0).to_u64() * sheet.area.w() + (area.x0 - sheet.area.x0).to_u64()) * 4
+        let to = ((y - under.y0).to_u64() * under.w() + (area.x0 - under.x0).to_u64()) * 4
+        for i in 0..area.w() {
+            let px = std.bytes.load_u32_le(sheet.canvas.pixels.view_of(), from + 4 * i)
+            if px >> 24 == 0 { continue }
+            let x = area.x0 + i.to_i64()
+            let open = strength
+            if clip.mask is .Some(mask) { open = times(open, b.masks[mask.to_u64()].at(x, y)) }
+            if coat.soft is .Some(mask) { open = times(open, b.masks[mask.to_u64()].at(x, y)) }
+            if open == 0 { continue }
+            let own = b.bent(px, coat.curve)
+            let color = if open == 255 { own } else { faded(own, open) }
+            let old = std.bytes.load_u32_le(b.layers[top].canvas.pixels.view_of(), to + 4 * i)
+            set_point(mut b.layers[top].canvas.pixels, to + 4 * i, if coat.blend == .Normal { over(old, color) } else { blended(old, color, coat.blend) })
+        }
+    }
+}
+
+pub fn Mask.at(m: Mask, x: i64, y: i64) -> u32 {
+    if x < m.area.x0 || y < m.area.y0 || x >= m.area.x1 || y >= m.area.y1 { return 0 }
+    m.open[(y - m.area.y0).to_u64() * m.area.w() + (x - m.area.x0).to_u64()].to_u32()
+}
+
+priv fn times(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
+
+priv fn faded(px: u32, strength: u32) -> u32 {
+    times(px & 255, strength) | (times((px >> 8) & 255, strength) << 8) | (times((px >> 16) & 255, strength) << 16) | (times(px >> 24, strength) << 24)
+}
+
+priv fn over(old: u32, color: u32) -> u32 {
+    let left = 255 - (color >> 24)
+    if left == 0 { return color }
+    let under = faded(old, left)
+    std.num.min((color & 255) + (under & 255), 255) | (std.num.min(((color >> 8) & 255) + ((under >> 8) & 255), 255) << 8)
+        | (std.num.min(((color >> 16) & 255) + ((under >> 16) & 255), 255) << 16) | (std.num.min((color >> 24) + (under >> 24), 255) << 24)
+}
+
+pub fn Brush.narrow(mut b: Brush, clip: Clip, path: svg.PathBuf, way: svg.Transform, rule: svg.FillRule, floor: u64) -> Clip {
+    let own = area_of(path, way)
+    if upright_box(path, way) is .Some(box) { return Clip { area: box.meet(clip.area), ..clip } }
+    let area = own.meet(clip.area)
+    let none = Clip { area: Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    if area.is_empty() || !b.spend(area) { return none }
+    let .Some(sheet) = blank_canvas(area) else { return none }
+    svg.raster_fill_solid(mut sheet, path, onto(way, area), rule, 0xFFFF_FFFF, mut b.scratch)
+    let open: Vec<u8> = Vec.filled(area.w() * area.h(), 0)
+    for i in 0..open.len() {
+        let own = sheet.pixels[4 * i + 3].to_u32()
+        if own == 0 { continue }
+        let (x, y) = (area.x0 + (i % area.w()).to_i64(), area.y0 + (i / area.w()).to_i64())
+        open[i] = (if clip.mask is .Some(mask) { times(own, b.masks[mask.to_u64()].at(x, y)) } else { own }).to_u8()
+    }
+    let mask = Mask { area, open }
+    if clip.mask is .Some(was) && was.to_u64() >= floor {
+        b.masks[was.to_u64()] = mask
+        return Clip { area, mask: clip.mask }
+    }
+    if b.keep_mask(mask) is .Some(place) { Clip { area, mask: .Some(place) } } else { none }
+}
+
+pub fn Brush.keep_mask(mut b: Brush, move mask: Mask) -> Option<u32> {
+    if b.masks.fold(mask.open.len(), { sum, one => sum + one.open.len() }) > MASK_BYTES { return .None }
+    b.masks.push(mask)
+    .Some((b.masks.len() - 1).to_u32())
+}
+
+priv fn upright_box(path: svg.PathBuf, way: svg.Transform) -> Option<Area> {
+    let spots: Vec<svg.Pt> = []
+    for one in path.cmds {
+        match one {
+            .Move { x, y } => {
+                if !spots.is_empty() { return .None }
+                spots.push(way.apply(x, y))
+            }
+            .Line { x, y } => spots.push(way.apply(x, y))
+            .Close => {}
+            _ => return .None
+        }
+    }
+    if spots.len() == 5 && is_same_spot(spots[0], spots[4]) { spots.truncate(4) }
+    if spots.len() != 4 { return .None }
+    for i in 0..4 {
+        let (a, b) = (spots[i], spots[(i + 1) % 4])
+        let is_level = std.f64.abs(a.y - b.y) < 0.02
+        let is_sheer = std.f64.abs(a.x - b.x) < 0.02
+        if !is_level && !is_sheer { return .None }
+    }
+    let (a, c) = (spots[0], spots[2])
+    let (x0, y0) = (std.f64.min(a.x, c.x), std.f64.min(a.y, c.y))
+    let (x1, y1) = (std.f64.max(a.x, c.x), std.f64.max(a.y, c.y))
+    if !(std.f64.is_finite(x0) && std.f64.is_finite(x1) && std.f64.is_finite(y0) && std.f64.is_finite(y1)) { return .None }
+    .Some(Area { x0: pixel(std.f64.floor(x0 + 0.02)), y0: pixel(std.f64.floor(y0 + 0.02)), x1: pixel(std.f64.ceil(x1 - 0.02)), y1: pixel(std.f64.ceil(y1 - 0.02)) })
+}
+
+priv fn is_same_spot(a: svg.Pt, b: svg.Pt) -> bool { std.f64.abs(a.x - b.x) < 0.02 && std.f64.abs(a.y - b.y) < 0.02 }

@@ -1,0 +1,194 @@
+namespace focus.pdf
+
+@derive(Copy, Eq)
+priv enum Place {
+    Unsaid
+    Free
+    At(u32)
+    Inside { stream: u32, index: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum Known { Unread, Busy, Is(Obj) }
+
+@derive(Copy)
+priv struct Trailer {
+    priv dict: Obj = .Null
+}
+
+priv const MOST_TABLES: u64 = 1_024
+priv const LARGEST_NUMBER: u64 = 8_388_607
+
+pub fn Document.read_places(mut d: Document) -> Option<Trailer> {
+    let tail = d.data.len() - std.num.min(d.data.len(), 2_048)
+    let mark = std.bytes.rfind(d.data[tail..], "startxref")?
+    let at = after_white(d.data, tail + mark + 9)
+    let todo: Vec<u64> = [whole_at(d.data, mut at)?]
+    let (seen, first): (Vec<u64>, Obj) = ([], .Null)
+    while todo.try_pop() is .Some(start) {
+        if seen.contains(start) { continue }
+        if seen.len() == MOST_TABLES { break }
+        seen.push(start)
+        let dict = d.read_table(start)?
+        if first is .Null { first = dict }
+        for key in ["Prev", "XRefStm"] { if d.heap.under(dict, key) is .Number(next) && next >= 0.0 && next < d.data.len().to_f64() { todo.push(next.to_u64()) } }
+    }
+    if d.heap.under(first, "Root") is .Null { .None } else { .Some(Trailer { dict: first }) }
+}
+
+priv fn whole_at(data: [u8], mut at: u64) -> Option<u64> {
+    let (from, value) = (at, 0u64)
+    while at < data.len() && is_digit(data[at]) && at - from < 15 {
+        value *= 10
+        value += (data[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(value) }
+}
+
+priv fn Document.read_table(mut d: Document, start: u64) -> Option<Obj> {
+    let at = after_white(d.data, start)
+    if !is_at(d.data, at, "xref") { return d.read_stream_table(at) }
+    at += 4
+    while true {
+        at = after_white(d.data, at)
+        if is_at(d.data, at, "trailer") { break }
+        let number = whole_at(d.data, mut at)?
+        at = after_white(d.data, at)
+        let count = whole_at(d.data, mut at)?
+        for i in 0..count {
+            at = after_white(d.data, at)
+            let place = whole_at(d.data, mut at)?
+            at = after_white(d.data, at)
+            let _ = whole_at(d.data, mut at)?
+            at = after_white(d.data, at)
+            if at >= d.data.len() { return .None }
+            d.set_place(number + i, if d.data[at] == 'n' && place < d.data.len() { .At(place.to_u32()) } else { .Free })
+            at += 1
+        }
+    }
+    at += 7
+    let .Value(dict) = next_piece(d.data, mut at, mut d.heap, 0) else { return .None }
+    if dict is .Dict(_) { .Some(dict) } else { .None }
+}
+
+pub fn Document.set_place(mut d: Document, number: u64, place: Place) {
+    if number > LARGEST_NUMBER || number > 4 * d.data.len() { return }
+    while d.places.len() <= number {
+        d.places.push(.Unsaid)
+        d.known.push(.Unread)
+    }
+    if d.places[number] == .Unsaid { d.places[number] = place }
+}
+
+priv fn Document.read_stream_table(mut d: Document, start: u64) -> Option<Obj> {
+    let (_, value) = d.value_at(start)?
+    let .Stream { .. } = value else { return .None }
+    let widths = d.numbers_under(value, "W")
+    if widths.len() < 3 { return .None }
+    let (a, b, c) = (width_of(widths[0]), width_of(widths[1]), width_of(widths[2]))
+    let size = a + b + c
+    if size == 0 { return .None }
+    let ranges = d.numbers_under(value, "Index")
+    if ranges.is_empty() { ranges = [0.0, d.number_under(value, "Size") ?? 0.0] }
+    let bytes = d.decoded(value).bytes
+    let at: u64 = 0
+    for i in 0..ranges.len() / 2 {
+        let first = if ranges[2 * i] >= 0.0 { ranges[2 * i].to_u64() } else { return .None }
+        let count = if ranges[2 * i + 1] >= 0.0 { ranges[2 * i + 1].to_u64() } else { return .None }
+        for k in 0..std.num.min(count, (bytes.len() - at) / size) {
+            let kind = if a == 0 { 1 } else { sum_of(bytes[at..at + a]) }
+            let (one, two) = (sum_of(bytes[at + a..at + a + b]), sum_of(bytes[at + a + b..at + size]))
+            at += size
+            let place: Place = match kind {
+                0 => .Free
+                1 => if one < d.data.len() { .At(one.to_u32()) } else { .Free }
+                2 => if one <= LARGEST_NUMBER && two <= LARGEST_NUMBER { .Inside { stream: one.to_u32(), index: two.to_u32() } } else { .Free }
+                _ => .Free
+            }
+            d.set_place(first + k, place)
+        }
+    }
+    .Some(value)
+}
+
+priv fn width_of(value: f64) -> u64 { if value >= 0.0 && value <= 8.0 { value.to_u64() } else { 0 } }
+
+priv fn sum_of(bytes: [u8]) -> u64 {
+    let sum: u64 = 0
+    for b in bytes { sum = if sum > 72_057_594_037_927_935 { std.u64.MAX } else { sum * 256 + b.to_u64() } }
+    sum
+}
+
+pub fn Document.value(mut d: Document, number: u32) -> Obj {
+    let i = number.to_u64()
+    if i >= d.known.len() || d.depth > DEEPEST_VALUE { return .Null }
+    match d.known[i] {
+        .Is(value) => return value
+        .Busy => return .Null
+        .Unread => {}
+    }
+    d.known[i] = .Busy
+    d.depth += 1
+    d.reads += 1
+    let value: Obj = match d.places[i] {
+        .Unsaid | .Free => .Null
+        .At(at) => if d.value_at(at.to_u64()) is .Some((owner, there)) && owner.number == number { d.unlocked(there, owner) } else { .Null }
+        .Inside { stream, .. } => {
+            d.read_group(stream)
+            if d.known[i] is .Is(there) { there } else { .Null }
+        }
+    }
+    d.depth -= 1
+    d.known[i] = .Is(value)
+    value
+}
+
+priv fn Document.read_group(mut d: Document, number: u32) {
+    if number.to_u64() >= d.places.len() || !(d.places[number.to_u64()] is .At(_)) { return }
+    let group = d.value(number)
+    let .Stream { .. } = group else { return }
+    let (count, first) = (d.count_under(group, "N") ?? 0, d.count_under(group, "First") ?? 0)
+    let bytes = d.decoded(group).bytes
+    let at: u64 = 0
+    for index in 0..count {
+        at = after_white(bytes, at)
+        let own = whole_at(bytes, mut at) ?? break
+        at = after_white(bytes, at)
+        let from = whole_at(bytes, mut at) ?? break
+        if own >= d.places.len() || !(d.places[own] is .Inside { stream, .. } && stream == number) || d.known[own] is .Is(_) || first + from >= bytes.len() { continue }
+        let start = first + from
+        if next_piece(bytes, mut start, mut d.heap, 0) is .Value(value) { d.known[own] = .Is(value) }
+    }
+}
+
+priv fn Document.value_at(mut d: Document, start: u64) -> Option<(Owner, Obj)> {
+    let at = after_white(d.data, start)
+    let number = whole_at(d.data, mut at)?
+    at = after_white(d.data, at)
+    let generation = whole_at(d.data, mut at)?
+    at = after_white(d.data, at)
+    if !is_at(d.data, at, "obj") || number > LARGEST_NUMBER || generation > 65_535 { return .None }
+    at += 3
+    let owner = Owner { number: number.to_u32(), generation: generation.to_u32() }
+    let .Value(value) = next_piece(d.data, mut at, mut d.heap, 0) else { return .Some((owner, .Null)) }
+    let .Dict(dict) = value else { return .Some((owner, value)) }
+    at = after_white(d.data, at)
+    if !is_at(d.data, at, "stream") { return .Some((owner, value)) }
+    at += 6
+    if at < d.data.len() && d.data[at] == '\r' { at += 1 }
+    if at < d.data.len() && d.data[at] == '\n' { at += 1 }
+    let end = d.stream_end(value, at)
+    d.heap.streams.push(StreamData { at: cut(at, end), own: owner })
+    .Some((owner, .Stream { dict, data: (d.heap.streams.len() - 1).to_u32() }))
+}
+
+priv fn Document.stream_end(mut d: Document, dict: Obj, from: u64) -> u64 {
+    if d.count_under(dict, "Length") is .Some(length) && length <= d.data.len() - from && is_at(d.data, after_white(d.data, from + length), "endstream") { return from + length }
+    let seen = d.ended
+    let end = if from >= seen.from.to_u64() && from <= seen.to.to_u64() && seen.to > 0 { seen.to.to_u64() } else { std.bytes.find(d.data, from, d.data.len(), "endstream") }
+    d.ended = cut(from, end)
+    if end > from && d.data[end - 1] == '\n' { end -= 1 }
+    if end > from && d.data[end - 1] == '\r' { end -= 1 }
+    end
+}

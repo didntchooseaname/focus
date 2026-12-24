@@ -1,0 +1,294 @@
+namespace focus.pdf
+
+pub struct TypeOne {
+    priv data: Vec<u8>
+    priv glyphs: Map<str, Cut>
+    priv routines: Vec<Cut>
+    priv way: svg.Transform
+    priv codes: Vec<str>
+}
+
+priv fn without_key(bytes: [u8], start: u32, skipped: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let key = start
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u32()
+        if i >= skipped { out.push((b ^ (key >> 8)).to_u8()) }
+        key = ((b + key) * 52_845 + 22_719) % 65_536
+    }
+    out
+}
+
+priv fn read_type_one(file: Vec<u8>) -> Option<TypeOne> {
+    let bytes = without_blocks(file)
+    let mark = std.bytes.find(bytes, 0, bytes.len(), "eexec")
+    let head = bytes[..mark].to_vec()
+    let at = std.num.min(mark + 5, bytes.len())
+    while at < bytes.len() && is_white(bytes[at]) { at += 1 }
+    let locked = bytes[at..].to_vec()
+    if locked.len() >= 4 && !locked[..4].any({ b => hex_digit(b) is .None }) { locked = from_hex(locked) }
+    let secret = without_key(locked, 55_665, 4)
+    let gap: u64 = 4
+    let after_gap = std.bytes.find(secret, 0, secret.len(), "/lenIV")
+    if after_gap < secret.len() {
+        let from = after_white(secret, after_gap + 6)
+        gap = std.num.min(whole_at(secret, mut from) ?? 4, 16)
+    }
+    let out = TypeOne { data: [], glyphs: Map.new(), routines: [], way: way_in(head), codes: codes_in(head) }
+    let start = std.bytes.find(secret, 0, secret.len(), "/CharStrings")
+    let routines = std.bytes.find(secret, 0, secret.len(), "/Subrs")
+    if routines < secret.len() { out.read_routines(secret, routines + 6, if start > routines { start } else { secret.len() }, gap) }
+    out.read_glyphs(secret, std.num.min(start + 12, secret.len()), gap)
+    if out.glyphs.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn without_blocks(file: Vec<u8>) -> Vec<u8> {
+    if file.is_empty() || file[0] != 128 { return file.clone() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 6 <= file.len() && file[at] == 128 && file[at + 1] is 1 | 2 {
+        let size = file[at + 2].to_u64() + file[at + 3].to_u64() * 256 + file[at + 4].to_u64() * 65_536 + file[at + 5].to_u64() * 16_777_216
+        let end = std.num.min(at + 6 + size, file.len())
+        out.push_bytes(file[at + 6..end])
+        at = end
+    }
+    out
+}
+
+priv fn way_in(head: [u8]) -> svg.Transform {
+    let at = std.bytes.find(head, 0, head.len(), "/FontMatrix")
+    let h = Heap {}
+    let from = std.num.min(at + 11, head.len())
+    if at < head.len() && next_piece(head, mut from, mut h, 0) is .Value(.List(list)) && list.len() == 6 {
+        let m = [if value is .Number(n) { n } else { 0.0 } for value in h.list[list.from.to_u64()..list.to.to_u64()]]
+        if m[0] != 0.0 { return svg.Transform { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] } }
+    }
+    svg.tf_scale(0.001, 0.001)
+}
+
+priv fn codes_in(head: [u8]) -> Vec<str> {
+    let at = std.bytes.find(head, 0, head.len(), "/Encoding")
+    let mark = std.bytes.find(head, at, head.len(), "dup")
+    let standard = std.bytes.find(head, at, head.len(), "StandardEncoding")
+    if at >= head.len() || standard < mark || mark >= head.len() { return [] }
+    let out: Vec<str> = Vec.filled(256, "")
+    let h = Heap {}
+    at = mark
+    while true {
+        match next_piece(head, mut at, mut h, 0) {
+            .Word(word) => match ascii_of(head[word.from.to_u64()..word.to.to_u64()]) {
+                "dup" => {
+                    let .Value(.Number(code)) = next_piece(head, mut at, mut h, 0) else { continue }
+                    let .Value(.Name(name)) = next_piece(head, mut at, mut h, 0) else { continue }
+                    if code >= 0.0 && code < 256.0 { out[code.to_u64()] = ascii_of(h.text(name)) }
+                }
+                "def" | "readonly" => return out
+                _ => {}
+            }
+            .End => return out
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn TypeOne.keep(mut f: TypeOne, secret: [u8], mut at: u64, gap: u64) -> Option<Cut> {
+    at = after_white(secret, at)
+    let size = whole_at(secret, mut at)?
+    at = after_word(secret, after_white(secret, at)) + 1
+    if at + size > secret.len() { return .None }
+    let from = f.data.len()
+    f.data.push_bytes(without_key(secret[at..at + size], 4_330, gap))
+    at += size
+    .Some(cut(from, f.data.len()))
+}
+
+pub fn TypeOne.read_routines(mut f: TypeOne, secret: [u8], from: u64, end: u64, gap: u64) {
+    let at = from
+    while true {
+        at = std.bytes.find(secret, at, end, "dup ")
+        if at >= end { break }
+        at = after_white(secret, at + 4)
+        let number = whole_at(secret, mut at) ?? continue
+        if number > 65_535 { break }
+        let place = f.keep(secret, mut at, gap) ?? break
+        if number >= f.routines.len() { f.routines.append_move([Cut { from: 0, to: 0 } for _ in f.routines.len()..=number]) }
+        f.routines[number] = place
+    }
+}
+
+pub fn TypeOne.read_glyphs(mut f: TypeOne, secret: [u8], from: u64, gap: u64) {
+    let at = from
+    while f.glyphs.len() < MOST_GLYPHS {
+        at = std.bytes.find_byte(secret, at, secret.len(), '/')
+        if at >= secret.len() { break }
+        let end = after_word(secret, at + 1)
+        let name = ascii_of(secret[at + 1..end])
+        at = end
+        let place = f.keep(secret, mut at, gap) ?? break
+        f.glyphs.insert(move name, place)
+    }
+}
+
+pub fn TypeOne.path_of(f: TypeOne, name: str) -> svg.PathBuf {
+    let run = OldGlyphs { f, pen: Pen { way: f.way, path: svg.path_buf_new(32) } }
+    if f.glyphs.get_view(name) is .Some(place) { let _ = run.draw(place, 0) }
+    run.pen.close()
+    run.pen.path
+}
+
+pub fn TypeOne.width_of(f: TypeOne, name: str) -> Option<f64> {
+    let place = f.glyphs.get_view(name)?
+    let run = OldGlyphs { f, pen: Pen { way: f.way, path: svg.path_buf_new(32) } }
+    let _ = run.draw(place, 0)
+    .Some(run.wide * f.way.a)
+}
+
+pub struct OldGlyphs {
+    priv f: view TypeOne
+    priv pen: Pen
+    priv wide: f64 = 0.0
+    priv bends: Option<Vec<f64>> = .None
+    priv given: Vec<f64> = []
+}
+
+pub fn OldGlyphs.draw(mut g: OldGlyphs, place: Cut, depth: u64) -> Drawn {
+    let bytes = g.f.data[place.from.to_u64()..place.to.to_u64()].to_vec()
+    let at: u64 = 0
+    while at < bytes.len() {
+        g.pen.steps += 1
+        if g.pen.steps > LONGEST_GLYPH || g.pen.stack.len() > WAITING { return .Over }
+        let b = bytes[at].to_u64()
+        at += 1
+        if b == 255 {
+            g.pen.stack.push(signed(u32_in(bytes, at, bytes.len()), 2_147_483_648))
+            at += 4
+            continue
+        }
+        if b >= 32 {
+            g.pen.stack.push(short_number(bytes, b, mut at))
+            continue
+        }
+        match b {
+            10 => {
+                let number = g.pen.stack.try_pop() ?? -1.0
+                if depth >= DEEPEST_ROUTINE || number < 0.0 || number >= g.f.routines.len().to_f64() { return .Over }
+                if g.draw(g.f.routines[number.to_u64()], depth + 1) == .Over { return .Over }
+            }
+            11 => return .Going
+            14 => return .Over
+            12 => {
+                let word: u8 = if at < bytes.len() { bytes[at] } else { 0 }
+                at += 1
+                if g.do_more(word, depth) == .Over { return .Over }
+            }
+            _ => {
+                let n = g.pen.taken()
+                g.go(b, n)
+            }
+        }
+    }
+    .Going
+}
+
+pub fn OldGlyphs.move_by(mut g: OldGlyphs, dx: f64, dy: f64) {
+    if std.mem.take(mut g.bends) is .Some(points) {
+        points.push(dx)
+        points.push(dy)
+        g.bends = .Some(points)
+    } else { g.pen.move_by(dx, dy) }
+}
+
+pub fn OldGlyphs.go(mut g: OldGlyphs, word: u64, n: Vec<f64>) {
+    match word {
+        4 => g.move_by(0.0, nth(n, 0))
+        21 => g.move_by(nth(n, 0), nth(n, 1))
+        22 => g.move_by(nth(n, 0), 0.0)
+        5 => g.pen.line_by(nth(n, 0), nth(n, 1))
+        6 => g.pen.line_by(nth(n, 0), 0.0)
+        7 => g.pen.line_by(0.0, nth(n, 0))
+        8 => g.pen.curve_by(six(n, 0))
+        9 => g.pen.close()
+        13 => {
+            g.pen.x = nth(n, 0)
+            g.wide = nth(n, 1)
+        }
+        30 => g.pen.curve_by([0.0, nth(n, 0), nth(n, 1), nth(n, 2), nth(n, 3), 0.0])
+        31 => g.pen.curve_by([nth(n, 0), 0.0, nth(n, 1), nth(n, 2), 0.0, nth(n, 3)])
+        _ => {}
+    }
+}
+
+pub fn OldGlyphs.do_more(mut g: OldGlyphs, word: u8, depth: u64) -> Drawn {
+    match word {
+        6 => {
+            let n = g.pen.taken()
+            if depth < DEEPEST_ROUTINE { g.draw_both(n, depth) }
+            return .Over
+        }
+        7 => {
+            let n = g.pen.taken()
+            g.pen.x = nth(n, 0)
+            g.pen.y = nth(n, 1)
+            g.wide = nth(n, 2)
+        }
+        12 => {
+            let (b, a) = (g.pen.stack.try_pop() ?? 1.0, g.pen.stack.try_pop() ?? 0.0)
+            g.pen.stack.push(if b == 0.0 { 0.0 } else { a / b })
+        }
+        16 => {
+            let (which, count) = (g.pen.stack.try_pop() ?? 0.0, held(g.pen.stack.try_pop() ?? 0.0, 0.0, 64.0).to_u64())
+            let n: Vec<f64> = [g.pen.stack.try_pop() ?? 0.0 for _ in 0..count]
+            g.ask(which, n)
+        }
+        17 => g.pen.stack.push(g.given.try_pop() ?? 0.0)
+        33 => {
+            let n = g.pen.taken()
+            g.pen.x = nth(n, 0)
+            g.pen.y = nth(n, 1)
+        }
+        _ => g.pen.stack.clear()
+    }
+    .Going
+}
+
+pub fn OldGlyphs.ask(mut g: OldGlyphs, which: f64, n: Vec<f64>) {
+    if which == 1.0 { g.bends = .Some([]) } else if which == 0.0 && std.mem.take(mut g.bends) is .Some(d) {
+        if d.len() >= 14 {
+            g.pen.curve_by([d[0] + d[2], d[1] + d[3], d[4], d[5], d[6], d[7]])
+            g.pen.curve_by(six(d, 8))
+        }
+        g.given = [g.pen.y, g.pen.x]
+    } else if which == 3.0 { g.given = [3.0] } else if which != 2.0 { g.given = n.clone() }
+}
+
+pub fn OldGlyphs.draw_both(mut g: OldGlyphs, n: Vec<f64>, depth: u64) {
+    if n.len() < 5 { return }
+    let names = names_in(.Standard)
+    let wide = g.wide
+    let left = g.pen.x
+    for (code, x, y) in [(n[3], 0.0f64, 0.0f64), (n[4], left - n[0] + n[1], n[2])] {
+        let place = g.f.glyphs.get_cloned(names[held(code, 0.0, 255.0).to_u64()]) ?? continue
+        g.pen.close()
+        g.pen.stack.clear()
+        g.pen.y = y
+        let from = g.pen.path.cmds.len()
+        g.pen.x = 0.0
+        let _ = g.draw(place, depth + 1)
+        g.pen.close()
+        if x != 0.0 || y != 0.0 { shift(mut g.pen.path, from, svg.Pt { x: x * g.f.way.a, y: 0.0 }) }
+    }
+    g.wide = wide
+}
+
+priv fn shift(mut path: svg.PathBuf, from: u64, by: svg.Pt) {
+    for i in from..path.cmds.len() {
+        path.cmds[i] = match path.cmds[i] {
+            .Move { x, y } => .Move { x: x + by.x, y: y + by.y }
+            .Line { x, y } => .Line { x: x + by.x, y: y + by.y }
+            .Quad { cx, cy, x, y } => .Quad { cx: cx + by.x, cy: cy + by.y, x: x + by.x, y: y + by.y }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => .Cubic { c1x: c1x + by.x, c1y: c1y + by.y, c2x: c2x + by.x, c2y: c2y + by.y, x: x + by.x, y: y + by.y }
+            .Close => .Close
+        }
+    }
+}

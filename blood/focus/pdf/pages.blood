@@ -1,0 +1,103 @@
+namespace focus.pdf
+
+@derive(Copy, Eq, Show)
+pub struct PageSize { pub w: f32, pub h: f32 }
+
+@derive(Copy)
+priv struct Leaf {
+    priv dict: Obj
+    priv number: u32
+    priv resources: Obj
+    priv box: Box
+    priv quarters: u64
+    priv unit: f64
+}
+
+@derive(Copy, Eq)
+priv struct Box { priv x0: f64, priv y0: f64, priv x1: f64, priv y1: f64 }
+
+@derive(Copy)
+priv struct Handed {
+    priv resources: Obj = .Null
+    priv media: Obj = .Null
+    priv crop: Obj = .Null
+    priv turn: Obj = .Null
+}
+
+priv const MOST_PAGES: u64 = 200_000
+priv const PAPER: Box = Box { x0: 0.0, y0: 0.0, x1: 595.0, y1: 842.0 }
+
+pub fn Document.page_count(d: Document) -> u64 { d.leaves.len() }
+
+pub fn Document.page_size(d: Document, page: u64) -> PageSize {
+    let .Some(leaf) = d.leaves.get_cloned(page) else { return PageSize { w: 595.0, h: 842.0 } }
+    let (w, h) = ((leaf.box.x1 - leaf.box.x0) * leaf.unit, (leaf.box.y1 - leaf.box.y0) * leaf.unit)
+    if leaf.quarters % 2 == 1 { PageSize { w: h.to_f32(), h: w.to_f32() } } else { PageSize { w: w.to_f32(), h: h.to_f32() } }
+}
+
+pub fn Document.find_leaves(mut d: Document) {
+    d.leaves.clear()
+    let top = d.link_under(d.root, "Pages")
+    let seen: Vec<bool> = Vec.filled(d.places.len(), false)
+    let todo: Vec<(Obj, u32, Handed)> = [(d.under(d.root, "Pages"), top ?? 0, Handed {})]
+    while todo.try_pop() is .Some((node, number, above)) {
+        if d.leaves.len() == MOST_PAGES { break }
+        if number > 0 {
+            if number.to_u64() >= seen.len() || seen[number.to_u64()] { continue }
+            seen[number.to_u64()] = true
+        }
+        let own = Handed {
+            resources: d.own_or(node, "Resources", above.resources), media: d.own_or(node, "MediaBox", above.media)
+            crop: d.own_or(node, "CropBox", above.crop), turn: d.own_or(node, "Rotate", above.turn)
+        }
+        let kids = d.under(node, "Kids")
+        if kids is .List(cut) {
+            for back in cut.from..cut.to {
+                let kid = d.heap.list[(cut.to - 1 - (back - cut.from)).to_u64()]
+                todo.push((d.follow(kid), if kid is .Link(own) { own } else { 0 }, own))
+            }
+        } else if node is .Dict(_) { d.leaves.push(d.leaf_of(node, number, own)) }
+    }
+}
+
+priv fn Document.own_or(mut d: Document, dict: Obj, key: str, above: Obj) -> Obj {
+    let own = d.under(dict, key)
+    if own is .Null { above } else { own }
+}
+
+priv fn Document.leaf_of(mut d: Document, dict: Obj, number: u32, h: Handed) -> Leaf {
+    let media = d.sheet_of(h.media) ?? PAPER
+    let crop = d.sheet_of(h.crop) ?? media
+    let shown = Box { x0: std.f64.max(media.x0, crop.x0), y0: std.f64.max(media.y0, crop.y0), x1: std.f64.min(media.x1, crop.x1), y1: std.f64.min(media.y1, crop.y1) }
+    let turn = if h.turn is .Number(angle) && std.f64.abs(angle) < 1.0e6 { angle.to_i64() / 90 } else { 0 }
+    let unit = std.f64.max(std.f64.min(d.number_under(dict, "UserUnit") ?? 1.0, 100.0), 0.01)
+    Leaf { dict, number, resources: h.resources, box: if shown.x1 - shown.x0 < 1.0 || shown.y1 - shown.y0 < 1.0 { media } else { shown }, quarters: ((turn % 4 + 4) % 4).to_u64(), unit }
+}
+
+pub fn Document.box_of(mut d: Document, value: Obj) -> Option<Box> {
+    let n = if value is .Null { return .None } else { d.numbers_of(value) }
+    if n.len() < 4 { return .None }
+    let box = Box { x0: std.f64.min(n[0], n[2]), y0: std.f64.min(n[1], n[3]), x1: std.f64.max(n[0], n[2]), y1: std.f64.max(n[1], n[3]) }
+    let (w, h) = (box.x1 - box.x0, box.y1 - box.y0)
+    if w > 0.0 && h > 0.0 && w <= WIDEST_BOX && h <= WIDEST_BOX { .Some(box) } else { .None }
+}
+
+priv fn Document.sheet_of(mut d: Document, value: Obj) -> Option<Box> {
+    let box = d.box_of(value)?
+    let (w, h) = (box.x1 - box.x0, box.y1 - box.y0)
+    if w >= 1.0 && h >= 1.0 && w <= WIDEST_SHEET && h <= WIDEST_SHEET { .Some(box) } else { .None }
+}
+
+priv const WIDEST_BOX: f64 = 1.0e9
+priv const WIDEST_SHEET: f64 = 200_000.0
+
+priv fn way_of(leaf: Leaf, scale: f64) -> svg.Transform {
+    let k = scale * leaf.unit
+    let b = leaf.box
+    match leaf.quarters {
+        1 => svg.Transform { a: 0.0, b: k, c: k, d: 0.0, e: 0.0 - b.y0 * k, f: 0.0 - b.x0 * k }
+        2 => svg.Transform { a: 0.0 - k, b: 0.0, c: 0.0, d: k, e: b.x1 * k, f: 0.0 - b.y0 * k }
+        3 => svg.Transform { a: 0.0, b: 0.0 - k, c: 0.0 - k, d: 0.0, e: b.y1 * k, f: b.x1 * k }
+        _ => svg.Transform { a: k, b: 0.0, c: 0.0, d: 0.0 - k, e: 0.0 - b.x0 * k, f: b.y1 * k }
+    }
+}

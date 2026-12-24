@@ -1,0 +1,228 @@
+namespace focus.scans
+
+@derive(Copy)
+priv struct Area {
+    priv w: u64
+    priv h: u64
+    priv x: i64
+    priv y: i64
+    priv mixing: Mixing
+}
+
+priv fn mixing_of(value: u64) -> Mixing {
+    match value & 7 {
+        0 => .Or
+        1 => .And
+        2 => .Xor
+        3 => .Same
+        _ => .Replace
+    }
+}
+
+priv fn read_area(data: [u8]) -> (Area, [u8]) fails { Refusal } {
+    if data.len() < 18 { fail .Damaged }
+    let (x, y) = (number_at(data, 8, 4).to_i64(), number_at(data, 12, 4).to_i64())
+    (Area { w: number_at(data, 0, 4), h: number_at(data, 4, 4), x, y, mixing: mixing_of(data[16].to_u64()) }, data[17..])
+}
+
+priv fn read_spots(data: [u8], mut at: u64, count: u64) -> Vec<Spot> fails { Refusal } {
+    if at + 2 * count > data.len() { fail .Damaged }
+    let from = at
+    at += 2 * count
+    [Spot { x: signed(data[from + 2 * i].to_u64(), 8), y: signed(data[from + 2 * i + 1].to_u64(), 8) } for i in 0..count]
+}
+
+priv fn read_count(data: [u8], mut at: u64) -> u64 fails { Refusal } {
+    if at + 4 > data.len() { fail .Damaged }
+    at += 4
+    number_at(data, at - 4, 4)
+}
+
+priv fn detail_of(flag: u64) -> Detail { if flag & 1 == 1 { .Coarse } else { .Fine } }
+
+priv fn Jbig2.places(mut b: Jbig2, bytes: [u8], own: Segment) -> Vec<u64> fails { Refusal } {
+    let found: Vec<u64> = []
+    for i in 0..own.referred {
+        let number = number_at(bytes, own.referred_at + i * own.referred_size, own.referred_size)
+        b.spend(b.parts.len() + 1)?
+        for at in 0..b.parts.len() { if b.parts[at].number == number { found.push(at) } }
+    }
+    found
+}
+
+priv fn Jbig2.known_symbols(mut b: Jbig2, places: Vec<u64>) -> Vec<u32> fails { Refusal } {
+    let known: Vec<u32> = []
+    for at in places {
+        if b.parts[at].kept is .Symbols(own) {
+            if own.len() + known.len() > MOST_SYMBOLS { fail .TooLarge }
+            for one in own { known.push(one) }
+        }
+    }
+    b.spend(known.len())?
+    known
+}
+
+priv struct OwnTables {
+    priv places: Vec<u64>
+    priv next: u64 = 0
+}
+
+priv fn Jbig2.table(b: Jbig2, mut own: OwnTables, which: u64, usual: [u64]) -> HuffmanTable fails { Refusal } {
+    if which < usual.len() { return usual_table(usual[which])? }
+    while own.next < own.places.len() {
+        own.next += 1
+        if b.parts[own.places[own.next - 1]].kept is .Table(table) { return table.clone() }
+    }
+    fail .Damaged
+}
+
+pub fn Jbig2.read_symbols(mut b: Jbig2, bytes: [u8], own: Segment, data: [u8]) -> Part fails { Refusal } {
+    let (flags, at): (u64, u64) = (number_at(data, 0, 2), 2)
+    let (is_huffman, has_parts, template) = (flags & 1 == 1, flags & 2 != 0, (flags >> 10) & 3)
+    let spots = if is_huffman { [] } else { read_spots(data, mut at, spot_count(template))? }
+    let detail = detail_of(flags >> 12)
+    let refined_spots = if has_parts && detail is .Fine { read_spots(data, mut at, 2)? } else { [] }
+    let _ = read_count(data, mut at)?
+    let added = read_count(data, mut at)?
+    if added > MOST_SYMBOLS { fail .TooLarge }
+    let places = b.places(bytes, own)?
+    let known = b.known_symbols(places)?
+    let id_bits = bits_for(known.len() + added)
+    let v = if is_huffman {
+        let tables: Vec<HuffmanTable> = [HuffmanTable { lines: [], counts: [] } for _ in 0..VALUE_KINDS]
+        let mine = OwnTables { places: places.clone() }
+        tables[OF_HEIGHT] = b.table(mut mine, (flags >> 2) & 3, [4, 5])?
+        tables[OF_WIDTH] = b.table(mut mine, (flags >> 4) & 3, [2, 3])?
+        let size = b.table(mut mine, (flags >> 6) & 1, [1])?
+        tables[OF_PARTS] = b.table(mut mine, (flags >> 7) & 1, [1])?
+        tables[OF_RUN] = usual_table(1)?
+        if has_parts {
+            tables[OF_FIRST] = usual_table(6)?
+            tables[OF_NEXT] = usual_table(8)?
+            tables[OF_STRIP] = usual_table(11)?
+            for kind in OF_MORE_WIDTH..=OF_DOWN { tables[kind] = usual_table(15)? }
+            tables[OF_SIZE] = usual_table(1)?
+        } else {
+            tables[OF_SIZE] = move size
+        }
+        huffman_values(data[at..], std.num.max(id_bits, 1), move tables)
+    } else { arithmetic_values(data[at..], id_bits) }
+    v.plain_states = Vec.filled(if is_huffman { 0 } else { GENERIC_STATES }, 0)
+    v.refined_states = Vec.filled(if has_parts { REFINED_STATES } else { 0 }, 0)
+    if flags & 256 != 0 {
+        b.spend(places.len() * GENERIC_STATES)?
+        for place in places {
+            if b.parts[place].plain_states.len() == v.plain_states.len() { v.plain_states = b.parts[place].plain_states.clone() }
+            if b.parts[place].refined_states.len() == v.refined_states.len() { v.refined_states = b.parts[place].refined_states.clone() }
+        }
+    }
+    let form = SymbolForm { coding: v.coding, has_parts, template, spots, detail, refined_spots, added }
+    let shown = b.dictionary(mut v, form, mut known)?
+    if flags & 512 == 0 { return Part { number: own.number, kept: .Symbols(shown) } }
+    b.spend(GENERIC_STATES)?
+    Part { number: own.number, kept: .Symbols(shown), plain_states: std.mem.take(mut v.plain_states), refined_states: std.mem.take(mut v.refined_states) }
+}
+
+pub fn Jbig2.read_text(mut b: Jbig2, bytes: [u8], own: Segment, area: Area, data: [u8]) -> Sheet fails { Refusal } {
+    let (flags, at): (u64, u64) = (number_at(data, 0, 2), 2)
+    let is_huffman = flags & 1 == 1
+    let kinds = if is_huffman { number_at(data, 2, 2) } else { 0 }
+    if is_huffman { at += 2 }
+    let (can_refine, detail) = (flags & 2 != 0, detail_of(flags >> 15))
+    let spots = if can_refine && detail is .Fine { read_spots(data, mut at, 2)? } else { [] }
+    let count = read_count(data, mut at)?
+    let places = b.places(bytes, own)?
+    let known = b.known_symbols(places)?
+    b.spend_points(area.w, area.h)?
+    let v = if is_huffman {
+        let tables: Vec<HuffmanTable> = [HuffmanTable { lines: [], counts: [] } for _ in 0..VALUE_KINDS]
+        let mine = OwnTables { places }
+        tables[OF_FIRST] = b.table(mut mine, kinds & 3, [6, 7])?
+        tables[OF_NEXT] = b.table(mut mine, (kinds >> 2) & 3, [8, 9, 10])?
+        tables[OF_STRIP] = b.table(mut mine, (kinds >> 4) & 3, [11, 12, 13])?
+        for i in 0..4 { tables[OF_MORE_WIDTH + i] = b.table(mut mine, (kinds >> (6 + 2 * i)) & 3, [14, 15])? }
+        tables[OF_SIZE] = b.table(mut mine, (kinds >> 14) & 1, [1])?
+        let made = huffman_values(data[at..], 0, move tables)
+        made.id_table = read_id_table(mut made.bits, known.len())?
+        made
+    } else { arithmetic_values(data[at..], bits_for(known.len())) }
+    v.refined_states = Vec.filled(if can_refine { REFINED_STATES } else { 0 }, 0)
+    let corner: Corner = match (flags >> 4) & 3 {
+        0 => .BottomLeft
+        1 => .TopLeft
+        2 => .BottomRight
+        _ => .TopRight
+    }
+    let flow: Flow = if flags & 64 != 0 { .Down } else { .Across }
+    let form = TextForm {
+        w: area.w, h: area.h, count, strip_bits: (flags >> 2) & 3, corner, flow, mixing: mixing_of((flags >> 7) & 3)
+        ground: (flags >> 9) & 1, offset: signed((flags >> 10) & 31, 5), can_refine, detail, spots
+    }
+    b.text(mut v, form, known)?
+}
+
+priv const RUN_CODES: u64 = 35
+
+priv fn read_id_table(mut r: BitReader, count: u64) -> HuffmanTable fails { Refusal } {
+    let runs = table_of([HuffmanLine { from: i.to_i64(), length: r.take(4).to_u8(), size: 0 } for i in 0..RUN_CODES])?
+    let lines: Vec<HuffmanLine> = []
+    while lines.len() < count {
+        if r.is_over() { fail .Damaged }
+        let own = r.huffman_number(runs)?
+        let last = if lines.is_empty() { 0 } else { lines[lines.len() - 1].length }
+        let (length, times): (u8, u64) = match own {
+            32 => (last, r.take(2) + 3)
+            33 => (0, r.take(3) + 3)
+            34 => (0, r.take(7) + 11)
+            _ => (own.to_u8(), 1)
+        }
+        for _ in 0..std.num.min(times, count - lines.len()) { lines.push(HuffmanLine { from: lines.len().to_i64(), length, size: 0 }) }
+    }
+    r.skip_to_byte()
+    table_of(lines)?
+}
+
+pub fn Jbig2.read_plain(mut b: Jbig2, area: Area, data: [u8]) -> Sheet fails { Refusal } {
+    b.spend_points(area.w, area.h)?
+    let (flags, at): (u64, u64) = (data[0].to_u64(), 1)
+    if flags & 1 == 1 { return plain_fax(data[1..], area.w, area.h)?.0 }
+    let template = (flags >> 1) & 3
+    let spots = read_spots(data, mut at, spot_count(template))?
+    let coder = ArithmeticReader.open(data[at..])
+    let form = Generic { w: area.w, h: area.h, template, spots, has_repeats: flags & 8 != 0 }
+    read_generic(mut coder, mut Vec.filled(GENERIC_STATES, 0), form, NO_SHEET)?
+}
+
+pub fn Jbig2.read_halftone(mut b: Jbig2, bytes: [u8], own: Segment, area: Area, data: [u8]) -> Sheet fails { Refusal } {
+    if data.len() < 21 { fail .Damaged }
+    b.spend_points(area.w, area.h)?
+    let flags = data[0].to_u64()
+    let form = HalftoneForm {
+        w: area.w, h: area.h, coding: if flags & 1 == 1 { .Huffman } else { .Arithmetic }, template: (flags >> 1) & 3
+        can_skip: flags & 8 != 0, mixing: mixing_of(flags >> 4), ground: flags >> 7
+        columns: number_at(data, 1, 4), rows: number_at(data, 5, 4)
+        x: signed(number_at(data, 9, 4), 32), y: signed(number_at(data, 13, 4), 32)
+        across: number_at(data, 17, 2).to_i64(), down: number_at(data, 19, 2).to_i64()
+    }
+    for at in b.places(bytes, own)? {
+        if std.mem.replace(mut b.parts[at].kept, .Symbols([])) is .Patterns(patterns) {
+            let sheet = try b.halftone(data[21..], form, patterns)
+            b.parts[at].kept = .Patterns(patterns)
+            return sheet?
+        }
+    }
+    fail .Damaged
+}
+
+pub fn Jbig2.read_detail(mut b: Jbig2, bytes: [u8], own: Segment, area: Area, data: [u8]) -> Sheet fails { Refusal } {
+    b.spend_points(area.w, area.h)?
+    let (flags, at): (u64, u64) = (data[0].to_u64(), 1)
+    let detail = detail_of(flags)
+    let spots = if detail is .Fine { read_spots(data, mut at, 2)? } else { [] }
+    let coder = ArithmeticReader.open(data[at..])
+    let form = Refined { w: area.w, h: area.h, detail, spots, has_repeats: flags & 2 != 0 }
+    let states: Vec<u8> = Vec.filled(REFINED_STATES, 0)
+    for at in b.places(bytes, own)? { if b.parts[at].kept is .Region(under) { return read_refined(mut coder, mut states, form, under)? } }
+    let under = b.page.cut(std.num.min(area.x.to_u64(), b.page.w), std.num.min(area.y.to_u64(), b.page.h), area.w, area.h)?
+    read_refined(mut coder, mut states, form, under)?
+}

@@ -1,0 +1,185 @@
+namespace focus.scans
+
+priv const STRIP: u64 = 16
+
+priv const ALPHA: f32 = -1.586134342059924
+priv const BETA: f32 = -0.052980118572961
+priv const GAMMA: f32 = 0.882911075530934
+priv const DELTA: f32 = 0.443506852043971
+priv const LOW_SHARE: f32 = 1.230174104914001
+priv const HIGH_SHARE: f32 = 0.812893066115961
+
+priv fn joined_whole(mut plane: Vec<i32>, line: u64, f: Field) {
+    let (w, h) = (f.w(), f.h())
+    let (low, high): (Vec<i32>, Vec<i32>) = (Vec.filled(w, 0), Vec.filled(w, 0))
+    let (odd, lows) = (f.x0 & 1, half_of(w, f.x0 & 1))
+    for y in 0..h {
+        let from = y * line
+        if w == 1 {
+            if odd == 1 { plane[from] = plane[from] >> 1 }
+            continue
+        }
+        copy_all(mut low[..lows], plane[from..from + lows])
+        copy_all(mut high[..w - lows], plane[from + lows..from + w])
+        lift_whole(mut low[..lows], high[..w - lows], odd, .Low)
+        lift_whole(mut high[..w - lows], low[..lows], 1 - odd, .High)
+        weave(mut plane[from..from + w], low, high, odd)
+    }
+    if h == 1 {
+        if f.y0 & 1 == 1 { for x in 0..w { plane[x] = plane[x] >> 1 } }
+        return
+    }
+    let rows: Vec<i32> = Vec.filled(h * STRIP, 0)
+    let (upper, turned) = (half_of(h, f.y0 & 1), f.y0 & 1)
+    let x: u64 = 0
+    while x < w {
+        let wide = std.num.min(w - x, STRIP)
+        for y in 0..h {
+            let (from, to) = (y * line + x, woven_place(y, upper, turned) * STRIP)
+            copy_all(mut rows[to..to + wide], plane[from..from + wide])
+        }
+        lift_rows_whole(mut rows, h, turned, .Low)
+        lift_rows_whole(mut rows, h, 1 - turned, .High)
+        for y in 0..h {
+            let to = y * line + x
+            copy_all(mut plane[to..to + wide], rows[y * STRIP..y * STRIP + wide])
+        }
+        x += wide
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Half { Low, High }
+
+@inline
+priv fn half_of(count: u64, odd: u64) -> u64 { (count + 1 - odd) / 2 }
+
+@inline
+priv fn woven_place(at: u64, lows: u64, odd: u64) -> u64 { if at < lows { 2 * at + odd } else { 2 * (at - lows) + 1 - odd } }
+
+priv fn weave<T: Copy>(mut out: [T], low: [T], high: [T], odd: u64) {
+    let lows = half_of(out.len(), odd)
+    for i in 0..lows { out[2 * i + odd] = low[i] }
+    for i in 0..out.len() - lows { out[2 * i + 1 - odd] = high[i] }
+}
+
+@overflow(wrap)
+priv fn lift_whole(mut own: [i32], other: [i32], ahead: u64, half: Half) {
+    let count = own.len()
+    let i: u64 = 0
+    while i < count {
+        if (i > 0 || ahead == 1) && i + ahead + 8 <= other.len() && i + 8 <= count {
+            let sum = std.simd.i32x8.load_slice(other, i + ahead - 1) + std.simd.i32x8.load_slice(other, i + ahead)
+            let old = std.simd.i32x8.load_slice(own, i)
+            std.simd.i32x8.store_slice(if half is .Low { old - ((sum + std.simd.i32x8.splat(2)) >> 2) } else { old + (sum >> 1) }, mut own, i)
+            i += 8
+            continue
+        }
+        let sum = near_whole(other, i, ahead)
+        own[i] = if half is .Low { own[i] - ((sum + 2) >> 2) } else { own[i] + (sum >> 1) }
+        i += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn near_whole(other: [i32], i: u64, ahead: u64) -> i32 {
+    let last = other.len() - 1
+    let right = std.num.min(i + ahead, last)
+    let left = if i + ahead == 0 { right } else { i + ahead - 1 }
+    other[left] + other[if i + ahead > last { left } else { right }]
+}
+
+@overflow(wrap)
+priv fn lift_rows_whole(mut rows: Vec<i32>, h: u64, first: u64, half: Half) {
+    let y = first
+    while y < h {
+        let (above, below) = (if y == 0 { y + 1 } else { y - 1 }, if y + 1 == h { y - 1 } else { y + 1 })
+        for part in 0..STRIP / 8 {
+            let at = y * STRIP + 8 * part
+            let sum = std.simd.i32x8.load_slice(rows, above * STRIP + 8 * part) + std.simd.i32x8.load_slice(rows, below * STRIP + 8 * part)
+            let old = std.simd.i32x8.load_slice(rows, at)
+            std.simd.i32x8.store_slice(if half is .Low { old - ((sum + std.simd.i32x8.splat(2)) >> 2) } else { old + (sum >> 1) }, mut rows, at)
+        }
+        y += 2
+    }
+}
+
+priv fn joined_real(mut plane: Vec<f32>, line: u64, f: Field) {
+    let (w, h) = (f.w(), f.h())
+    let (low, high): (Vec<f32>, Vec<f32>) = (Vec.filled(w, 0.0), Vec.filled(w, 0.0))
+    let (odd, lows) = (f.x0 & 1, half_of(w, f.x0 & 1))
+    for y in 0..h {
+        let from = y * line
+        if w == 1 {
+            if odd == 1 { plane[from] = plane[from] * 0.5 }
+            continue
+        }
+        for i in 0..lows { low[i] = plane[from + i] * LOW_SHARE }
+        for i in 0..w - lows { high[i] = plane[from + lows + i] * HIGH_SHARE }
+        lift_real(mut low[..lows], high[..w - lows], odd, DELTA)
+        lift_real(mut high[..w - lows], low[..lows], 1 - odd, GAMMA)
+        lift_real(mut low[..lows], high[..w - lows], odd, BETA)
+        lift_real(mut high[..w - lows], low[..lows], 1 - odd, ALPHA)
+        weave(mut plane[from..from + w], low, high, odd)
+    }
+    if h == 1 {
+        if f.y0 & 1 == 1 { for x in 0..w { plane[x] = plane[x] * 0.5 } }
+        return
+    }
+    let rows: Vec<f32> = Vec.filled(h * STRIP, 0.0)
+    let (upper, turned) = (half_of(h, f.y0 & 1), f.y0 & 1)
+    let x: u64 = 0
+    while x < w {
+        let wide = std.num.min(w - x, STRIP)
+        for y in 0..h {
+            let (from, to) = (y * line + x, woven_place(y, upper, turned) * STRIP)
+            let share = if y < upper { LOW_SHARE } else { HIGH_SHARE }
+            for i in 0..wide { rows[to + i] = plane[from + i] * share }
+        }
+        lift_rows_real(mut rows, h, turned, DELTA)
+        lift_rows_real(mut rows, h, 1 - turned, GAMMA)
+        lift_rows_real(mut rows, h, turned, BETA)
+        lift_rows_real(mut rows, h, 1 - turned, ALPHA)
+        for y in 0..h {
+            let to = y * line + x
+            copy_all(mut plane[to..to + wide], rows[y * STRIP..y * STRIP + wide])
+        }
+        x += wide
+    }
+}
+
+priv fn lift_real(mut own: [f32], other: [f32], ahead: u64, share: f32) {
+    let count = own.len()
+    let shares = std.simd.f32x8.splat(share)
+    let i: u64 = 0
+    while i < count {
+        if (i > 0 || ahead == 1) && i + ahead + 8 <= other.len() && i + 8 <= count {
+            let sum = std.simd.f32x8.load_slice(other, i + ahead - 1) + std.simd.f32x8.load_slice(other, i + ahead)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(own, i) - sum * shares, mut own, i)
+            i += 8
+            continue
+        }
+        let last = other.len() - 1
+        let right = std.num.min(i + ahead, last)
+        let left = if i + ahead == 0 { right } else { i + ahead - 1 }
+        own[i] -= (other[left] + other[if i + ahead > last { left } else { right }]) * share
+        i += 1
+    }
+}
+
+priv fn lift_rows_real(mut rows: Vec<f32>, h: u64, first: u64, share: f32) {
+    let shares = std.simd.f32x8.splat(share)
+    let y = first
+    while y < h {
+        let (above, below) = (if y == 0 { y + 1 } else { y - 1 }, if y + 1 == h { y - 1 } else { y + 1 })
+        for part in 0..STRIP / 8 {
+            let at = y * STRIP + 8 * part
+            let sum = std.simd.f32x8.load_slice(rows, above * STRIP + 8 * part) + std.simd.f32x8.load_slice(rows, below * STRIP + 8 * part)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rows, at) - sum * shares, mut rows, at)
+        }
+        y += 2
+    }
+}
+
+priv fn copy_all<T: Copy>(mut out: [T], own: [T]) { for i in 0..std.num.min(out.len(), own.len()) { out[i] = own[i] } }

@@ -1,0 +1,83 @@
+namespace focus.scans
+
+priv fn bytes_of(digits: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(digits.len() / 2, 0)
+    let _ = std.enc.hex_decode(digits, mut out) catch { std.Malformed { .. } => 0 }
+    out
+}
+
+priv fn is_as_drawn(s: Sheet, w: u64, h: u64, rule: (u64, u64) -> bool) -> bool {
+    if s.w != w || s.h != h { return false }
+    for y in 0..h { for x in 0..w { if s.has_ink(x, y) != rule(x, y) { return false } } }
+    true
+}
+
+priv struct Packed { priv form: FaxForm, priv is_aligned: bool, priv digits: str }
+
+priv fn ring(x: u64, y: u64) -> bool { y % 9 != 5 && (x * x + 3 * y * y) / 128 % 3 == 1 }
+
+priv fn band(x: u64, y: u64) -> bool { y == 1 || y == 4 || ((y == 2 || y == 3) && x % (900 + 700 * y) < 64 * y + 5) || (y == 5 && x < 2_570) }
+
+priv fn rings() -> Vec<Packed> {
+    [
+        Packed { form: .Chained, is_aligned: false, digits: "2433f1bcdfffaffebe125ea222338299c7337a9350a92492c104924ab2c3092d62124924a10492553420924940040040" }
+        Packed { form: .LineByLine, is_aligned: false, digits: "00121fd7df000243fafbe000507f5f7c000a0ffcef8001a17d9dab0012a001c167677c2001350b4b3be30013514ef3bed0e0026ac3bbce31c00757de71b80086ffced4000d0beced58" }
+        Packed { form: .Mixed, is_aligned: false, digits: "00190febef80017fc00683fafbe0005d7c00742fb3b560021111800f059d9df080044d42a4924a0033514ef3bed0e0029618496b001eafbce370010412495400742fb3b560" }
+        Packed { form: .LineByLine, is_aligned: true, digits: "000121fd7df0000121fd7df0000141fd7df0000141ff9df00001a17d9dab00012a0001c167677c2001350b4b3be300013514ef3bed0e00013561dde718e001d5f79c6e00010dff9da80001a17d9dab" }
+        Packed { form: .Mixed, is_aligned: true, digits: "000190febef800017fc001a0febef8000175f001d0beced580010888c001e0b3b3be1000011350a9249280019a8a779df68700014b0c24b58001eafbce370001041249540001d0beced580" }
+    ]
+}
+
+priv fn bands() -> Vec<Packed> {
+    [
+        Packed { form: .Chained, is_aligned: false, digits: "93501f05390c83014582190725390c9301c05901f05335901f085430010010" }
+        Packed { form: .LineByLine, is_aligned: false, digits: "00101f540013501f053001350c83014580c839298009a864980e028009a80f8298009a80f842a00101f540" }
+        Packed { form: .Mixed, is_aligned: false, digits: "00180faa00089a80f829800cd4320c05160320e4a600290c9301c050019a80f829800a407c215000c07d50" }
+        Packed { form: .LineByLine, is_aligned: true, digits: "000101f540013501f0530001350c83014580c839298001350c9301c050013501f05300013501f085400101f540" }
+        Packed { form: .Mixed, is_aligned: true, digits: "000180faa0000113501f0530019a864180a2c0641c94c0014864980e0280019a80f8298001480f842a000180faa0" }
+    ]
+}
+
+test "each form of fax gives the picture that was packed" {
+    for one in rings() { assert is_as_drawn(fax(bytes_of(one.digits), FaxFacts { form: one.form, columns: 41, rows: 13 })?, 41, 13, { x, y => ring(x, y) }) }
+    for one in bands() { assert is_as_drawn(fax(bytes_of(one.digits), FaxFacts { form: one.form, columns: 2_611, rows: 7 })?, 2_611, 7, { x, y => band(x, y) }) }
+}
+
+test "a fax that does not say how many rows it has ends where its data end" {
+    for one in rings() {
+        let own = fax(bytes_of(one.digits), FaxFacts { form: one.form, columns: 41 })?
+        assert own.h >= 13 && own.h <= 14
+    }
+}
+
+test "a fax that is cut keeps the rows that are whole" {
+    let whole = bytes_of(rings()[0].digits)
+    let own = fax(whole[..24], FaxFacts { form: .Chained, columns: 41, rows: 13 })?
+    assert own.h > 2 && own.h < 13
+    for y in 0..own.h { for x in 0..41 { assert own.has_ink(x, y) == ring(x, y) } }
+}
+
+test "a row that is damaged does not take those after it" {
+    let data = bytes_of(rings()[1].digits)
+    data[14] = 0
+    data[15] = 0
+    let own = fax(data, FaxFacts { columns: 41, rows: 13 })?
+    let same: u64 = 0
+    for y in 0..own.h { if (for x in 0..41 { if own.has_ink(x, y) != ring(x, y) { break false } } else { true }) { same += 1 } }
+    assert same >= 10
+}
+
+test "a fax with sizes that no page has is refused" {
+    assert (try fax([1, 2, 3], FaxFacts { columns: 0 })) is .Err(.Damaged)
+    assert (try fax([1, 2, 3], FaxFacts { columns: 4_000_000_000 })) is .Err(.TooLarge)
+    assert (try fax([], FaxFacts {})) is .Err(.Damaged)
+}
+
+test "any bytes read as a fax stop nothing" {
+    verify.property(verify.TrialOptions { trials: 600 }) { tape =>
+        let data: Vec<u8> = [tape.pick(256).to_u8() for _ in 0..tape.pick(80)]
+        let form: FaxForm = match tape.pick(3) { 0 => .Chained, 1 => .Mixed, _ => .LineByLine }
+        let facts = FaxFacts { form, columns: 1 + tape.pick(200), rows: tape.pick(50), is_aligned: tape.pick(2) == 1 }
+        if (try fax(data, facts)) is .Ok(own) { own.bits.len() == own.h * own.line } else { true }
+    }
+}

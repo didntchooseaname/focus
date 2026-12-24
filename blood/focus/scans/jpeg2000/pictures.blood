@@ -1,0 +1,70 @@
+namespace focus.scans
+
+priv fn picture_of(wrapping: Wrapping, parts: Vec<Ink>, planes: Vec<Plane>) -> Picture fails { Refusal } {
+    let (inks, covers): (Vec<Channel>, Vec<Channel>) = ([], [])
+    for one in wrapping.channels {
+        if one.part >= planes.len() { continue }
+        match one.role {
+            .Ink => inks.push(one)
+            .Cover | .CoverOfMixed => covers.push(one)
+            .Other => {}
+        }
+    }
+    if inks.is_empty() { fail .Damaged }
+    std.slice.sort_by_key(mut inks, { one => one.place })
+    let (w, h): (u64, u64) = (0, 0)
+    for one in inks {
+        w = std.num.max(w, planes[one.part].area.w())
+        h = std.num.max(h, planes[one.part].area.h())
+    }
+    let count = inks.len()
+    if w == 0 || h == 0 { fail .Damaged }
+    if w > MOST_SAMPLES || h > MOST_SAMPLES || w * h > MOST_SAMPLES || w * h * count > 2 * MOST_SAMPLES { fail .TooLarge }
+    let own = Picture { w, h, inks: count, samples: Vec.filled(w * h * count, 0), colors: wrapping.colors }
+    for i in 0..count { spread_channel(planes[inks[i].part], inks[i], wrapping.palette, (w, h), mut own.samples, (i, count)) }
+    let is_thin = count == 3 && parts.len() == 3 && parts[0].across == parts[0].down && parts[1].across > parts[0].across
+    if count >= 3 && (own.colors is .Ycc || is_thin) {
+        unmix_samples(mut own.samples, count)
+        own.colors = .Rgb
+    }
+    if !covers.is_empty() {
+        own.cover = Vec.filled(w * h, 0)
+        own.covering = if covers[0].role is .Cover { .Apart } else { .Mixed }
+        spread_channel(planes[covers[0].part], covers[0], wrapping.palette, (w, h), mut own.cover, (0, 1))
+    }
+    own
+}
+
+priv fn spread_channel(plane: Plane, channel: Channel, palette: Palette, size: (u64, u64), mut out: Vec<u8>, place: (u64, u64)) {
+    let (w, h) = size
+    let (first, count) = place
+    let (own_w, own_h) = (plane.area.w(), plane.area.h())
+    if own_w == 0 || own_h == 0 { return }
+    let shades: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let at = if channel.column is .Some(column) { if column < palette.columns { i * palette.columns + column } else { palette.values.len() } } else { 0 }
+        shades[i] = if channel.column is .None { i.to_u8() } else if at < palette.values.len() { palette.values[at] } else { 0 }
+    }
+    for y in 0..h {
+        let from = (y * own_h / h) * own_w
+        let to = y * w * count + first
+        for x in 0..w {
+            let at = if own_w == w { x } else { x * own_w / w }
+            out[to + x * count] = shades[plane.bytes[from + at].to_u64()]
+        }
+    }
+}
+
+priv fn unmix_samples(mut samples: Vec<u8>, count: u64) {
+    let at: u64 = 0
+    while at + 3 <= samples.len() {
+        let (y, u, v) = (samples[at].to_f32(), samples[at + 1].to_f32() - 128.0, samples[at + 2].to_f32() - 128.0)
+        samples[at] = whole_shade(y + 1.402 * v)
+        samples[at + 1] = whole_shade(y - 0.344136 * u - 0.714136 * v)
+        samples[at + 2] = whole_shade(y + 1.772 * u)
+        at += count
+    }
+}
+
+@inline
+priv fn whole_shade(value: f32) -> u8 { std.num.clamp(value + 0.5, 0.0, 255.0).to_u8() }

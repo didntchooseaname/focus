@@ -1,0 +1,95 @@
+namespace focus.papers
+
+priv struct OpenPaper {
+    priv paper: Paper
+    priv edition: u32
+    priv password: Password
+    priv document: focus.pdf.Document
+}
+
+priv struct Shelf { priv open: Vec<OpenPaper> = [], priv fonts: Option<focus.pdf.Fonts> = .None }
+
+priv fn do_job(l: Library, mut shelf: Shelf, job: Job) needs { std.os.Libc, std.sys.Fs } {
+    if job.what is .Open {
+        shelf.open.retain { one => one.paper != job.paper || is_for(one, job) }
+        if shelf.open.find_index({ one => is_for(one, job) }) is .None {
+            match try open_paper(l, mut shelf, job) {
+                .Ok(document) => shelf.open.push(OpenPaper { paper: job.paper.clone(), edition: job.edition, password: job.password.clone(), document })
+                .Err(why) => return tell(l, job, .Refused(why.clone()))
+            }
+        }
+    }
+    let at = shelf.open.find_index({ one => is_for(one, job) }) ?? return
+    match job.what {
+        .Open => {
+            let pages: Vec<focus.pdf.PageSize> = [shelf.open[at].document.page_size(i) for i in 0..shelf.open[at].document.page_count()]
+            l.desk.with { mut desk => for view in mut desk.views { if is_of(view, job) { view.state = .Open { pages: pages.len().to_u32() } } } }
+            tell(l, job, .Opened { pages, outline: shelf.open[at].document.outline() })
+        }
+        .Paint(tile) => if shelf.open[at].document.paint(tile.page.to_u64(), tile.area) is .Some(picture) { tell(l, job, .Painted { tile, picture }) }
+        .Read(page) => tell(l, job, .Words { page, words: shelf.open[at].document.words(page.to_u64()), links: shelf.open[at].document.links(page.to_u64()) })
+        .Look { query, page, is_last } => {
+            let hits: Vec<Hit> = [Hit { page, part } for part in shelf.open[at].document.words(page.to_u64()).find(query)]
+            let is_full = l.desk.with { mut desk =>
+                let sum: u64 = 0
+                for view in mut desk.views {
+                    if is_of(view, job) {
+                        view.hits += hits.len()
+                        sum = view.hits
+                    }
+                }
+                sum >= MOST_HITS
+            }
+            if !hits.is_empty() || is_last || is_full { tell(l, job, .Found { query: query.clone(), hits, is_all: is_last || is_full }) }
+        }
+    }
+}
+
+priv fn is_for(one: OpenPaper, job: Job) -> bool { one.paper == job.paper && one.edition == job.edition && one.password == job.password }
+
+priv fn is_of(view: View, job: Job) -> bool { view.seat == job.seat && view.want.paper == job.paper && view.want.edition == job.edition && view.want.password == job.password }
+
+priv fn tell(l: Library, job: Job, move told: Told) needs { std.os.Libc } {
+    if !l.desk.with({ desk => desk.views.any { view => is_of(view, job) } }) { return }
+    let _ = l.news.try_send(News { seat: job.seat, paper: job.paper.clone(), told })
+    l.bell.ring()
+}
+
+priv fn open_paper(l: Library, mut shelf: Shelf, job: Job) -> focus.pdf.Document needs { std.sys.Fs } fails { Refusal } {
+    let data = read_file(job.paper.root, job.paper.path)?
+    let document = focus.pdf.Document.open(move data, job.password.words.expose()) catch { why => fail refusal_of(why) }
+    if shelf.fonts is .None { shelf.fonts = .Some(read_fonts(l.desk.with { desk => desk.fonts.clone() })) }
+    if shelf.fonts is .Some(fonts) { document.lend_fonts(fonts.clone()) }
+    document
+}
+
+priv fn read_fonts(folder: str) -> focus.pdf.Fonts needs { std.sys.Fs } {
+    let read = [if folder.is_empty() { [] } else { std.sys.Fs.read(std.path.join(folder, name)) ?? [] } for name in ["Inter-Regular.ttf", "Inter-Bold.ttf", "STIXTwoMath-Regular.ttf", "JetBrainsMono-Regular.ttf"]]
+    focus.pdf.Fonts { sans: read[0].clone(), sans_bold: read[1].clone(), serif: read[2].clone(), fixed: read[3].clone() }
+}
+
+priv fn refusal_of(why: focus.pdf.Refusal) -> Refusal {
+    match why { .Protected => .Protected, .UnknownCipher => .UnknownCipher, .Damaged => .Damaged, .TooLarge { most } => .TooLarge { most } }
+}
+
+priv fn read_file(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let leaves = path.is_empty() || path.starts_with("/") || path.contains("\0") || path.split("/").any({ part => part == ".." })
+    if leaves { fail Refusal.Outside }
+    let base = std.sys.Fs.resolve(root) catch { problem => fail io_refusal(problem) }
+    let real = std.sys.Fs.resolve(std.path.join(base, path)) catch { problem => fail io_refusal(problem) }
+    if !real.starts_with(if base == "/" { "/" } else { "$base/" }) { fail Refusal.Outside }
+    let end = std.sys.Fs.open(real, .ReadNonBlockNoFollow) catch { problem => fail io_refusal(problem) }
+    defer std.sys.Fs.close_quiet(move end)
+    let stat = std.sys.Fs.stat_fd(end) catch { problem => fail io_refusal(problem) }
+    if !(stat.kind is .File) { fail Refusal.NotAFile }
+    if stat.len > focus.pdf.LARGEST_FILE { fail Refusal.TooLarge { most: focus.pdf.LARGEST_FILE } }
+    std.sys.Fs.read_exact_at(end, 0, stat.len) catch { problem => fail io_refusal(problem) }
+}
+
+priv fn io_refusal(problem: std.sys.IoError) -> Refusal {
+    match problem.kind {
+        .NotFound | .NotDir => .NotFound
+        .IsDir => .NotAFile
+        _ => .System(problem.clone())
+    }
+}

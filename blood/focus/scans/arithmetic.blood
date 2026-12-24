@@ -1,0 +1,123 @@
+namespace focus.scans
+
+priv const SHARES: [u16; 47] = [
+    0x5601, 0x3401, 0x1801, 0x0AC1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401, 0x1C01, 0x1601, 0x5601,
+    0x5401, 0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201, 0x1C01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101,
+    0x0AC1, 0x09C1, 0x08A1, 0x0521, 0x0441, 0x02A1, 0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005,
+    0x0001, 0x5601
+]
+priv const AFTER_LIKELY: [u8; 47] = [
+    1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46
+]
+priv const AFTER_OTHER: [u8; 47] = [
+    1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46
+]
+
+priv const SPARE_BYTES: u64 = 1_048_576
+
+priv const STATES: [u32; 128] = states()
+
+priv fn states() -> [u32; 128] {
+    let table: [u32; 128] = [0; 128]
+    for i in 0..47 {
+        for likely in 0u32..2 {
+            let turned = if SHARES[i] == 0x5601 && i < 46 { 1 - likely } else { likely }
+            let (after, other) = (AFTER_LIKELY[i].to_u32() * 2 + likely, AFTER_OTHER[i].to_u32() * 2 + turned)
+            table[2 * i + likely.to_u64()] = SHARES[i].to_u32() | (after << 16) | (other << 24)
+        }
+    }
+    table
+}
+
+@derive(Copy)
+pub struct ArithmeticReader {
+    priv bytes: [u8]
+    priv at: u64 = 0
+    priv low: u32 = 0
+    priv span: u32 = 0x8000
+    priv count: u32 = 0
+    priv lacking: u64 = 0
+}
+
+pub fn ArithmeticReader.open(bytes: [u8]) -> ArithmeticReader {
+    let r = ArithmeticReader { bytes }
+    r.low = r.byte(0) << 16
+    r.feed()
+    r.low <<= 7
+    r.count -= 7
+    r
+}
+
+pub fn ArithmeticReader.is_lost(r: ArithmeticReader) -> bool { r.lacking > SPARE_BYTES }
+
+@inline(always)
+priv fn ArithmeticReader.byte(r: ArithmeticReader, at: u64) -> u32 { if at < r.bytes.len() { r.bytes[at].to_u32() } else { 255 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn ArithmeticReader.feed(mut r: ArithmeticReader) {
+    let next = r.byte(r.at + 1)
+    if r.byte(r.at) != 255 {
+        r.at += 1
+        r.low += next << 8
+        r.count = 8
+    } else if next > 0x8F {
+        r.low += 0xFF00
+        r.count = 8
+        r.lacking += 1
+    } else {
+        r.at += 1
+        r.low += next << 9
+        r.count = 7
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ArithmeticReader.take(mut r: ArithmeticReader, mut state: u8) -> u32 {
+    let own = STATES[(state & 127).to_u64()]
+    let (share, likely) = (own & 0xFFFF, (state & 1).to_u32())
+    r.span -= share
+    let is_likely = if (r.low >> 16) < share {
+        let is_short = r.span < share
+        r.span = share
+        is_short
+    } else {
+        r.low -= share << 16
+        if r.span & 0x8000 != 0 { return likely }
+        r.span >= share
+    }
+    state = if is_likely { ((own >> 16) & 255).to_u8() } else { (own >> 24).to_u8() }
+    while true {
+        if r.count == 0 { r.feed() }
+        let step = std.num.min(r.span.leading_zeros() - 16, r.count)
+        r.span <<= step
+        r.low <<= step
+        r.count -= step
+        if r.span & 0x8000 != 0 { break }
+    }
+    if is_likely { likely } else { 1 - likely }
+}
+
+priv const NUMBER_STATES: u64 = 512
+priv const NUMBER_SIZES: [(u64, u64); 6] = [(2, 0), (4, 4), (6, 20), (8, 84), (12, 340), (32, 4_436)]
+
+pub fn ArithmeticReader.number(mut r: ArithmeticReader, mut states: Vec<u8>, from: u64) -> Option<i64> {
+    let before: u64 = 1
+    let is_negative = r.number_bit(mut states, from, mut before) == 1
+    let size: u64 = 0
+    while size < 5 && r.number_bit(mut states, from, mut before) == 1 { size += 1 }
+    let value: u64 = 0
+    for _ in 0..NUMBER_SIZES[size].0 { value = (value << 1) | r.number_bit(mut states, from, mut before) }
+    let own = (value + NUMBER_SIZES[size].1).to_i64()
+    if !is_negative { .Some(own) } else if own > 0 { .Some(0 - own) } else { .None }
+}
+
+@inline
+priv fn ArithmeticReader.number_bit(mut r: ArithmeticReader, mut states: Vec<u8>, from: u64, mut before: u64) -> u64 {
+    let bit = r.take(mut states[from + before]).to_u64()
+    before = if before < 256 { (before << 1) | bit } else { (((before << 1) | bit) & 511) | 256 }
+    bit
+}

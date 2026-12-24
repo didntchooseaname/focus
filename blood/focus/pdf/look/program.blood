@@ -1,0 +1,191 @@
+namespace focus.pdf
+
+@derive(Copy, Eq)
+priv enum Step {
+    Push(f64)
+    Do(Deed)
+    Unless(u32)
+    Jump(u32)
+}
+
+@derive(Copy, Eq)
+priv enum Deed {
+    Abs, Add, And, Atan, Bitshift, Ceiling, Copy, Cos, Cvi, Cvr, Div, Dup, Eq, Exch, Exp, Floor, Ge, Gt, Idiv, Index, Le, Ln, Log, Lt, Mod, Mul, Ne, Neg, Not, Or, Pop, Roll, Round, Sin, Sqrt, Sub, Truncate, Xor
+}
+
+priv const DEEDS: [(str, Deed); 38] = [
+    ("abs", .Abs), ("add", .Add), ("and", .And), ("atan", .Atan), ("bitshift", .Bitshift), ("ceiling", .Ceiling), ("copy", .Copy), ("cos", .Cos)
+    ("cvi", .Cvi), ("cvr", .Cvr), ("div", .Div), ("dup", .Dup), ("eq", .Eq), ("exch", .Exch), ("exp", .Exp), ("floor", .Floor), ("ge", .Ge), ("gt", .Gt)
+    ("idiv", .Idiv), ("index", .Index), ("le", .Le), ("ln", .Ln), ("log", .Log), ("lt", .Lt), ("mod", .Mod), ("mul", .Mul), ("ne", .Ne), ("neg", .Neg)
+    ("not", .Not), ("or", .Or), ("pop", .Pop), ("roll", .Roll), ("round", .Round), ("sin", .Sin), ("sqrt", .Sqrt), ("sub", .Sub), ("truncate", .Truncate), ("xor", .Xor)
+]
+
+priv const TALLEST_STACK: u64 = 256
+
+priv fn read_program(text: Vec<u8>) -> Option<Vec<Step>> {
+    let out: Vec<Step> = []
+    let h = Heap {}
+    let at: u64 = 0
+    let open: Vec<u64> = []
+    let blocks: Vec<(u64, u64)> = []
+    while out.len() < MOST_STEPS {
+        match next_piece(text, mut at, mut h, 0) {
+            .End => break
+            .Value(.Number(n)) => out.push(.Push(n))
+            .Value(.Is(is_true)) => out.push(.Push(if is_true { 1.0 } else { 0.0 }))
+            .Value(_) | .EndList | .EndDict => return .None
+            .Word(word) => match ascii_of(text[word.from.to_u64()..word.to.to_u64()]) {
+                "{" => {
+                    open.push(out.len())
+                    if open.len() > 1 { out.push(.Jump(0)) }
+                }
+                "}" => {
+                    let from = open.try_pop()?
+                    if open.is_empty() { break }
+                    out.push(.Jump(0))
+                    blocks.push((from, out.len()))
+                }
+                "if" => {
+                    let (from, to) = blocks.try_pop()?
+                    out[from] = .Unless(to.to_u32())
+                    out[to - 1] = .Jump(to.to_u32())
+                }
+                "ifelse" => {
+                    let (other, end) = blocks.try_pop()?
+                    let (from, to) = blocks.try_pop()?
+                    if to != other { return .None }
+                    out[from] = .Unless((other + 1).to_u32())
+                    out[to - 1] = .Jump(end.to_u32())
+                    out[other] = .Jump((other + 1).to_u32())
+                    out[end - 1] = .Jump(end.to_u32())
+                }
+                word => out.push(.Do(deed_named(word)?))
+            }
+        }
+    }
+    for i in 0..out.len() {
+        let to = match out[i] {
+            .Jump(to) | .Unless(to) => to.to_u64()
+            _ => continue
+        }
+        if to <= i { return .None }
+    }
+    .Some(out)
+}
+
+priv fn deed_named(word: str) -> Option<Deed> {
+    for (name, deed) in DEEDS { if name == word { return .Some(deed) } }
+    .None
+}
+
+priv fn run_program(steps: Vec<Step>, move ins: Vec<f64>) -> Vec<f64> {
+    let s = Stack { all: move ins }
+    let at: u64 = 0
+    while at < steps.len() {
+        at += 1
+        match steps[at - 1] {
+            .Push(n) => s.push(n)
+            .Jump(to) => at = to.to_u64()
+            .Unless(to) => if s.pop() == 0.0 { at = to.to_u64() }
+            .Do(deed) => s.perform(deed)
+        }
+    }
+    s.all
+}
+
+pub struct Stack { priv all: Vec<f64> }
+
+priv fn Stack.pop(mut s: Stack) -> f64 { s.all.try_pop() ?? 0.0 }
+pub fn Stack.push(mut s: Stack, n: f64) { if s.all.len() < TALLEST_STACK { s.all.push(if std.f64.is_finite(n) { n } else { 0.0 }) } }
+
+priv fn whole(n: f64) -> i64 { held(n, -2_147_483_648.0, 2_147_483_647.0).to_i64() }
+
+pub fn Stack.perform(mut s: Stack, deed: Deed) {
+    match deed {
+        .Dup => {
+            let a = s.pop()
+            s.push(a)
+            s.push(a)
+        }
+        .Pop => { let _ = s.pop() }
+        .Exch => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(b)
+            s.push(a)
+        }
+        .Copy => {
+            let count = std.num.min(held(s.pop(), 0.0, 256.0).to_u64(), s.all.len())
+            let from = s.all.len() - count
+            for i in 0..count { s.push(s.all[from + i]) }
+        }
+        .Index => {
+            let back = held(s.pop(), 0.0, 256.0).to_u64()
+            s.push(if back < s.all.len() { s.all[s.all.len() - 1 - back] } else { 0.0 })
+        }
+        .Roll => {
+            let (by, count) = (whole(s.pop()), std.num.min(held(s.pop(), 0.0, 256.0).to_u64(), s.all.len()))
+            if count == 0 { return }
+            let from = s.all.len() - count
+            let tail = s.all[from..].to_vec()
+            let far = ((by % count.to_i64() + count.to_i64()) % count.to_i64()).to_u64()
+            for i in 0..count { s.all[from + (i + far) % count] = tail[i] }
+        }
+        .Abs | .Neg | .Ceiling | .Floor | .Round | .Truncate | .Cvi | .Cvr | .Sqrt | .Sin | .Cos | .Ln | .Log | .Not => {
+            let a = s.pop()
+            s.push(of_one(deed, a))
+        }
+        _ => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(of_two(deed, a, b))
+        }
+    }
+}
+
+priv fn of_one(deed: Deed, a: f64) -> f64 {
+    match deed {
+        .Abs => std.f64.abs(a)
+        .Neg => 0.0 - a
+        .Ceiling => std.f64.ceil(a)
+        .Floor => std.f64.floor(a)
+        .Round => std.f64.floor(a + 0.5)
+        .Truncate | .Cvi => if a < 0.0 { std.f64.ceil(a) } else { std.f64.floor(a) }
+        .Sqrt => std.f64.sqrt(std.f64.max(a, 0.0))
+        .Sin => std.f64.sin(a * std.f64.PI / 180.0)
+        .Cos => std.f64.cos(a * std.f64.PI / 180.0)
+        .Ln => std.f64.ln(std.f64.max(a, 1.0e-300))
+        .Log => std.f64.ln(std.f64.max(a, 1.0e-300)) / std.f64.ln(10.0)
+        .Not => if a == 0.0 { 1.0 } else if a == 1.0 { 0.0 } else { (0 - whole(a) - 1).to_f64() }
+        _ => a
+    }
+}
+
+priv fn of_two(deed: Deed, a: f64, b: f64) -> f64 {
+    match deed {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => if b == 0.0 { 0.0 } else { a / b }
+        .Idiv => if whole(b) == 0 { 0.0 } else { (whole(a) / whole(b)).to_f64() }
+        .Mod => if whole(b) == 0 { 0.0 } else { (whole(a) % whole(b)).to_f64() }
+        .Exp => std.f64.pow(a, b)
+        .Atan => {
+            let angle = std.f64.atan2(a, b) * 180.0 / std.f64.PI
+            if angle < 0.0 { angle + 360.0 } else { angle }
+        }
+        .Eq => if a == b { 1.0 } else { 0.0 }
+        .Ne => if a != b { 1.0 } else { 0.0 }
+        .Lt => if a < b { 1.0 } else { 0.0 }
+        .Le => if a <= b { 1.0 } else { 0.0 }
+        .Gt => if a > b { 1.0 } else { 0.0 }
+        .Ge => if a >= b { 1.0 } else { 0.0 }
+        .And => (whole(a) & whole(b)).to_f64()
+        .Or => (whole(a) | whole(b)).to_f64()
+        .Xor => (whole(a) ^ whole(b)).to_f64()
+        .Bitshift => {
+            let bits = (whole(a) & 0xFFFF_FFFF).to_u64()
+            let by = std.num.clamp(whole(b), -31, 31)
+            (if by >= 0 { (bits << by.to_u64()) & 0xFFFF_FFFF } else { bits >> (0 - by).to_u64() }).to_f64()
+        }
+        _ => 0.0
+    }
+}

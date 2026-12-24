@@ -1,0 +1,280 @@
+namespace focus.pdf
+
+pub fn Document.perform(mut d: Document, mut b: Brush, mut r: Run, data: Vec<u8>, resources: Obj) {
+    if b.depth >= DEEPEST_CONTENT { return }
+    let outer = r.resources
+    if !(resources is .Null) { r.resources = resources }
+    b.depth += 1
+    let h = Heap {}
+    let n: Vec<Obj> = []
+    let at: u64 = 0
+    while b.steps < MOST_WORDS && b.spare > 0 {
+        match next_piece(data, mut at, mut h, 0) {
+            .End => break
+            .EndList | .EndDict => {}
+            .Value(value) => if n.len() < 1_024 { n.push(value) }
+            .Word(place) => {
+                b.steps += 1
+                let word = ascii_of(data[place.from.to_u64()..place.to.to_u64()])
+                if word == "BI" { d.show_inline_picture(mut b, mut r, data, mut at) } else { d.take_word(mut b, mut r, h, word, n) }
+                n.clear()
+                h.clear()
+            }
+        }
+    }
+    b.depth -= 1
+    r.resources = outer
+}
+
+priv fn Document.take_word(mut d: Document, mut b: Brush, mut r: Run, h: Heap, word: str, n: Vec<Obj>) {
+    if n.len() < least_numbers(word) { return }
+    match word {
+        "q" => r.save(b.masks.len())
+        "Q" => r.restore(mut b)
+        "cm" => r.state.way = svg.tf_mul(r.state.way, svg.Transform { a: number(n, 0), b: number(n, 1), c: number(n, 2), d: number(n, 3), e: number(n, 4), f: number(n, 5) })
+        "w" => r.state.line.width = std.f64.abs(number(n, 0))
+        "J" => r.state.line.cap = cap_numbered(number(n, 0))
+        "j" => r.state.line.join = join_numbered(number(n, 0))
+        "M" => r.state.line.miter = std.f64.max(number(n, 0), 1.0)
+        "d" => r.set_dashes(h, n)
+        "gs" => if n.get_view(0) is .Some(.Name(name)) {
+            let set = d.under(d.under(r.resources, "ExtGState"), ascii_of(h.text(name)))
+            d.set_all(mut b, mut r, set)
+        }
+        "m" | "l" | "c" | "v" | "y" | "h" | "re" => r.draw(word, n)
+        "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => d.finish_path(mut b, mut r, word)
+        "W" => r.cuts = .Some(.NonZero)
+        "W*" => r.cuts = .Some(.EvenOdd)
+        "G" | "g" | "RG" | "rg" | "K" | "k" | "CS" | "cs" | "SC" | "sc" | "SCN" | "scn" => if !r.is_stencil { d.set_ink(mut r, h, word, n) }
+        "BT" | "ET" | "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Tr" | "Ts" | "Td" | "TD" | "Tm" | "T*" => d.set_type(mut b, mut r, h, word, n)
+        "Tj" | "TJ" | "'" | "\"" => d.show_text(mut b, mut r, h, word, n)
+        "Do" => if n.get_view(0) is .Some(.Name(name)) {
+            let thing = d.under(d.under(r.resources, "XObject"), ascii_of(h.text(name)))
+            d.show_thing(mut b, mut r, thing)
+        }
+        "sh" => if n.get_view(0) is .Some(.Name(name)) && r.aim == .Paint && r.hidden == 0 {
+            let shading = d.under(d.under(r.resources, "Shading"), ascii_of(h.text(name)))
+            d.paint_shading(mut b, r.state, shading)
+        }
+        "BMC" => r.open_part(true)
+        "BDC" => {
+            let shows = !(n.len() > 1 && n[0] is .Name(kind) && h.is(kind, "OC") && n[1] is .Name(name) && !d.shows(d.heap.under(d.under(r.resources, "Properties"), ascii_of(h.text(name)))))
+            r.open_part(shows)
+        }
+        "EMC" => if r.parts.try_pop() == .Some(false) { r.hidden -= 1 }
+        "d1" => r.is_stencil = true
+        _ => {}
+    }
+}
+
+pub fn Run.open_part(mut r: Run, shows: bool) {
+    if r.parts.len() >= 65_536 { return }
+    r.parts.push(shows)
+    if !shows { r.hidden += 1 }
+}
+
+priv fn cap_numbered(n: f64) -> svg.LineCap { if n == 1.0 { .Round } else if n == 2.0 { .Square } else { .Butt } }
+priv fn join_numbered(n: f64) -> svg.LineJoin { if n == 1.0 { .Round } else if n == 2.0 { .Bevel } else { .Miter } }
+
+pub fn Run.set_dashes(mut r: Run, h: Heap, n: Vec<Obj>) {
+    let .Some(.List(list)) = n.get_view(0) else { return }
+    let dashes: Vec<f64> = [if value is .Number(length) { std.f64.max(length, 0.0) } else { 0.0 } for value in h.list[list.from.to_u64()..list.to.to_u64()]]
+    let total = dashes.fold(0.0f64, { sum, one => sum + one })
+    r.state.line.dashes = if total > 0.0 && dashes.len() <= 64 { dashes } else { [] }
+    r.state.line.from = number(n, 1)
+}
+
+priv fn least_numbers(word: str) -> u64 {
+    match word {
+        "w" | "g" | "G" => 1
+        "m" | "l" | "Td" | "TD" => 2
+        "rg" | "RG" => 3
+        "v" | "y" | "re" | "k" | "K" => 4
+        "c" | "cm" | "Tm" => 6
+        _ => 0
+    }
+}
+
+priv fn Document.set_all(mut d: Document, mut b: Brush, mut r: Run, set: Obj) {
+    let .Some(cut) = pairs_of(set) else { return }
+    for i in cut.from.to_u64()..cut.to.to_u64() {
+        let pair = d.heap.pairs[i]
+        let value = d.follow(pair.value)
+        let n: f64 = if value is .Number(own) { own } else { 0.0 }
+        match ascii_of(d.heap.text(pair.key)) {
+            "LW" => r.state.line.width = std.f64.abs(n)
+            "LC" => r.state.line.cap = cap_numbered(n)
+            "LJ" => r.state.line.join = join_numbered(n)
+            "ML" => r.state.line.miter = std.f64.max(n, 1.0)
+            "D" => {
+                let own = d.values_of(value)
+                if own.len() == 2 { r.set_dashes(d.heap, own) }
+            }
+            "ca" => r.state.fill.alpha = share(n)
+            "CA" => r.state.stroke.alpha = share(n)
+            "BM" => for one in d.values_of(value) {
+                if one is .Name(name) && blend_named(ascii_of(d.heap.text(name))) is .Some(blend) {
+                    r.state.blend = blend
+                    break
+                }
+            }
+            "Font" => {
+                let own = d.values_of(value)
+                if own.len() == 2 {
+                    r.state.type.face = .Some(d.face(own[0]))
+                    r.state.type.size = number(own, 1)
+                }
+            }
+            "TR" => if d.under(set, "TR2") is .Null { r.state.curve = d.curve(mut b, value) }
+            "TR2" => r.state.curve = d.curve(mut b, value)
+            "SMask" => r.state.soft = if value is .Dict(_) && r.aim == .Paint { d.soft_mask(mut b, mut r, value) } else { .None }
+            _ => {}
+        }
+    }
+}
+
+pub fn Document.curve(mut d: Document, mut b: Brush, value: Obj) -> Option<u32> {
+    if b.curves.find_index({ curve => curve.value == value }) is .Some(place) { return .Some(place.to_u32()) }
+    let parts: Vec<Obj> = if value is .List(_) { d.values_of(value) } else { [value, value, value] }
+    if parts.len() < 3 || b.curves.len() == MOST_CURVES { return .None }
+    let bytes: [Vec<u8>; 3] = [[], [], []]
+    for k in 0..3 {
+        let own = d.follow(parts[k])
+        let function: Option<u32> = if own is .Dict(_) | .Stream { .. } { .Some(d.function(own, 0)) } else { .None }
+        for i in 0u64..256 {
+            let into = i.to_f64() / 255.0
+            let out = if function is .Some(which) { nth(d.answer(which, [into], 0), 0) } else { into }
+            bytes[k].push((held(out, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    b.curves.push(Curve { value, bytes })
+    .Some((b.curves.len() - 1).to_u32())
+}
+
+priv fn Document.set_ink(mut d: Document, mut r: Run, h: Heap, word: str, n: Vec<Obj>) {
+    let is_line = word.byte(0) < 'a'
+    let ink = if is_line { r.state.stroke } else { r.state.fill }
+    let low = std.text.ascii_lower_str(word)
+    let numbers: Vec<f64> = [value for one in n if one is .Number(value)]
+    if low == "cs" {
+        let .Some(.Name(name)) = n.get_view(0) else { return }
+        let from = d.heap.bytes.len()
+        d.heap.bytes.push_bytes(h.text(name))
+        ink.space = d.space(.Name(cut(from, d.heap.bytes.len())), r.resources, 0)
+        ink.pattern = .None
+        ink.color = d.color(ink.space, d.first_color(ink.space), 0)
+    } else {
+        if low == "g" { ink.space = GRAY } else if low == "rg" { ink.space = RGB } else if low == "k" { ink.space = CMYK }
+        ink.pattern = .None
+        if last_of(n) is .Some(.Name(name)) {
+            let pattern = d.under(d.under(r.resources, "Pattern"), ascii_of(h.text(name)))
+            ink.pattern = d.pattern(pattern)
+            if d.spaces[ink.space.to_u64()].1 is .Pattern(.Some(under)) { ink.color = d.color(under, numbers, 0) }
+        } else { ink.color = d.color(ink.space, numbers, 0) }
+    }
+    if is_line { r.state.stroke = ink } else { r.state.fill = ink }
+}
+
+priv fn Document.finish_path(mut d: Document, mut b: Brush, mut r: Run, word: str) {
+    let path = std.mem.replace(mut r.path, svg.path_buf_new(64))
+    if (word is "s" | "b" | "b*") && !path.is_empty() { path.close() }
+    let rule: svg.FillRule = if word.ends_with("*") { .EvenOdd } else { .NonZero }
+    if r.aim == .Paint && r.hidden == 0 && !path.is_empty() {
+        if word is "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" { d.fill_path(mut b, r.state, path, r.state.way, rule) }
+        if word is "S" | "s" | "B" | "B*" | "b" | "b*" { d.stroke_path(mut b, r.state, path, r.state.way) }
+    }
+    if std.mem.take(mut r.cuts) is .Some(own) && r.aim == .Paint {
+        let floor = if last_of(r.saved) is .Some(state) { state.masks } else { 0 }
+        r.state.clip = b.narrow(r.state.clip, path, r.state.way, own, floor)
+    }
+}
+
+pub fn Document.fill_path(mut d: Document, mut b: Brush, s: State, path: svg.PathBuf, way: svg.Transform, rule: svg.FillRule) {
+    if s.fill.pattern is .Some(pattern) { d.fill_with_pattern(mut b, s, pattern, path, way, rule, s.fill) } else { b.fill(path, way, rule, s.clip, coat_of(s, s.fill)) }
+}
+
+pub fn Document.stroke_path(mut d: Document, mut b: Brush, s: State, path: svg.PathBuf, way: svg.Transform) {
+    let scale = way.max_scale()
+    let width = std.f64.max(s.line.width, THINNEST / scale)
+    if !(scale < 1.0e9) { return }
+    let around = area_of(path, way)
+    let edge = pixel(std.f64.ceil(width * scale * std.f64.max(if s.line.join == .Miter { s.line.miter } else { 1.5 }, 1.5)))
+    if (Area { x0: around.x0 - edge, y0: around.y0 - edge, x1: around.x1 + edge, y1: around.y1 + edge }).meet(s.clip.area).is_empty() { return }
+    let out = svg.path_buf_new(64)
+    let style = svg.StrokeStyle { width, cap: s.line.cap, join: s.line.join, miter_limit: s.line.miter }
+    if s.line.dashes.is_empty() { svg.expand_stroke(path, style, 0.1 / scale, mut b.lines, mut out) } else {
+        svg.expand_stroke(dashed(path, s.line, 0.1 / scale), style, 0.1 / scale, mut b.lines, mut out)
+    }
+    if s.stroke.pattern is .Some(pattern) { d.fill_with_pattern(mut b, s, pattern, out, way, .NonZero, s.stroke) } else { b.fill(out, way, .NonZero, s.clip, coat_of(s, s.stroke)) }
+}
+
+priv const THINNEST: f64 = 0.8
+priv const MOST_DASHES: u64 = 50_000
+
+priv fn dashed(path: svg.PathBuf, line: Line, fine: f64) -> svg.PathBuf {
+    let out = svg.path_buf_new(64)
+    let total = line.dashes.fold(0.0f64, { sum, one => sum + one }) * (if line.dashes.len() % 2 == 1 { 2.0 } else { 1.0 })
+    for spots in lines_through(path, fine) {
+        let (which, left) = (0u64, std.f64.max(line.from, 0.0) - std.f64.floor(std.f64.max(line.from, 0.0) / total) * total)
+        while left >= line.dashes[which % line.dashes.len()] {
+            left -= line.dashes[which % line.dashes.len()]
+            which += 1
+        }
+        let rest = line.dashes[which % line.dashes.len()] - left
+        if which % 2 == 0 { out.move_to(spots[0].x, spots[0].y) }
+        for i in 1..spots.len() {
+            let (a, b) = (spots[i - 1], spots[i])
+            let length = std.f64.hypot(b.x - a.x, b.y - a.y)
+            let gone: f64 = 0.0
+            while length - gone > rest {
+                gone += rest
+                let (x, y) = (a.x + (b.x - a.x) * gone / length, a.y + (b.y - a.y) * gone / length)
+                if which % 2 == 0 { out.line_to(x, y) } else { out.move_to(x, y) }
+                which += 1
+                rest = line.dashes[which % line.dashes.len()]
+                if out.cmds.len() > MOST_DASHES { return path_copy(path) }
+            }
+            rest -= length - gone
+            if which % 2 == 0 { out.line_to(b.x, b.y) }
+        }
+    }
+    out
+}
+
+priv fn path_copy(path: svg.PathBuf) -> svg.PathBuf { svg.PathBuf { cmds: path.cmds.clone() } }
+
+priv fn lines_through(path: svg.PathBuf, fine: f64) -> Vec<Vec<svg.Pt>> {
+    let out: Vec<Vec<svg.Pt>> = []
+    let spots: Vec<svg.Pt> = []
+    for one in path.cmds {
+        let from = if spots.is_empty() { svg.Pt { x: 0.0, y: 0.0 } } else { spots[spots.len() - 1] }
+        match one {
+            .Move { x, y } => {
+                if spots.len() > 1 { out.push(std.mem.take(mut spots)) }
+                spots = [svg.Pt { x, y }]
+            }
+            .Line { x, y } => spots.push(svg.Pt { x, y })
+            .Quad { cx, cy, x, y } => add_steps(mut spots, from, svg.Pt { x: (from.x + 2.0 * cx) / 3.0, y: (from.y + 2.0 * cy) / 3.0 }, svg.Pt { x: (x + 2.0 * cx) / 3.0, y: (y + 2.0 * cy) / 3.0 }, svg.Pt { x, y }, fine)
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => add_steps(mut spots, from, svg.Pt { x: c1x, y: c1y }, svg.Pt { x: c2x, y: c2y }, svg.Pt { x, y }, fine)
+            .Close => if spots.len() > 1 {
+                let first = spots[0]
+                spots.push(first)
+                out.push(std.mem.take(mut spots))
+                spots = [first]
+            }
+        }
+    }
+    if spots.len() > 1 { out.push(spots) }
+    out
+}
+
+priv fn add_steps(mut spots: Vec<svg.Pt>, a: svg.Pt, b: svg.Pt, c: svg.Pt, d: svg.Pt, fine: f64) {
+    let bend = std.f64.max(std.f64.hypot(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y), std.f64.hypot(b.x - 2.0 * c.x + d.x, b.y - 2.0 * c.y + d.y))
+    let steps = held(std.f64.ceil(std.f64.sqrt(0.75 * bend / fine)), 1.0, 64.0)
+    for i in 1..=steps.to_u64() {
+        let t = i.to_f64() / steps
+        let s = 1.0 - t
+        let (j, k, l, m) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+        spots.push(svg.Pt { x: j * a.x + k * b.x + l * c.x + m * d.x, y: j * a.y + k * b.y + l * c.y + m * d.y })
+    }
+}

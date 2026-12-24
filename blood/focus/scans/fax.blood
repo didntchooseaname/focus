@@ -1,0 +1,171 @@
+namespace focus.scans
+
+@derive(Copy, Eq, Show)
+pub enum FaxForm {
+    LineByLine
+    Mixed
+    Chained
+}
+
+@derive(Copy, Eq, Show)
+pub struct FaxFacts {
+    pub form: FaxForm = .LineByLine
+    pub columns: u64 = 1_728
+    pub rows: u64 = 0
+    pub is_aligned: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum FaxRow { Alone, Chained, NoMore }
+
+priv const LINE_END_ZEROS: u32 = 11
+priv const BLOCK_END: u32 = 4_097
+
+pub fn FaxForm.from_k(k: f64) -> FaxForm { if k < 0.0 { .Chained } else if k > 0.0 { .Mixed } else { .LineByLine } }
+
+pub fn fax(bytes: [u8], facts: FaxFacts) -> Sheet fails { Refusal } {
+    let r = BitReader { bytes }
+    let sheet = fax_rows(mut r, facts)?
+    if sheet.h == 0 { fail .Damaged }
+    sheet
+}
+
+priv fn fax_rows(mut r: BitReader, facts: FaxFacts) -> Sheet fails { Refusal } {
+    let columns = facts.columns
+    if columns == 0 { fail .Damaged }
+    if columns > MOST_SIDE { fail .TooLarge }
+    let line = (columns + 7) / 8
+    let most = std.num.min(if facts.rows == 0 { MOST_SIDE } else { facts.rows }, SHEET_BYTES / line)
+    let blank: Vec<u8> = Vec.filled(line, 0)
+    let bits: Vec<u8> = []
+    let (above, row): (Vec<u32>, Vec<u32>) = ([], [])
+    let (count, has_ends): (u64, bool) = (0, false)
+    while count < most {
+        let form = r.next_row(facts, count, mut has_ends)
+        if form is .NoMore { break }
+        row.clear()
+        let is_whole = if form is .Alone { r.read_alone(mut row, columns) } else { r.read_chained(above, mut row, columns) }
+        if !is_whole && !has_ends { break }
+        if !is_whole { r.seek_line_end() }
+        let start = bits.len() * 8
+        bits.push_bytes(blank)
+        for i in 0..(row.len() + 1) / 2 {
+            let end = if 2 * i + 1 < row.len() { row[2 * i + 1].to_u64() } else { columns }
+            put_run(mut bits, start + row[2 * i].to_u64(), start + end)
+        }
+        std.mem.swap(mut above, mut row)
+        count += 1
+    }
+    Sheet { w: columns, h: count, line, bits }
+}
+
+priv fn BitReader.next_row(mut r: BitReader, facts: FaxFacts, count: u64, mut has_ends: bool) -> FaxRow {
+    if facts.form is .Chained {
+        if facts.is_aligned { r.skip_to_byte() }
+        return if r.is_over() || r.window() >> 20 == 1 { .NoMore } else { .Chained }
+    }
+    let form: FaxRow = .Alone
+    let ends = r.pass_line_ends(facts.form, mut form)
+    if ends == 0 && facts.is_aligned {
+        r.skip_to_byte()
+        ends = r.pass_line_ends(facts.form, mut form)
+    }
+    if ends > 0 { has_ends = true }
+    if r.is_over() || ends >= 6 || (ends >= 2 && count > 0) { return .NoMore }
+    if facts.form is .Mixed && ends == 0 { form = r.take_form() }
+    form
+}
+
+priv fn BitReader.pass_line_ends(mut r: BitReader, form: FaxForm, mut row: FaxRow) -> u64 {
+    let count: u64 = 0
+    while !r.is_over() && r.window().leading_zeros() >= LINE_END_ZEROS {
+        r.pass_zeros()
+        if r.is_over() { break }
+        if form is .Mixed { row = r.take_form() }
+        count += 1
+    }
+    count
+}
+
+priv fn BitReader.take_form(mut r: BitReader) -> FaxRow {
+    let is_alone = r.window() >> 31 == 1
+    r.at += 1
+    if is_alone { .Alone } else { .Chained }
+}
+
+priv fn BitReader.pass_zeros(mut r: BitReader) {
+    while !r.is_over() {
+        let next = r.window()
+        if next != 0 {
+            r.at += next.leading_zeros().to_u64() + 1
+            return
+        }
+        r.at += 32
+    }
+}
+
+priv fn BitReader.seek_line_end(mut r: BitReader) {
+    while !r.is_over() && r.window().leading_zeros() < LINE_END_ZEROS { r.at += 1 }
+}
+
+pub fn BitReader.pass_block_end(mut r: BitReader) {
+    if r.window() >> 8 == BLOCK_END { r.at += 24 }
+    r.skip_to_byte()
+}
+
+priv fn put_change(mut row: Vec<u32>, at: u64, columns: u64) {
+    if at >= columns { return }
+    let is_undone = row.len() > 0 && row[row.len() - 1] == at
+    if is_undone { row.truncate(row.len() - 1) } else { row.push(at.to_u32()) }
+}
+
+priv fn BitReader.run(mut r: BitReader, ink: u64) -> Option<u64> {
+    let sum: u64 = 0
+    while sum <= MOST_SIDE {
+        let next = r.window()
+        let code = if ink == 0 { WHITE_RUNS[next >> 20] } else { BLACK_RUNS[next >> 19] }
+        if code == 0 { return .None }
+        r.at += (code & 15).to_u64()
+        sum += (code >> 4).to_u64()
+        if code >> 4 < 64 { return .Some(sum) }
+    }
+    .None
+}
+
+priv fn BitReader.read_alone(mut r: BitReader, mut row: Vec<u32>, columns: u64) -> bool {
+    let (at, ink): (u64, u64) = (0, 0)
+    while at < columns {
+        at += r.run(ink) ?? return false
+        put_change(mut row, at, columns)
+        ink ^= 1
+    }
+    true
+}
+
+priv fn BitReader.read_chained(mut r: BitReader, above: Vec<u32>, mut row: Vec<u32>, columns: u64) -> bool {
+    let (at, least, ink, next): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while at < columns {
+        while next < above.len() && above[next] < least { next += 2 }
+        let mode = MODES[r.window() >> 25]
+        if mode == 0 { return false }
+        r.at += (mode & 15).to_u64()
+        let kind = mode >> 4
+        if kind == ACROSS {
+            at = if next + 1 < above.len() { above[next + 1].to_u64() } else { columns }
+        } else if kind == BESIDE {
+            let first = std.num.min(at + (r.run(ink) ?? return false), columns)
+            at = std.num.min(first + (r.run(ink ^ 1) ?? return false), columns)
+            put_change(mut row, first, columns)
+            put_change(mut row, at, columns)
+        } else {
+            let place = (if next < above.len() { above[next].to_u64() } else { columns }) + kind.to_u64()
+            if place < at + 3 { return false }
+            at = place - 3
+            put_change(mut row, at, columns)
+            ink ^= 1
+            next = if next > 0 { next - 1 } else { 1 }
+        }
+        least = at + 1
+    }
+    true
+}

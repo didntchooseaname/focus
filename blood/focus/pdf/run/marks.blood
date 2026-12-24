@@ -1,0 +1,169 @@
+namespace focus.pdf
+
+priv const MOST_SPOTS: u64 = 65_536
+priv const MOST_STROKES: u64 = 4_096
+priv const MOST_WAVES: f64 = 400.0
+
+pub fn Document.show_marks(mut d: Document, mut b: Brush, mut r: Run, leaf: Leaf) {
+    let list = d.under(leaf.dict, "Annots")
+    if list is .Null { return }
+    let marks = d.values_of(list)
+    for one in marks[..std.num.min(marks.len(), MOST_LINKS)] {
+        let flags = d.count_under(one, "F") ?? 0
+        if flags & 34 != 0 || d.is_under(one, "Subtype", "Popup") || !d.shows(d.heap.under(one, "OC")) { continue }
+        let look = d.under(d.under(one, "AP"), "N")
+        if look is .Dict(_) {
+            let state = d.names_under(one, ["AS"]).get_cloned(0) ?? continue
+            look = d.under(look, state)
+        }
+        if look is .Stream { .. } { d.show_look(mut b, mut r, one, look) } else { d.draw_mark(mut b, r.state, one) }
+    }
+}
+
+priv fn Document.show_look(mut d: Document, mut b: Brush, mut r: Run, one: Obj, look: Obj) {
+    let (Option.Some(place), Option.Some(own)) = (d.box_of(d.under(one, "Rect")), d.box_of(d.under(look, "BBox"))) else { return }
+    let m = d.numbers_under(look, "Matrix")
+    let turned = turned_box(own, if m.len() >= 6 { way_from(m) } else { svg.tf_identity() })
+    if turned.x1 - turned.x0 <= 0.0 || turned.y1 - turned.y0 <= 0.0 { return }
+    let (sx, sy) = ((place.x1 - place.x0) / (turned.x1 - turned.x0), (place.y1 - place.y0) / (turned.y1 - turned.y0))
+    let was = r.state.clone()
+    r.state.way = svg.tf_mul(was.way, svg.Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: place.x0 - turned.x0 * sx, f: place.y0 - turned.y0 * sy })
+    d.show_form(mut b, mut r, look)
+    r.state = was
+}
+
+priv fn turned_box(own: Box, way: svg.Transform) -> Box {
+    let box = svg.bbox_empty()
+    for (x, y) in [(own.x0, own.y0), (own.x1, own.y0), (own.x1, own.y1), (own.x0, own.y1)] { add_spot(mut box, way, x, y) }
+    Box { x0: box.min_x, y0: box.min_y, x1: box.max_x, y1: box.max_y }
+}
+
+priv fn Document.color_under(mut d: Document, one: Obj, key: str) -> Option<Color> {
+    let numbers = d.numbers_under(one, key)
+    if numbers.is_empty() { return .None }
+    .Some(d.color(if numbers.len() >= 4 { CMYK } else if numbers.len() == 3 { RGB } else { GRAY }, numbers, 0))
+}
+
+priv fn Document.draw_mark(mut d: Document, mut b: Brush, s: State, one: Obj) {
+    let kind = d.names_under(one, ["Subtype"]).get_cloned(0) ?? return
+    let state = s.clone()
+    let alpha = held(d.number_under(one, "CA") ?? 1.0, 0.0, 1.0).to_f32()
+    state.fill.alpha = alpha
+    state.stroke.alpha = alpha
+    let color = d.color_under(one, "C")
+    state.stroke.color = color ?? BLACK
+    state.fill.color = color ?? BLACK
+    d.set_edge(mut state, one, kind == "Link")
+    match kind {
+        "Link" => if color is .Some(_) || d.under(one, "C") is .Null { d.draw_link(mut b, state, one) }
+        "Highlight" | "Underline" | "StrikeOut" | "Squiggly" => if color is .Some(_) { d.draw_on_words(mut b, state, one, kind) }
+        "Square" | "Circle" => d.draw_shape(mut b, state, one, kind == "Circle")
+        "Line" => d.draw_spots(mut b, state, d.numbers_under(one, "L"))
+        "Ink" => {
+            let strokes = d.values_of(d.under(one, "InkList"))
+            for stroke in strokes[..std.num.min(strokes.len(), MOST_STROKES)] { d.draw_spots(mut b, state, d.numbers_of(stroke)) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Document.set_edge(mut d: Document, mut s: State, one: Obj, is_link: bool) {
+    let (about, old) = (d.under(one, "BS"), d.values_of(d.under(one, "Border")))
+    s.line.width = if !(about is .Null) { d.number_under(about, "W") ?? 1.0 } else if old.len() > 2 || is_link { number(old, 2) } else { 1.0 }
+    let dashes: Vec<f64> = if old.len() > 3 { d.numbers_of(old[3]) } else if d.is_under(about, "S", "D") { d.numbers_under(about, "D") } else { [] }
+    if d.is_under(about, "S", "D") && dashes.is_empty() { dashes = [3.0] }
+    if dashes.len() <= 64 && dashes.all({ length => length >= 0.0 }) && dashes.any({ length => length > 0.0 }) { s.line.dashes = dashes }
+}
+
+priv fn inner_box(place: Box, width: f64) -> Option<Box> {
+    if width < 0.0 || place.x1 - place.x0 <= width || place.y1 - place.y0 <= width { return .None }
+    let half = width / 2.0
+    .Some(Box { x0: place.x0 + half, y0: place.y0 + half, x1: place.x1 - half, y1: place.y1 - half })
+}
+
+priv fn Document.draw_link(mut d: Document, mut b: Brush, s: State, one: Obj) {
+    let .Some(place) = d.box_of(d.under(one, "Rect")) else { return }
+    let .Some(inner) = inner_box(place, s.line.width) else { return }
+    if s.line.width <= 0.0 { return }
+    if d.is_under(d.under(one, "BS"), "S", "U") { d.draw_spots(mut b, s, [place.x0, inner.y0, place.x1, inner.y0]) } else {
+        d.stroke_path(mut b, s, path_of_box(inner), s.way)
+    }
+}
+
+priv fn Document.draw_shape(mut d: Document, mut b: Brush, s: State, one: Obj, is_round: bool) {
+    let .Some(place) = d.box_of(d.under(one, "Rect")) else { return }
+    let edges = d.numbers_under(one, "RD")
+    if edges.len() >= 4 && edges.all({ edge => edge >= 0.0 }) {
+        let own = Box { x0: place.x0 + edges[0], y0: place.y0 + edges[1], x1: place.x1 - edges[2], y1: place.y1 - edges[3] }
+        if own.x1 > own.x0 && own.y1 > own.y0 { place = own }
+    }
+    let .Some(inner) = inner_box(place, s.line.width) else { return }
+    let path = if is_round { path_of_round(inner) } else { path_of_box(inner) }
+    if d.color_under(one, "IC") is .Some(color) { b.fill(path, s.way, .NonZero, s.clip, Coat { color, ..coat_of(s, s.fill) }) }
+    if s.line.width > 0.0 && !(d.color_under(one, "C") is .None) { d.stroke_path(mut b, s, path, s.way) }
+}
+
+priv fn path_of_round(box: Box) -> svg.PathBuf {
+    let (x, y, u, v) = ((box.x0 + box.x1) / 2.0, (box.y0 + box.y1) / 2.0, (box.x1 - box.x0) / 2.0, (box.y1 - box.y0) / 2.0)
+    let (p, q) = (0.5523 * u, 0.5523 * v)
+    let out = svg.path_buf_new(6)
+    out.move_to(x + u, y)
+    out.cubic_to(x + u, y + q, x + p, y + v, x, y + v)
+    out.cubic_to(x - p, y + v, x - u, y + q, x - u, y)
+    out.cubic_to(x - u, y - q, x - p, y - v, x, y - v)
+    out.cubic_to(x + p, y - v, x + u, y - q, x + u, y)
+    out.close()
+    out
+}
+
+priv fn Document.draw_spots(mut d: Document, mut b: Brush, s: State, numbers: Vec<f64>) {
+    let count = std.num.min(numbers.len() / 2, MOST_SPOTS)
+    if count < 2 || s.line.width <= 0.0 { return }
+    b.steps += count
+    let path = svg.path_buf_new(count)
+    path.move_to(numbers[0], numbers[1])
+    for i in 1..count { path.line_to(numbers[2 * i], numbers[2 * i + 1]) }
+    d.stroke_path(mut b, s, path, s.way)
+}
+
+priv fn Document.draw_on_words(mut d: Document, mut b: Brush, s: State, one: Obj, kind: str) {
+    let n = d.numbers_under(one, "QuadPoints")
+    if n.len() < 8 {
+        let .Some(place) = d.box_of(d.under(one, "Rect")) else { return }
+        n = [place.x0, place.y1, place.x1, place.y1, place.x0, place.y0, place.x1, place.y0]
+    }
+    b.steps += n.len()
+    let state = s.clone()
+    state.line = Line {}
+    if kind == "Highlight" {
+        state.blend = .Multiply
+        let path = svg.path_buf_new(64)
+        for k in 0..std.num.min(n.len() / 8, MOST_STROKES) {
+            path.move_to(n[8 * k], n[8 * k + 1])
+            for corner in [1u64, 3, 2] { path.line_to(n[8 * k + 2 * corner], n[8 * k + 2 * corner + 1]) }
+            path.close()
+        }
+        return b.fill(path, state.way, .NonZero, state.clip, coat_of(state, state.fill))
+    }
+    for k in 0..std.num.min(n.len() / 8, MOST_STROKES) {
+        let (left, right) = (svg.Pt { x: n[8 * k + 4], y: n[8 * k + 5] }, svg.Pt { x: n[8 * k + 6], y: n[8 * k + 7] })
+        let up = svg.Pt { x: n[8 * k] - left.x, y: n[8 * k + 1] - left.y }
+        let high = std.f64.hypot(up.x, up.y)
+        state.line.width = held(high / 16.0, 0.5, 4.0)
+        let share = if kind == "StrikeOut" { 0.45 } else { 0.08 }
+        let (from, to) = (svg.Pt { x: left.x + share * up.x, y: left.y + share * up.y }, svg.Pt { x: right.x + share * up.x, y: right.y + share * up.y })
+        if kind != "Squiggly" {
+            d.draw_spots(mut b, state, [from.x, from.y, to.x, to.y])
+            continue
+        }
+        let count = held(std.f64.ceil(std.f64.hypot(to.x - from.x, to.y - from.y) / std.f64.max(high / 8.0, 0.5)), 2.0, MOST_WAVES)
+        let spots: Vec<f64> = []
+        for i in 0..=count.to_u64() {
+            let part = i.to_f64() / count
+            let lift: f64 = if i % 2 == 0 { 0.0 } else { 0.08 }
+            spots.push(from.x + part * (to.x - from.x) + lift * up.x)
+            spots.push(from.y + part * (to.y - from.y) + lift * up.y)
+        }
+        d.draw_spots(mut b, state, spots)
+    }
+}

@@ -1,0 +1,90 @@
+namespace focus.scans
+
+priv struct HalftoneForm {
+    priv w: u64
+    priv h: u64
+    priv coding: Coding
+    priv template: u64
+    priv can_skip: bool
+    priv mixing: Mixing
+    priv ground: u64
+    priv columns: u64
+    priv rows: u64
+    priv x: i64
+    priv y: i64
+    priv across: i64
+    priv down: i64
+}
+
+pub fn Jbig2.patterns(mut b: Jbig2, bytes: [u8]) -> Vec<Sheet> fails { Refusal } {
+    if bytes.len() < 7 { fail .Damaged }
+    let (flags, w, h, last) = (bytes[0].to_u64(), bytes[1].to_u64(), bytes[2].to_u64(), number_at(bytes, 3, 4))
+    if w == 0 || h == 0 || last >= MOST_SYMBOLS { fail .Damaged }
+    let total = (last + 1) * w
+    b.spend_points(total, h)?
+    let sheet = if flags & 1 == 1 { plain_fax(bytes[7..], total, h)?.0 } else {
+        let template = (flags >> 1) & 3
+        let spots = usual_spots(template)
+        spots[0] = Spot { x: 0 - w.to_i64(), y: 0 }
+        let coder = ArithmeticReader.open(bytes[7..])
+        read_generic(mut coder, mut Vec.filled(GENERIC_STATES, 0), Generic { w: total, h, template, spots }, NO_SHEET)?
+    }
+    b.spend((last + 1) * 64)?
+    let own: Vec<Sheet> = []
+    for i in 0..=last { own.push(sheet.cut(i * w, 0, w, h)?) }
+    own
+}
+
+pub fn Jbig2.halftone(mut b: Jbig2, bytes: [u8], form: HalftoneForm, patterns: Vec<Sheet>) -> Sheet fails { Refusal } {
+    let sheet = filled_sheet(form.w, form.h, form.ground)?
+    if patterns.is_empty() { fail .Damaged }
+    let count = bits_for(patterns.len())
+    for _ in 0..count { b.spend_points(form.columns, form.rows)? }
+    b.spend_points(form.columns * 8, form.rows)?
+    let skipped = if form.can_skip { form.skipped(patterns[0])? } else { NO_SHEET }
+    let (coder, states): (ArithmeticReader, Vec<u8>) = (ArithmeticReader.open(bytes), Vec.filled(GENERIC_STATES, 0))
+    let from: u64 = 0
+    let planes: Vec<Sheet> = []
+    for i in 0..count {
+        let plane = if form.coding is .Huffman {
+            let (own, size) = plain_fax(bytes[std.num.min(from, bytes.len())..], form.columns, form.rows)?
+            from += size
+            own
+        } else {
+            read_generic(mut coder, mut states, Generic { w: form.columns, h: form.rows, template: form.template, spots: usual_spots(form.template) }, skipped)?
+        }
+        if i > 0 { plane.lay(planes[i - 1], 0, 0, .Xor) }
+        planes.push(plane)
+    }
+    for row in 0..form.rows {
+        for column in 0..form.columns {
+            let which: u64 = 0
+            for plane in planes { which = (which << 1) | (if plane.has_ink(column, row) { 1 } else { 0 }) }
+            let (x, y) = form.place(row, column)
+            if x >= form.w.to_i64() || y >= form.h.to_i64() || x <= -256 || y <= -256 { continue }
+            let own = std.num.min(which, patterns.len() - 1)
+            b.spend(patterns[own].bits.len())?
+            sheet.lay(patterns[own], x, y, form.mixing)
+        }
+    }
+    sheet
+}
+
+@inline
+priv fn HalftoneForm.place(form: HalftoneForm, row: u64, column: u64) -> (i64, i64) {
+    let (m, n) = (row.to_i64(), column.to_i64())
+    ((form.x + m * form.down + n * form.across) >> 8, (form.y + m * form.across - n * form.down) >> 8)
+}
+
+priv fn HalftoneForm.skipped(form: HalftoneForm, pattern: Sheet) -> Sheet fails { Refusal } {
+    let own = blank_sheet(form.columns, form.rows)?
+    for row in 0..form.rows {
+        for column in 0..form.columns {
+            let (x, y) = form.place(row, column)
+            if x + pattern.w.to_i64() <= 0 || x >= form.w.to_i64() || y + pattern.h.to_i64() <= 0 || y >= form.h.to_i64() {
+                own.bits[row * own.line + column / 8] |= 128u8 >> (column % 8).to_u8()
+            }
+        }
+    }
+    own
+}

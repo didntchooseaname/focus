@@ -1,0 +1,117 @@
+namespace focus.scans
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    Damaged
+    TooLarge
+    UnknownForm
+}
+
+pub struct Sheet {
+    pub w: u64
+    pub h: u64
+    pub line: u64
+    pub bits: Vec<u8>
+}
+
+pub const MOST_SIDE: u64 = 1_000_000
+priv const SHEET_BYTES: u64 = 134_217_728
+
+priv fn blank_sheet(w: u64, h: u64) -> Sheet fails { Refusal } {
+    if w > MOST_SIDE || h > MOST_SIDE { fail .TooLarge }
+    let line = (w + 7) / 8
+    if line * h > SHEET_BYTES { fail .TooLarge }
+    Sheet { w, h, line, bits: Vec.filled(line * h, 0) }
+}
+
+priv const NO_SHEET: Sheet = Sheet { w: 0, h: 0, line: 0, bits: [] }
+
+@derive(Copy, Eq)
+pub enum Mixing { Or, And, Xor, Same, Replace }
+
+priv fn filled_sheet(w: u64, h: u64, ink: u64) -> Sheet fails { Refusal } {
+    let s = blank_sheet(w, h)?
+    if ink == 1 { for y in 0..h { put_run(mut s.bits, y * s.line * 8, y * s.line * 8 + w) } }
+    s
+}
+
+pub fn Sheet.has_ink(s: Sheet, x: u64, y: u64) -> bool {
+    x < s.w && y < s.h && (s.bits[y * s.line + x / 8] >> (7 - (x % 8).to_u8())) & 1 == 1
+}
+
+@inline
+priv fn ink_in(line: [u8], x: i64) -> u32 {
+    let at = x.to_u64()
+    if x < 0 || at / 8 >= line.len() { 0 } else { (line[at / 8].to_u32() >> (7 - (at % 8).to_u32())) & 1 }
+}
+
+pub fn Sheet.row(s: Sheet, y: i64) -> [u8] {
+    if y < 0 || y.to_u64() >= s.h { s.bits[..0] } else { s.bits[y.to_u64() * s.line..(y.to_u64() + 1) * s.line] }
+}
+
+@inline
+pub fn Sheet.ink_near(s: Sheet, x: i64, y: i64) -> u32 { ink_in(s.row(y), x) }
+
+pub fn Sheet.swap_ink(mut s: Sheet) { for one in mut s.bits { one = 255 - one } }
+
+priv fn put_run(mut bits: Vec<u8>, from: u64, to: u64) {
+    if from >= to { return }
+    let (first, last) = (from / 8, (to - 1) / 8)
+    let (open, shut): (u32, u32) = (255u32 >> (from % 8).to_u32(), (255u32 << (7 - (to - 1) % 8).to_u32()) & 255)
+    if first == last {
+        bits[first] |= (open & shut).to_u8()
+        return
+    }
+    bits[first] |= open.to_u8()
+    for i in first + 1..last { bits[i] = 255 }
+    bits[last] |= shut.to_u8()
+}
+
+pub fn Sheet.lay(mut s: Sheet, own: Sheet, x: i64, y: i64, mixing: Mixing) {
+    let (from, to) = (std.num.max(x, 0), std.num.min(x + own.w.to_i64(), s.w.to_i64()))
+    let (top, end) = (std.num.max(y, 0), std.num.min(y + own.h.to_i64(), s.h.to_i64()))
+    if from >= to || top >= end { return }
+    let (first, last) = (from.to_u64() / 8, (to.to_u64() - 1) / 8)
+    let (open, shut): (u32, u32) = (255u32 >> (from.to_u64() % 8).to_u32(), (255u32 << (7 - (to.to_u64() - 1) % 8).to_u32()) & 255)
+    let start = (first * 8 + 8).to_i64() - x
+    let (skipped, odd) = (start.to_u64() / 8, (start.to_u64() % 8).to_u32())
+    for row in top.to_u64()..end.to_u64() {
+        let source = (row.to_i64() - y).to_u64() * own.line
+        let line: [u8] = own.bits[source..source + own.line]
+        let place = row * s.line
+        let before = if skipped > 0 { line[skipped - 1].to_u32() } else { 0 }
+        for i in first..=last {
+            let k = skipped + i - first
+            let next = if k < line.len() { line[k].to_u32() } else { 0 }
+            let ink = (((before << 8) | next) >> (8 - odd)) & 255
+            before = next
+            let mask = (if i == first { open } else { 255 }) & (if i == last { shut } else { 255 })
+            s.bits[place + i] = mixed_ink(s.bits[place + i].to_u32(), ink, mask, mixing).to_u8()
+        }
+    }
+}
+
+@inline
+priv fn mixed_ink(under: u32, ink: u32, mask: u32, mixing: Mixing) -> u32 {
+    match mixing {
+        .Or => under | (ink & mask)
+        .And => under & (ink | (255 - mask))
+        .Xor => under ^ (ink & mask)
+        .Same => (under & (255 - mask)) | ((255 - (under ^ ink)) & mask)
+        .Replace => (under & (255 - mask)) | (ink & mask)
+    }
+}
+
+pub fn Sheet.cut(s: Sheet, x: u64, y: u64, w: u64, h: u64) -> Sheet fails { Refusal } {
+    let own = blank_sheet(w, h)?
+    own.lay(s, 0 - x.to_i64(), 0 - y.to_i64(), .Or)
+    own
+}
+
+pub fn Sheet.grow(mut s: Sheet, h: u64, ink: u64) fails { Refusal } {
+    if h <= s.h { return }
+    if h > MOST_SIDE || s.line * h > SHEET_BYTES { fail .TooLarge }
+    let more = filled_sheet(s.w, h - s.h, ink)?
+    s.bits.append_move(move more.bits)
+    s.h = h
+}

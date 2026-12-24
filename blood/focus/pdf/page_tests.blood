@@ -1,0 +1,269 @@
+namespace focus.pdf
+
+priv fn file_of(bodies: Vec<str>) -> Vec<u8> {
+    let out = "%PDF-1.7\n"
+    let places: Vec<u64> = []
+    for i in 0..bodies.len() {
+        places.push(out.len())
+        out.push("${i + 1} 0 obj\n${bodies[i]}\nendobj\n")
+    }
+    let table = out.len()
+    out.push("xref\n0 ${bodies.len() + 1}\n0000000000 65535 f \n")
+    for at in places {
+        std.text.push_u64_pad_start(mut out, at, 10, std.text.Char('0'))
+        out.push(" 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ${bodies.len() + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n")
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(out)
+    bytes
+}
+
+priv fn stream_of(keys: str, data: str) -> str { "<< /Length ${data.len()} ${keys} >>\nstream\n${data}\nendstream" }
+
+priv fn sheet_file(content: str, resources: str, more: Vec<str>) -> Vec<u8> {
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << ${resources} >> >>", stream_of("", content)
+    ]
+    bodies.append_move(more.clone())
+    file_of(bodies)
+}
+
+priv fn document_in(move data: Vec<u8>) -> Document {
+    opening(move data, "").ok() ?? Document { data: [] }
+}
+
+priv fn painted(content: str, resources: str, more: Vec<str>) -> Painted {
+    let d = document_in(sheet_file(content, resources, more))
+    d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? Painted { w: 0, h: 0, pixels: [], lacks_pictures: false }
+}
+
+priv fn color_seen(p: Painted, x: u64, y: u64) -> str {
+    let at = 4 * (y * p.w.to_u64() + x)
+    if at + 4 > p.pixels.len() { return "none" }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for k in 0..3 {
+        let b = p.pixels[at + k].to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+priv fn colors_of(content: str, spots: Vec<(u64, u64)>) -> str {
+    let p = painted(content, "", [])
+    std.text.join([color_seen(p, spot.0, spot.1) for spot in spots], " ")
+}
+
+test "a shape is filled with its color, from the bottom of the page up" {
+    assert colors_of("1 0 0 rg 0 0 20 10 re f", [(5, 35), (5, 25), (25, 35)]) == "ff0000 ffffff ffffff"
+    assert colors_of("0 0 1 rg 10 10 m 30 10 l 30 30 l 10 30 l h f", [(20, 20), (5, 20)]) == "0000ff ffffff"
+    assert colors_of("0.5 g 0 0 40 40 re f 0 1 1 0 k 0 0 10 10 re f", [(20, 20), (5, 35)]) == "808080 ed1c24"
+}
+
+test "a shape inside another is a hole when the count is even" {
+    let two = "0 g 0 0 40 40 re 10 10 20 20 re"
+    assert colors_of("${two} f*", [(20, 20), (5, 5)]) == "ffffff 000000"
+    assert colors_of("${two} f", [(20, 20), (5, 5)]) == "000000 000000"
+}
+
+test "a line has its width, its ends and its dashes" {
+    assert colors_of("4 w 10 20 m 30 20 l S", [(20, 19), (20, 23), (8, 20), (32, 20)]) == "000000 ffffff ffffff ffffff"
+    assert colors_of("4 w 2 J 10 20 m 30 20 l S", [(9, 20), (31, 20), (33, 20)]) == "000000 000000 ffffff"
+    assert colors_of("4 w [5 5] 0 d 0 20 m 40 20 l S", [(2, 20), (7, 20), (12, 20), (17, 20)]) == "000000 ffffff 000000 ffffff"
+}
+
+test "a clip holds until its state is given back" {
+    assert colors_of("q 0 0 20 40 re W n 1 0 0 rg 0 0 40 40 re f Q 0 0 1 rg 30 0 10 40 re f", [(10, 20), (25, 20), (35, 20)]) == "ff0000 ffffff 0000ff"
+    assert colors_of("q 20 0 m 40 20 l 20 40 l 0 20 l h W n 0 g 0 0 40 40 re f Q", [(20, 20), (3, 3), (36, 36)]) == "000000 ffffff ffffff"
+}
+
+test "states that are given back too often or never do no harm" {
+    assert colors_of("Q Q Q 1 0 0 rg 0 0 40 40 re f Q", [(20, 20)]) == "ff0000"
+    let many = "q ".repeat(2_000)
+    assert colors_of("${many} 1 0 0 rg 0 0 40 40 re f ${"Q ".repeat(2_000)}", [(20, 20)]) == "ff0000"
+}
+
+test "a page is turned as it says, and cut as it says" {
+    let file = file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 60 40] /Rotate 90 >>"
+        "<< /Type /Page /Parent 2 0 R /CropBox [10 0 60 40] /Contents [4 0 R 5 0 R] >>", stream_of("", "1 0 0 rg 10 0 5 5 re"), stream_of("", "f")
+    ])
+    let d = document_in(file)
+    assert d.page_size(0) == PageSize { w: 40.0, h: 50.0 }
+    let p = d.paint(0, Region { scale: 2.0, x: 0, y: 0, w: 80, h: 100 }) ?? painted("", "", [])
+    assert color_seen(p, 5, 5) == "ff0000" && color_seen(p, 15, 5) == "ffffff" && color_seen(p, 5, 95) == "ffffff"
+}
+
+test "a part of a page is the same as in the whole" {
+    let content = "0 0 1 RG 3 w 5 5 m 35 35 l S 1 0 0 rg 20 20 m 38 20 l 20 38 l f"
+    let d = document_in(sheet_file(content, "", []))
+    let whole = d.paint(0, Region { scale: 3.0, x: 0, y: 0, w: 120, h: 120 }) ?? painted("", "", [])
+    let part = d.paint(0, Region { scale: 3.0, x: 40, y: 30, w: 50, h: 60 }) ?? painted("", "", [])
+    for y in 0..60 { for x in 0..50 { assert color_seen(part, x, y) == color_seen(whole, x + 40, y + 30) } }
+}
+
+test "what lets the light through mixes with what is under it" {
+    let states = "/ExtGState << /H << /ca 0.5 >> /M << /BM /Multiply >> >>"
+    let p = painted("1 0 0 rg 0 0 40 40 re f q /H gs 0 0 1 rg 0 0 20 40 re f Q /M gs 0 1 1 rg 20 0 10 40 re f", states, [])
+    assert color_seen(p, 10, 20) == "7f0080" && color_seen(p, 25, 20) == "000000" && color_seen(p, 35, 20) == "ff0000"
+}
+
+test "a group is mixed as one, and a mask closes it" {
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency >>"
+    let p = painted("/H gs /G Do", "/ExtGState << /H << /ca 0.5 >> >> /XObject << /G 5 0 R >>", [stream_of(group, "0 g 0 0 30 40 re f 10 0 30 40 re f")])
+    assert color_seen(p, 5, 20) == color_seen(p, 20, 20) && color_seen(p, 5, 20) == "7f7f7f"
+    let mask = "/ExtGState << /H << /SMask << /S /Luminosity /G 5 0 R >> >> >>"
+    let q = painted("/H gs 1 0 0 rg 0 0 40 40 re f", mask, [stream_of("${group} /Resources << >>", "1 g 0 0 20 40 re f")])
+    assert color_seen(q, 10, 20) == "ff0000" && color_seen(q, 30, 20) == "ffffff"
+}
+
+test "colors go into each other along a line and around a point" {
+    let ramp = "/ColorSpace /DeviceRGB /Extend [true false] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+    let along = painted("/S sh", "/Shading << /S << /ShadingType 2 /Coords [10 0 30 0] ${ramp} >> >>", [])
+    assert color_seen(along, 2, 20) == "ff0000" && color_seen(along, 35, 20) == "ffffff"
+    assert color_seen(along, 20, 20) == "7a0085" || color_seen(along, 20, 20) == "790086"
+    let around = painted("/S sh", "/Shading << /S << /ShadingType 3 /Coords [20 20 0 20 20 10] ${ramp} >> >>", [])
+    assert color_seen(around, 20, 2) == "ffffff" && color_seen(around, 20, 20)[0..1] == "e" && color_seen(around, 20, 11)[4..5] == "d"
+}
+
+test "a pattern fills a shape again and again" {
+    let tiles = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 1 0 rg 0 0 5 10 re f")
+    let p = painted("/Pattern cs /P scn 0 0 30 40 re f", "/Pattern << /P 5 0 R >>", [tiles])
+    assert color_seen(p, 2, 20) == "00ff00" && color_seen(p, 7, 20) == "ffffff" && color_seen(p, 12, 3) == "00ff00" && color_seen(p, 32, 20) == "ffffff"
+    let stencil = stream_of("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 0 5 10 re f")
+    let q = painted("/C cs 1 0 0 /P scn 0 0 40 40 re f", "/Pattern << /P 5 0 R >> /ColorSpace << /C [/Pattern /DeviceRGB] >>", [stencil])
+    assert color_seen(q, 22, 20) == "ff0000" && color_seen(q, 27, 20) == "ffffff"
+}
+
+test "a mesh goes from color to color between its corners" {
+    let mesh = "<< /ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 40 0 40 0 1 0 1 0 1] /Filter /ASCIIHexDecode /Length 37 >>\nstream\n000000FF000000FF00FF00000000FFFF0000>\nendstream"
+    let p = painted("/S sh", "/Shading << /S 5 0 R >>", [mesh])
+    assert color_seen(p, 5, 35) == "ff0000" && color_seen(p, 35, 5) == "ffffff"
+}
+
+test "a picture shows its points from its top" {
+    let four = "<< /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /ASCIIHexDecode /Length 25 >>\nstream\nFF000000FF000000FFFFFF00>\nendstream"
+    let p = painted("40 0 0 40 0 0 cm /I Do", "/XObject << /I 5 0 R >>", [four])
+    assert color_seen(p, 5, 5) == "ff0000" && color_seen(p, 35, 5) == "00ff00" && color_seen(p, 5, 35) == "0000ff" && color_seen(p, 35, 35) == "ffff00"
+    assert !p.lacks_pictures
+}
+
+test "a picture may be a stencil, may have a table of colors, and may be in the content" {
+    let stencil = colors_of("0 0 1 rg 40 0 0 40 0 0 cm BI /W 8 /H 1 /IM true /F /AHx ID F0> EI Q", [(5, 20), (35, 20)])
+    assert stencil == "ffffff 0000ff"
+    assert colors_of("40 0 0 40 0 0 cm BI /W 2 /H 1 /BPC 8 /CS [/I /RGB 1 <00FF00FF00FF>] /F /AHx ID 0001> EI", [(5, 20), (35, 20)]) == "00ff00 ff00ff"
+    assert colors_of("40 0 0 40 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /G /D [1 0] ID \u{0}\u{7F} EI 0 g", [(5, 20)]) == "ffffff"
+}
+
+test "what a mask closes in a picture does not show" {
+    let red = "<< /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 6 0 R /Filter /ASCIIHexDecode /Length 7 >>\nstream\nFF0000>\nendstream"
+    let mask = "<< /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode /Length 5 >>\nstream\nFF00>\nendstream"
+    let p = painted("40 0 0 40 0 0 cm /I Do", "/XObject << /I 5 0 R >>", [red, mask])
+    assert color_seen(p, 5, 20) == "ff0000" && color_seen(p, 35, 20) == "ffffff"
+    let keyed = "<< /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Mask [0 10] /Filter /ASCIIHexDecode /Length 5 >>\nstream\n0580>\nendstream"
+    let q = painted("1 0 0 rg 0 0 40 40 re f 40 0 0 40 0 0 cm /I Do", "/XObject << /I 5 0 R >>", [keyed])
+    assert color_seen(q, 5, 20) == "ff0000" && color_seen(q, 35, 20) == "808080"
+}
+
+test "a picture in a form that is not read leaves a grey place, and is told" {
+    let odd = stream_of("/Subtype /Image /Width 9 /Height 9 /Filter /JPXDecode", "nothing")
+    let p = painted("40 0 0 40 0 0 cm /I Do", "/XObject << /I 5 0 R >>", [odd])
+    assert color_seen(p, 20, 20) == "e6e6e6" && p.lacks_pictures
+}
+
+test "a form that shows itself stops" {
+    let own = stream_of("/Subtype /Form /BBox [0 0 40 40] /Resources << /XObject << /F 5 0 R >> >>", "/F Do 1 0 0 rg 0 0 40 40 re f")
+    assert color_seen(painted("/F Do", "/XObject << /F 5 0 R >>", [own]), 20, 20) == "ff0000"
+}
+
+test "a part of the document that is shut does not show" {
+    let file = file_of([
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /D << /OFF [5 0 R] >> >> >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /Properties << /A 5 0 R /B 6 0 R >> >> >>"
+        stream_of("", "0 g /OC /A BDC 0 0 20 40 re f EMC /OC /B BDC 20 0 20 40 re f EMC"), "<< /Type /OCG /Name (a) >>", "<< /Type /OCG /Name (b) >>"
+    ])
+    let d = document_in(file)
+    let p = d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? painted("", "", [])
+    assert color_seen(p, 10, 20) == "ffffff" && color_seen(p, 30, 20) == "000000"
+}
+
+test "what is laid over a page shows, unless it is hidden" {
+    let file = file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Annots [4 0 R 5 0 R] >>", "<< /Subtype /Stamp /Rect [0 0 20 40] /AP << /N 6 0 R >> >>"
+        "<< /Subtype /Stamp /F 2 /Rect [20 0 40 40] /AP << /N 6 0 R >> >>", stream_of("/Subtype /Form /BBox [0 0 1 1]", "1 0 0 rg 0 0 1 1 re f")
+    ])
+    let d = document_in(file)
+    let p = d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? painted("", "", [])
+    assert color_seen(p, 10, 20) == "ff0000" && color_seen(p, 30, 20) == "ffffff"
+}
+
+test "a color that comes before any space is one of gray" {
+    assert colors_of("0.5 sc 0 0 40 40 re f", [(5, 5)]) == "808080" && colors_of("sc 0 0 40 40 re f", [(5, 5)]) == "000000"
+    for word in ["rg", "k", "g", "cs", "scn", "SCN", "gs", "Do", "Tf", "Tj", "TJ", "'", "\"", "d", "cm", "re", "c", "sh", "Tm", "BDC", "EMC", "Q", "v", "y", "w"] { assert colors_of("$word 1 0 0 rg 0 0 40 40 re f", [(5, 5)]) == "ff0000" }
+}
+
+test "a little program chooses between two ways" {
+    let program = stream_of("/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]", "{ dup 0.5 gt { pop 1 0 0 -1 } { } ifelse dup 0 lt { pop } { 0 1 } ifelse }")
+    let p = painted("/S cs 0 scn 0 0 20 40 re f 1 scn 20 0 20 40 re f", "/ColorSpace << /S [/Separation /One /DeviceRGB 5 0 R] >>", [program])
+    assert color_seen(p, 5, 5) == "0000ff" && color_seen(p, 30, 5) == "ff0000"
+}
+
+test "a pattern whose steps are far larger than the page is as fine as the page" {
+    let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 90000 /YStep 90000 /Resources << >>", "1 0 0 rg 10 10 20 20 re f")
+    let p = painted("/Pattern cs /P scn 0 0 40 40 re f", "/Pattern << /P 5 0 R >>", [tile])
+    assert std.text.join([color_seen(p, x, 20) for x in [9u64, 10, 29, 30]], " ") == "ffffff ff0000 ff0000 ffffff"
+}
+
+test "a shading stays in its box" {
+    let shading = "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 40 0] /Extend [true true] /BBox [10.5 0 10.9 40] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >>"
+    let p = painted("/Pattern cs /P scn 0 0 40 40 re f", "/Pattern << /P 5 0 R >>", [shading.replace("10.5 0 10.9", "10 0 20")])
+    assert std.text.join([color_seen(p, x, 20) for x in [9u64, 10, 19, 20]], " ") == "ffffff ff0000 ff0000 ffffff"
+    assert color_seen(painted("/Pattern cs /P scn 0 0 40 40 re f", "/Pattern << /P 5 0 R >>", [shading]), 20, 20) == "ffffff"
+}
+
+test "a transfer function changes what is painted, and not what a group has already" {
+    let turned = "/ExtGState << /T << /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> /I << /TR /Identity >> >>"
+    let p = painted("/T gs 1 0 0 rg 0 0 20 40 re f /I gs 20 0 20 40 re f", turned, [])
+    assert color_seen(p, 5, 5) == "00ffff" && color_seen(p, 30, 5) == "ff0000"
+}
+
+test "a mask that is far finer than its picture keeps its form" {
+    let half = "${"00".repeat(8)}${"ff".repeat(8)}"
+    let mask = stream_of("/Subtype /Image /Width 128 /Height 40 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode", half.repeat(40))
+    let picture = stream_of("/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 5 0 R /Filter /ASCIIHexDecode", "00")
+    let p = painted("40 0 0 40 0 0 cm /X Do", "/XObject << /X 6 0 R >>", [mask, picture])
+    assert std.text.join([color_seen(p, x, 20) for x in [2u64, 17, 23, 38]], " ") == "ffffff ffffff 000000 000000"
+}
+
+test "a color that is measured is the one of the screen" {
+    let linear = "/ColorSpace << /C [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [1 1 1] /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>] /G [/CalGray << /WhitePoint [0.9505 1 1.089] /Gamma 2.2 >>] /N [/CalGray << /WhitePoint [0.9505 1 1.089] >>] >>"
+    let p = painted("/C cs 1 0 0 sc 0 0 10 40 re f 0.2159 0.2159 0.2159 sc 10 0 10 40 re f /G cs 0.5 sc 20 0 10 40 re f /N cs 0.2159 sc 30 0 10 40 re f", linear, [])
+    assert std.text.join([color_seen(p, x, 20) for x in [5u64, 15, 25, 35]], " ") == "ff0000 808080 808080 808080"
+}
+
+test "a link has the edge that it asks for" {
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Annots [<< /Subtype /Link /Rect [0 30 40 40] /Border [0 0 2] /C [1 0 0] >> << /Subtype /Link /Rect [0 20 40 30] >> << /Subtype /Link /Rect [0 0 40 10] /BS << /W 2 /S /U >> /C [0 0 1] >> << /Subtype /Link /Rect [0 10 40 20] /Border [0 0 2] /C [] >>] >>"
+    ]
+    let d = document_in(file_of(bodies))
+    let p = d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? Painted { w: 0, h: 0, pixels: [], lacks_pictures: false }
+    assert std.text.join([color_seen(p, 20, y) for y in [0u64, 5, 9, 11, 15, 21, 25, 31, 39]], " ") == "ff0000 ffffff ff0000 ffffff ffffff ffffff ffffff ffffff 0000ff"
+}
+
+test "a pattern that holds itself is painted once" {
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>"
+        "<< /Length 5 >>\nstream\n/F Do\nendstream"
+        "<< /Subtype /Form /Resources << /Pattern << /P 6 0 R >> >> /Length 87 >>\nstream\n1 0 0 rg 0 0 20 40 re f /Pattern cs /P scn 20 0 20 40 re f /P scn 20 0 20 40 re f       \nendstream"
+        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 25 /YStep 25 /Resources << /XObject << /F 5 0 R >> >> /Length 35 >>\nstream\n0 0 1 rg 0 0 40 40 re f /F Do /F Do \nendstream"
+    ]
+    let d = document_in(file_of(bodies))
+    let p = d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? Painted { w: 0, h: 0, pixels: [], lacks_pictures: false }
+    assert std.text.join([color_seen(p, x, 20) for x in [10u64, 30]], " ") == "ff0000 0000ff"
+}

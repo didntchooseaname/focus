@@ -1,0 +1,351 @@
+namespace focus.pdf
+
+priv struct Print {
+    priv w: u64
+    priv h: u64
+    priv canvas: svg.Canvas
+    priv key: PrintKey = PrintKey {}
+}
+
+@derive(Copy, Eq)
+priv struct PrintKey { priv value: Obj = .Null, priv step: u64 = 1, priv ink: u32 = 0 }
+
+priv struct PrintForm {
+    priv w: u64
+    priv h: u64
+    priv bits: u64
+    priv space: Option<u32>
+    priv decode: Vec<f64>
+}
+
+priv const WIDEST_PRINT: u64 = 60_000
+priv const PRINT_BYTES: u64 = 134_217_728
+
+pub fn Document.show_picture(mut d: Document, mut b: Brush, s: State, value: Obj, resources: Obj) {
+    let around = area_of(path_of_box(Box { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }), s.way).meet(s.clip.area)
+    if around.is_empty() || !s.way.is_finite() { return }
+    let ink = if s.fill.pattern is .None { s.fill.color } else { BLACK }
+    let .Some(form) = d.print_form(value, resources) else { return }
+    let (across, down) = (std.f64.hypot(s.way.a, s.way.b), std.f64.hypot(s.way.c, s.way.d))
+    let step = step_for(form, across, down)
+    let key = PrintKey { value, step, ink: if form.space is .None { packed(ink, 1.0) } else { 0 } }
+    if d.prints.find_index({ one => one.key == key }) is .Some(place) { return b.lay_print(d.prints[place], s) }
+    let data = if value is .Dict(_) { std.mem.take(mut d.lone) ?? Decoded { bytes: [] } } else { d.decoded(value) }
+    let print: Option<Print> = match data.form {
+        .Plain => d.read_print(data.bytes, form, step, ink)
+        .Jpeg => d.show_photo(data, form, step, ink)
+        .Jpeg2000 => d.read_jpeg2000(data.bytes, value, form, step, ink)
+        _ => .None
+    }
+    let .Some(own) = print else {
+        d.lacks_pictures = true
+        return b.fill(path_of_box(Box { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }), s.way, .NonZero, s.clip, Coat { color: gray(0.9), alpha: 1.0, blend: .Normal, soft: .None })
+    }
+    own.key = key
+    d.cover_print(mut own, value, resources, across, down)
+    b.lay_print(own, s)
+    if value is .Stream { .. } { d.keep_print(move own) }
+}
+
+priv fn step_for(form: PrintForm, across: f64, down: f64) -> u64 {
+    std.num.max(std.num.min((form.w.to_f64() / std.f64.max(across, 1.0)).to_u64(), (form.h.to_f64() / std.f64.max(down, 1.0)).to_u64()), 1)
+}
+
+priv fn Document.keep_print(mut d: Document, move print: Print) {
+    let size = print.canvas.pixels.len()
+    if size > PRINT_BYTES { return }
+    while d.prints.fold(size, { sum, one => sum + one.canvas.pixels.len() }) > PRINT_BYTES { let _ = d.prints.try_remove(0) }
+    d.prints.push(print)
+}
+
+pub fn Document.show_inline_picture(mut d: Document, mut b: Brush, mut r: Run, data: Vec<u8>, mut at: u64) {
+    let (reads, lists, from, bytes) = (d.reads, d.heap.list.len(), d.heap.pairs.len(), d.heap.bytes.len())
+    let (spaces, functions) = (d.spaces.len(), d.functions.len())
+    let pairs: Vec<Pair> = []
+    while true {
+        match next_piece(data, mut at, mut d.heap, 0) {
+            .Value(.Name(key)) => {
+                let .Value(value) = next_piece(data, mut at, mut d.heap, 0) else { return }
+                let long = long_key(ascii_of(d.heap.text(key)))
+                let start = d.heap.bytes.len()
+                d.heap.bytes.push_bytes(long)
+                pairs.push(Pair { key: cut(start, start + long.len()), value })
+            }
+            .Word(word) => if is_at(data, word.from.to_u64(), "ID") { break } else { return }
+            _ => return
+        }
+    }
+    let start = d.heap.pairs.len()
+    d.heap.pairs.append_copy(pairs)
+    let dict: Obj = .Dict(cut(start, d.heap.pairs.len()))
+    at = std.num.min(at + 1, data.len())
+    let end = d.end_of_inline(data, at, dict, r.resources)
+    let raw = data[at..end].to_vec()
+    at = std.num.min(std.bytes.find(data, end, data.len(), "EI") + 2, data.len())
+    if r.aim != .Paint || r.hidden > 0 { return }
+    let filters = d.names_under(dict, ["Filter"])
+    let hints = d.hints_of(dict)
+    let own = d.unpacked(raw, filters, hints)
+    d.lone = .Some(own)
+    d.show_picture(mut b, r.state, dict, r.resources)
+    d.lone = .None
+    if d.reads != reads { return }
+    d.heap.list.truncate(lists)
+    d.heap.pairs.truncate(from)
+    d.heap.bytes.truncate(bytes)
+    d.spaces.truncate(spaces)
+    d.functions.truncate(functions)
+}
+
+priv fn Document.end_of_inline(mut d: Document, data: Vec<u8>, from: u64, dict: Obj, resources: Obj) -> u64 {
+    if d.names_under(dict, ["Filter"]).is_empty() && d.print_form(dict, resources) is .Some(form) {
+        let inks = if form.space is .Some(space) { d.inks_of(space) } else { 1 }
+        let size = (form.w * inks * form.bits + 7) / 8 * form.h
+        if from + size <= data.len() { return from + size }
+    }
+    let at = from
+    while true {
+        at = std.bytes.find(data, at, data.len(), "EI")
+        if at >= data.len() { return data.len() }
+        let is_alone = (at == from || is_white(data[at - 1])) && (at + 2 >= data.len() || is_white(data[at + 2]))
+        if is_alone && !data[std.num.min(at + 2, data.len())..std.num.min(at + 12, data.len())].any({ c => c > 126 || c < 9 }) { return at }
+        at += 2
+    }
+    data.len()
+}
+
+priv fn long_key(key: str) -> str {
+    match key {
+        "BPC" => "BitsPerComponent"
+        "CS" => "ColorSpace"
+        "D" => "Decode"
+        "DP" => "DecodeParms"
+        "F" => "Filter"
+        "H" => "Height"
+        "IM" => "ImageMask"
+        "I" => "Interpolate"
+        "W" => "Width"
+        _ => key.clone()
+    }
+}
+
+priv fn Document.print_form(mut d: Document, value: Obj, resources: Obj) -> Option<PrintForm> {
+    let (w, h) = (d.count_under(value, "Width")?, d.count_under(value, "Height")?)
+    if w == 0 || h == 0 || w > WIDEST_PRINT || h > WIDEST_PRINT { return .None }
+    let is_stencil = d.under(value, "ImageMask") == .Is(true)
+    let bits = if is_stencil { 1 } else { d.count_under(value, "BitsPerComponent") ?? 8 }
+    if !(bits is 1 | 2 | 4 | 8 | 16) { return .None }
+    let named = d.under(value, "ColorSpace")
+    let space: Option<u32> = if is_stencil { .None } else { .Some(if named is .Null { GRAY } else { d.space(named, resources, 0) }) }
+    let decode = d.numbers_under(value, "Decode")
+    let range: Vec<f64> = if space is .Some(own) { d.range_of(own) } else { [0.0, 1.0] }
+    if space is .Some(own) && d.spaces[own.to_u64()].1 is .Table(_) { range = [0.0, ((1u64 << bits) - 1).to_f64()] }
+    if decode.len() < range.len() { decode = range }
+    .Some(PrintForm { w, h, bits, space, decode })
+}
+
+priv const FINEST_STEP: u64 = 12
+
+pub fn Document.read_print(mut d: Document, bytes: Vec<u8>, form: PrintForm, step: u64, ink: Color) -> Option<Print> {
+    let (w, h) = ((form.w + step - 1) / step, (form.h + step - 1) / step)
+    let canvas = blank_canvas(Area { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() })?
+    let inks: u64 = if form.space is .Some(space) { d.inks_of(space) } else { 1 }
+    if inks == 0 { return .None }
+    if step > 1 && inks == 1 && form.bits == 1 { return .Some(gathered(bytes, form, step, d.few_colors(form, inks, ink))) }
+    let line = (form.w * inks * form.bits + 7) / 8
+    let table = d.few_colors(form, inks, ink)
+    let known = Map.new()
+    let (sums, counts): (Vec<u64>, Vec<u64>) = (Vec.filled(w * 4, 0), Vec.filled(w, 0))
+    let stride = std.num.max(step / FINEST_STEP, 1)
+    for row in 0..form.h {
+        let is_last = row % step == step - 1 || row + 1 == form.h
+        if step > 1 && row % step % stride != 0 && !is_last { continue }
+        let start = row * line
+        if start >= bytes.len() { break }
+        let line_bytes: [u8] = bytes[start..std.num.min(start + line, bytes.len())]
+        let x: u64 = 0
+        while x < form.w && (x * inks * form.bits) / 8 < line_bytes.len() {
+            let color = if !table.is_empty() { table[number_in(line_bytes, x, form.bits)] } else if form.bits == 8 && inks == 3 && form.space == .Some(RGB) && is_plain(form.decode) {
+                line_bytes_color(line_bytes, 3 * x)
+            } else { d.color_at(line_bytes, x, form, inks, mut known) }
+            if step == 1 {
+                set_point(mut canvas.pixels, 4 * (row * w + x), color)
+            } else {
+                let to = x / step
+                for k in 0..4 { sums[4 * to + k] += ((color >> (8 * k).to_u32()) & 255).to_u64() }
+                counts[to] += 1
+            }
+            x += stride
+        }
+        if step > 1 && is_last {
+            for x in 0..w {
+                let count = std.num.max(counts[x], 1)
+                for k in 0..4 {
+                    canvas.pixels[4 * (row / step * w + x) + k] = ((sums[4 * x + k] + count / 2) / count).to_u8()
+                    sums[4 * x + k] = 0
+                }
+                counts[x] = 0
+            }
+        }
+    }
+    .Some(Print { w, h, canvas })
+}
+
+priv fn is_plain(decode: Vec<f64>) -> bool {
+    for i in 0..decode.len() { if decode[i] != (if i % 2 == 0 { 0.0 } else { 1.0 }) { return false } }
+    true
+}
+
+priv fn line_bytes_color(line: [u8], at: u64) -> u32 {
+    if at + 3 > line.len() { return 0xFF00_0000 }
+    line[at].to_u32() | (line[at + 1].to_u32() << 8) | (line[at + 2].to_u32() << 16) | 0xFF00_0000
+}
+
+priv fn number_in(line: [u8], i: u64, bits: u64) -> u64 {
+    if bits == 8 { return if i < line.len() { line[i].to_u64() } else { 0 } }
+    if bits == 16 { return if 2 * i < line.len() { line[2 * i].to_u64() } else { 0 } }
+    let at = i * bits
+    if at / 8 >= line.len() { return 0 }
+    (line[at / 8].to_u64() >> (8 - bits - at % 8)) & ((1u64 << bits) - 1)
+}
+
+priv fn Document.few_colors(d: Document, form: PrintForm, inks: u64, ink: Color) -> Vec<u32> {
+    if inks != 1 { return [] }
+    let most = (1u64 << std.num.min(form.bits, 8)) - 1
+    let out: Vec<u32> = []
+    for i in 0..=most {
+        let value = between(i.to_f64(), 0.0, most.to_f64(), form.decode[0], form.decode[1])
+        out.push(if form.space is .Some(space) { packed(d.color(space, [value], 0), 1.0) } else if value < 0.5 { packed(ink, 1.0) } else { 0 })
+    }
+    out
+}
+
+priv fn Document.color_at(d: Document, line: [u8], x: u64, form: PrintForm, inks: u64, mut known: Map<u64, u32>) -> u32 {
+    let (key, numbers): (u64, Vec<u64>) = (0, [])
+    for k in 0..inks {
+        let own = number_in(line, x * inks + k, form.bits)
+        numbers.push(own)
+        key = key.wrapping_mul(257).wrapping_add(own + 1)
+    }
+    if inks <= 7 && known.get_cloned(key) is .Some(color) { return color }
+    let most = ((1u64 << std.num.min(form.bits, 8)) - 1).to_f64()
+    let ins: Vec<f64> = [between(numbers[k].to_f64(), 0.0, most, form.decode[2 * k], form.decode[2 * k + 1]) for k in 0..inks]
+    let color = packed(d.color(form.space ?? GRAY, ins, 0), 1.0)
+    if inks <= 7 {
+        if known.len() >= 65_536 { known.clear() }
+        known.insert(key, color)
+    }
+    color
+}
+
+priv fn read_jpeg(bytes: Vec<u8>, step: u64) -> Option<Print> {
+    let scale: u32 = if step >= 8 { 1 } else if step >= 4 { 2 } else if step >= 2 { 4 } else { 8 }
+    let own = (try image.jpeg_decode_with(bytes, image.Caps { max_pixels: 100_000_000 }, image.JpegOptions { scale })).ok()?
+    .Some(Print { w: own.w.to_u64(), h: own.h.to_u64(), canvas: svg.Canvas { width: own.w.to_u64(), height: own.h.to_u64(), pixels: own.pixels } })
+}
+
+priv fn Document.cover_print(mut d: Document, mut print: Print, value: Obj, resources: Obj, across: f64, down: f64) {
+    let soft = d.under(value, "SMask")
+    let hard = if soft is .Stream { .. } { Obj.Null } else { d.under(value, "Mask") }
+    let mask = if soft is .Stream { .. } { soft } else { hard }
+    if !(mask is .Stream { .. }) { return d.hide_colors(mut print, value, hard, resources) }
+    let .Some(form) = d.print_form(mask, resources) else { return }
+    let step = step_for(form, across, down)
+    let data = d.decoded(mask)
+    let cover: Option<Print> = match data.form {
+        .Plain => d.read_print(data.bytes, form, step, WHITE)
+        .Jpeg => d.show_photo(data, form, step, WHITE)
+        .Jpeg2000 => d.read_jpeg2000(data.bytes, mask, form, step, WHITE)
+        _ => .None
+    }
+    let own = cover ?? return
+    if own.w * own.h > print.w * print.h { print = widened_print(print, own.w, own.h) }
+    let is_hard = form.space is .None
+    for y in 0..print.h {
+        for x in 0..print.w {
+            let from = 4 * ((y * own.h / print.h) * own.w + x * own.w / print.w)
+            let open = if is_hard { own.canvas.pixels[from + 3].to_u32() } else { own.canvas.pixels[from].to_u32() }
+            if open == 255 { continue }
+            let at = 4 * (y * print.w + x)
+            let px = std.bytes.load_u32_le(print.canvas.pixels.view_of(), at)
+            set_point(mut print.canvas.pixels, at, faded(px, open))
+        }
+    }
+}
+
+priv fn widened_print(print: Print, w: u64, h: u64) -> Print {
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let px = std.bytes.load_u32_le(print.canvas.pixels.view_of(), 4 * ((y * print.h / h) * print.w + x * print.w / w))
+            set_point(mut pixels, 4 * (y * w + x), px)
+        }
+    }
+    Print { w, h, canvas: svg.Canvas { width: w, height: h, pixels } }
+}
+
+priv fn Document.hide_colors(mut d: Document, mut print: Print, value: Obj, ranges: Obj, resources: Obj) {
+    if !(ranges is .List(_)) { return }
+    let limits = d.numbers_of(ranges)
+    let .Some(form) = d.print_form(value, resources) else { return }
+    let data = d.decoded(value)
+    let inks = if form.space is .Some(space) { d.inks_of(space) } else { 1 }
+    if data.form != .Plain || print.w != form.w || print.h != form.h || limits.len() < 2 * inks || form.bits > 8 { return }
+    let line = (form.w * inks * form.bits + 7) / 8
+    for y in 0..form.h {
+        if (y + 1) * line > data.bytes.len() { break }
+        let own: [u8] = data.bytes[y * line..(y + 1) * line]
+        for x in 0..form.w {
+            let is_hidden = true
+            for k in 0..inks {
+                let n = number_in(own, x * inks + k, form.bits).to_f64()
+                if n < limits[2 * k] || n > limits[2 * k + 1] { is_hidden = false }
+            }
+            if is_hidden { set_point(mut print.canvas.pixels, 4 * (y * form.w + x), 0) }
+        }
+    }
+}
+
+priv fn Brush.lay_print(mut b: Brush, print: Print, s: State) {
+    let square = path_of_box(Box { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
+    let area = area_of(square, s.way).meet(s.clip.area).meet(b.layers[b.top()].area)
+    if area.is_empty() || !b.spend(area) { return }
+    let whole = svg.tf_mul(s.way, svg.Transform { a: 1.0 / print.w.to_f64(), b: 0.0, c: 0.0, d: -1.0 / print.h.to_f64(), e: 0.0, f: 1.0 })
+    let .Some(back) = whole.invert() else { return }
+    let .Some(sheet) = blank_canvas(area) else { return }
+    let is_straight = std.f64.abs(back.b) + std.f64.abs(back.c) < 1.0e-6 || std.f64.abs(back.a) + std.f64.abs(back.d) < 1.0e-6
+    if !is_straight { svg.raster_fill_solid(mut sheet, square, onto(s.way, area), .NonZero, 0xFFFF_FFFF, mut b.scratch) }
+    let is_larger = std.f64.abs(back.a) + std.f64.abs(back.c) < 0.999
+    for y in 0..area.h() {
+        for x in 0..area.w() {
+            let at = 4 * (y * area.w() + x)
+            let open = if is_straight { 255u32 } else { sheet.pixels[at + 3].to_u32() }
+            if open == 0 { continue }
+            let from = back.apply((area.x0 + x.to_i64()).to_f64() + 0.5, (area.y0 + y.to_i64()).to_f64() + 0.5)
+            let px = print.point(from.x, from.y, is_larger)
+            set_point(mut sheet.pixels, at, if open == 255 { px } else { faded(px, open) })
+        }
+    }
+    b.lay(Layer { canvas: sheet, area }, s.clip, Coat { color: BLACK, alpha: s.fill.alpha, blend: s.blend, soft: s.soft, curve: s.curve })
+}
+
+priv fn Print.point(p: Print, x: f64, y: f64, is_larger: bool) -> u32 {
+    let (w, h) = ((p.w - 1).to_f64(), (p.h - 1).to_f64())
+    let (u, v) = (held(x - 0.5, 0.0, w), held(y - 0.5, 0.0, h))
+    if is_larger && p.w * p.h <= 4_096 { return p.load(held(x, 0.0, w).to_u64(), held(y, 0.0, h).to_u64()) }
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (fx, fy) = (((u - i.to_f64()) * 256.0).to_u32(), ((v - j.to_f64()) * 256.0).to_u32())
+    let (a, c) = (p.load(i, j), p.load(std.num.min(i + 1, p.w - 1), j))
+    if fy == 0 { return mixed(a, c, fx) }
+    let below = std.num.min(j + 1, p.h - 1)
+    mixed(mixed(a, c, fx), mixed(p.load(i, below), p.load(std.num.min(i + 1, p.w - 1), below), fx), fy)
+}
+
+priv fn Print.load(p: Print, x: u64, y: u64) -> u32 { std.bytes.load_u32_le(p.canvas.pixels.view_of(), 4 * (y * p.w + x)) }
+
+priv fn mixed(a: u32, b: u32, share: u32) -> u32 {
+    if a == b || share == 0 { return a }
+    let low = ((a & 0x00FF_00FF) * (256 - share) + (b & 0x00FF_00FF) * share) >> 8
+    let high = ((a >> 8) & 0x00FF_00FF) * (256 - share) + ((b >> 8) & 0x00FF_00FF) * share
+    (low & 0x00FF_00FF) | (high & 0xFF00_FF00)
+}

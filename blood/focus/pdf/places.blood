@@ -1,0 +1,213 @@
+namespace focus.pdf
+
+@derive(Copy, Eq, Show)
+pub struct Spot { pub page: u64, pub top: Option<f32> }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub level: u8
+    pub name: str
+    pub spot: Option<Spot>
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    Place(Spot)
+    Address(str)
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub target: Target
+}
+
+priv const MOST_ENTRIES: u64 = 10_000
+priv const DEEPEST_ENTRY: u64 = 32
+priv const MOST_LINKS: u64 = 10_000
+priv const LONGEST_ADDRESS: u64 = 8_192
+
+pub fn Document.outline(mut d: Document) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let top = d.under(d.root, "Outlines")
+    let numbers = d.page_numbers()
+    let seen = Set.new()
+    let todo: Vec<(Obj, u64)> = [(d.heap.under(top, "First"), 1)]
+    while todo.try_pop() is .Some((link, level)) {
+        if out.len() == MOST_ENTRIES { break }
+        if link is .Link(number) && !seen.insert(number) { continue }
+        let item = d.follow(link)
+        if !(item is .Dict(_)) { continue }
+        let title = d.words_of(d.under(item, "Title"))
+        out.push(Entry { level: std.num.min(level, 6).to_u8(), name: squeezed(title), spot: d.spot_of(item, numbers) })
+        todo.push((d.heap.under(item, "Next"), level))
+        if level < DEEPEST_ENTRY { todo.push((d.heap.under(item, "First"), level + 1)) }
+    }
+    out
+}
+
+priv fn squeezed(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+pub fn Document.links(mut d: Document, page: u64) -> Vec<Link> {
+    let .Some(leaf) = d.leaves.get_cloned(page) else { return [] }
+    let out: Vec<Link> = []
+    let numbers = d.page_numbers()
+    let way = way_of(leaf, 1.0)
+    let list = d.under(leaf.dict, "Annots")
+    if list is .Null { return [] }
+    for one in d.values_of(list) {
+        if out.len() == MOST_LINKS { break }
+        if !d.is_under(one, "Subtype", "Link") { continue }
+        let rect = d.under(one, "Rect")
+        let .Some(box) = d.box_of(rect) else { continue }
+        let target: Target = if d.address_of(one) is .Some(address) { .Address(address) } else if d.spot_of(one, numbers) is .Some(spot) { .Place(spot) } else { continue }
+        let (a, b) = (way.apply(box.x0, box.y0), way.apply(box.x1, box.y1))
+        out.push(Link { x: std.f64.min(a.x, b.x).to_f32(), y: std.f64.min(a.y, b.y).to_f32(), w: std.f64.abs(a.x - b.x).to_f32(), h: std.f64.abs(a.y - b.y).to_f32(), target })
+    }
+    out
+}
+
+priv fn Document.page_numbers(d: Document) -> Map<u32, u64> {
+    let out = Map.new()
+    for i in 0..d.leaves.len() { out.insert(d.leaves[i].number, i) }
+    out
+}
+
+priv fn Document.address_of(mut d: Document, link: Obj) -> Option<str> {
+    let action = d.under(link, "A")
+    if !d.is_under(action, "S", "URI") { return .None }
+    let .Text(text) = d.under(action, "URI") else { return .None }
+    let bytes = d.heap.text(text)
+    if bytes.is_empty() || bytes.len() > LONGEST_ADDRESS { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn Document.spot_of(mut d: Document, from: Obj, numbers: Map<u32, u64>) -> Option<Spot> {
+    let place = d.under(from, "Dest")
+    if place is .Null {
+        let action = d.under(from, "A")
+        if !d.is_under(action, "S", "GoTo") { return .None }
+        place = d.under(action, "D")
+    }
+    for _ in 0..4 {
+        place = match place {
+            .Name(name) | .Text(name) => d.named(d.heap.text(name).to_vec())
+            .Dict(_) => d.under(place, "D")
+            .List(cut) => return d.exact_spot(cut, numbers)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn Document.named(mut d: Document, name: Vec<u8>) -> Obj {
+    let old = d.under(d.root, "Dests")
+    if old is .Dict(cut) {
+        for i in cut.from.to_u64()..cut.to.to_u64() {
+            let pair = d.heap.pairs[i]
+            if std.bytes.eq(d.heap.text(pair.key), name) { return d.follow(pair.value) }
+        }
+    }
+    let names = d.under(d.root, "Names")
+    let todo: Vec<Obj> = [d.under(names, "Dests")]
+    let steps: u64 = 0
+    while todo.try_pop() is .Some(node) {
+        steps += 1
+        if steps > MOST_PAGES { break }
+        let own = d.under(node, "Names")
+        if own is .List(cut) {
+            for i in 0..cut.len() / 2 {
+                let at = cut.from.to_u64() + 2 * i
+                if d.follow(d.heap.list[at]) is .Text(text) && std.bytes.eq(d.heap.text(text), name) { return d.follow(d.heap.list[at + 1]) }
+            }
+        }
+        let kids = d.under(node, "Kids")
+        if !(kids is .Null) { for kid in d.values_of(kids) { if d.may_have(kid, name) { todo.push(kid) } } }
+    }
+    .Null
+}
+
+priv fn Document.may_have(mut d: Document, node: Obj, name: Vec<u8>) -> bool {
+    let limits = d.under(node, "Limits")
+    if limits is .Null { return true }
+    let ends = d.values_of(limits)
+    if ends.len() < 2 { return true }
+    let (.Text(first), .Text(last)) = (ends[0], ends[1]) else { return true }
+    std.bytes.cmp(d.heap.text(first), name) != .Greater && std.bytes.cmp(name, d.heap.text(last)) != .Greater
+}
+
+priv fn Document.exact_spot(mut d: Document, list: Cut, numbers: Map<u32, u64>) -> Option<Spot> {
+    if list.len() == 0 { return .None }
+    let at = list.from.to_u64()
+    let page = match d.heap.list[at] {
+        .Link(number) => numbers.get_cloned(number)?
+        .Number(own) => if own >= 0.0 && own < d.leaves.len().to_f64() { own.to_u64() } else { return .None }
+        _ => return .None
+    }
+    let words: Vec<Obj> = [d.follow(d.heap.list[at + i]) for i in 1..std.num.min(list.len(), 5)]
+    let way = if words.get_view(0) is .Some(.Name(name)) { ascii_of(d.heap.text(name)) } else { "" }
+    let which: u64 = match way {
+        "XYZ" => 2
+        "FitH" | "FitBH" => 1
+        "FitR" => 4
+        _ => return .Some(Spot { page, top: .None })
+    }
+    let .Some(.Number(y)) = words.get_cloned(which) else { return .Some(Spot { page, top: .None }) }
+    let leaf = d.leaves[page]
+    if leaf.quarters % 2 == 1 { return .Some(Spot { page, top: .None }) }
+    let there = way_of(leaf, 1.0).apply(leaf.box.x0, y).y.to_f32()
+    .Some(Spot { page, top: .Some(std.f32.max(std.f32.min(there, d.page_size(page).h), 0.0)) })
+}
+
+priv fn Document.words_of(d: Document, value: Obj) -> str {
+    let .Text(text) = value else { return "" }
+    let bytes = d.heap.text(text)
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF { return utf16_words(bytes[2..], .High) }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE { return utf16_words(bytes[2..], .Low) }
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { return std.text.from_utf8_lossy(bytes[3..]) }
+    let out = std.text.with_capacity(bytes.len())
+    for b in bytes { out.push_char(doc_letter(b)) }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum First { High, Low }
+
+priv fn utf16_words(bytes: [u8], first: First) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    let held: Option<u32> = .None
+    for i in 0..bytes.len() / 2 {
+        let (a, b) = (bytes[2 * i].to_u32(), bytes[2 * i + 1].to_u32())
+        let unit = if first == .High { a * 256 + b } else { b * 256 + a }
+        if unit >= 0xD800 && unit < 0xDC00 {
+            held = .Some(unit)
+            continue
+        }
+        if unit >= 0xDC00 && unit < 0xE000 {
+            if std.mem.take(mut held) is .Some(high) { out.push_char(letter(0x1_0000 + (high - 0xD800) * 1_024 + unit - 0xDC00)) }
+            continue
+        }
+        held = .None
+        if unit != 0x1B { out.push_char(letter(unit)) }
+    }
+    out
+}
+
+priv fn letter(code: u32) -> std.text.Char { std.text.Char.check(code) ?? std.text.Char(0xFFFD) }
+
+priv fn doc_letter(b: u8) -> std.text.Char {
+    match b {
+        _ if b >= 24 && b <= 31 => letter(ACCENTS[(b - 24).to_u64()])
+        _ if b >= 128 && b <= 160 => letter(SIGNS[(b - 128).to_u64()])
+        _ => letter(b.to_u32())
+    }
+}
+
+priv const ACCENTS: [u32; 8] = [0x2D8, 0x2C7, 0x2C6, 0x2D9, 0x2DD, 0x2DB, 0x2DA, 0x2DC]
+priv const SIGNS: [u32; 33] = [
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192, 0x2044, 0x2039, 0x203A, 0x2212, 0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019
+    0x201A, 0x2122, 0xFB01, 0xFB02, 0x141, 0x152, 0x160, 0x178, 0x17D, 0x131, 0x142, 0x153, 0x161, 0x17E, 0xFFFD, 0x20AC
+]

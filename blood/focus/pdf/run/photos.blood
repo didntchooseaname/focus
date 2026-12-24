@@ -1,0 +1,451 @@
+namespace focus.pdf
+
+priv struct Photo { priv w: u64, priv h: u64, priv inks: u64, priv bytes: Vec<u8> }
+
+pub struct Plane {
+    priv id: u8
+    priv across: u64
+    priv down: u64
+    priv table: u64
+    priv wide: u64
+    priv high: u64
+    priv parts: Vec<i16>
+    priv last: i64 = 0
+    priv dc: u64 = 0
+    priv ac: u64 = 0
+}
+
+priv struct LetterCode {
+    priv quick: Vec<u16> = Vec.filled(512, 0)
+    priv limits: [u64; 17] = [0; 17]
+    priv shifts: [i64; 17] = [0; 17]
+    priv values: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct Flow { priv at: u64, priv held: u64 = 0, priv count: u64 = 0, priv is_over: bool = false, priv lacking: u64 = 0 }
+
+@derive(Copy)
+priv struct Scan { priv from: u64 = 0, priv to: u64 = 63, priv high: u64 = 0, priv low: u64 = 0 }
+
+pub struct Camera {
+    priv w: u64 = 0
+    priv h: u64 = 0
+    priv wide: u64 = 1
+    priv high: u64 = 1
+    priv planes: Vec<Plane> = []
+    priv tables: Vec<Vec<i64>> = plain_tables()
+    priv dcs: Vec<LetterCode> = no_codes()
+    priv acs: Vec<LetterCode> = no_codes()
+    priv interval: u64 = 0
+    priv adobe: Option<u64> = .None
+    priv has_steps: bool = false
+}
+
+priv fn plain_tables() -> Vec<Vec<i64>> { [Vec.filled(64, 1) for _ in 0..4] }
+
+priv fn no_codes() -> Vec<LetterCode> { [LetterCode {} for _ in 0..4] }
+
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+priv const MOST_WAVE_PARTS: u64 = 120_000_000
+priv const BLOCKS_OF_BYTE: u64 = 64
+priv const MOST_SCANS: u64 = 200
+priv const SPENT: u64 = 16
+
+priv fn read_photo(data: [u8], hint: Option<u64>) -> Option<Photo> {
+    let c = Camera {}
+    let (at, scans) = (0u64, 0u64)
+    while at + 4 <= data.len() && scans < MOST_SCANS {
+        if data[at] != 255 || data[at + 1] is 0 | 255 {
+            at += 1
+            continue
+        }
+        let mark = data[at + 1]
+        at += 2
+        if mark == 0xD9 { break }
+        if mark == 1 || mark >= 0xD0 && mark <= 0xD8 { continue }
+        let end = std.num.min(at + std.num.max(u16_in(data, at, data.len()), 2), data.len())
+        let own: [u8] = data[std.num.min(at + 2, end)..end]
+        match mark {
+            0xC0 | 0xC1 | 0xC2 => {
+                if c.planes.is_empty() && !c.read_frame(own, data.len()) { return .None }
+                c.has_steps = mark == 0xC2
+            }
+            0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF => return .None
+            0xC4 => c.read_codes(own)
+            0xDB => c.read_tables(own)
+            0xDD => c.interval = u16_in(own, 0, own.len())
+            0xEE => if own.len() >= 12 && is_at(own, 0, "Adobe") { c.adobe = .Some(own[11].to_u64()) }
+            0xDA => {
+                scans += 1
+                end = c.read_scan(data, own, end)
+            }
+            _ => {}
+        }
+        at = end
+    }
+    if c.planes.is_empty() || scans == 0 { .None } else { .Some(c.photo(hint)) }
+}
+
+pub fn Camera.read_frame(mut c: Camera, own: [u8], size: u64) -> bool {
+    if own.len() < 6 || own[0] != 8 { return false }
+    let count = own[5].to_u64()
+    if !(count is 1 | 3 | 4) || own.len() < 6 + 3 * count { return false }
+    c.h = u16_in(own, 1, own.len())
+    c.w = u16_in(own, 3, own.len())
+    if c.w == 0 || c.h == 0 { return false }
+    for k in 0..count {
+        let both = own[7 + 3 * k].to_u64()
+        let (across, down) = (both >> 4, both & 15)
+        if across == 0 || across > 4 || down == 0 || down > 4 { return false }
+        c.wide = std.num.max(c.wide, across)
+        c.high = std.num.max(c.high, down)
+    }
+    let (columns, rows) = ((c.w + 8 * c.wide - 1) / (8 * c.wide), (c.h + 8 * c.high - 1) / (8 * c.high))
+    let blocks: u64 = 0
+    for k in 0..count { blocks += columns * rows * (own[7 + 3 * k].to_u64() >> 4) * (own[7 + 3 * k].to_u64() & 15) }
+    if blocks * 64 > MOST_WAVE_PARTS || blocks > size * BLOCKS_OF_BYTE { return false }
+    for k in 0..count {
+        let (across, down) = (own[7 + 3 * k].to_u64() >> 4, own[7 + 3 * k].to_u64() & 15)
+        let (wide, high) = (columns * across, rows * down)
+        c.planes.push(Plane { id: own[6 + 3 * k], across, down, table: own[8 + 3 * k].to_u64() & 3, wide, high, parts: Vec.filled(wide * high * 64, 0) })
+    }
+    true
+}
+
+pub fn Camera.read_tables(mut c: Camera, own: [u8]) {
+    let at: u64 = 0
+    while at < own.len() {
+        let (size, which) = (if own[at] >> 4 == 0 { 1u64 } else { 2 }, own[at].to_u64() & 3)
+        at += 1
+        if at + 64 * size > own.len() { return }
+        for i in 0u64..64 { c.tables[which][ZIGZAG[i].to_u64()] = (if size == 1 { own[at + i].to_u64() } else { u16_in(own, at + 2 * i, own.len()) }).to_i64() }
+        at += 64 * size
+    }
+}
+
+pub fn Camera.read_codes(mut c: Camera, own: [u8]) {
+    let at: u64 = 0
+    while at + 17 <= own.len() {
+        let (is_ac, which) = (own[at] >> 4 != 0, own[at].to_u64() & 3)
+        let counts: [u8] = own[at + 1..at + 17]
+        let total: u64 = 0
+        for one in counts { total += one.to_u64() }
+        at += 17
+        if total > 256 || at + total > own.len() { return }
+        let code = letter_code(counts, own[at..at + total]) ?? return
+        if is_ac { c.acs[which] = code } else { c.dcs[which] = code }
+        at += total
+    }
+}
+
+priv fn letter_code(counts: [u8], values: [u8]) -> Option<LetterCode> {
+    let out = LetterCode { values: values.to_vec() }
+    let (code, k) = (0u64, 0u64)
+    for size in 1u64..=16 {
+        let count = counts[size - 1].to_u64()
+        if code + count > 1u64 << size { return .None }
+        out.shifts[size] = k.to_i64() - code.to_i64()
+        if size <= 9 {
+            for i in 0..count {
+                let first = (code + i) << (9 - size)
+                for q in first..first + (1u64 << (9 - size)) { out.quick[q] = (size * 256 + values[k + i].to_u64()).to_u16() }
+            }
+        }
+        code += count
+        k += count
+        out.limits[size] = code << (16 - size)
+        code *= 2
+    }
+    .Some(out)
+}
+
+pub fn Flow.fill(mut f: Flow, data: [u8]) {
+    while f.count <= 48 {
+        let byte: u64 = 0
+        if !f.is_over {
+            let own: u8 = if f.at < data.len() { data[f.at] } else { 255 }
+            let next: u8 = if f.at + 1 < data.len() { data[f.at + 1] } else { 1 }
+            if own != 255 {
+                byte = own.to_u64()
+                f.at += 1
+            } else if next == 0 {
+                byte = 255
+                f.at += 2
+            } else if next == 255 {
+                f.at += 1
+                continue
+            } else { f.is_over = true }
+        }
+        if f.is_over { f.lacking += 1 }
+        f.held = f.held * 256 + byte
+        f.count += 8
+    }
+}
+
+pub fn Flow.drop(mut f: Flow, n: u64) {
+    f.count -= n
+    f.held &= (1u64 << f.count) - 1
+}
+
+pub fn Flow.bits(mut f: Flow, data: [u8], n: u64) -> i64 {
+    if n == 0 { return 0 }
+    if f.count < n { f.fill(data) }
+    let out = f.held >> (f.count - n)
+    f.drop(n)
+    out.to_i64()
+}
+
+priv fn power(n: u64) -> i64 { (1u64 << n).to_i64() }
+
+pub fn Flow.number(mut f: Flow, data: [u8], n: u64) -> i64 {
+    if n == 0 { return 0 }
+    let own = f.bits(data, n)
+    if own < power(n - 1) { own - power(n) + 1 } else { own }
+}
+
+pub fn Flow.letter(mut f: Flow, data: [u8], code: LetterCode) -> u64 {
+    if f.count < 16 { f.fill(data) }
+    let next = (f.held >> (f.count - 16)) & 65_535
+    let quick = code.quick[next >> 7].to_u64()
+    if quick != 0 {
+        f.drop(quick >> 8)
+        return quick & 255
+    }
+    for size in 10u64..=16 {
+        if next >= code.limits[size] { continue }
+        f.drop(size)
+        let place = (next >> (16 - size)).to_i64() + code.shifts[size]
+        return if place >= 0 && place.to_u64() < code.values.len() { code.values[place.to_u64()].to_u64() } else { 0 }
+    }
+    f.lacking = SPENT
+    0
+}
+
+pub fn Flow.next_part(mut f: Flow, data: [u8]) -> bool {
+    let at = f.at
+    while at + 1 < data.len() && (data[at] != 255 || data[at + 1] is 0 | 255) { at += 1 }
+    let is_part = at + 1 < data.len() && data[at + 1] >= 0xD0 && data[at + 1] <= 0xD7
+    f = Flow { at: if is_part { at + 2 } else { at } }
+    is_part
+}
+
+pub fn Camera.read_scan(mut c: Camera, data: [u8], own: [u8], start: u64) -> u64 {
+    let count = if own.is_empty() { 0 } else { own[0].to_u64() }
+    if count == 0 || count > 4 || own.len() < 4 + 2 * count { return start }
+    let picked: Vec<u64> = []
+    for k in 0..count {
+        let place = c.planes.find_index({ plane => plane.id == own[1 + 2 * k] }) ?? return start
+        if picked.contains(place) { return start }
+        c.planes[place].dc = (own[2 + 2 * k].to_u64() >> 4) & 3
+        c.planes[place].ac = own[2 + 2 * k].to_u64() & 3
+        c.planes[place].last = 0
+        picked.push(place)
+    }
+    let both = own[3 + 2 * count].to_u64()
+    let s = if c.has_steps { Scan { from: own[1 + 2 * count].to_u64(), to: own[2 + 2 * count].to_u64(), high: both >> 4, low: both & 15 } } else { Scan {} }
+    if s.from > s.to || s.to > 63 || s.low > 13 || s.from > 0 && count > 1 { return start }
+    let lone = picked[0]
+    let is_lone = count == 1
+    let (wide, high) = if is_lone {
+        ((c.w * c.planes[lone].across + 8 * c.wide - 1) / (8 * c.wide), (c.h * c.planes[lone].down + 8 * c.high - 1) / (8 * c.high))
+    } else { (c.planes[lone].wide / c.planes[lone].across, c.planes[lone].high / c.planes[lone].down) }
+    let (f, rest) = (Flow { at: start }, 0u64)
+    for unit in 0..wide * high {
+        if f.lacking >= SPENT { break }
+        if c.interval > 0 && unit > 0 && unit % c.interval == 0 {
+            if !f.next_part(data) { break }
+            for k in picked { c.planes[k].last = 0 }
+            rest = 0
+        }
+        for k in picked {
+            let (across, down): (u64, u64) = if is_lone { (1, 1) } else { (c.planes[k].across, c.planes[k].down) }
+            let (dc, ac) = (c.planes[k].dc, c.planes[k].ac)
+            for y in 0..down {
+                for x in 0..across {
+                    let block = (unit / wide * down + y) * c.planes[k].wide + unit % wide * across + x
+                    c.planes[k].read_block(mut f, data, c.dcs[dc], c.acs[ac], s, mut rest, 64 * block)
+                }
+            }
+        }
+    }
+    f.at
+}
+
+priv fn kept(value: i64) -> i16 { std.num.clamp(value, -32_768, 32_767).to_i16() }
+
+pub fn Plane.read_block(mut p: Plane, mut f: Flow, data: [u8], dc: LetterCode, ac: LetterCode, s: Scan, mut rest: u64, at: u64) {
+    let unit = power(s.low)
+    if s.from == 0 {
+        if s.high == 0 {
+            let size = std.num.min(f.letter(data, dc), 15)
+            p.last = std.num.clamp(p.last + f.number(data, size), -32_768, 32_767)
+            p.parts[at] = kept(p.last * unit)
+        } else if f.bits(data, 1) == 1 { p.parts[at] = kept(p.parts[at].to_i64() + unit) }
+        if s.to == 0 { return }
+    }
+    if s.high == 0 { p.read_first(mut f, data, ac, s, mut rest, at) } else { p.read_again(mut f, data, ac, s, mut rest, at) }
+}
+
+pub fn Plane.read_first(mut p: Plane, mut f: Flow, data: [u8], ac: LetterCode, s: Scan, mut rest: u64, at: u64) {
+    if rest > 0 {
+        rest -= 1
+        return
+    }
+    let k = std.num.max(s.from, 1)
+    while k <= s.to {
+        let own = f.letter(data, ac)
+        let (run, size) = (own >> 4, own & 15)
+        if size == 0 {
+            if run < 15 {
+                rest = (1u64 << run) + f.bits(data, run).to_u64() - 1
+                return
+            }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { return }
+        p.parts[at + ZIGZAG[k].to_u64()] = kept(f.number(data, size) * power(s.low))
+        k += 1
+    }
+}
+
+pub fn Plane.sharpen(mut p: Plane, mut f: Flow, data: [u8], unit: i64, at: u64) {
+    let own = p.parts[at].to_i64()
+    let is_set = (if own < 0 { 0 - own } else { own }) & unit != 0
+    if f.bits(data, 1) == 1 && !is_set { p.parts[at] = kept(if own < 0 { own - unit } else { own + unit }) }
+}
+
+pub fn Plane.read_again(mut p: Plane, mut f: Flow, data: [u8], ac: LetterCode, s: Scan, mut rest: u64, at: u64) {
+    let unit = power(s.low)
+    let k = std.num.max(s.from, 1)
+    while rest == 0 && k <= s.to {
+        let own = f.letter(data, ac)
+        let (run, size) = (own >> 4, own & 15)
+        if size == 0 && run < 15 {
+            rest = (1u64 << run) + f.bits(data, run).to_u64()
+            break
+        }
+        let value: i64 = if size == 0 { 0 } else if f.bits(data, 1) == 1 { unit } else { 0 - unit }
+        while k <= s.to {
+            let there = at + ZIGZAG[k].to_u64()
+            k += 1
+            if p.parts[there] != 0 {
+                p.sharpen(mut f, data, unit, there)
+                continue
+            }
+            if run == 0 {
+                if value != 0 { p.parts[there] = kept(value) }
+                break
+            }
+            run -= 1
+        }
+    }
+    if rest == 0 { return }
+    while k <= s.to {
+        let there = at + ZIGZAG[k].to_u64()
+        if p.parts[there] != 0 { p.sharpen(mut f, data, unit, there) }
+        k += 1
+    }
+    rest -= 1
+}
+
+priv fn waves(s: [i64; 8], more: i64, by: i64) -> [i64; 8] {
+    let half = (s[2] + s[6]) * 2_217
+    let (low, high) = (half - s[6] * 7_567, half + s[2] * 3_135)
+    let (sum, gap) = ((s[0] + s[4]) * 4_096 + more, (s[0] - s[4]) * 4_096 + more)
+    let (a, b, c, d) = (sum + high, gap + low, gap - low, sum - high)
+    let all = (s[7] + s[3] + s[5] + s[1]) * 4_816
+    let (p, q) = (all - (s[7] + s[1]) * 3_685, all - (s[5] + s[3]) * 10_497)
+    let (u, v) = ((s[7] + s[3]) * 8_034, (s[5] + s[1]) * 1_597)
+    let (e, g, h, i) = (s[1] * 6_149 + p - v, s[3] * 12_586 + q - u, s[5] * 8_410 + q - v, s[7] * 1_223 + p - u)
+    [(a + e) >> by, (b + g) >> by, (c + h) >> by, (d + i) >> by, (d - i) >> by, (c - h) >> by, (b - g) >> by, (a - e) >> by]
+}
+
+priv fn light_byte(value: i64) -> u8 { std.num.clamp(value, 0, 255).to_u8() }
+
+pub fn Plane.lights(p: Plane, table: Vec<i64>) -> Vec<u8> {
+    let line = 8 * p.wide
+    let out: Vec<u8> = Vec.filled(line * 8 * p.high, 0)
+    for block in 0..p.wide * p.high {
+        let corner = block / p.wide * 8 * line + block % p.wide * 8
+        let work: [i64; 64] = [0; 64]
+        let is_flat = true
+        for i in 0u64..64 {
+            let own = p.parts[64 * block + i]
+            if own == 0 { continue }
+            work[i] = own.to_i64() * table[i]
+            if i > 0 { is_flat = false }
+        }
+        if is_flat {
+            let one = light_byte(((work[0] + 4) >> 3) + 128)
+            for y in 0u64..8 { for x in 0u64..8 { out[corner + y * line + x] = one } }
+            continue
+        }
+        for x in 0u64..8 {
+            let own = waves([work[x], work[x + 8], work[x + 16], work[x + 24], work[x + 32], work[x + 40], work[x + 48], work[x + 56]], 512, 10)
+            for y in 0u64..8 { work[8 * y + x] = own[y] }
+        }
+        for y in 0u64..8 {
+            let own = waves([work[8 * y], work[8 * y + 1], work[8 * y + 2], work[8 * y + 3], work[8 * y + 4], work[8 * y + 5], work[8 * y + 6], work[8 * y + 7]], 16_842_752, 17)
+            for x in 0u64..8 { out[corner + y * line + x] = light_byte(own[x]) }
+        }
+    }
+    out
+}
+
+pub fn Camera.photo(mut c: Camera, hint: Option<u64>) -> Photo {
+    let inks = c.planes.len()
+    let bytes: Vec<u8> = Vec.filled(c.w * c.h * inks, 0)
+    for k in 0..inks {
+        let lights = c.planes[k].lights(c.tables[c.planes[k].table])
+        c.planes[k].parts = []
+        let (line, across, down) = (8 * c.planes[k].wide, c.planes[k].across, c.planes[k].down)
+        for y in 0..c.h {
+            let from = y * down / c.high * line
+            for x in 0..c.w { bytes[(y * c.w + x) * inks + k] = lights[from + (if across == c.wide { x } else { x * across / c.wide })] }
+        }
+    }
+    let is_named = inks == 3 && c.planes[0].id == 'R' && c.planes[1].id == 'G' && c.planes[2].id == 'B'
+    let is_turned = inks >= 3 && (c.adobe ?? hint ?? (if inks == 3 && !is_named { 1 } else { 0 })) != 0
+    if is_turned { for i in 0..c.w * c.h { turn_color(mut bytes, i * inks, inks == 4) } }
+    Photo { w: c.w, h: c.h, inks, bytes }
+}
+
+priv fn turn_color(mut bytes: Vec<u8>, at: u64, is_ink: bool) {
+    let (y, cb, cr) = (bytes[at].to_i64() * 65_536 + 32_768, bytes[at + 1].to_i64() - 128, bytes[at + 2].to_i64() - 128)
+    let own: [u8; 3] = [light_byte((y + 91_881 * cr) >> 16), light_byte((y - 22_554 * cb - 46_802 * cr) >> 16), light_byte((y + 116_130 * cb) >> 16)]
+    for k in 0u64..3 { bytes[at + k] = if is_ink { 255 - own[k] } else { own[k] } }
+}
+
+priv fn inks_of_photo(data: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 <= data.len() {
+        if data[at] != 255 || data[at + 1] is 0 | 1 | 255 || data[at + 1] >= 0xD0 && data[at + 1] <= 0xD8 {
+            at += 1
+            continue
+        }
+        if data[at + 1] is 0xC0 | 0xC1 | 0xC2 { return if at + 9 < data.len() { data[at + 9].to_u64() } else { 0 } }
+        if data[at + 1] is 0xD9 | 0xDA { return 0 }
+        at += 2 + u16_in(data, at + 2, data.len())
+    }
+    0
+}
+
+pub fn Document.show_photo(mut d: Document, data: Decoded, form: PrintForm, step: u64, ink: Color) -> Option<Print> {
+    let inks = inks_of_photo(data.bytes)
+    let hint = d.count_under(data.hints, "ColorTransform")
+    let is_usual = if form.space is .Some(space) { is_plain(form.decode) && (inks == 1 && space == GRAY || inks == 3 && space == RGB && hint is .None) } else { inks < 4 }
+    let usual: Option<Print> = if is_usual { read_jpeg(data.bytes, step) } else { .None }
+    if usual is .Some(own) { return .Some(own) }
+    let photo = read_photo(data.bytes, hint)?
+    let own = if form.space is .Some(space) && d.inks_of(space) == photo.inks { space } else if photo.inks == 1 { GRAY } else if photo.inks == 3 { RGB } else { CMYK }
+    let decode = if form.space == .Some(own) { form.decode.clone() } else { d.range_of(own) }
+    let rest = std.num.max(step * photo.w / form.w, 1)
+    d.read_print(photo.bytes, PrintForm { w: photo.w, h: photo.h, bits: 8, space: .Some(own), decode }, rest, ink)
+}

@@ -1,0 +1,123 @@
+namespace focus.pdf
+
+pub struct BitPen { priv bytes: Vec<u8> = [], priv held: u64 = 0, priv count: u64 = 0 }
+
+pub fn BitPen.put(mut p: BitPen, value: u64, count: u64) {
+    for i in 0..count {
+        p.held = p.held * 2 + ((value >> (count - 1 - i)) & 1)
+        p.count += 1
+        if p.count == 8 {
+            p.bytes.push(p.held.to_u8())
+            if p.held == 255 { p.bytes.push(0) }
+            p.held = 0
+            p.count = 0
+        }
+    }
+}
+
+priv fn push_part(mut out: Vec<u8>, mark: u8, own: [u8]) {
+    out.push_bytes([255, mark, ((own.len() + 2) / 256).to_u8(), ((own.len() + 2) % 256).to_u8()])
+    out.push_bytes(own)
+}
+
+@derive(Copy)
+priv enum Stages { Whole, InSteps }
+
+priv fn photo_of(inks: [u8], adobe: Option<u8>, stages: Stages) -> Vec<u8> {
+    let out: Vec<u8> = [255, 0xD8]
+    if adobe is .Some(turn) { push_part(mut out, 0xEE, ['A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, turn]) }
+    let table: Vec<u8> = Vec.filled(65, 8)
+    table[0] = 0
+    push_part(mut out, 0xDB, table)
+    let frame: Vec<u8> = [8, 0, 8, 0, 8, inks.len().to_u8()]
+    for k in 0..inks.len() { frame.push_bytes([(k + 1).to_u8(), 0x11, 0]) }
+    push_part(mut out, if stages is .InSteps { 0xC2 } else { 0xC0 }, frame)
+    push_part(mut out, 0xC4, [0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])
+    push_part(mut out, 0xC4, [0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let start: Vec<u8> = [inks.len().to_u8()]
+    for k in 0..inks.len() { start.push_bytes([(k + 1).to_u8(), 0]) }
+    let low: u64 = if stages is .InSteps { 1 } else { 0 }
+    start.push_bytes(if stages is .InSteps { [0, 0, 1] } else { [0, 63, 0] })
+    push_part(mut out, 0xDA, start)
+    let pen = BitPen {}
+    for ink in inks {
+        let value = (ink.to_i64() - 128) >> low.to_i64()
+        let size: u64 = 0
+        let high = if value < 0 { 0 - value } else { value }
+        while high >> size.to_i64() != 0 { size += 1 }
+        pen.put(size, 4)
+        pen.put((if value < 0 { value + (1u64 << size).to_i64() - 1 } else { value }).to_u64(), size)
+        if stages is .Whole { pen.put(0, 1) }
+    }
+    pen.put(127, 7)
+    out.push_bytes(pen.bytes)
+    if stages is .InSteps {
+        start.truncate(start.len() - 3)
+        start.push_bytes([0, 0, 0x10])
+        push_part(mut out, 0xDA, start)
+        let last = BitPen {}
+        for ink in inks { last.put(ink.to_u64() & 1, 1) }
+        last.put(127, 7)
+        out.push_bytes(last.bytes)
+    }
+    out.push_bytes([255, 0xD9])
+    out
+}
+
+priv fn first_inks(data: [u8], hint: Option<u64>) -> str {
+    let .Some(photo) = read_photo(data, hint) else { return "none" }
+    std.text.join(["${photo.bytes[k]}" for k in 0..photo.inks], " ")
+}
+
+test "a picture of a camera keeps its inks as they are" {
+    assert first_inks(photo_of([200, 30, 128, 255], .Some(0), .Whole), .None) == "200 30 128 255"
+    assert first_inks(photo_of([200, 30, 128, 255], .None, .Whole), .None) == "200 30 128 255"
+    assert first_inks(photo_of([201, 30, 129, 0], .None, .InSteps), .None) == "201 30 129 0"
+    assert first_inks(photo_of([77], .None, .Whole), .None) == "77"
+}
+
+test "the mark of Adobe and the hint say whether inks are turned into light and two colors" {
+    assert first_inks(photo_of([128, 128, 128, 9], .Some(2), .Whole), .None) == "127 127 127 9"
+    assert first_inks(photo_of([76, 85, 255], .None, .Whole), .None) == "254 0 0"
+    assert first_inks(photo_of([76, 85, 255], .Some(0), .Whole), .None) == "76 85 255"
+    assert first_inks(photo_of([76, 85, 255], .None, .Whole), .Some(0)) == "76 85 255"
+    assert first_inks(photo_of([76, 85, 255], .Some(1), .Whole), .Some(0)) == "254 0 0"
+}
+
+priv fn photo_shown(inks: [u8], adobe: Option<u8>, about: str) -> str {
+    let photo = photo_of(inks, adobe, .Whole)
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /XObject << /P 5 0 R >> >> >>"
+    let bodies: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page, "<< /Length 26 >>\nstream\n40 0 0 40 0 0 cm /P Do    \nendstream"
+        "<< /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 $about /Filter [/ASCIIHexDecode /DCTDecode] /Length ${2 * photo.len() + 1} >>\nstream\n${std.enc.hex_str(photo)}>\nendstream"
+    ]
+    let d = document_in(file_of(bodies))
+    let p = d.paint(0, Region { scale: 1.0, x: 0, y: 0, w: 40, h: 40 }) ?? Painted { w: 0, h: 0, pixels: [], lacks_pictures: false }
+    color_seen(p, 20, 20)
+}
+
+test "a picture of a camera has the colors of its space" {
+    let white = photo_shown([0, 0, 0, 0], .Some(0), "/ColorSpace /DeviceCMYK")
+    assert white == "ffffff"
+    assert photo_shown([255, 255, 255, 255], .Some(0), "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]") == white
+    assert photo_shown([255, 128, 128, 0], .Some(2), "/ColorSpace /DeviceCMYK") == white
+    assert photo_shown([255], .None, "/ColorSpace /DeviceGray /Decode [1 0]") == "000000"
+    assert photo_shown([255], .None, "/ColorSpace [/Indexed /DeviceRGB 255 <${"00ff00".repeat(256)}>]") == "00ff00"
+    assert photo_shown([255, 128, 128], .None, "/ColorSpace /DeviceRGB /Decode [1 0 1 0 1 0]") == "000000"
+    assert photo_shown([255, 128, 128], .None, "/ColorSpace /DeviceRGB") == "ffffff"
+}
+
+test "a picture of a camera that is damaged anywhere stops nothing" {
+    let opened: u64 = 0
+    for whole in [photo_of([200, 30, 128, 255], .Some(2), .Whole), photo_of([201, 30, 129], .None, .InSteps)] {
+        for at in 0..whole.len() {
+            if read_photo(whole[..at], .None) is .Some(_) { opened += 1 }
+            for value in [0u8, 1, 0x44, 0x7F, 0xFF] {
+                let data = whole.clone()
+                data[at] = value
+                if read_photo(data, .None) is .Some(_) { opened += 1 }
+            }
+        }
+    }
+    assert opened > 0
+}

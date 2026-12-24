@@ -1,0 +1,208 @@
+namespace focus.scans
+
+@derive(Copy)
+pub struct HeadReader {
+    priv bytes: [u8]
+    priv at: u64 = 0
+    priv held: u32 = 0
+    priv left: u32 = 0
+    priv after: u32 = 0
+}
+
+@inline
+pub fn HeadReader.bit(mut r: HeadReader) -> u32 {
+    if r.left == 0 {
+        let is_over = r.at >= r.bytes.len()
+        r.left = if r.held == 255 && !is_over { 7 } else { 8 }
+        r.held = if is_over { r.after } else { r.bytes[r.at].to_u32() }
+        r.at += 1
+    }
+    r.left -= 1
+    (r.held >> r.left) & 1
+}
+
+pub fn HeadReader.number(mut r: HeadReader, count: u64) -> u64 {
+    let value: u64 = 0
+    for _ in 0..count { value = (value << 1) | r.bit().to_u64() }
+    value
+}
+
+pub fn HeadReader.finish(mut r: HeadReader) {
+    if r.held == 255 { r.at += 1 }
+    r.held = 0
+    r.left = 0
+}
+
+priv fn read_pass_count(mut r: HeadReader) -> u64 {
+    if r.bit() == 0 { return 1 }
+    if r.bit() == 0 { return 2 }
+    let few = r.number(2)
+    if few < 3 { return 3 + few }
+    let more = r.number(5)
+    if more < 31 { 6 + more } else { 37 + r.number(7) }
+}
+
+@derive(Copy)
+priv struct PacketPlace { priv body: u64 = 0, priv packed: u64 = 0 }
+
+priv const MOST_EMPTY: u64 = 80
+priv const MOST_LENGTH_BITS: u64 = 32
+priv const MOST_PASSES: u64 = 256
+priv const FIRST_PLAIN_PASS: u64 = 10
+
+priv fn Tile.is_below(mut t: Tile, mut r: HeadReader, from: u64, size: (u64, u64), leaf: (u64, u64), limit: u32) -> bool {
+    let (w, h) = size
+    let (x, y) = leaf
+    let path: [u64; 32] = [0; 32]
+    let (start, depth): (u64, u64) = (from, 0)
+    while true {
+        path[depth & 31] = start + y * w + x
+        depth += 1
+        if w * h <= 1 || depth > 31 { break }
+        start += w * h
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        x /= 2
+        y /= 2
+    }
+    let low: u32 = 0
+    for i in 0..depth {
+        let node = path[depth - 1 - i]
+        low = std.num.max(low, t.nodes[node].low)
+        while low < limit && low < t.nodes[node].value { if r.bit() == 1 { t.nodes[node].value = low } else { low += 1 } }
+        t.nodes[node].low = low
+    }
+    t.nodes[path[0]].value < limit
+}
+
+priv fn passes_left(done: u64, flags: u64) -> u64 {
+    if flags & STYLE_ALL_END != 0 { return 1 }
+    if flags & STYLE_PLAIN_BITS == 0 { return MOST_PASSES }
+    if done < FIRST_PLAIN_PASS { FIRST_PLAIN_PASS - done } else if (done - FIRST_PLAIN_PASS) % 3 == 0 { 2 } else { 1 }
+}
+
+priv fn starts_at(done: u64, flags: u64) -> bool {
+    if done == 0 || flags & STYLE_ALL_END != 0 { return true }
+    flags & STYLE_PLAIN_BITS != 0 && done >= FIRST_PLAIN_PASS && (done - FIRST_PLAIN_PASS) % 3 != 1
+}
+
+priv fn Tile.add_chunks(mut t: Tile, mut r: HeadReader, which: u64, count: u64, flags: u64) -> bool {
+    let left = count
+    while left > 0 {
+        let own = t.blocks[which]
+        let done = own.passes.to_u64()
+        let passes = std.num.min(left, passes_left(done, flags))
+        let bits = own.length_bits.to_u64() + 63 - passes.leading_zeros()
+        if bits > MOST_LENGTH_BITS || done > MOST_PASSES { return false }
+        let place = t.chunks.len().to_u32()
+        t.chunks.push(Chunk { from: 0, size: r.number(bits).to_u32(), passes: passes.to_u32(), is_start: starts_at(done, flags) })
+        if own.last == NO_CHUNK { t.blocks[which].first = place } else { t.chunks[own.last].next = place }
+        t.blocks[which].last = place
+        t.blocks[which].passes += passes.to_u32()
+        left -= passes
+    }
+    true
+}
+
+priv fn Tile.read_head(mut t: Tile, mut r: HeadReader, own: Precinct, flags: u64) -> bool {
+    for i in own.first..own.first + own.cells {
+        let cell = t.cells[i]
+        let size = (cell.columns, cell.rows)
+        for y in 0..cell.rows {
+            for x in 0..cell.columns {
+                let which = cell.first + y * cell.columns + x
+                let is_new = !t.blocks[which].is_in
+                let has_more = if is_new { t.is_below(mut r, cell.inside, size, (x, y), own.layers.to_u32() + 1) } else { r.bit() == 1 }
+                if !has_more { continue }
+                if is_new {
+                    let empty: u64 = 0
+                    while !t.is_below(mut r, cell.empty, size, (x, y), empty.to_u32() + 1) {
+                        empty += 1
+                        if empty > MOST_EMPTY { return false }
+                    }
+                    t.blocks[which].empty = empty.to_u8()
+                    t.blocks[which].is_in = true
+                }
+                let count = read_pass_count(mut r)
+                while r.bit() == 1 {
+                    t.blocks[which].length_bits += 1
+                    if t.blocks[which].length_bits.to_u64() > MOST_LENGTH_BITS { return false }
+                }
+                if !t.add_chunks(mut r, which, count, flags) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn Tile.read_packet(mut t: Tile, body: [u8], packed: [u8], mut at: PacketPlace, which: u64, flags: u64) -> bool {
+    if number_at(body, at.body, 2) == MARK_PACKET { at.body += 6 }
+    let r = if packed.is_empty() { HeadReader { bytes: body, at: at.body } } else { HeadReader { bytes: packed, at: at.packed } }
+    if r.at >= r.bytes.len() { return false }
+    let first = t.chunks.len()
+    let is_good = r.bit() == 0 || t.read_head(mut r, t.precincts[which], flags)
+    r.finish()
+    if number_at(r.bytes, r.at, 2) == MARK_HEAD_END { r.at += 2 }
+    if packed.is_empty() { at.body = r.at } else { at.packed = r.at }
+    t.precincts[which].layers += 1
+    for i in first..t.chunks.len() {
+        let size = t.chunks[i].size.to_u64()
+        t.chunks[i].from = at.body
+        t.chunks[i].size = std.num.min(size, body.len() - std.num.min(at.body, body.len())).to_u32()
+        at.body += size
+    }
+    is_good && at.body <= body.len()
+}
+
+priv const MOST_VISITS: u64 = 16_777_216
+
+pub fn Tile.read_packets(mut t: Tile, facts: TileFacts, body: [u8], packed: [u8]) fails { Refusal } {
+    let turns: Vec<Turn> = if facts.turns.is_empty() { [Turn { order: facts.order }] } else { facts.turns.clone() }
+    if turns.len() * t.precincts.len() > std.num.max(MOST_VISITS, t.precincts.len()) { fail .TooLarge }
+    let at = PacketPlace {}
+    for turn in turns { if !t.read_turn(facts, turn, body, packed, mut at) { return } }
+}
+
+priv fn Tile.read_turn(mut t: Tile, facts: TileFacts, turn: Turn, body: [u8], packed: [u8], mut at: PacketPlace) -> bool {
+    let places: Vec<u64> = []
+    for i in 0..t.precincts.len() {
+        let own = t.precincts[i]
+        if own.level >= turn.level_from && own.level < turn.level_to && own.part >= turn.part_from && own.part < turn.part_to { places.push(i) }
+    }
+    std.slice.sort_by_key(mut places, { i => t.precincts[i].key(turn.order, i) })
+    let layers = std.num.min(turn.layer_to, facts.layers)
+    if turn.order >= 2 {
+        for i in places {
+            let flags = facts.styles[t.precincts[i].part].flags
+            while t.precincts[i].layers < layers { if !t.read_packet(body, packed, mut at, i, flags) { return false } }
+        }
+        return true
+    }
+    let from: u64 = 0
+    while from < places.len() {
+        let to = if turn.order == 0 { places.len() } else { t.end_of_level(places, from) }
+        for layer in 0..layers {
+            for k in from..to {
+                let i = places[k]
+                if t.precincts[i].layers == layer && !t.read_packet(body, packed, mut at, i, facts.styles[t.precincts[i].part].flags) { return false }
+            }
+        }
+        from = to
+    }
+    true
+}
+
+priv fn Tile.end_of_level(t: Tile, places: Vec<u64>, from: u64) -> u64 {
+    let to = from
+    while to < places.len() && t.precincts[places[to]].level == t.precincts[places[from]].level { to += 1 }
+    to
+}
+
+pub fn Precinct.key(p: Precinct, order: u64, place: u64) -> (u64, u64, u64, u64) {
+    match order {
+        0 | 1 => (p.level, p.part, place, 0)
+        2 => (p.level, p.y, p.x, (p.part << 32) | place)
+        3 => (p.y, p.x, (p.part << 32) | p.level, place)
+        _ => (p.part, p.y, p.x, (p.level << 32) | place)
+    }
+}

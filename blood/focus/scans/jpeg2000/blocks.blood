@@ -1,0 +1,316 @@
+namespace focus.scans
+
+priv const FIRST_SIGN_CODE: u32 = 9
+priv const FIRST_MEND_CODE: u32 = 14
+priv const RUN_CODE: u64 = 17
+priv const EVEN_CODE: u64 = 18
+priv const CODES: u64 = 19
+
+priv const LIT_NEAR: u64 = 0x3FFFF
+priv const LIT_OWN: u64 = 0x2490
+priv const NEAR: u64 = 0x1EF
+priv const OWN_SIGNS: u64 = 18
+priv const WEST_SIGNS: u64 = 24
+priv const EAST_SIGNS: u64 = 28
+priv const VISITED: u64 = 32
+priv const MENDED: u64 = 36
+
+priv const ZERO_CODES: [u8; 2048] = zero_codes()
+
+priv fn zero_codes() -> [u8; 2048] {
+    let table: [u8; 2048] = [0; 2048]
+    for kind in 0..4 {
+        for near in 0..512 {
+            let (level, upright) = (((near >> 3) & 1) + ((near >> 5) & 1), ((near >> 1) & 1) + ((near >> 7) & 1))
+            let slanted = (near & 1) + ((near >> 2) & 1) + ((near >> 6) & 1) + ((near >> 8) & 1)
+            table[kind * 512 + near] = if kind == 3 { slanted_code(level + upright, slanted) } else if kind == 1 { straight_code(upright, level, slanted) } else { straight_code(level, upright, slanted) }
+        }
+    }
+    table
+}
+
+priv fn straight_code(along: u64, across: u64, slanted: u64) -> u8 {
+    if along == 2 { return 8 }
+    if along == 1 { return if across > 0 { 7 } else if slanted > 0 { 6 } else { 5 } }
+    if across > 0 { return if across == 2 { 4 } else { 3 } }
+    if slanted > 1 { 2 } else if slanted == 1 { 1 } else { 0 }
+}
+
+priv fn slanted_code(straight: u64, slanted: u64) -> u8 {
+    if slanted > 2 { return 8 }
+    if slanted == 2 { return if straight > 0 { 7 } else { 6 } }
+    if slanted == 1 { return if straight > 1 { 5 } else if straight == 1 { 4 } else { 3 } }
+    if straight > 1 { 2 } else if straight == 1 { 1 } else { 0 }
+}
+
+priv const SIGN_CODES: [u8; 256] = sign_codes()
+priv const LEANINGS: [u8; 9] = [0x84, 0x83, 0x82, 0x81, 0, 1, 2, 3, 4]
+
+priv fn sign_codes() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..256 { table[i] = LEANINGS[3 * leaning(i, 1, 2) + leaning(i, 0, 3)] }
+    table
+}
+
+priv fn leaning(near: u64, first: u64, second: u64) -> u64 {
+    let (up, down): (u64, u64) = (0, 0)
+    for at in [first, second] {
+        if (near >> at) & 1 == 0 { continue }
+        if (near >> (at + 4)) & 1 == 1 { down += 1 } else { up += 1 }
+    }
+    if up > down { 2 } else if down > up { 0 } else { 1 }
+}
+
+pub struct BlockReader {
+    priv w: u64 = 0
+    priv h: u64 = 0
+    priv line: u64 = 0
+    priv kind: u64 = 0
+    priv is_causal: bool = false
+    priv flags: Vec<u64> = []
+    priv values: Vec<i32> = []
+    priv states: [u8; 32] = [0; 32]
+}
+
+priv const MOST_PLANES: u64 = 30
+
+pub fn BlockReader.open(mut b: BlockReader, w: u64, h: u64, kind: u64, flags: u64) {
+    b.w = w
+    b.h = h
+    b.line = w + 2
+    b.kind = kind * 512
+    b.is_causal = flags & STYLE_LOOKS_UP != 0
+    let count = b.line * ((h + 3) / 4 + 2)
+    b.flags.truncate(count)
+    for one in mut b.flags { one = 0 }
+    b.flags.reserve(count - b.flags.len())
+    while b.flags.len() < count { b.flags.push(0) }
+    b.values.truncate(w * h)
+    for one in mut b.values { one = 0 }
+    b.values.reserve(w * h - b.values.len())
+    while b.values.len() < w * h { b.values.push(0) }
+    b.forget()
+}
+
+pub fn BlockReader.forget(mut b: BlockReader) {
+    b.states = [0; 32]
+    b.states[0] = 8
+    b.states[RUN_CODE] = 6
+    b.states[EVEN_CODE] = 92
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BlockReader.light(mut b: BlockReader, at: u64, place: u64, k: u64, sign: u32, plane: u32) {
+    let size = 3i32 << plane.to_i32()
+    b.values[place] = if sign == 1 { 0 - size } else { size }
+    let own = sign.to_u64()
+    b.flags[at] |= (2u64 << (3 * k + 3)) | (own << (OWN_SIGNS + 1 + k))
+    b.flags[at - 1] |= (4u64 << (3 * k + 3)) | (own << (EAST_SIGNS + k))
+    b.flags[at + 1] |= (1u64 << (3 * k + 3)) | (own << (WEST_SIGNS + k))
+    if k == 0 && !b.is_causal {
+        let above = at - b.line
+        b.flags[above] |= (1u64 << 16) | (own << (OWN_SIGNS + 5))
+        b.flags[above - 1] |= 1u64 << 17
+        b.flags[above + 1] |= 1u64 << 15
+    }
+    if k == 3 {
+        let below = at + b.line
+        b.flags[below] |= 2 | (own << OWN_SIGNS)
+        b.flags[below - 1] |= 4
+        b.flags[below + 1] |= 1
+    }
+}
+
+@inline(always)
+priv fn sign_place(flags: u64, k: u64) -> u64 {
+    let near = flags >> (3 * k)
+    let lit = ((near >> 1) & 1) | (((near >> 3) & 1) << 1) | (((near >> 5) & 1) << 2) | (((near >> 7) & 1) << 3)
+    let up = flags >> (OWN_SIGNS + k)
+    lit | ((up & 1) << 4) | (((flags >> (WEST_SIGNS + k)) & 1) << 5) | (((flags >> (EAST_SIGNS + k)) & 1) << 6) | (((up >> 2) & 1) << 7)
+}
+
+@inline(always)
+pub fn BlockReader.take_sign(mut b: BlockReader, mut r: ArithmeticReader, at: u64, k: u64) -> u32 {
+    let own = SIGN_CODES[sign_place(b.flags[at], k)].to_u32()
+    r.take(mut b.states[((own & 7) + FIRST_SIGN_CODE).to_u64()]) ^ (own >> 7)
+}
+
+@overflow(wrap)
+pub fn BlockReader.spread(mut b: BlockReader, mut r: ArithmeticReader, plane: u32) {
+    for y in 0..(b.h + 3) / 4 {
+        let (from, high) = ((y + 1) * b.line + 1, std.num.min(b.h - 4 * y, 4))
+        for x in 0..b.w {
+            let at = from + x
+            if b.flags[at] & LIT_NEAR == 0 { continue }
+            for k in 0..high {
+                let near = (b.flags[at] >> (3 * k)) & 511
+                if near & 16 != 0 || near == 0 { continue }
+                if r.take(mut b.states[ZERO_CODES[b.kind + near].to_u64()]) == 1 {
+                    let sign = b.take_sign(mut r, at, k)
+                    b.light(at, (4 * y + k) * b.w + x, k, sign, plane)
+                }
+                b.flags[at] |= 1u64 << (VISITED + k)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn BlockReader.mend(mut b: BlockReader, mut r: ArithmeticReader, plane: u32) {
+    let step = 1i32 << plane.to_i32()
+    for y in 0..(b.h + 3) / 4 {
+        let from = (y + 1) * b.line + 1
+        for x in 0..b.w {
+            let at = from + x
+            let own = b.flags[at]
+            if own & LIT_OWN == 0 { continue }
+            for k in 0..4 {
+                let near = own >> (3 * k)
+                if near & 16 == 0 || (own >> (VISITED + k)) & 1 == 1 { continue }
+                let code = if (own >> (MENDED + k)) & 1 == 1 { 2 } else if near & NEAR != 0 { 1 } else { 0 }
+                let bit = r.take(mut b.states[(FIRST_MEND_CODE + code).to_u64()])
+                b.move_value((4 * y + k) * b.w + x, bit, step)
+                b.flags[at] |= 1u64 << (MENDED + k)
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BlockReader.move_value(mut b: BlockReader, place: u64, bit: u32, step: i32) {
+    let own = b.values[place]
+    b.values[place] = if (bit == 1) == (own >= 0) { own + step } else { own - step }
+}
+
+@overflow(wrap)
+pub fn BlockReader.finish_plane(mut b: BlockReader, mut r: ArithmeticReader, plane: u32) {
+    for y in 0..(b.h + 3) / 4 {
+        let (from, high) = ((y + 1) * b.line + 1, std.num.min(b.h - 4 * y, 4))
+        for x in 0..b.w {
+            let (at, first): (u64, u64) = (from + x, 0)
+            if high == 4 && b.flags[at] & LIT_NEAR == 0 {
+                if r.take(mut b.states[RUN_CODE]) == 0 { continue }
+                let high_bit = r.take(mut b.states[EVEN_CODE]).to_u64()
+                first = high_bit * 2 + r.take(mut b.states[EVEN_CODE]).to_u64()
+                let sign = b.take_sign(mut r, at, first)
+                b.light(at, (4 * y + first) * b.w + x, first, sign, plane)
+                first += 1
+            }
+            for k in first..high {
+                let own = b.flags[at]
+                let near = (own >> (3 * k)) & 511
+                if near & 16 != 0 || (own >> (VISITED + k)) & 1 == 1 { continue }
+                if r.take(mut b.states[ZERO_CODES[b.kind + near].to_u64()]) == 1 {
+                    let sign = b.take_sign(mut r, at, k)
+                    b.light(at, (4 * y + k) * b.w + x, k, sign, plane)
+                }
+            }
+            b.flags[at] &= ~(15u64 << VISITED)
+        }
+    }
+}
+
+pub fn BlockReader.spread_plain(mut b: BlockReader, mut r: HeadReader, plane: u32) {
+    for y in 0..(b.h + 3) / 4 {
+        let (from, high) = ((y + 1) * b.line + 1, std.num.min(b.h - 4 * y, 4))
+        for x in 0..b.w {
+            let at = from + x
+            if b.flags[at] & LIT_NEAR == 0 { continue }
+            for k in 0..high {
+                let near = (b.flags[at] >> (3 * k)) & 511
+                if near & 16 != 0 || near == 0 { continue }
+                if r.bit() == 1 {
+                    let sign = r.bit()
+                    b.light(at, (4 * y + k) * b.w + x, k, sign, plane)
+                }
+                b.flags[at] |= 1u64 << (VISITED + k)
+            }
+        }
+    }
+}
+
+pub fn BlockReader.mend_plain(mut b: BlockReader, mut r: HeadReader, plane: u32) {
+    let step = 1i32 << plane.to_i32()
+    for y in 0..(b.h + 3) / 4 {
+        for x in 0..b.w {
+            let at = (y + 1) * b.line + 1 + x
+            let own = b.flags[at]
+            for k in 0..4 {
+                if (own >> (3 * k)) & 16 == 0 || (own >> (VISITED + k)) & 1 == 1 { continue }
+                let bit = r.bit()
+                b.move_value((4 * y + k) * b.w + x, bit, step)
+                b.flags[at] |= 1u64 << (MENDED + k)
+            }
+        }
+    }
+}
+
+pub fn Tile.read_block(t: Tile, mut b: BlockReader, which: u64, style: Style, shift: u64, body: [u8]) -> bool {
+    let own = t.blocks[which]
+    let band = t.bands[own.band]
+    let planes = band.planes + shift
+    b.open(own.w.to_u64(), own.h.to_u64(), band.kind, style.flags)
+    if own.passes == 0 || planes <= own.empty.to_u64() { return true }
+    let left = planes - own.empty.to_u64()
+    if left > MOST_PLANES { return false }
+    let (place, pass): (u32, u64) = (own.first, 0)
+    while place != NO_CHUNK {
+        let (from, to, passes): (u64, u64, u64) = (t.chunks[place].from, t.chunks[place].from + t.chunks[place].size.to_u64(), t.chunks[place].passes.to_u64())
+        let joined: Vec<u8> = []
+        place = t.chunks[place].next
+        if place != NO_CHUNK && !t.chunks[place].is_start {
+            joined.push_bytes(part_of(body, from, to - from))
+            while place != NO_CHUNK && !t.chunks[place].is_start {
+                joined.push_bytes(part_of(body, t.chunks[place].from, t.chunks[place].size.to_u64()))
+                passes += t.chunks[place].passes.to_u64()
+                place = t.chunks[place].next
+            }
+        }
+        let bytes = if joined.is_empty() { part_of(body, from, to - from) } else { joined[..] }
+        let last = std.num.min(pass + passes, 3 * left - 2)
+        if style.flags & STYLE_PLAIN_BITS != 0 && pass >= FIRST_PLAIN_PASS && (pass - FIRST_PLAIN_PASS) % 3 != 2 {
+            b.read_plain_passes(bytes, pass, last, left)
+        } else {
+            b.read_passes(bytes, (pass, last, left), style.flags)
+        }
+        pass += passes
+        if pass >= 3 * left - 2 { break }
+    }
+    if shift > 0 { b.unshift(shift.to_u32()) }
+    true
+}
+
+pub fn BlockReader.read_passes(mut b: BlockReader, bytes: [u8], span: (u64, u64, u64), flags: u64) {
+    let r = ArithmeticReader.open(bytes)
+    let (first, last, planes) = span
+    for pass in first..last {
+        let plane = (planes - 1 - (pass + 2) / 3).to_u32()
+        match (pass + 2) % 3 {
+            0 => b.spread(mut r, plane)
+            1 => b.mend(mut r, plane)
+            _ => {
+                b.finish_plane(mut r, plane)
+                if flags & STYLE_CHECKED != 0 { for _ in 0..4 { let _ = r.take(mut b.states[EVEN_CODE]) } }
+            }
+        }
+        if flags & STYLE_FORGETS != 0 { b.forget() }
+    }
+}
+
+pub fn BlockReader.read_plain_passes(mut b: BlockReader, bytes: [u8], first: u64, last: u64, planes: u64) {
+    let r = HeadReader { bytes, after: 255 }
+    for pass in first..last {
+        let plane = (planes - 1 - (pass + 2) / 3).to_u32()
+        if (pass + 2) % 3 == 0 { b.spread_plain(mut r, plane) } else { b.mend_plain(mut r, plane) }
+    }
+}
+
+pub fn BlockReader.unshift(mut b: BlockReader, shift: u32) {
+    if shift > 29 { return }
+    let limit = 2i32 << shift.to_i32()
+    for one in mut b.values {
+        if one >= limit { one = one >> shift.to_i32() } else if one <= 0 - limit { one = 0 - ((0 - one) >> shift.to_i32()) }
+    }
+}

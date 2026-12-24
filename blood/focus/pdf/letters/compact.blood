@@ -1,0 +1,267 @@
+namespace focus.pdf
+
+@derive(Copy)
+pub struct Pieces { priv at: u64, priv count: u64, priv size: u64, priv base: u64 }
+
+@derive(Copy)
+priv struct Shared { priv routines: Pieces }
+
+pub struct Compact {
+    priv data: Vec<u8>
+    priv glyphs: Pieces
+    priv routines: Pieces
+    priv shared: Vec<Shared>
+    priv parts: Vec<u8>
+    priv way: svg.Transform
+    priv charset: Vec<u16>
+    priv is_by_number: bool
+    priv codes: Vec<u16>
+    priv strings: Pieces
+}
+
+priv const NO_PIECES: Pieces = Pieces { at: 0, count: 0, size: 1, base: 0 }
+
+priv fn read_pieces(data: [u8], mut at: u64) -> Option<Pieces> {
+    let count = u16_in(data, at, data.len())
+    if at + 2 > data.len() { return .None }
+    if count == 0 {
+        at += 2
+        return .Some(NO_PIECES)
+    }
+    if at + 3 > data.len() { return .None }
+    let size = data[at + 2].to_u64()
+    if size < 1 || size > 4 || at + 3 + size * (count + 1) > data.len() { return .None }
+    let out = Pieces { at: at + 3, count, size, base: at + 2 + size * (count + 1) }
+    at = out.base + sum_of(data[out.at + size * count..out.at + size * (count + 1)])
+    if at > data.len() { .None } else { .Some(out) }
+}
+
+pub fn Pieces.place(p: Pieces, data: [u8], i: u64) -> Cut {
+    if i >= p.count { return Cut { from: 0, to: 0 } }
+    let from = p.base + sum_of(data[p.at + p.size * i..p.at + p.size * (i + 1)])
+    let to = p.base + sum_of(data[p.at + p.size * (i + 1)..p.at + p.size * (i + 2)])
+    if from > to || to > data.len() { Cut { from: 0, to: 0 } } else { cut(from, to) }
+}
+
+priv fn read_keys(data: [u8]) -> Vec<(u64, Vec<f64>)> {
+    let out: Vec<(u64, Vec<f64>)> = []
+    let numbers: Vec<f64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let b = data[at].to_u64()
+        at += 1
+        if b <= 21 {
+            let key = if b != 12 { b } else if at < data.len() { 1_200 + data[at].to_u64() } else { break }
+            if b == 12 { at += 1 }
+            out.push((key, std.mem.take(mut numbers)))
+        } else if b == 28 {
+            numbers.push(i16_in(data, at, data.len()))
+            at += 2
+        } else if b == 29 {
+            numbers.push(signed(u32_in(data, at, data.len()), 2_147_483_648))
+            at += 4
+        } else if b == 30 { numbers.push(packed_number(data, mut at)) } else if b >= 32 && b <= 254 { numbers.push(short_number(data, b, mut at)) }
+        if numbers.len() > 64 { break }
+    }
+    out
+}
+
+priv fn short_number(data: [u8], b: u64, mut at: u64) -> f64 {
+    if b < 247 { return b.to_f64() - 139.0 }
+    let next: f64 = if at < data.len() { data[at].to_f64() } else { 0.0 }
+    at += 1
+    if b < 251 { (b.to_f64() - 247.0) * 256.0 + next + 108.0 } else { 0.0 - (b.to_f64() - 251.0) * 256.0 - next - 108.0 }
+}
+
+priv fn packed_number(data: [u8], mut at: u64) -> f64 {
+    let text = ""
+    while at < data.len() && text.len() < 40 {
+        let b = data[at]
+        at += 1
+        for sign in [b >> 4, b & 15] {
+            match sign {
+                _ if sign <= 9 => text.push_byte('0' + sign)
+                10 => text.push(".")
+                11 => text.push("e")
+                12 => text.push("e-")
+                14 => text.push("-")
+                _ => return number_with_power(text)
+            }
+        }
+    }
+    number_with_power(text)
+}
+
+priv fn number_with_power(text: str) -> f64 {
+    let end = text.find("e") ?? text.len()
+    let (at, power): (u64, u64) = (0, std.num.min(end + 1, text.len()))
+    let value = number_at(text[..end], mut at)
+    if power == text.len() { return value }
+    value * std.f64.pow(10.0, held(number_at(text, mut power), -30.0, 30.0))
+}
+
+priv fn numbers_of_key(keys: Vec<(u64, Vec<f64>)>, key: u64) -> Vec<f64> {
+    for (own, numbers) in keys { if own == key { return numbers.clone() } }
+    []
+}
+
+priv fn place_of_key(keys: Vec<(u64, Vec<f64>)>, key: u64) -> u64 {
+    let numbers = numbers_of_key(keys, key)
+    if numbers.is_empty() { 0 } else { held(numbers[numbers.len() - 1], 0.0, 4.0e9).to_u64() }
+}
+
+priv fn read_compact(move file: Vec<u8>) -> Option<Compact> {
+    let data = move file
+    if data.len() < 4 || data[0] != 1 { return .None }
+    let at = data[2].to_u64()
+    let _ = read_pieces(data, mut at)?
+    let tops = read_pieces(data, mut at)?
+    let strings = read_pieces(data, mut at)?
+    let routines = read_pieces(data, mut at)?
+    let first = tops.place(data, 0)
+    let top = read_keys(data[first.from.to_u64()..first.to.to_u64()])
+    let there = place_of_key(top, 17)
+    if there == 0 || there >= data.len() { return .None }
+    let glyphs = read_pieces(data, mut there)?
+    if glyphs.count == 0 { return .None }
+    let is_by_number = top.any { pair => pair.0 == 1_230 }
+    let (shared, parts): (Vec<Shared>, Vec<u8>) = ([], [])
+    let way = way_of_key(top)
+    if is_by_number {
+        let list = place_of_key(top, 1_236)
+        let own = if list > 0 && list < data.len() { read_pieces(data, mut list)? } else { NO_PIECES }
+        for i in 0..std.num.min(own.count, 256) {
+            let place = own.place(data, i)
+            let keys = read_keys(data[place.from.to_u64()..place.to.to_u64()])
+            shared.push(shared_of(data, keys))
+            if i == 0 && numbers_of_key(top, 1_207).is_empty() { way = way_of_key(keys) }
+        }
+        parts = parts_of(data, place_of_key(top, 1_237), glyphs.count)
+    } else { shared.push(shared_of(data, top)) }
+    let charset = charset_at(data, place_of_key(top, 15), glyphs.count, if is_by_number { .Numbers } else { .Names })
+    let codes = codes_at(data, place_of_key(top, 16), charset)
+    .Some(Compact { glyphs, routines, shared, parts, way, charset, is_by_number, codes, strings, data })
+}
+
+priv fn way_of_key(keys: Vec<(u64, Vec<f64>)>) -> svg.Transform {
+    let m = numbers_of_key(keys, 1_207)
+    if m.len() < 6 || m[0] == 0.0 { svg.tf_scale(0.001, 0.001) } else { svg.Transform { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] } }
+}
+
+priv fn shared_of(data: [u8], keys: Vec<(u64, Vec<f64>)>) -> Shared {
+    let own = numbers_of_key(keys, 18)
+    if own.len() < 2 || own[0] < 0.0 || own[1] < 0.0 { return Shared { routines: NO_PIECES } }
+    let (from, to) = (own[1].to_u64(), own[0].to_u64() + own[1].to_u64())
+    if to > data.len() { return Shared { routines: NO_PIECES } }
+    let away = place_of_key(read_keys(data[from..to]), 19)
+    let at = from + away
+    Shared { routines: if away == 0 || at >= data.len() { NO_PIECES } else { read_pieces(data, mut at) ?? NO_PIECES } }
+}
+
+priv fn parts_of(data: [u8], from: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count, 0)
+    if from == 0 || from >= data.len() { return out }
+    if data[from] == 0 {
+        for i in 0..std.num.min(count, data.len() - from - 1) { out[i] = data[from + 1 + i] }
+        return out
+    }
+    if data[from] != 3 { return out }
+    for i in 0..u16_in(data, from + 1, data.len()) {
+        let at = from + 3 + 3 * i
+        if at + 5 > data.len() { break }
+        for glyph in u16_in(data, at, data.len())..std.num.min(u16_in(data, at + 3, data.len()), count) { out[glyph] = data[at + 2] }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Says { Names, Numbers }
+
+priv fn charset_at(data: [u8], from: u64, count: u64, says: Says) -> Vec<u16> {
+    if from <= 2 { return [(if says == .Numbers || i <= 228 { i } else { 0 }).to_u16() for i in 0..count] }
+    let out: Vec<u16> = [0]
+    if from >= data.len() { return out }
+    let at = from + 1
+    while out.len() < count && at + 2 <= data.len() {
+        let first = u16_in(data, at, data.len())
+        at += 2
+        let more: u64 = match data[from] {
+            1 => if at < data.len() { data[at].to_u64() } else { 0 }
+            2 => u16_in(data, at, data.len())
+            _ => 0
+        }
+        at += match data[from] { 1 => 1, 2 => 2, _ => 0 }
+        for i in 0..std.num.min(more + 1, count - out.len()) { out.push(((first + i) % 65_536).to_u16()) }
+    }
+    out
+}
+
+priv fn codes_at(data: [u8], from: u64, charset: Vec<u16>) -> Vec<u16> {
+    if from <= 1 || from + 2 > data.len() { return [] }
+    let out: Vec<u16> = Vec.filled(256, 0)
+    let (kind, count) = (data[from] & 127, data[from + 1].to_u64())
+    let (at, glyph): (u64, u16) = (from + 2, 1)
+    for _ in 0..count {
+        if at + 2 > data.len() { break }
+        let more: u64 = if kind == 1 { data[at + 1].to_u64() } else { 0 }
+        for i in 0..=more {
+            if data[at].to_u64() + i < 256 { out[data[at].to_u64() + i] = glyph }
+            glyph = std.num.min(glyph, 65_534) + 1
+        }
+        at += if kind == 1 { 2 } else { 1 }
+    }
+    if data[from] & 128 != 0 && at < data.len() {
+        let extra = data[at].to_u64()
+        at += 1
+        for i in 0..extra {
+            if at + 3 * i + 3 > data.len() { break }
+            let name = u16_in(data, at + 3 * i + 1, data.len()).to_u16()
+            if charset.find_index({ own => own == name }) is .Some(there) { out[data[at + 3 * i].to_u64()] = there.to_u16() }
+        }
+    }
+    out
+}
+
+pub fn Compact.name_of(f: Compact, glyph: u64, known: [str]) -> str {
+    let number: u64 = if glyph < f.charset.len() { f.charset[glyph].to_u64() } else { 0 }
+    if number < 391 { return if number < known.len() { known[number].clone() } else { "" } }
+    let place = f.strings.place(f.data, number - 391)
+    ascii_of(f.data[place.from.to_u64()..place.to.to_u64()])
+}
+
+pub fn Compact.path_of(f: Compact, glyph: u64) -> svg.PathBuf {
+    let pen = Pen { way: f.way, path: svg.path_buf_new(32) }
+    let part: u64 = if glyph < f.parts.len() { f.parts[glyph].to_u64() } else { 0 }
+    let own = if part < f.shared.len() { f.shared[part].routines } else { NO_PIECES }
+    let run = Glyphs { f, own }
+    let _ = run.draw(mut pen, f.glyphs.place(f.data, glyph), 0)
+    pen.close()
+    pen.path
+}
+
+priv fn names_of_all() -> Vec<str> { [name.to_owned() for name in COMPACT_NAMES.words_views()] }
+
+priv const COMPACT_NAMES: str = r".notdef space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright asterisk plus comma hyphen period slash zero one two
+three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft
+backslash bracketright asciicircum underscore quoteleft a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde
+exclamdown cent sterling fraction yen florin section currency quotesingle quotedblleft guillemotleft guilsinglleft guilsinglright fi fl endash dagger
+daggerdbl periodcentered paragraph bullet quotesinglbase quotedblbase quotedblright guillemotright ellipsis perthousand questiondown grave acute
+circumflex tilde macron breve dotaccent dieresis ring cedilla hungarumlaut ogonek caron emdash AE ordfeminine Lslash Oslash OE ordmasculine ae
+dotlessi lslash oslash oe germandbls onesuperior logicalnot mu trademark Eth onehalf plusminus Thorn onequarter divide brokenbar degree thorn
+threequarters twosuperior registered minus eth multiply threesuperior copyright Aacute Acircumflex Adieresis Agrave Aring Atilde Ccedilla Eacute
+Ecircumflex Edieresis Egrave Iacute Icircumflex Idieresis Igrave Ntilde Oacute Ocircumflex Odieresis Ograve Otilde Scaron Uacute Ucircumflex Udieresis
+Ugrave Yacute Ydieresis Zcaron aacute acircumflex adieresis agrave aring atilde ccedilla eacute ecircumflex edieresis egrave iacute icircumflex
+idieresis igrave ntilde oacute ocircumflex odieresis ograve otilde scaron uacute ucircumflex udieresis ugrave yacute ydieresis zcaron exclamsmall
+Hungarumlautsmall dollaroldstyle dollarsuperior ampersandsmall Acutesmall parenleftsuperior parenrightsuperior twodotenleader onedotenleader
+zerooldstyle oneoldstyle twooldstyle threeoldstyle fouroldstyle fiveoldstyle sixoldstyle sevenoldstyle eightoldstyle nineoldstyle commasuperior
+threequartersemdash periodsuperior questionsmall asuperior bsuperior centsuperior dsuperior esuperior isuperior lsuperior msuperior nsuperior
+osuperior rsuperior ssuperior tsuperior ff ffi ffl parenleftinferior parenrightinferior Circumflexsmall hyphensuperior Gravesmall Asmall Bsmall Csmall
+Dsmall Esmall Fsmall Gsmall Hsmall Ismall Jsmall Ksmall Lsmall Msmall Nsmall Osmall Psmall Qsmall Rsmall Ssmall Tsmall Usmall Vsmall Wsmall Xsmall
+Ysmall Zsmall colonmonetary onefitted rupiah Tildesmall exclamdownsmall centoldstyle Lslashsmall Scaronsmall Zcaronsmall Dieresissmall Brevesmall
+Caronsmall Dotaccentsmall Macronsmall figuredash hypheninferior Ogoneksmall Ringsmall Cedillasmall questiondownsmall oneeighth threeeighths
+fiveeighths seveneighths onethird twothirds zerosuperior foursuperior fivesuperior sixsuperior sevensuperior eightsuperior ninesuperior zeroinferior
+oneinferior twoinferior threeinferior fourinferior fiveinferior sixinferior seveninferior eightinferior nineinferior centinferior dollarinferior
+periodinferior commainferior Agravesmall Aacutesmall Acircumflexsmall Atildesmall Adieresissmall Aringsmall AEsmall Ccedillasmall Egravesmall
+Eacutesmall Ecircumflexsmall Edieresissmall Igravesmall Iacutesmall Icircumflexsmall Idieresissmall Ethsmall Ntildesmall Ogravesmall Oacutesmall
+Ocircumflexsmall Otildesmall Odieresissmall OEsmall Oslashsmall Ugravesmall Uacutesmall Ucircumflexsmall Udieresissmall Yacutesmall Thornsmall
+Ydieresissmall 001.000 001.001 001.002 001.003 Black Bold Book Light Medium Regular Roman Semibold"

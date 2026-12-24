@@ -1,0 +1,121 @@
+namespace focus.pdf
+
+@derive(Copy)
+priv struct CodeSpace { priv size: u64, priv low: u64, priv high: u64 }
+
+@derive(Copy)
+priv struct CodeRange { priv from: u64, priv to: u64, priv first: u64 }
+
+pub struct CodeMap {
+    priv spaces: Vec<CodeSpace> = []
+    priv numbers: Vec<CodeRange> = []
+    priv letters: Vec<CodeRange> = []
+    priv texts: Map<u64, str> = Map.new()
+    priv is_vertical: bool = false
+}
+
+priv const MOST_CODES: u64 = 400_000
+
+priv fn plain_map() -> CodeMap { CodeMap { spaces: [CodeSpace { size: 2, low: 0, high: 0xFFFF }], numbers: [CodeRange { from: 0, to: 0xFFFF, first: 0 }] } }
+
+priv fn code_of(bytes: [u8]) -> u64 { sum_of(bytes[..std.num.min(bytes.len(), 4)]) }
+
+priv fn read_code_map(data: Vec<u8>) -> CodeMap {
+    let out = CodeMap {}
+    let h = Heap {}
+    let values: Vec<Obj> = []
+    let at: u64 = 0
+    while out.numbers.len() + out.letters.len() + out.texts.len() < MOST_CODES {
+        match next_piece(data, mut at, mut h, 0) {
+            .End => break
+            .Value(value) => values.push(value)
+            .Word(word) => {
+                match ascii_of(data[word.from.to_u64()..word.to.to_u64()]) {
+                    "endcodespacerange" => for i in 0..values.len() / 2 { if values[2 * i] is .Text(low) && values[2 * i + 1] is .Text(high) { out.spaces.push(CodeSpace { size: std.num.clamp(low.len(), 1, 4), low: code_of(h.text(low)), high: code_of(h.text(high)) }) } }
+                    "endcidrange" => for i in 0..values.len() / 3 { add_number(mut out, h, values[3 * i], values[3 * i + 1], values[3 * i + 2]) }
+                    "endcidchar" => for i in 0..values.len() / 2 { add_number(mut out, h, values[2 * i], values[2 * i], values[2 * i + 1]) }
+                    "endbfrange" => for i in 0..values.len() / 3 { add_letters(mut out, h, values[3 * i], values[3 * i + 1], values[3 * i + 2]) }
+                    "endbfchar" => for i in 0..values.len() / 2 { add_letters(mut out, h, values[2 * i], values[2 * i], values[2 * i + 1]) }
+                    "usecmap" => if last_of(values) is .Some(.Name(name)) && ascii_of(h.text(name)).starts_with("Identity") {
+                        let plain = plain_map()
+                        out.spaces.append_copy(plain.spaces)
+                        out.numbers.append_copy(plain.numbers)
+                    }
+                    "def" => if values.len() == 2 && values[0] is .Name(name) && h.is(name, "WMode") { out.is_vertical = values[1] == .Number(1.0) }
+                    _ => {}
+                }
+                values.clear()
+                h.clear()
+            }
+            _ => {}
+        }
+    }
+    out.numbers.sort_by({ a, b => a.from.cmp(b.from) })
+    out.letters.sort_by({ a, b => a.from.cmp(b.from) })
+    out
+}
+
+priv fn add_number(mut map: CodeMap, h: Heap, from: Obj, to: Obj, number: Obj) {
+    let (.Text(first), .Text(last), .Number(n)) = (from, to, number) else { return }
+    let (low, high) = (code_of(h.text(first)), code_of(h.text(last)))
+    if high >= low && n >= 0.0 && n < 65_536.0 { map.numbers.push(CodeRange { from: low, to: high, first: n.to_u64() }) }
+}
+
+priv fn add_letters(mut map: CodeMap, h: Heap, from: Obj, to: Obj, letters: Obj) {
+    let (.Text(first), .Text(last)) = (from, to) else { return }
+    let (low, high) = (code_of(h.text(first)), code_of(h.text(last)))
+    if high < low { return }
+    match letters {
+        .Text(text) => {
+            let words = utf16_words(h.text(text), .High)
+            let start = if words.char_count() == 1 { words.decode_char(0).c.to_u64() } else { 0 }
+            if start > 0 && high > low { return map.letters.push(CodeRange { from: low, to: high, first: start }) }
+            for i in 0..std.num.min(high - low + 1, 256) { map.texts.insert(low + i, if i == 0 { words.clone() } else { with_next(words, i) }) }
+        }
+        .List(list) => for i in 0..std.num.min(list.len(), high - low + 1) { if h.list[list.from.to_u64() + i] is .Text(text) { map.texts.insert(low + i, utf16_words(h.text(text), .High)) } }
+        _ => {}
+    }
+}
+
+priv fn with_next(text: str, by: u64) -> str {
+    let all = [c for c in text.chars()]
+    let out = ""
+    for i in 0..all.len() { out.push_char(if i + 1 == all.len() { letter(all[i] + by.to_u32()) } else { all[i] }) }
+    out
+}
+
+priv fn number_for(ranges: Vec<CodeRange>, code: u64) -> Option<u64> {
+    let next = std.slice.partition_point(ranges, { range => range.from <= code })
+    if next == 0 { return .None }
+    let range = ranges[next - 1]
+    if code <= range.to { .Some(range.first + code - range.from) } else { .None }
+}
+
+pub fn CodeMap.letters_for(m: CodeMap, code: u64) -> Option<str> {
+    if m.texts.get_view(code) is .Some(text) { return .Some(text.to_owned()) }
+    .Some(std.text.from_scalar(letter(std.num.min(number_for(m.letters, code)?, 0x10_FFFF).to_u32())))
+}
+
+pub fn CodeMap.next_code(m: CodeMap, bytes: [u8], mut at: u64) -> u64 {
+    let code: u64 = 0
+    for size in 1..=std.num.min(bytes.len() - at, 4) {
+        code *= 256
+        code += bytes[at + size - 1].to_u64()
+        if m.spaces.any({ space => space.size == size && is_in_space(space, code) }) {
+            at += size
+            return code
+        }
+    }
+    let size = std.num.min(m.spaces.fold(4u64, { least, space => std.num.min(least, space.size) }), bytes.len() - at)
+    if m.spaces.is_empty() { size = std.num.min(2, bytes.len() - at) }
+    at += size
+    code_of(bytes[at - size..at])
+}
+
+priv fn is_in_space(space: CodeSpace, code: u64) -> bool {
+    for i in 0..space.size {
+        let b = (code >> (8 * i)) & 255
+        if b < (space.low >> (8 * i)) & 255 || b > (space.high >> (8 * i)) & 255 { return false }
+    }
+    true
+}

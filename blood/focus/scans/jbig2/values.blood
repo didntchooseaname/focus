@@ -1,0 +1,91 @@
+namespace focus.scans
+
+priv const OF_HEIGHT: u64 = 0
+priv const OF_WIDTH: u64 = 1
+priv const OF_RUN: u64 = 2
+priv const OF_PARTS: u64 = 3
+priv const OF_STRIP: u64 = 4
+priv const OF_FIRST: u64 = 5
+priv const OF_NEXT: u64 = 6
+priv const OF_ROW: u64 = 7
+priv const OF_CHANGE: u64 = 8
+priv const OF_MORE_WIDTH: u64 = 9
+priv const OF_MORE_HEIGHT: u64 = 10
+priv const OF_ACROSS: u64 = 11
+priv const OF_DOWN: u64 = 12
+priv const OF_SIZE: u64 = 13
+priv const VALUE_KINDS: u64 = 14
+
+@derive(Copy, Eq)
+priv enum Coding { Arithmetic, Huffman }
+
+pub struct Values {
+    priv coding: Coding
+    priv coder: ArithmeticReader
+    priv bits: BitReader
+    priv states: Vec<u8>
+    priv id_states: Vec<u8> = []
+    priv id_bits: u64
+    priv id_table: HuffmanTable = HuffmanTable { lines: [], counts: [] }
+    priv tables: Vec<HuffmanTable> = []
+    priv plain_states: Vec<u8> = []
+    priv refined_states: Vec<u8> = []
+}
+
+priv fn arithmetic_values(bytes: [u8], id_bits: u64) -> Values {
+    Values {
+        coding: .Arithmetic
+        coder: ArithmeticReader.open(bytes)
+        bits: BitReader { bytes }
+        states: Vec.filled(VALUE_KINDS * NUMBER_STATES, 0)
+        id_states: Vec.filled(2u64 << id_bits, 0)
+        id_bits
+    }
+}
+
+priv fn huffman_values(bytes: [u8], id_bits: u64, move tables: Vec<HuffmanTable>) -> Values {
+    Values { coding: .Huffman, coder: ArithmeticReader { bytes }, bits: BitReader { bytes }, states: [], id_bits, tables: move tables }
+}
+
+pub fn Values.is_lost(v: Values) -> bool { if v.coding is .Huffman { v.bits.is_over() } else { v.coder.is_lost() } }
+
+pub fn Values.next(mut v: Values, kind: u64) -> HuffmanValue {
+    if v.coding is .Huffman { return v.bits.value(v.tables[kind]) }
+    if v.coder.number(mut v.states, kind * NUMBER_STATES) is .Some(own) { .Number(own) } else { .Nothing }
+}
+
+pub fn Values.number(mut v: Values, kind: u64) -> i64 fails { Refusal } { if v.next(kind) is .Number(own) { own } else { fail .Damaged } }
+
+pub fn Values.few_bits(mut v: Values, count: u64) -> i64 fails { Refusal } {
+    if v.coding is .Huffman { v.bits.take(count).to_i64() } else { v.number(OF_ROW)? }
+}
+
+pub fn Values.is_refined(mut v: Values) -> bool fails { Refusal } {
+    if v.coding is .Huffman { v.bits.take(1) == 1 } else { v.number(OF_CHANGE)? == 1 }
+}
+
+pub fn Values.id(mut v: Values) -> u64 fails { Refusal } {
+    if v.coding is .Huffman {
+        if v.id_table.lines.is_empty() { return v.bits.take(v.id_bits) }
+        return v.bits.huffman_number(v.id_table)?.to_u64()
+    }
+    let before: u64 = 1
+    for _ in 0..v.id_bits { before = (before << 1) | v.coder.take(mut v.id_states[before]).to_u64() }
+    before - (1u64 << v.id_bits)
+}
+
+pub fn Values.refine(mut v: Values, form: Refined, under: Sheet) -> Sheet fails { Refusal } {
+    if v.coding is .Arithmetic { return read_refined(mut v.coder, mut v.refined_states, form, under)? }
+    let size = v.number(OF_SIZE)?
+    if size < 0 { fail .Damaged }
+    refined_apart(mut v.bits, mut v.refined_states, size.to_u64(), form, under)?
+}
+
+priv fn refined_apart(mut bits: BitReader, mut states: Vec<u8>, size: u64, form: Refined, under: Sheet) -> Sheet fails { Refusal } {
+    bits.skip_to_byte()
+    let bytes = bits.rest()
+    let coder = ArithmeticReader.open(bytes[..std.num.min(size, bytes.len())])
+    let own = read_refined(mut coder, mut states, form, under)?
+    bits.skip_bytes(size)
+    own
+}

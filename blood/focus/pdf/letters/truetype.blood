@@ -1,0 +1,296 @@
+namespace focus.pdf
+
+pub struct Sfnt {
+    priv data: Vec<u8>
+    priv shapes: Cut
+    priv places: Cut
+    priv widths: Cut
+    priv compact: Cut
+    priv has_long_places: bool
+    priv wide: u64
+    priv count: u64
+    priv unit: f64
+    priv maps: Vec<LetterMap>
+    priv names: Map<str, u32>
+}
+
+@derive(Copy)
+priv struct LetterMap { priv platform: u64, priv alphabet: u64, priv at: u64 }
+
+priv const MOST_PARTS: u64 = 64
+priv const MOST_KNOTS: u64 = 20_000
+priv const MOST_GLYPHS: u64 = 65_536
+
+priv fn u16_in(data: [u8], at: u64, end: u64) -> u64 { if at + 2 <= end { data[at].to_u64() * 256 + data[at + 1].to_u64() } else { 0 } }
+
+priv fn u32_in(data: [u8], at: u64, end: u64) -> u64 { u16_in(data, at, end) * 65_536 + u16_in(data, at + 2, end) }
+
+priv fn i16_in(data: [u8], at: u64, end: u64) -> f64 { signed(u16_in(data, at, end), 32_768) }
+
+priv fn signed(value: u64, half: u64) -> f64 { if value >= half { value.to_f64() - 2.0 * half.to_f64() } else { value.to_f64() } }
+
+priv fn table_in(data: [u8], start: u64, tag: str) -> Cut {
+    let found = Cut { from: 0, to: 0 }
+    for i in 0..u16_in(data, start + 4, data.len()) {
+        let at = start + 12 + 16 * i
+        if at + 16 > data.len() { break }
+        if !is_at(data, at, tag) { continue }
+        let from = std.num.min(u32_in(data, at + 8, data.len()), data.len())
+        found = cut(from, std.num.min(from + u32_in(data, at + 12, data.len()), data.len()))
+    }
+    found
+}
+
+priv fn read_sfnt(move file: Vec<u8>) -> Option<Sfnt> {
+    let data = move file
+    let start: u64 = if is_at(data, 0, "ttcf") { u32_in(data, 12, data.len()) } else { 0 }
+    let (head, across, most) = (table_in(data, start, "head"), table_in(data, start, "hhea"), table_in(data, start, "maxp"))
+    let (glyf, loca, compact) = (table_in(data, start, "glyf"), table_in(data, start, "loca"), table_in(data, start, "CFF "))
+    if (glyf.len() == 0 || loca.len() == 0) && compact.len() == 0 { return .None }
+    let unit = u16_in(data, head.from.to_u64() + 18, head.to.to_u64())
+    let has_long_places = u16_in(data, head.from.to_u64() + 50, head.to.to_u64()) != 0
+    let count = u16_in(data, most.from.to_u64() + 4, most.to.to_u64())
+    if count == 0 { count = loca.len() / (if has_long_places { 4 } else { 2 }) }
+    let (letters, post) = (table_in(data, start, "cmap"), table_in(data, start, "post"))
+    let maps: Vec<LetterMap> = []
+    for i in 0..std.num.min(u16_in(data, letters.from.to_u64() + 2, letters.to.to_u64()), 64) {
+        let at = letters.from.to_u64() + 4 + 8 * i
+        let to = letters.from.to_u64() + u32_in(data, at + 4, letters.to.to_u64())
+        if to < letters.to.to_u64() { maps.push(LetterMap { platform: u16_in(data, at, letters.to.to_u64()), alphabet: u16_in(data, at + 2, letters.to.to_u64()), at: to }) }
+    }
+    .Some(Sfnt {
+        shapes: glyf, places: loca, widths: table_in(data, start, "hmtx"), compact, has_long_places, wide: u16_in(data, across.from.to_u64() + 34, across.to.to_u64())
+        count, unit: if unit == 0 { 1_000.0 } else { unit.to_f64() }, maps, names: glyph_names(data, post), data
+    })
+}
+
+priv fn glyph_names(data: [u8], post: Cut) -> Map<str, u32> {
+    let out = Map.new()
+    let (from, end) = (post.from.to_u64(), post.to.to_u64())
+    let kind = u32_in(data, from, end)
+    if kind != 0x0002_0000 && kind != 0x0001_0000 { return out }
+    let known: Vec<str> = [name.to_owned() for name in MAC_GLYPHS.words_views()]
+    if kind == 0x0001_0000 {
+        for i in 0..known.len() { out.insert(known[i].clone(), i.to_u32()) }
+        return out
+    }
+    let count = u16_in(data, from + 32, end)
+    let own: Vec<str> = []
+    let at = from + 34 + 2 * count
+    while at < end && own.len() < MOST_GLYPHS {
+        let next = std.num.min(at + 1 + data[at].to_u64(), end)
+        own.push(ascii_of(data[at + 1..next]))
+        at = next
+    }
+    for glyph in 0..count {
+        let which = u16_in(data, from + 34 + 2 * glyph, end)
+        let name = if which < 258 { known[which].clone() } else if which - 258 < own.len() { own[which - 258].clone() } else { continue }
+        if !out.contains(name) { out.insert(move name, glyph.to_u32()) }
+    }
+    out
+}
+
+pub fn Sfnt.glyph_in(f: Sfnt, map: LetterMap, code: u64) -> u64 {
+    let (data, at, end): ([u8], u64, u64) = (f.data, map.at, f.data.len())
+    match u16_in(data, at, end) {
+        0 => if code < 256 && at + 6 + code < end { data[at + 6 + code].to_u64() } else { 0 }
+        4 => {
+            let count = u16_in(data, at + 6, end) / 2
+            for i in 0..count {
+                if code > u16_in(data, at + 14 + 2 * i, end) { continue }
+                let first = u16_in(data, at + 16 + 2 * (count + i), end)
+                if code < first { return 0 }
+                let (step, there) = (u16_in(data, at + 16 + 2 * (2 * count + i), end), at + 16 + 2 * (3 * count + i))
+                let away = u16_in(data, there, end)
+                if away == 0 { return (code + step) % 65_536 }
+                let glyph = u16_in(data, there + away + 2 * (code - first), end)
+                return if glyph == 0 { 0 } else { (glyph + step) % 65_536 }
+            }
+            0
+        }
+        6 => {
+            let first = u16_in(data, at + 6, end)
+            if code >= first && code - first < u16_in(data, at + 8, end) { u16_in(data, at + 10 + 2 * (code - first), end) } else { 0 }
+        }
+        12 => {
+            for i in 0..std.num.min(u32_in(data, at + 12, end), (end - at) / 12) {
+                let there = at + 16 + 12 * i
+                let first = u32_in(data, there, end)
+                if code >= first && code <= u32_in(data, there + 4, end) { return u32_in(data, there + 8, end) + code - first }
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+pub fn Sfnt.glyph_of(f: Sfnt, code: u64) -> u64 {
+    for map in f.maps {
+        if map.platform == 0 || map.platform == 3 && (map.alphabet is 1 | 10) {
+            let glyph = f.glyph_in(map, code)
+            if glyph != 0 { return glyph }
+        }
+    }
+    0
+}
+
+pub fn Sfnt.width_of(f: Sfnt, glyph: u64) -> f64 {
+    if f.wide == 0 { return 0.0 }
+    u16_in(f.data, f.widths.from.to_u64() + 4 * std.num.min(glyph, f.wide - 1), f.widths.to.to_u64()).to_f64() / f.unit
+}
+
+priv fn Sfnt.place_of(f: Sfnt, glyph: u64) -> Cut {
+    let (from, end) = (f.places.from.to_u64(), f.places.to.to_u64())
+    let (a, b) = if f.has_long_places { (u32_in(f.data, from + 4 * glyph, end), u32_in(f.data, from + 4 * glyph + 4, end)) } else {
+        (2 * u16_in(f.data, from + 2 * glyph, end), 2 * u16_in(f.data, from + 2 * glyph + 2, end))
+    }
+    let size = f.shapes.len()
+    if a >= size { return Cut { from: 0, to: 0 } }
+    cut(f.shapes.from.to_u64() + a, f.shapes.from.to_u64() + (if b > a { std.num.min(b, size) } else if b == a { a } else { size }))
+}
+
+pub fn Sfnt.path_of(f: Sfnt, glyph: u64) -> svg.PathBuf {
+    let out = svg.path_buf_new(32)
+    let todo: Vec<(u64, svg.Transform)> = [(glyph, svg.tf_scale(1.0 / f.unit, 1.0 / f.unit))]
+    let parts: u64 = 0
+    while todo.try_pop() is .Some((one, way)) {
+        parts += 1
+        if parts > MOST_PARTS { break }
+        let place = f.place_of(one)
+        if place.len() < 10 { continue }
+        let (at, end) = (place.from.to_u64(), place.to.to_u64())
+        let count = u16_in(f.data, at, end)
+        if count < 32_768 { add_outlines(f.data, at, end, count, way, mut out) } else { add_parts(f.data, at + 10, end, way, mut todo) }
+    }
+    out
+}
+
+priv fn share_in(data: [u8], at: u64, i: u64, end: u64) -> f64 { i16_in(data, at + 2 * i, end) / 16_384.0 }
+
+priv fn add_parts(data: [u8], from: u64, end: u64, way: svg.Transform, mut todo: Vec<(u64, svg.Transform)>) {
+    let at = from
+    while todo.len() < MOST_PARTS && at + 6 <= end {
+        let (flags, glyph) = (u16_in(data, at, end), u16_in(data, at + 2, end))
+        at += 4
+        let part = svg.tf_identity()
+        if flags & 1 == 0 {
+            part.e = signed(data[at].to_u64(), 128)
+            part.f = signed(data[at + 1].to_u64(), 128)
+            at += 2
+        } else {
+            part.e = i16_in(data, at, end)
+            part.f = i16_in(data, at + 2, end)
+            at += 4
+        }
+        if flags & 2 == 0 {
+            part.e = 0.0
+            part.f = 0.0
+        }
+        if flags & 0x08 != 0 {
+            part.a = share_in(data, at, 0, end)
+            part.d = part.a
+            at += 2
+        } else if flags & 0x40 != 0 {
+            part.a = share_in(data, at, 0, end)
+            part.d = share_in(data, at, 1, end)
+            at += 4
+        } else if flags & 0x80 != 0 {
+            part.a = share_in(data, at, 0, end)
+            part.b = share_in(data, at, 1, end)
+            part.c = share_in(data, at, 2, end)
+            part.d = share_in(data, at, 3, end)
+            at += 8
+        }
+        todo.push((glyph, svg.tf_mul(way, part)))
+        if flags & 0x20 == 0 { break }
+    }
+}
+
+@derive(Copy)
+priv struct Knot { priv x: f64, priv y: f64, priv is_on: bool }
+
+priv fn add_outlines(data: [u8], start: u64, end: u64, count: u64, way: svg.Transform, mut out: svg.PathBuf) {
+    if count == 0 || start + 12 + 2 * count > end { return }
+    let total = u16_in(data, start + 8 + 2 * count, end) + 1
+    if total > MOST_KNOTS { return }
+    let at = start + 12 + 2 * count + u16_in(data, start + 10 + 2 * count, end)
+    let flags: Vec<u8> = []
+    while flags.len() < total {
+        if at >= end { return }
+        let flag = data[at]
+        at += 1
+        let times: u64 = 1
+        if flag & 8 != 0 {
+            if at >= end { return }
+            times += data[at].to_u64()
+            at += 1
+        }
+        for _ in 0..std.num.min(times, total - flags.len()) { flags.push(flag) }
+    }
+    let xs = steps_in(data, mut at, end, flags, 0x02, 0x10)
+    let ys = steps_in(data, mut at, end, flags, 0x04, 0x20)
+    let from: u64 = 0
+    for i in 0..count {
+        let to = std.num.min(u16_in(data, start + 10 + 2 * i, end) + 1, total)
+        if to <= from { continue }
+        let knots: Vec<Knot> = []
+        for k in from..to {
+            let spot = way.apply(xs[k], ys[k])
+            knots.push(Knot { x: spot.x, y: spot.y, is_on: flags[k] & 1 != 0 })
+        }
+        add_line(knots, mut out)
+        from = to
+    }
+}
+
+priv fn steps_in(data: [u8], mut at: u64, end: u64, flags: [u8], short: u8, same: u8) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(flags.len())
+    let value: f64 = 0.0
+    for flag in flags {
+        if flag & short != 0 {
+            let step = if at < end { data[at].to_f64() } else { 0.0 }
+            value += if flag & same != 0 { step } else { 0.0 - step }
+            at += 1
+        } else if flag & same == 0 {
+            value += i16_in(data, at, end)
+            at += 2
+        }
+        out.push(value)
+    }
+    out
+}
+
+priv fn add_line(knots: Vec<Knot>, mut out: svg.PathBuf) {
+    if knots.len() < 2 { return }
+    let turning = knots.find_index { knot => knot.is_on }
+    let first = turning ?? 0
+    let start = if turning is .None { half_way(knots[knots.len() - 1], knots[0]) } else { knots[first] }
+    out.move_to(start.x, start.y)
+    let bend: Option<Knot> = .None
+    let skipped: u64 = if turning is .None { 0 } else { 1 }
+    for i in skipped..=knots.len() {
+        let knot = if i == knots.len() { start } else { knots[(first + i) % knots.len()] }
+        if bend is .Some(b) {
+            let to = if knot.is_on { knot } else { half_way(b, knot) }
+            out.quad_to(b.x, b.y, to.x, to.y)
+            bend = if knot.is_on { .None } else { .Some(knot) }
+        } else if knot.is_on { out.line_to(knot.x, knot.y) } else { bend = .Some(knot) }
+    }
+    out.close()
+}
+
+priv fn half_way(a: Knot, b: Knot) -> Knot { Knot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, is_on: true } }
+
+priv const MAC_GLYPHS: str = r".notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen
+period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T
+U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar
+braceright asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave acircumflex adieresis atilde aring ccedilla eacute
+egrave ecircumflex edieresis iacute igrave icircumflex idieresis ntilde oacute ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis
+dagger degree cent sterling section bullet paragraph germandbls registered copyright trademark acute dieresis notequal AE Oslash infinity plusminus
+lessequal greaterequal yen mu partialdiff summation product pi integral ordfeminine ordmasculine Omega ae oslash questiondown exclamdown logicalnot
+radical florin approxequal Delta guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE oe endash emdash quotedblleft
+quotedblright quoteleft quoteright divide lozenge ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl daggerdbl periodcentered
+quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis Igrave Oacute Ocircumflex apple
+Ograve Uacute Ucircumflex Ugrave dotlessi circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash Scaron scaron
+Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior twosuperior threesuperior onehalf onequarter threequarters franc
+Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat"
