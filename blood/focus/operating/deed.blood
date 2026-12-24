@@ -1,0 +1,216 @@
+namespace focus.operating
+
+pub enum Deed {
+    Status(focus.ops.Engagement.Status)
+    Scope(Vec<str>)
+    Target(Option<str>)
+    Clock(Turn)
+    ExamItem(str)
+    Variable { name: str, value: str }
+    Follow { variable: focus.ops.Variable, credential: focus.ops.Credential }
+    Unfollow(focus.ops.Variable)
+    UseCredential(focus.ops.Credential)
+    Journal { text: str, target: Option<str> }
+    HostStatus { path: str, status: focus.ops.Host.Status }
+    ReadTargets(Source)
+    AddTargets(Vec<focus.ops.Target>)
+    Import(Source)
+    ReadProofs(str)
+    Proof { path: str, proof: focus.ops.Proof, machine: Option<u64> }
+    NewFinding { title: str, severity: focus.ops.Severity }
+    Finding { path: str, change: FindingChange }
+    ReadBody(str)
+    Body { path: str, before: str, body: str }
+    AddCredential(focus.ops.Credential)
+    Report(focus.ops.ReportOptions)
+    SaveReport { text: str, options: focus.ops.ReportOptions }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Start, Pause, Resume, Stop }
+
+@derive(Eq, Show)
+pub enum Source {
+    Text(str)
+    File(str)
+}
+
+@derive(Eq, Show)
+pub enum FindingChange {
+    Status(focus.ops.Finding.Status)
+    Severity(focus.ops.Severity)
+    Rate(focus.ops.Cvss)
+    Add { list: FindingList, words: Vec<str> }
+    Remove { list: FindingList, word: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FindingList { Assets, Weaknesses, Techniques }
+
+pub enum Answer {
+    Done
+    Made(str)
+    Known
+    Following(Vec<focus.ops.Variable>)
+    Targets(focus.ops.TargetList)
+    Added(u64)
+    Hosts(focus.ops.Imported)
+    Issues(focus.ops.BurpImported)
+    Proofs(Vec<focus.ops.Proof>)
+    Body(str)
+    Report { text: str, unreadable: Vec<focus.ops.Unreadable> }
+    Saved(str)
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    Disk(std.sys.IoError)
+    Note(focus.ops.NoteProblem)
+    Taken(str)
+    Changed(str)
+    Empty
+    Outside(str)
+    Scan(focus.ops.ScanProblem)
+    Targets(focus.ops.TargetsProblem)
+    Refused(focus.ops.Refusal)
+    NotText
+    NoneOpen
+    Other(str)
+}
+
+priv fn changes_notes(d: Deed) -> bool { !(d is .ReadTargets(_) | .ReadProofs(_) | .ReadBody(_) | .Report(_)) }
+
+priv const MAX_FILE: u64 = 64 * 1024 * 1024
+
+priv fn done(deed: Deed, board: Board) -> Result<Answer, Failure> needs { focus.ops.Past, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let answer = perform(deed, board) catch {
+        std.sys.IoError { kind, path } => return .Err(.Disk(std.sys.io(kind, path.clone())))
+        focus.ops.NoteProblem.Io(cause) => return .Err(.Disk(cause.clone()))
+        focus.ops.NoteProblem.NotText => return .Err(.Note(.NotText))
+        focus.ops.NoteProblem.MissingKey(key) => return .Err(.Note(.MissingKey(key.clone())))
+        focus.ops.NoteProblem.UnknownValue { key, value } => return .Err(.Note(.UnknownValue { key: key.clone(), value: value.clone() }))
+        focus.ops.AlreadyThere { path } => return .Err(.Taken(path.clone()))
+        focus.ops.ChangedOnDisk { path } => return .Err(.Changed(path.clone()))
+        focus.ops.Elsewhere { path } => return .Err(.Outside(path.clone()))
+        focus.ops.Empty { .. } => return .Err(.Empty)
+        focus.ops.ScanProblem.Unknown => return .Err(.Scan(.Unknown))
+        focus.ops.ScanProblem.Malformed => return .Err(.Scan(.Malformed))
+        focus.ops.ScanProblem.TooDeep => return .Err(.Scan(.TooDeep))
+        focus.ops.ScanProblem.TooLarge => return .Err(.Scan(.TooLarge))
+        focus.ops.ScanProblem.Entities => return .Err(.Scan(.Entities))
+        focus.ops.TargetsProblem.TooLarge => return .Err(.Targets(.TooLarge))
+        focus.ops.TargetsProblem.Malformed { line } => return .Err(.Targets(.Malformed { line }))
+        Malformed { .. } => return .Err(.NotText)
+        regex.Refused { why, .. } => return .Err(.Other(why.clone()))
+        std.os.Errno { code } => return .Err(.Other("the system answered $code"))
+    }
+    .Ok(answer)
+}
+
+priv fn perform(deed: Deed, board: Board) -> Answer
+    needs { focus.ops.Past, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails {
+        std.sys.IoError, focus.ops.NoteProblem, focus.ops.AlreadyThere, focus.ops.ChangedOnDisk, focus.ops.Elsewhere, focus.ops.Empty
+        focus.ops.ScanProblem, focus.ops.TargetsProblem, Malformed, regex.Refused, std.os.Errno
+    } {
+    let folder = board.engagement.folder.clone()
+    match deed {
+        .Status(status) => { let _ = focus.ops.change_engagement(folder) { mut e => e.status = status }?; .Done }
+        .Scope(scope) => { let _ = focus.ops.change_engagement(folder) { mut e => e.scope = scope.clone() }?; .Done }
+        .Target(path) => { aim(folder, path)?; .Done }
+        .Clock(turn) => { let _ = focus.ops.change_engagement(folder) { mut e => turn_clock(mut e, turn) }?; .Done }
+        .ExamItem(item) => { let _ = focus.ops.change_engagement(folder) { mut e => turn_item(mut e, item) }?; .Done }
+        .Variable { name, value } => {
+            let _ = focus.ops.change_engagement(folder) { mut e =>
+                if focus.ops.VarName.of(name) is .Standard(v) { e.unlink(v) }
+                focus.ops.store_in(mut e.vars, name, value)
+            }?
+            .Done
+        }
+        .Follow { variable, credential } => { let _ = focus.ops.change_engagement(folder) { mut e => { let _ = e.link(variable, credential) } }?; .Done }
+        .Unfollow(variable) => { let _ = focus.ops.change_engagement(folder) { mut e => e.unlink(variable) }?; .Done }
+        .UseCredential(credential) => {
+            let all: Vec<focus.ops.Variable> = []
+            let _ = focus.ops.change_engagement(folder) { mut e => all = e.use_credential(credential) }?
+            .Following(all)
+        }
+        .Journal { text, target } => { let _ = focus.ops.write_in_journal(folder, text, target)?; .Done }
+        .HostStatus { path, status } => { let _ = focus.ops.change_host(path) { mut h => h.status = status }?; .Done }
+        .ReadTargets(source) => .Targets(focus.ops.targets_in(text_in(source, focus.ops.MAX_LIST_BYTES)?, board.contents.hosts)?)
+        .AddTargets(targets) => .Added(focus.ops.add_targets(folder, targets)?.len())
+        .Import(source) => match focus.ops.read_scan(text_in(source, MAX_FILE)?)? {
+            .Hosts(hosts) => .Hosts(focus.ops.import_hosts(folder, hosts)?)
+            .Issues(issues) => .Issues(focus.ops.import_burp(folder, issues)?)
+        }
+        .ReadProofs(path) => .Proofs(focus.ops.proofs_of(path)?)
+        .Proof { path, proof, machine } => {
+            let taken = if proof.taken == "" { focus.ops.stamp(std.sys.Clock.wall()) } else { proof.taken.clone() }
+            let _ = focus.ops.record_proof(board.engagement, path, focus.ops.Proof { taken, ..proof.clone() }, machine)?
+            .Done
+        }
+        .NewFinding { title, severity } => .Made(focus.ops.create_finding(folder, title, severity) { _ => () }?.path)
+        .Finding { path, change } => { let _ = focus.ops.change_finding(path) { mut f => change_in(mut f, change) }?; .Done }
+        .ReadBody(path) => .Body(focus.ops.read_body(path)?)
+        .Body { path, before, body } => { focus.ops.write_body(path, before, body)?; .Done }
+        .AddCredential(credential) => if focus.ops.add_credential(folder, credential)? { .Done } else { .Known }
+        .Report(options) => {
+            let report = focus.ops.report_of(board.engagement, options)?
+            .Report { text: report.markdown(), unreadable: report.unreadable }
+        }
+        .SaveReport { text, options } => .Saved(focus.ops.save_report(folder, text, options)?)
+    }
+}
+
+priv fn aim(folder: str, path: Option<str>) needs { focus.ops.Past, std.sys.Fs } fails { std.sys.IoError, focus.ops.NoteProblem } {
+    let .Some(note) = path else {
+        let _ = focus.ops.change_engagement(folder) { mut e => e.focus = .None }?
+        return
+    }
+    let host = focus.ops.Host.load(note)?
+    let _ = focus.ops.change_engagement(folder) { mut e => e.focus_on(host) }?
+}
+
+priv fn turn_clock(mut e: focus.ops.Engagement, turn: Turn) needs { std.sys.Clock } {
+    match turn {
+        .Start => {
+            e.start()
+            if e.status == .Planning { e.status = .InProgress }
+        }
+        .Pause => { let _ = e.pause() }
+        .Resume => { let _ = e.resume() }
+        .Stop => { let _ = e.stop() }
+    }
+}
+
+priv fn turn_item(mut e: focus.ops.Engagement, item: str) {
+    if e.exam_done.contains(item) { e.exam_done = e.exam_done.filter { one => one != item } } else { e.exam_done.push(item.clone()) }
+}
+
+priv fn change_in(mut f: focus.ops.Finding, change: FindingChange) {
+    match change {
+        .Status(status) => f.status = status
+        .Severity(severity) => f.severity = severity
+        .Rate(cvss) => f.rate(cvss)
+        .Add { list, words } => match list {
+            .Assets => add_new(mut f.assets, words)
+            .Weaknesses => add_new(mut f.cwe, words)
+            .Techniques => add_new(mut f.attack, words)
+        }
+        .Remove { list, word } => match list {
+            .Assets => f.assets = f.assets.filter { one => one != word }
+            .Weaknesses => f.cwe = f.cwe.filter { one => one != word }
+            .Techniques => f.attack = f.attack.filter { one => one != word }
+        }
+    }
+}
+
+priv fn add_new(mut list: Vec<str>, words: Vec<str>) {
+    for word in words { if !list.any({ one => std.text.eq_ignore_ascii_case(one, word) }) { list.push(word.clone()) } }
+}
+
+priv fn text_in(source: Source, most: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    match source {
+        .Text(text) => text.clone()
+        .File(path) => std.sys.Fs.read_regular_bounded(path, most)?.to_str()?
+    }
+}

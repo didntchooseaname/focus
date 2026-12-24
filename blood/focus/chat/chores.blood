@@ -1,0 +1,86 @@
+namespace focus.chat
+
+priv enum Chore {
+    FindKey(focus.ai.Provider)
+    KeepKey { provider: focus.ai.Provider, key: focus.ai.ApiKey }
+    ListModels(focus.ai.Config)
+    List { folder: str }
+    Read { folder: str, id: str }
+    Keep { folder: str, conversation: focus.ai.Conversation }
+    Remove { folder: str, id: str }
+}
+
+priv struct Keys { priv provider: Option<focus.ai.Provider> = .None, priv looked: Result<Option<focus.ai.ApiKey>, focus.ai.Error> = .Ok(.None) }
+
+priv fn do_chores(c: Chat)
+    needs { focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    loop {
+        let chore = c.chores.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match move chore {
+            .FindKey(provider) => {
+                remember(c, provider, try focus.ai.ApiKey.find(provider))
+                tell(c, .Standing { provider, standing: standing_of(c, provider) })
+            }
+            .KeepKey { provider, key } => {
+                let kept: Option<focus.ai.Secret.Place> = try focus.ai.Secret.ProviderKey(provider).keep(key.expose().to_owned())
+                remember(c, provider, .Ok(.Some(key)))
+                tell(c, .Standing { provider, standing: if kept is .Some(_) { .Ready } else { .KeyNotKept } })
+            }
+            .ListModels(config) => {
+                let provider = config.provider
+                let models = try models_of(c, config)
+                tell(c, .Models { provider, models })
+            }
+            .List { folder } => tell_kept(c, folder)
+            .Read { folder, id } => {
+                let read = try (focus.ai.Conversations { folder }).load(id)
+                match move read {
+                    .Ok(conversation) => tell(c, .Opened(conversation))
+                    .Err(why) => tell(c, .NotDone { id, why: "$why" })
+                }
+            }
+            .Keep { folder, conversation } => {
+                (focus.ai.Conversations { folder: folder.clone() }).save(conversation) catch { why => tell(c, .NotDone { id: conversation.id.clone(), why: "$why" }) }
+                tell_kept(c, folder)
+            }
+            .Remove { folder, id } => {
+                let shelf = focus.ai.Conversations { folder: folder.clone() }
+                let was = (try shelf.load(id)).ok()
+                let removed = try shelf.delete(id)
+                if removed is .Err(why) { tell(c, .NotDone { id, why: "$why" }) } else if move was is .Some(conversation) { tell(c, .Removed(conversation)) }
+                tell_kept(c, folder)
+            }
+        }
+    }
+}
+
+priv fn tell_kept(c: Chat, folder: str) needs { std.os.Libc, std.sys.Fs } { tell(c, .Kept((focus.ai.Conversations { folder: folder.clone() }).list())) }
+
+priv fn models_of(c: Chat, config: focus.ai.Config) -> Vec<str>
+    needs { focus.http.Http, focus.keyring.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { focus.ai.Error }
+{
+    let client = focus.ai.Client.new(with_key(c, config)?)
+    defer client.close()
+    client.models()?
+}
+
+priv fn standing_of(c: Chat, provider: focus.ai.Provider) -> Standing {
+    c.keys.with_mutex { k =>
+        if k.provider == .Some(provider) && k.looked is .Err(.NotAKey { variable }) { return .NotAKey { variable: variable.clone() } }
+        let has_key = k.provider == .Some(provider) && k.looked is .Ok(.Some(_))
+        if has_key || !provider.spec().key_required { .Ready } else { .NoKey }
+    }
+}
+
+priv fn remember(c: Chat, provider: focus.ai.Provider, move looked: Result<Option<focus.ai.ApiKey>, focus.ai.Error>) {
+    c.keys.with_mutex { mut k => k = Keys { provider: .Some(provider), looked } }
+}
+
+priv fn key_of(c: Chat, provider: focus.ai.Provider) -> Option<focus.ai.ApiKey> needs { focus.keyring.Keyring, std.sys.Env, std.sys.Fs } fails { focus.ai.Error } {
+    let known = c.keys.with_mutex { k => if k.provider == .Some(provider) && k.looked is .Ok(found) { found.clone() } else { Option<focus.ai.ApiKey>.None } }
+    if known is .Some(key) { return .Some(key.clone()) }
+    let looked = try focus.ai.ApiKey.find(provider)
+    remember(c, provider, looked.clone())
+    (move looked)?
+}

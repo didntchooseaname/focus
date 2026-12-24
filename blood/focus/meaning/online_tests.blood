@@ -1,0 +1,317 @@
+namespace focus.meaning
+
+priv const KEY: str = "sk-made-up-0123456789"
+
+priv fn voyage(root: str, standing: Standing) -> Online {
+    Online { service: .Voyage, root: root.clone(), standing, words_a_day: 100_000, engagements: "Engagements" }
+}
+
+priv fn given_key() needs { focus.keyring.Keyring } { let _ = focus.keyring.Keyring.keep([("service", "focus"), ("account", "provider-voyage")], "test", KEY) }
+
+priv fn asked_for(notes: u64, words: u64) -> focus.semantic.State {
+    .Unasked(focus.semantic.Proposal { service: "Voyage AI", reader: "voyage https://api.voyageai.com/v1 voyage-4", notes, words })
+}
+
+test "nothing reaches a service before the reader says yes to what it is told" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n"), ("Rex.md", "# Rex\n\nA dog.\n\n# Papers\n\nIts tax.\n"), ("Board.canvas", "{}")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let told = at_work(mut vault, temp.join("cache")?, .Online(voyage(root, .Untrusted))) { m, mut h, mut v =>
+                let told: Vec<str> = []
+                let _ = wait_for(mut h, m, .Untrusted { service: "Voyage AI" })
+                told.push(state_in(h))
+                m.set_up(.Online(voyage(root, .Unasked)))
+                told.push(if wait_for(mut h, m, asked_for(2, 11)) { "asked" } else { state_in(h) })
+                told.push(answer(mut h, m, v, "cat"))
+                m.set_up(.Online(voyage(root, .Declined)))
+                let _ = wait_for(mut h, m, .Declined { service: "Voyage AI" })
+                told.push(state_in(h))
+                told.push(answer(mut h, m, v, "cat"))
+                m.set_up(.Online(voyage("/another/vault", .Agreed)))
+                let _ = wait_for(mut h, m, .Loading)
+                told.push(answer(mut h, m, v, "cat"))
+                told.push("sent ${Server.asked().len()}")
+                m.set_up(.Online(voyage(root, .Agreed)))
+                let _ = wait_for(mut h, m, .Ready)
+                told.push(answer(mut h, m, v, "cat"))
+                told.push(std.text.join(Server.asked(), " / "))
+                told
+            }?
+            assert told == "State.Untrusted { service: Voyage AI }|asked||State.Declined { service: Voyage AI }|||sent 0|Felix.md|Felix\nThe cat sleeps. / Rex\nA dog. / Rex\nPapers\nIts tax. / ? cat"
+        }
+    }
+}
+
+test "no secret, no engagement and nothing behind a link to one is sent, neither in a note nor in a question" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let root = temp.join("vault")?
+            for folder in ["Engagements/Acme", ".hidden"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+            std.sys.Fs.write("$root/Engagements/Acme/README.md", std.bytes.of_str("---\nvars:\n  PASSWORD: Winter2031rain\n---\n# Acme\n\nA boat.\n"))?
+            std.sys.Fs.write("$root/.hidden/Plan.md", std.bytes.of_str("A hidden boat.\n"))?
+            std.sys.Fs.symlink("$root/Engagements/Acme/README.md", "$root/Linked.md")?
+            std.sys.Fs.symlink("$root/Engagements", "$root/Work")?
+            std.sys.Fs.symlink("$root/.hidden/Plan.md", "$root/Plan.md")?
+            let pem = "-----BEGIN PRIVATE KEY-----\n${"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2\n".repeat(24)}-----END PRIVATE KEY-----"
+            let vault = vault_of(temp, [("Felix.md", "The cat has Winter2031rain and AKIAIOSFODNN7EXAMPLE.\n\n$pem\n\nIts tax.\n"), ("Winter2031rain.md", "A dog.\n")])?
+            defer vault.release()
+            let here = vault.root().to_owned()
+            let told = at_work(mut vault, temp.join("cache")?, .Online(voyage(here, .Agreed))) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .Ready)
+                let told = [answer(mut h, m, v, "cat Winter2031rain"), state_in(h)]
+                told.push(std.text.join(Server.asked(), " / "))
+                told
+            }?
+            assert told.starts_with("Felix.md|State.Ready|")
+            for never in ["Winter2031rain", "AKIAIOSFODNN7EXAMPLE", "QUJDREVG", "boat", "Acme"] { assert !told.contains(never) }
+            assert told.contains("? cat $MASK") && told.contains("Its tax.") && told.contains("$MASK\nA dog.")
+        }
+    }
+}
+
+test "a service that is busy is asked again when it said, and one that is down after a while" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            for mood in [Mood.Busy, .Down] {
+                Server.become(mood)
+                let told = at_work(mut vault, temp.join("cache ${mood == .Busy}")?, .Online(voyage(root, .Agreed))) { m, mut h, mut v =>
+                    let told: Vec<str> = []
+                    if wait_for(mut h, m, .Waiting { service: "Voyage AI", seconds: 1, done: 0, total: 1 }) { told.push("waits") }
+                    Server.become(.Well)
+                    if wait_for(mut h, m, .Ready) { told.push("ready") }
+                    told.push(answer(mut h, m, v, "cat"))
+                    told
+                }?
+                assert told == "waits|ready|Felix.md"
+            }
+        }
+    }
+}
+
+test "a key that is missing or refused, and an account without credit, wait for the reader" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            Server.become(.Keyless)
+            let told = at_work(mut vault, temp.join("cache")?, .Online(voyage(root, .Agreed))) { m, mut h, mut v =>
+                let told: Vec<str> = []
+                if wait_for(mut h, m, .Failed(.NoKey { service: "Voyage AI" })) { told.push("no key, sent ${Server.asked().len()}") }
+                given_key()
+                m.key_changed()
+                if wait_for(mut h, m, .Failed(.KeyRefused { service: "Voyage AI", why: "no such key" })) { told.push("refused") }
+                told.push("sent ${Server.asked().len()}")
+                Server.become(.Broke)
+                m.try_again()
+                if wait_for(mut h, m, .Failed(.NoCredit { service: "Voyage AI", why: "add credit" })) { told.push("no credit") }
+                Server.become(.Well)
+                m.try_again()
+                if wait_for(mut h, m, .Ready) { told.push(answer(mut h, m, v, "cat")) }
+                told
+            }?
+            assert told == "no key, sent 0|refused|sent 1|no credit|Felix.md"
+        }
+    }
+}
+
+test "the words of a day have an end, which holds between two runs and moves with the settings" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let names = ["note $i.md" for i in 0..40]
+            let notes: Vec<(str, str)> = [(name.clone(), "cat ".repeat(8)) for name in names]
+            let vault = vault_of(temp, notes)?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let little = Online { words_a_day: 120, ledger: .Some(temp.join("data/sent.json")?), ..voyage(root, .Agreed) }
+            for run in 0..2u64 {
+                let told = at_work(mut vault, temp.join("cache")?, .Online(little.clone())) { m, mut h, mut v =>
+                    let _ = wait(mut h, m) { now => !now.states.is_empty() && now.states[now.states.len() - 1] is .Spent { .. } }
+                    [state_in(h), "sent ${Server.asked().len()}", "${h.account.sent}", if answer(mut h, m, v, "cat") == "" { "none" } else { "found" }]
+                }?
+                let _ = Server.asked()
+                let (sent, words) = [(11u64, 110u64), (0, 111)][run]
+                assert told == "State.Spent { service: Voyage AI, done: 11, total: 40 }|sent $sent|$words|found"
+            }
+            let told = at_work(mut vault, temp.join("cache")?, .Online(Online { words_a_day: 10_000, ..little.clone() })) { m, mut h, mut _ =>
+                let _ = wait_for(mut h, m, .Ready)
+                [state_in(h), "sent ${Server.asked().len()}"]
+            }?
+            assert told == "State.Ready|sent 29"
+        }
+    }
+}
+
+test "a stop holds at once, and the rest is asked later without what came" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let long = std.text.join(["# Part $i\n\nThe cat number $i.\n" for i in 0..1500], "\n")
+            let vault = vault_of(temp, [("Long.md", long)])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            Server.become(.Slow)
+            let told = at_work(mut vault, temp.join("cache")?, .Online(voyage(root, .Agreed))) { m, mut h, mut _ =>
+                let _ = wait(mut h, m) { now => now.account.sent > 1000 }
+                m.set_up(.Online(voyage(root, .Declined)))
+                let _ = wait_for(mut h, m, .Declined { service: "Voyage AI" })
+                let first = Server.asked()
+                m.set_up(.Online(voyage(root, .Untrusted)))
+                let _ = wait_for(mut h, m, .Untrusted { service: "Voyage AI" })
+                let quiet = Server.asked().is_empty()
+                Server.become(.Well)
+                m.set_up(.Online(voyage(root, .Agreed)))
+                let _ = wait_for(mut h, m, .Ready)
+                let second = Server.asked()
+                let all: Set<str> = []
+                for text in first { let _ = all.insert(text.clone()) }
+                for text in second { let _ = all.insert(text.clone()) }
+                let twice = first.len() + second.len() - all.len()
+                ["$quiet", "${first.len() < 1500 && first.len() > 0}", "${all.len()}", "${twice <= 64 * AT_ONCE}"]
+            }?
+            assert told == "true|true|1500|true"
+        }
+    }
+}
+
+test "a passage that the service refuses does not stop the others" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(130) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let vault = vault_of(temp, [("Rex.md", "A dog.\n"), ("Long.md", "cat ".repeat(125)), ("Boat.md", "A boat.\n"), ("Never.md", "tax ".repeat(75))])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let told = at_work(mut vault, temp.join("cache")?, .Online(voyage(root, .Agreed))) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .Ready)
+                [state_in(h), answer(mut h, m, v, "dog"), answer(mut h, m, v, "cat"), answer(mut h, m, v, "boat"), answer(mut h, m, v, "tax")]
+            }?
+            assert told == "State.Ready|Rex.md|Long.md|Boat.md|"
+        }
+    }
+}
+
+test "vectors of another size end the yes of the reader, and nothing more is sent" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n"), ("Rex.md", "A dog.\n")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let cache = temp.join("cache")?
+            let told = at_work(mut vault, cache, .Online(voyage(root, .Agreed))) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .Ready)
+                Server.become(.Wider)
+                let _ = Server.asked()
+                let _ = (try std.sys.Fs.write("$root/Rex.md", std.bytes.of_str("A dog and a boat.\n"))).ok()
+                let _ = v.scan()
+                m.catch_up()
+                let _ = wait(mut h, m) { now => !now.withdrawn.is_empty() }
+                let told: Vec<str> = [std.text.join(h.withdrawn, ","), "sent ${Server.asked().len()}"]
+                told.push(answer(mut h, m, v, "cat"))
+                m.set_up(.Online(voyage(root, .Unasked)))
+                if wait_for(mut h, m, asked_for(2, 10)) { told.push("asked again") } else { told.push(state_in(h)) }
+                told.push("sent ${Server.asked().len()}")
+                told
+            }?
+            assert told == "voyage https://api.voyageai.com/v1 voyage-4|sent 1||asked again|sent 0"
+        }
+    }
+}
+
+test "each service has an index of its own, another model asks again, and what is kept can be thrown away" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            given_key()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let cache = temp.join("cache")?
+            let told = at_work(mut vault, cache, .Online(voyage(root, .Agreed))) { m, mut h, mut _ =>
+                let _ = wait_for(mut h, m, .Ready)
+                m.set_up(here())
+                let _ = wait(mut h, m) { now => now.states[now.states.len() - 1] is .Loading }
+                let _ = wait_for(mut h, m, .Ready)
+                m.set_up(.Online(Online { model: "voyage-4-large", ..voyage(root, .Unasked) }))
+                let _ = wait(mut h, m) { now => now.states[now.states.len() - 1] is .Unasked(_) }
+                let told: Vec<str> = [state_in(h)]
+                m.set_up(.Online(voyage(root, .Unasked)))
+                told.push(if wait_for(mut h, m, asked_for(0, 0)) { "known" } else { state_in(h) })
+                told
+            }?
+            assert told == "State.Unasked { 0: Proposal { service: Voyage AI, reader: voyage https://api.voyageai.com/v1 voyage-4-large, notes: 1, words: 4 } }|known"
+            let (mine, theirs) = (std.path.join(cache, FILE), std.path.join(cache, "meaning-voyage.bin"))
+            assert std.sys.Fs.exists(mine)? && std.sys.Fs.stat(theirs)?.mode.to_u32() & 0o777 == 0o600
+            let gone = at_work(mut vault, cache, .Online(voyage(root, .Declined))) { m, mut h, mut _ =>
+                let _ = wait(mut h, m) { now => now.account.is_kept }
+                m.discard()
+                let _ = wait(mut h, m) { now => !now.account.is_kept }
+                ["${h.account.is_kept}"]
+            }?
+            assert gone == "false" && !std.sys.Fs.exists(theirs)? && std.sys.Fs.exists(mine)?
+        }
+    }
+}
+
+test "words are counted in every script" {
+    for (text, count) in [("", 0u64), ("one two, three.", 3), ("l'été à Paris", 4), ("知识库", 3), ("كلمة ثانية", 2), ("v1.5 知 x", 4)] { assert words_in(text) == count }
+}
+
+test "an address that is not safe or not there is told, and nothing is sent" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written([]), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let root = vault.root().to_owned()
+            let other = Online { service: .Other, address: "http://api.example.org/v1", model: "m", ..voyage(root, .Agreed) }
+            let told = at_work(mut vault, temp.join("cache")?, .Online(other.clone())) { m, mut h, mut _ =>
+                let _ = wait_for(mut h, m, .NotSealed { address: "http://api.example.org/v1" })
+                let told: Vec<str> = [state_in(h)]
+                m.set_up(.Online(Online { model: "", ..other.clone() }))
+                let _ = wait_for(mut h, m, .Unfinished)
+                told.push(state_in(h))
+                told.push("sent ${Server.asked().len()}")
+                told
+            }?
+            assert told == "State.NotSealed { address: http://api.example.org/v1 }|State.Unfinished|sent 0"
+        }
+    }
+}
+
+test "the next try comes when the service says, or later each time, and never by itself for what only the reader can mend" {
+    let pace = Pace {}
+    let waits = [match next_try(error, tries, pace) { .Wait(pause) => (pause.ns / 1_000_000_000).to_u64(), .WhenAsked => 0 } for (error, tries) in [
+        (focus.ai.Error.RateLimited { retry_after: .Some(std.time.seconds(90)), message: "" }, 0u32), (.RateLimited { retry_after: .None, message: "" }, 0)
+        (.Server { status: 503, message: "" }, 3), (.Server { status: 503, message: "" }, 40)
+        (.InvalidKey(""), 0), (.InsufficientBalance(""), 0), (.MissingKey, 0), (.BadRequest { status: 404, message: "" }, 0)
+    ]]
+    assert waits == [90, 2, 16, 300, 0, 0, 0, 0]
+}

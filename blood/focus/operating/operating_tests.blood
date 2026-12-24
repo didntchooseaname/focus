@@ -1,0 +1,184 @@
+namespace focus.operating
+
+priv layer Machine = { std.sys.Host, focus.ops.Interfaces, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks }
+
+priv struct Heard {
+    priv listing: Option<Listing> = .None
+    priv board: Option<Board> = .None
+    priv order: Vec<str> = []
+    priv answers: Map<u64, Answer> = Map.new()
+    priv refused: Map<u64, Failure> = Map.new()
+    priv commands: u64 = 0
+    priv found: Vec<(u64, Vec<Command>)> = []
+}
+
+priv fn hear(mut h: Heard, o: Operator) needs { std.os.Libc } {
+    for news in move o.news() {
+        match move news {
+            .Engagements(listing) => h.listing = .Some(listing)
+            .Open(board) => {
+                h.board = .Some(board)
+                h.order.push("open")
+            }
+            .NoneOpen(_) => {
+                h.board = .None
+                h.order.push("closed")
+            }
+            .Created { number, .. } => h.order.push("$number")
+            .Answered { number, answer } => {
+                h.answers.insert(number, answer)
+                h.order.push("$number")
+            }
+            .NotDone { number, why } => {
+                h.refused.insert(number, why)
+                h.order.push("$number")
+            }
+            .CommandsRead(_) => h.commands += 1
+            .CommandsFound { number, found } => h.found.push((number, found))
+            .NoHistory(_) | .NoCommands(_) => h.order.push("trouble")
+        }
+    }
+}
+
+priv fn wait(mut h: Heard, o: Operator, enough: Heard -> bool) needs { std.os.Libc, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        hear(mut h, o)
+        if enough(h) { return }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+}
+
+priv fn has_found(h: Heard, number: u64) -> bool { h.found.any { f => f.0 == number } }
+
+priv fn try_deed(mut h: Heard, o: Operator, move deed: Deed) -> str needs { std.os.Libc, std.tasks.Tasks } {
+    let number = o.do(deed)
+    wait(mut h, o) { h => h.order.contains("$number") }
+    if h.refused.get_view(number) is .Some(why) { return "$why" }
+    match h.answers.get_view(number) {
+        .Some(.Made(path)) => "made ${std.path.file_name(path) ?? ""}"
+        .Some(.Known) => "known"
+        .Some(.Following(all)) => "follow ${std.text.join([v.text() for v in all], " ")}"
+        .Some(.Targets(list)) => "targets ${list.new.len()} ${list.known.len()} ${list.refused.len()}"
+        .Some(.Added(n)) => "added $n"
+        .Some(.Body(body)) => body.clone()
+        .Some(.Saved(path)) => "saved ${std.path.file_name(path) ?? ""}"
+        .Some(.Done) => "done"
+        .Some(.Hosts(_) | .Issues(_) | .Proofs(_) | .Report { .. }) => "other"
+        .None => "no answer"
+    }
+}
+
+test "an engagement is made, changed and read again, and the window hears it before the answer" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("focus-operating")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "vault")
+        let folder = std.path.join(root, "Ops")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(std.path.join(root, "Steps.md"), std.bytes.of_str("## First\n- [x] Look\n"))?
+        let versions = Versions { folder: std.path.join(temp.path(), "history"), config: focus.history.Config {} }
+        let ground = Ground { root: root.clone(), folder: folder.clone(), history: .Some(versions.clone()), habits: Habits { variables: [("LPORT", "4444")] } }
+        let o = Operator.new()?
+        defer o.release()
+        let heard = Heard {}
+        scope {
+            let task = fork { o.serve() }
+            defer task.join_ok()
+            defer o.close()
+            let early = o.do(.Status(.Done))
+            o.open(ground, .None)
+            let made = o.create(focus.ops.NewEngagement { name: "Orchard", kind: .Lab }, .Some(std.path.join(root, "Steps.md")))
+            wait(mut heard, o) { h => h.order.contains("$made") }
+            assert heard.refused.get_cloned(early) == .Some(.NoneOpen)
+            assert heard.order == ["$early", "closed", "open", "$made"]
+            assert heard.board is .Some(b) && b.contents.checklist.len() == 1 && b.contents.checklist[0].done == 0 && b.contents.checklist[0].total == 1
+
+            assert try_deed(mut heard, o, .AddTargets([focus.ops.Target { address: "10.0.0.5", hostname: .Some("web") }])) == "added 1"
+            let host = if heard.board is .Some(b) { b.contents.hosts[0].path.clone() } else { "" }
+            assert try_deed(mut heard, o, .Target(.Some(host))) == "done"
+            assert heard.board is .Some(b) && b.target() is .Some(h) && h.ip == "10.0.0.5"
+            assert heard.board is .Some(b) && b.context.value(.Standard(.Target)) == .Some("10.0.0.5") && b.context.value(focus.ops.VarName.of("LPORT")) == .Some("4444")
+
+            let credential = focus.ops.Credential { user: "alice", kind: "password", secret: "Secret-1234", valid_on: "10.0.0.5" }
+            assert try_deed(mut heard, o, .AddCredential(credential.clone())) == "done"
+            assert try_deed(mut heard, o, .AddCredential(credential.clone())) == "known"
+            assert try_deed(mut heard, o, .UseCredential(credential)) == "follow USER PASS"
+            assert heard.board is .Some(b) && b.relations.len() == 1 && b.context.value(.Standard(.Password)) == .Some("Secret-1234")
+            assert try_deed(mut heard, o, .Variable { name: "PASS", value: "typed" }) == "done"
+            assert heard.board is .Some(b) && b.context.value(.Standard(.Password)) == .Some("typed") && !b.engagement.var_links.contains("PASS")
+
+            assert try_deed(mut heard, o, .NewFinding { title: "Weak TLS", severity: .Low }) == "made F-001-Weak TLS.md"
+            let finding = if heard.board is .Some(b) { b.contents.findings[0].path.clone() } else { "" }
+            assert try_deed(mut heard, o, .Finding { path: finding.clone(), change: .Add { list: .Assets, words: ["web", "WEB", "db"] } }) == "done"
+            assert try_deed(mut heard, o, .Finding { path: finding.clone(), change: .Remove { list: .Assets, word: "db" } }) == "done"
+            assert heard.board is .Some(b) && b.contents.findings[0].assets == ["web"]
+            let body = try_deed(mut heard, o, .ReadBody(finding.clone()))
+            assert body.contains("## Description")
+            assert try_deed(mut heard, o, .Body { path: finding.clone(), before: "another", body: "mine" }).contains("Changed")
+            assert try_deed(mut heard, o, .Body { path: finding.clone(), before: body, body: "mine\n" }) == "done"
+            assert try_deed(mut heard, o, .ReadBody(finding.clone())) == "mine\n"
+
+            assert try_deed(mut heard, o, .Clock(.Start)) == "done"
+            assert heard.board is .Some(b) && b.engagement.status == .InProgress && b.timer.state() == .Running
+            assert try_deed(mut heard, o, .Journal { text: "It opened.", target: .Some("web") }) == "done"
+            assert try_deed(mut heard, o, .Journal { text: " ", target: .None }) == "Failure.Empty"
+            assert try_deed(mut heard, o, .Report(focus.ops.ReportOptions {})) == "other"
+
+            let told = heard.order.len()
+            o.look()
+            assert try_deed(mut heard, o, .ReadBody(finding.clone())) == "mine\n"
+            assert heard.order.len() == told + 1
+            std.sys.Fs.remove_tree(std.path.join(folder, "Orchard"))?
+            o.look()
+            wait(mut heard, o) { h => h.board is .None }
+            assert heard.listing is .Some(l) && l.all.is_empty()
+        }
+        assert std.sys.Fs.exists(versions.folder)?
+    }
+}
+
+test "the commands of the vault are found as they are written and as they are filled, and no search tells a secret" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("focus-operating")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "vault")
+        for (path, text) in [
+            ("Tools/Scan.md", "# Scan\n\n```bash\nnmap -sV $$RHOST\nnetexec smb $$RHOST -p $$PASS\n```\n"), ("Tools/Other.md", "```sh\nls\n```\n"), ("Elsewhere/Note.md", "```sh\nnmap 1\n```\n")
+        ] {
+            std.sys.Fs.make_dir_all(std.path.join(root, std.path.parent(path) ?? ""))?
+            std.sys.Fs.write(std.path.join(root, path), std.bytes.of_str(text))?
+        }
+        let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let o = Operator.new()?
+        defer o.release()
+        let engagement = focus.ops.Engagement { folder: "e", kind: .Lab }
+        for (name, value) in [("RHOST", "10.0.0.5"), ("PASS", "Secret-1234")] { engagement.vars.insert(name.clone(), value.clone()) }
+        let context = focus.ops.context_of(engagement, .None, [], .None)
+        let heard = Heard {}
+        scope {
+            let task = fork { o.serve() }
+            defer task.join_ok()
+            defer o.close()
+            o.read_commands(vault.reader(), ["Tools/"])
+            wait(mut heard, o) { h => h.commands == 1 }
+            for (text, tools) in [("nmap", "nmap"), ("10.0.0.5 smb", "netexec"), ("$$rhost", "nmap netexec"), ("$$RHOST 10.0.0.5 smb", "netexec"), ("secret-1234", ""), ("", "ls nmap netexec")] {
+                let number = o.find(text, .Some(context.clone()))
+                wait(mut heard, o) { h => has_found(h, number) }
+                let found = heard.found[heard.found.len() - 1].1
+                assert std.text.join([c.snippet.tool.clone() for c in found], " ") == tools
+            }
+            assert heard.found[0].1[0].path == "Tools/Scan.md"
+            assert heard.found[0].1[0].title == "Scan"
+            assert heard.found[0].1[0].snippet.line == 4
+            std.sys.Fs.write(std.path.join(root, "Tools/Other.md"), std.bytes.of_str("```sh\nid -u\n```\n"))?
+            let _ = vault.scan()
+            o.catch_up()
+            wait(mut heard, o) { h => h.commands == 2 }
+            let number = o.find("id", .None)
+            wait(mut heard, o) { h => has_found(h, number) }
+            assert heard.found[heard.found.len() - 1].1.len() == 1
+        }
+    }
+}

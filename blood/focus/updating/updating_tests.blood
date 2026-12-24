@@ -1,0 +1,186 @@
+namespace focus.updating
+
+priv const SEED: [u8; 32] = [7; 32]
+priv const KEY_ID: [u8; 8] = [1; 8]
+priv const IMAGE: str = "the new image"
+
+priv layer Machine = { std.sys.Host, std.os.Libc, std.sys.ProcSys }
+
+priv fn signature_of(text: str) -> str {
+    let comment = "timestamp:1700000000"
+    let own = std.crypto.ed25519_sign_bytes(SEED, std.crypto.blake2b_512(text))
+    let packed = std.bytes.Bytes.new()
+    packed.push_bytes(b"ED")
+    packed.push_bytes(KEY_ID[..])
+    packed.push_bytes(own[..])
+    let commented = std.bytes.Bytes.new()
+    commented.push_bytes(own[..])
+    commented.push_str(comment)
+    let whole = std.crypto.ed25519_sign_bytes(SEED, commented)
+    "untrusted comment: a test\n${std.enc.base64_str(packed, .Standard)}\ntrusted comment: $comment\n${std.enc.base64_str(whole[..], .Standard)}\n"
+}
+
+priv fn reply(body: str) -> focus.http.Reply { focus.http.Reply { fields: [("Content-Length", "${body.len()}")], pieces: [body.clone()] } }
+
+priv fn release_replies(times: u64) -> Vec<focus.http.Reply> {
+    let list = "${std.enc.hex_str(std.crypto.sha256(IMAGE)[..])}  Focus-1.2.0-x86_64.AppImage\n"
+    let out: Vec<focus.http.Reply> = []
+    for _ in 0..times {
+        out.push(reply(list))
+        out.push(reply(signature_of(list)))
+    }
+    out
+}
+
+priv fn download_replies(file: str) -> Vec<focus.http.Reply> {
+    let out = release_replies(1)
+    out.push(reply(file))
+    out.append_move(release_replies(1))
+    out
+}
+
+priv fn an_updater(major: u64) -> Updater needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let key = focus.update.ReleaseKey { id: KEY_ID, point: std.crypto.ed25519_public(SEED) }
+    Updater.new(focus.update.Source.new("https://releases.example", key), semver.Version.new(major, 0, 0))?
+}
+
+priv fn obeyed(u: Updater, place: Option<focus.update.Installation>) -> Vec<News>
+    needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let w = Work { installation: place.clone() }
+    while move u.orders.try_recv() is .Ok(order) { obey(u, mut w, order) }
+    u.news()
+}
+
+priv fn offer(program: Option<str>) -> News {
+    .Found(Offer { version: "1.2.0", running: "1.0.0", page: "https://releases.example/tag/v1.2.0", program: program.clone() })
+}
+
+test "a reader who asks hears of a later version, also of one that was skipped" {
+    provide { Machine, focus.http.Http.Written(release_replies(1)) } {
+        let u = an_updater(1)?
+        defer u.release()
+        u.follow(Habits { skipped: .Some("1.2.0") })
+        u.look()
+        assert obeyed(u, .None) == [offer(.None)]
+    }
+}
+
+test "a reader who asks hears that nothing later is out, or that there is no answer" {
+    provide { Machine, focus.http.Http.Written(release_replies(1)) } {
+        let u = an_updater(2)?
+        defer u.release()
+        u.look()
+        u.look()
+        let news = obeyed(u, .None)
+        assert news.len() == 2
+        assert news[0] == .Latest("2.0.0")
+        assert news[1] is .NotChecked(.Network { .. })
+    }
+}
+
+test "a question that nobody asked tells of a new version only" {
+    provide { Machine, focus.http.Http.Written(release_replies(2)) } {
+        let u = an_updater(1)?
+        defer u.release()
+        let w = Work { installation: .None, habits: Habits { looks: true } }
+        look(u, mut w, .Regular)
+        assert u.news() == [offer(.None)]
+        assert w.due is .Some(_)
+        w.habits.skipped = .Some("1.2.0")
+        look(u, mut w, .Regular)
+        look(u, mut w, .Regular)
+        assert u.news() == []
+    }
+}
+
+test "the first question comes ten seconds after the settings want it, and none after they do not" {
+    let w = Work { installation: .None }
+    follow(mut w, Habits { looks: true }, 5)
+    assert w.due == .Some(10_000_000_005)
+    follow(mut w, Habits { looks: true, skipped: .Some("1.2.0") }, 7_000_000_000)
+    assert w.due == .Some(10_000_000_005)
+    follow(mut w, Habits {}, 8_000_000_000)
+    assert w.due is .None
+}
+
+test "the version that the reader wants takes the place of the program, and nothing is asked after it" {
+    provide { Machine, focus.http.Http.Written(download_replies(IMAGE)) } {
+        let t = std.test.TempDir.with_prefix("focus-updating")?
+        defer std.test.TempDir.close_quiet(move t)
+        let image = t.join("Focus.AppImage")?
+        std.sys.write_text(image, "the old image")?
+        let u = an_updater(1)?
+        defer u.release()
+        u.look()
+        u.install()
+        u.look()
+        let news = obeyed(u, .Some(.AppImage(image.clone())))
+        assert news[0] == offer(.Some(image.clone()))
+        let steps = [News.Received(focus.update.Progress { received, total: .Some(IMAGE.len()) }) for received in [0u64, IMAGE.len()]]
+        assert news[1..3] == steps[..]
+        assert news[3..] == [.Installed]
+        assert std.sys.Fs.read_text(image)? == IMAGE
+    }
+}
+
+test "a file that is not the signed one, or a stop, leaves the program as it was" {
+    for is_stopped in [false, true] {
+        provide { Machine, focus.http.Http.Written(download_replies("another image")) } {
+            let t = std.test.TempDir.with_prefix("focus-updating")?
+            defer std.test.TempDir.close_quiet(move t)
+            let image = t.join("Focus.AppImage")?
+            std.sys.write_text(image, "the old image")?
+            let u = an_updater(1)?
+            defer u.release()
+            u.look()
+            u.install()
+            if is_stopped { u.stop() }
+            let news = obeyed(u, .Some(.AppImage(image.clone())))
+            assert news[news.len() - 1] == (if is_stopped { News.Stopped } else { .NotInstalled(.Checksum("Focus-1.2.0-x86_64.AppImage")) })
+            assert std.sys.Fs.read_text(image)? == "the old image"
+        }
+    }
+}
+
+test "a version that was taken back is told of when the one before it starts" {
+    provide { Machine, focus.http.Http.Written([]) } {
+        let t = std.test.TempDir.with_prefix("focus-updating")?
+        defer std.test.TempDir.close_quiet(move t)
+        for (folder, version) in [("focus", "1.0.0"), (".focus-update/tree", "1.2.0")] {
+            std.sys.Fs.make_dir_all(t.join("$folder/share/focus")?)?
+            std.sys.write_text(t.join("$folder/share/focus/version")?, version)?
+        }
+        std.sys.write_text(t.join(".focus-update/start")?, "1")?
+        let u = an_updater(1)?
+        defer u.release()
+        u.started()
+        u.close()
+        tend(u, .Some(.Tree(t.join("focus")?)))
+        assert u.news() == [.PutBack("1.2.0")]
+        assert !(std.sys.Fs.exists(t.join(".focus-update")?)?)
+    }
+}
+
+test "the new version does not get what the image put in the environment" {
+    let within = std.sys.EnvMap.from([("HOME", "/home/a"), ("APPDIR", "/run/mount_a"), ("APPIMAGE", "/a.AppImage"), ("LD_LIBRARY_PATH", "/run/mount_a/lib:/opt/lib")])?
+    let kept = without_image(within)
+    assert kept.get("HOME") == .Some("/home/a")
+    assert kept.get("LD_LIBRARY_PATH") == .Some("/opt/lib")
+    assert kept.get("APPDIR") is .None
+    assert kept.get("APPIMAGE") is .None
+    let bare = std.sys.EnvMap.from([("LD_LIBRARY_PATH", "/opt/lib")])?
+    assert without_image(bare).get("LD_LIBRARY_PATH") == .Some("/opt/lib")
+}
+
+test "the end of Focus is the end of the task, and of what it was going to ask" {
+    provide { Machine, focus.http.Http.Written(release_replies(1)) } {
+        let u = an_updater(1)?
+        defer u.release()
+        u.follow(Habits { looks: true })
+        u.look()
+        u.close()
+        tend(u, .None)
+        assert u.news() == []
+    }
+}

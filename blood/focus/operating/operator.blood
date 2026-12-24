@@ -1,0 +1,100 @@
+namespace focus.operating
+
+pub struct Operator {
+    priv work: focus.wire.Wire<Order, News>
+    priv chores: std.sync.Channel<Chore>
+    priv asked: std.sync.Atomic<u64>
+}
+
+pub enum News {
+    Engagements(Listing)
+    Open(Board)
+    NoneOpen(Option<(str, Failure)>)
+    Created { number: u64, folder: str }
+    Answered { number: u64, answer: Answer }
+    NotDone { number: u64, why: Failure }
+    NoHistory(std.sys.IoError)
+    CommandsRead(u64)
+    CommandsFound { number: u64, found: Vec<Command> }
+    NoCommands(str)
+}
+
+priv enum Order {
+    Ground { ground: Ground, folder: Option<str> }
+    Habits(Habits)
+    Choose(str)
+    Create { number: u64, new: focus.ops.NewEngagement, steps: Option<str> }
+    Do { number: u64, deed: Deed }
+    Look
+}
+
+pub fn Operator.new() -> Operator needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Operator { work: focus.wire.Wire.new()?, chores: std.sync.Channel.new(0), asked: std.sync.Atomic.new(0) }
+}
+
+pub fn Operator.release(move o: Operator) needs { std.os.Libc } {
+    let Operator { work, chores, .. } = move o
+    chores.close_drain { move chore => drop_chore(chore) }
+    work.release({ move _ => }, { move _ => })
+}
+
+pub fn Operator.serve(o: Operator)
+    needs { focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let librarian = fork { keep_commands(o) }
+        defer librarian.join_ok()
+        operate(o)
+    }
+}
+
+pub fn Operator.close(o: Operator) {
+    o.chores.close()
+    o.work.close()
+}
+
+pub fn Operator.descriptor(o: Operator) -> i32 { o.work.descriptor() }
+
+pub fn Operator.news(o: Operator) -> Vec<News> needs { std.os.Libc } { o.work.heard() }
+
+pub fn Operator.open(o: Operator, ground: Ground, folder: Option<str>) { order(o, .Ground { ground: ground.clone(), folder: folder.clone() }) }
+
+pub fn Operator.settle(o: Operator, habits: Habits) { order(o, .Habits(habits.clone())) }
+
+pub fn Operator.choose(o: Operator, folder: str) { order(o, .Choose(folder.clone())) }
+
+pub fn Operator.create(o: Operator, new: focus.ops.NewEngagement, steps: Option<str>) -> u64 {
+    let number = next_number(o)
+    order(o, .Create { number, new: new.clone(), steps: steps.clone() })
+    number
+}
+
+pub fn Operator.do(o: Operator, move deed: Deed) -> u64 {
+    let number = next_number(o)
+    order(o, .Do { number, deed })
+    number
+}
+
+pub fn Operator.look(o: Operator) { order(o, .Look) }
+
+priv fn order(o: Operator, move one: Order) { o.work.ask(one) { move _ => } }
+
+priv fn next_number(o: Operator) -> u64 { o.asked.fetch_add(1, .Relaxed) + 1 }
+
+priv fn tell(o: Operator, move news: News) needs { std.os.Libc } { o.work.tell(news) { move _ => } }
+
+pub fn Operator.read_commands(o: Operator, move reader: focus.core.Reader, folders: Vec<str>) { hand(o, .Vault { reader, folders: folders.clone() }) }
+
+pub fn Operator.catch_up(o: Operator) { hand(o, .CatchUp) }
+
+pub fn Operator.find(o: Operator, text: str, context: Option<focus.ops.Context>) -> u64 {
+    let number = next_number(o)
+    hand(o, .Find(Question { number, words: text.split_whitespace(), context: context.clone() }))
+    number
+}
+
+priv fn hand(o: Operator, move chore: Chore) {
+    match move o.chores.try_send(chore) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_chore(item)
+    }
+}

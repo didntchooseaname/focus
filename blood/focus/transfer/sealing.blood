@@ -1,0 +1,233 @@
+namespace focus.transfer
+
+priv const HELD_BYTES: u64 = 32 << 20
+priv const PART_BYTES: u64 = 1 << 20
+
+priv const NARROW_END: u64 = 0xffff_ffff
+priv const NARROW_COUNT: u64 = 0xffff
+
+priv const VERSION: u16 = 20
+priv const WIDE_VERSION: u16 = 45
+priv const MADE_BY: u16 = 3 << 8 | 45
+priv const FILE_MODE: u32 = 0o100644 << 16
+priv const NAME_IS_TEXT: u16 = 0x800
+priv const STORED: u16 = 0
+priv const DEFLATED: u16 = 8
+
+priv const PACKED_ALREADY: [str; 26] = [
+    "7z", "apk", "avif", "bz2", "docx", "epub", "flac", "gif", "gz", "heic", "jar", "jpeg", "jpg", "m4a", "mkv", "mov", "mp3", "mp4", "ogg", "opus"
+    "png", "pptx", "webm", "webp", "xlsx", "zip"
+]
+
+@derive(Eq, Show)
+priv enum SealError { Source(std.sys.IoError), Target(std.sys.IoError) }
+
+pub struct Crate {
+    priv path: str
+    priv file: std.os.Fd
+    priv at: u64 = 0
+    priv index: std.bytes.Bytes
+    priv count: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Width { Narrow, Wide }
+
+priv struct Sealed {
+    priv name: str
+    priv modified: std.time.Timestamp
+    priv start: u64
+    priv width: Width
+    priv method: u16 = 0
+    priv crc: u32 = 0
+    priv packed: u64 = 0
+    priv plain: u64 = 0
+}
+
+priv fn open_crate(path: str) -> Crate needs { std.sys.Fs } fails { std.sys.IoError } {
+    Crate { path: path.clone(), file: std.sys.Fs.open(path, .CreateNew)?, index: std.bytes.Bytes.new() }
+}
+
+pub fn Crate.abandon(move c: Crate) needs { std.sys.Fs } {
+    let Crate { file, .. } = move c
+    std.sys.Fs.close(move file) ?? ()
+}
+
+pub fn Crate.add(mut c: Crate, name: str, source: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { SealError } {
+    let stat = (try std.sys.Fs.stat(source)).map_err({ move why => SealError.Source(why) })?
+    if !(stat.kind is .File) { fail SealError.Source(std.sys.io(.Invalid, source)) }
+    let width: Width = if stat.len < NARROW_END { .Narrow } else { .Wide }
+    let sealed = Sealed { name: name.clone(), modified: stat.modified, start: c.at, width }
+    if stat.len > HELD_BYTES { c.stream(mut sealed, source, stat.len)? } else { c.hold(mut sealed, source)? }
+    push_index(mut c.index, sealed)
+    c.count += 1
+    sealed.plain
+}
+
+pub fn Crate.hold(mut c: Crate, mut sealed: Sealed, source: str) needs { std.sys.Fs, std.sys.Clock } fails { SealError } {
+    let plain = (try std.sys.Fs.read_regular_bounded_nofollow(source, HELD_BYTES)).map_err({ move why => SealError.Source(why) })?
+    let packed = if is_packed_already(sealed.name) { [] } else { std.compress.deflate.deflate(plain.view_of()) }
+    let is_smaller = !packed.is_empty() && packed.len() < plain.len()
+    sealed.crc = std.hash.crc32(plain.view_of())
+    sealed.plain = plain.len()
+    sealed.packed = if is_smaller { packed.len() } else { plain.len() }
+    sealed.method = if is_smaller { DEFLATED } else { STORED }
+    c.write(entry_head(sealed))?
+    if is_smaller { c.write(packed)? } else { c.write(plain.view_of())? }
+}
+
+pub fn Crate.stream(mut c: Crate, mut sealed: Sealed, source: str, len: u64) needs { std.sys.Fs, std.sys.Clock } fails { SealError } {
+    c.at += entry_head(sealed).len()
+    let body = c.at
+    let crc = c.pour(source, len) catch {
+        why => {
+            c.at = sealed.start
+            fail why
+        }
+    }
+    sealed.crc = crc
+    sealed.plain = c.at - body
+    sealed.packed = sealed.plain
+    let end = c.at
+    c.at = sealed.start
+    c.write(entry_head(sealed))?
+    c.at = end
+}
+
+pub fn Crate.pour(mut c: Crate, source: str, len: u64) -> u32 needs { std.sys.Fs } fails { SealError } {
+    let file = (try std.sys.Fs.open(source, .ReadNonBlockNoFollow)).map_err({ move why => SealError.Source(why) })?
+    defer std.sys.Fs.close(move file) ?? ()
+    let part = std.bytes.Bytes.with_capacity(PART_BYTES)
+    let crc: u32 = 0
+    let left = len
+    while left > 0 {
+        part.clear()
+        let count = (try std.sys.Fs.read_some_max(file, mut part, std.num.min(left, PART_BYTES))).map_err({ move why => SealError.Source(why) })?
+        if count == 0 { return crc }
+        crc = std.hash.crc32_from(crc, part.view_of())
+        c.write(part.view_of())?
+        left -= count
+    }
+    crc
+}
+
+pub fn Crate.write(mut c: Crate, bytes: [u8]) needs { std.sys.Fs } fails { SealError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let count = (try std.sys.Fs.write_at(c.file, c.at + done, bytes[done..])).map_err({ move why => SealError.Target(why) })?
+        if count == 0 { fail SealError.Target(std.sys.io(.UnexpectedEof, c.path)) }
+        done += count
+    }
+    c.at += done
+}
+
+pub fn Crate.close(move c: Crate) -> u64 needs { std.sys.Fs } fails { SealError } {
+    let ended = move c
+    let index = std.mem.replace(mut ended.index, std.bytes.Bytes.new())
+    push_end(mut index, ended.at, ended.count)
+    let written = try ended.write(index.view_of())
+    let Crate { file, at, .. } = move ended
+    let cut = try std.sys.Fs.truncate(file, at)
+    let closed = try std.sys.Fs.close(move file)
+    written?
+    cut.map_err({ move why => SealError.Target(why) })?
+    closed.map_err({ move why => SealError.Target(why) })?
+    at
+}
+
+priv fn is_packed_already(name: str) -> bool {
+    for extension in PACKED_ALREADY { if focus.core.has_extension(name, extension) { return true } }
+    false
+}
+
+priv fn entry_head(sealed: Sealed) -> Vec<u8> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"PK\x03\x04")
+    push_facts(mut out, sealed)
+    let extra = std.bytes.Bytes.new()
+    if sealed.width == .Wide { push_wide(mut extra, [sealed.plain, sealed.packed]) }
+    push_moment(mut extra, sealed.modified)
+    out.push_u16_le(extra.len().to_u16())
+    out.push_str(sealed.name)
+    out.push_bytes(extra.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_index(mut out: std.bytes.Bytes, sealed: Sealed) needs { std.sys.Clock } {
+    out.push_bytes(b"PK\x01\x02")
+    out.push_u16_le(MADE_BY)
+    push_facts(mut out, sealed)
+    let extra = std.bytes.Bytes.new()
+    let wide: Vec<u64> = if sealed.width == .Wide { [sealed.plain, sealed.packed] } else { [] }
+    if sealed.start >= NARROW_END { wide.push(sealed.start) }
+    if !wide.is_empty() { push_wide(mut extra, wide) }
+    push_moment(mut extra, sealed.modified)
+    out.push_u16_le(extra.len().to_u16())
+    for _ in 0..3 { out.push_u16_le(0) }
+    out.push_u32_le(FILE_MODE)
+    out.push_u32_le(narrow(sealed.start))
+    out.push_str(sealed.name)
+    out.push_bytes(extra.view_of())
+}
+
+priv fn push_facts(mut out: std.bytes.Bytes, sealed: Sealed) needs { std.sys.Clock } {
+    let (day, hour) = dos_moment(sealed.modified)
+    out.push_u16_le(if sealed.width == .Wide || sealed.start >= NARROW_END { WIDE_VERSION } else { VERSION })
+    out.push_u16_le(NAME_IS_TEXT)
+    out.push_u16_le(sealed.method)
+    out.push_u16_le(hour)
+    out.push_u16_le(day)
+    out.push_u32_le(sealed.crc)
+    let (packed, plain) = if sealed.width == .Wide { (NARROW_END, NARROW_END) } else { (sealed.packed, sealed.plain) }
+    out.push_u32_le(narrow(packed))
+    out.push_u32_le(narrow(plain))
+    out.push_u16_le(sealed.name.len().to_u16())
+}
+
+priv fn push_wide(mut out: std.bytes.Bytes, numbers: [u64]) {
+    out.push_u16_le(1)
+    out.push_u16_le((numbers.len() * 8).to_u16())
+    for number in numbers { out.push_u64_le(number) }
+}
+
+priv fn push_moment(mut out: std.bytes.Bytes, when: std.time.Timestamp) {
+    let seconds = std.i64.div_floor(when.ns, 1_000_000_000)
+    if seconds < 0 || seconds > 0x7fff_ffff { return }
+    out.push_bytes(b"UT\x05\x00\x01")
+    out.push_u32_le(seconds.to_u32())
+}
+
+priv fn dos_moment(when: std.time.Timestamp) -> (u16, u16) needs { std.sys.Clock } {
+    let on_wall = std.time.local(when) ?? std.time.utc(when)
+    let std.time.Date { year, month, day } = on_wall.date
+    if year < 1980 { return (1 << 5 | 1, 0) }
+    if year > 2107 { return (0xff9f, 0xbf7d) }
+    let time = on_wall.time
+    ((year - 1980).to_u16() << 9 | month.to_u16() << 5 | day.to_u16(), time.hour.to_u16() << 11 | time.minute.to_u16() << 5 | time.second.to_u16() / 2)
+}
+
+priv fn push_end(mut index: std.bytes.Bytes, start: u64, count: u64) {
+    let size = index.len()
+    if start >= NARROW_END || size >= NARROW_END || count >= NARROW_COUNT {
+        index.push_bytes(b"PK\x06\x06")
+        index.push_u64_le(44)
+        index.push_u16_le(MADE_BY)
+        index.push_u16_le(WIDE_VERSION)
+        index.push_u64_le(0)
+        for number in [count, count, size, start] { index.push_u64_le(number) }
+        index.push_bytes(b"PK\x06\x07")
+        index.push_u32_le(0)
+        index.push_u64_le(start + size)
+        index.push_u32_le(1)
+    }
+    index.push_bytes(b"PK\x05\x06")
+    index.push_u32_le(0)
+    let shown = std.num.min(count, NARROW_COUNT).to_u16()
+    index.push_u16_le(shown)
+    index.push_u16_le(shown)
+    index.push_u32_le(narrow(size))
+    index.push_u32_le(narrow(start))
+    index.push_u16_le(0)
+}
+
+priv fn narrow(number: u64) -> u32 { std.num.min(number, NARROW_END).to_u32() }

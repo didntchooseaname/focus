@@ -1,0 +1,69 @@
+namespace focus.versions
+
+priv fn answers(v: Versions, numbers: Vec<u64>) -> (Vec<Result<Shelf, Problem>>, Vec<Result<Comparison, Problem>>) needs { std.os.Libc, std.tasks.Tasks } {
+    let (shelves, comparisons): (Vec<Result<Shelf, Problem>>, Vec<Result<Comparison, Problem>>) = ([], [])
+    for _ in 0..500 {
+        for news in move v.news() {
+            match move news {
+                .Listed { number, shelf } => if numbers.contains(number) { shelves.push(move shelf) }
+                .Compared { number, comparison } => if numbers.contains(number) { comparisons.push(move comparison) }
+            }
+        }
+        if shelves.len() + comparisons.len() >= numbers.len() { break }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+    (move shelves, move comparisons)
+}
+
+test "a window lists the versions and the copies of a note, and compares it with one" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("versions")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        let store = Store { folder: temp.join("versions")?, config: focus.history.Config {} }
+        std.sys.Fs.make_dir_all("$root/in")?
+        let copy = "in/Note.sync-conflict-20260102-030405-ABCDEFG.md"
+        for (path, text) in [("in/Note.md", "one\ntwo\n"), (copy.clone(), "one\nthree\n"), ("in/Other.md", ""), ("Note.md", "")] { std.sys.Fs.write("$root/$path", std.bytes.of_str(text))? }
+        let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+        defer vault.release()
+        let history = focus.history.History.open(store.folder.clone(), store.config)?
+        vault.keep_history(.Some(history.clone()))
+        let _ = vault.scan()
+        let reader = vault.reader()
+        defer reader.release()
+        let note = reader.read { s => s.note_at("in/Note.md") } ?? SOME_NOTE
+        let _ = vault.write(note, focus.core.TextChange { seen: "one\ntwo\n", text: "one\n" }, .Bulk)?
+        let v = Versions.new()?
+        defer v.release()
+        scope {
+            let task = fork { v.serve() }
+            defer {
+                v.close()
+                task.join_ok()
+            }
+            v.open(vault.reader(), .Some(Store { folder: store.folder.clone(), config: store.config }))
+            let (shelves, _) = answers(v, [v.list(note)])
+            let .Ok(shelf) = shelves[0] else { fail NotFound {} }
+            assert shelf.path == "in/Note.md"
+            assert shelf.keeping == .On
+            assert shelf.entries.len() == 2
+            assert shelf.entries[0].source is .Copy { path, origin: .Syncthing, .. } && path == copy && shelf.entries[1].source is .Version { kind: .Bulk, .. }
+            let _ = v.compare(note, shelf.entries[1].source)
+            let (_, first) = answers(v, [v.compare(note, shelf.entries[0].source)])
+            let .Ok(c) = first[0] else { fail NotFound {} }
+            assert c.now == "one\n"
+            assert c.then == "one\nthree\n"
+            assert c.counts() == (0, 1)
+            let (_, second) = answers(v, [v.compare(note, shelf.entries[1].source)])
+            assert second[0] is .Ok(d) && d.then == "one\ntwo\n"
+            history.clear()?
+            let (_, gone) = answers(v, [v.compare(note, shelf.entries[1].source)])
+            assert gone[0] is .Err(.Gone)
+            let (nothing, _) = answers(v, [v.list(focus.core.NoteId { raw: 999 })])
+            assert nothing[0] is .Err(.NoNote)
+            v.open(vault.reader(), .None)
+            let (bare, _) = answers(v, [v.list(note)])
+            assert bare[0] is .Ok(left) && left.keeping == .Missing && left.entries.len() == 1
+        }
+    }
+}

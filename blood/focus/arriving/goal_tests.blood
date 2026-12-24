@@ -1,0 +1,149 @@
+namespace focus.arriving
+
+priv const NOON: std.time.DateTime = std.time.DateTime {
+    date: std.time.Date { year: 2026, month: 11, day: 17 }, time: std.time.TimeOfDay { hour: 14, minute: 30, second: 0, nano: 0 }
+}
+
+priv fn vault_of(files: [(str, str)]) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    for (path, text) in files { put_file("/v/$path", text)? }
+    let vault = focus.core.Vault.open("/v", focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn general() -> focus.settings.General fails { focus.settings.Refusal } {
+    focus.settings.General {
+        new_note_folder: focus.settings.Checked.parse("New")?, daily_folder: focus.settings.Checked.parse("Days")?
+        daily_template: .Some(focus.settings.Checked.parse("Templates/Day")?)
+    }
+}
+
+priv fn here(root: str) -> Here {
+    let given: Option<focus.settings.General> = try general()
+    Here.new(root, given ?? focus.settings.General {}, "Untitled", NOON)
+}
+
+priv fn goal(vault: focus.core.Vault, text: str) -> Goal fails { Refusal } {
+    let address = Address.read(text)?
+    let here = here(vault.root().to_owned())
+    let reader = vault.reader()
+    defer reader.release()
+    let found = reader.read { s => try address.goal(s, here) }
+    found?
+}
+
+priv fn plan(vault: focus.core.Vault, text: str, copied: str) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let .Ask(wanted) = goal(vault, text)? else { fail .Unreadable }
+    let reader = vault.reader()
+    defer reader.release()
+    let source = if wanted.source is .Some(note) { (try reader.text(note)).ok() ?? "" } else { "" }
+    wanted.plan(source, copied)?
+}
+
+priv fn shows(vault: focus.core.Vault, text: str) -> (str, Option<u64>) {
+    let reader = vault.reader()
+    defer reader.release()
+    let found = try goal(vault, text)
+    match found {
+        .Ok(.Note { note, line, .. }) => (reader.read { s => (s.path(note) ?? "").to_owned() }, line)
+        .Ok(.File(path)) => ("file $path", .None)
+        .Ok(.Vault) => ("vault", .None)
+        .Ok(.Search(words)) => ("search $words", .None)
+        .Ok(.Ask(_)) => ("a question", .None)
+        .Err(_) => ("refused", .None)
+    }
+}
+
+test "an address shows a note, a heading, a search or where a file is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let vault = vault_of([("in/Plan.md", "One\n# Part\n"), ("Alone.md", ""), ("pic.png", "x"), ("run.desktop", "x"), ("Days/2026-11-17.md", "day")])?
+        defer vault.release()
+        let all: [(str, str, Option<u64>); 12] = [
+            ("obsidian://open?vault=v&file=in%2FPlan", "in/Plan.md", .None), ("obsidian://open?file=in/Plan.md%23part", "in/Plan.md", .Some(1))
+            ("obsidian://open?file=Plan", "in/Plan.md", .None), ("obsidian:///v/in/Plan.md", "in/Plan.md", .None), ("obsidian:///v/in/Plan", "in/Plan.md", .None)
+            ("obsidian:///v/Plan", "refused", .None), ("obsidian:///v", "vault", .None), ("obsidian://open?vault=v", "vault", .None)
+            ("obsidian://open?file=run.desktop", "file run.desktop", .None), ("obsidian://search?query=x", "search x", .None)
+            ("obsidian://daily", "Days/2026-11-17.md", .None), ("obsidian://new?file=Alone", "Alone.md", .None)
+        ]
+        for (text, path, line) in all { assert shows(vault, text) == (path.clone(), line) }
+        assert (try goal(vault, "obsidian://open?file=Gone")) is .Err(.NotFound("Gone"))
+        assert (try goal(vault, "obsidian://daily?vault=w")) is .Err(.OtherVault("w"))
+    }
+}
+
+test "an address leads to a name with a sharp in it, and to a part of that note" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let vault = vault_of([("C.md", "# Use\n"), ("in/C# notes.md", "One\n# Use\n"), ("n#1.png", "x")])?
+        defer vault.release()
+        for (text, path, line) in [
+            ("obsidian://open?file=in%2FC%23%20notes", "in/C# notes.md", Option<u64>.None), ("obsidian://open?file=in%2FC%23%20notes%23Use", "in/C# notes.md", .Some(1))
+            ("obsidian:///v/in/C%23%20notes.md", "in/C# notes.md", .None), ("obsidian://open?file=C%23Use", "C.md", .Some(0)), ("obsidian://open?file=n%231.png", "file n#1.png", .None)
+        ] { assert shows(vault, text) == (path.clone(), line) }
+    }
+}
+
+test "nothing is made without a question, an empty note neither" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let vault = vault_of([("New/Idea.md", "old"), ("New/Untitled.md", ""), ("Templates/Day.md", "# {{title}}\n\n## Log\n"), ("Days/2026-11-16.md", "")])?
+        defer vault.release()
+        let all: [(str, str, str); 9] = [
+            ("obsidian://new", "New/Untitled 2.md", ""), ("obsidian://new?name=Idea", "", ""), ("obsidian://unique", "New/202611171430.md", "")
+            ("obsidian://new?name=Idea&content=x", "New/Idea 2.md", "x\n"), ("obsidian://new?file=/in/a.md&content=x%0A", "in/a.md", "x\n")
+            ("obsidian://new?path=/v/deep/b&content=x&append", "deep/b.md", "x\n")
+            ("obsidian://daily", "Days/2026-11-17.md", "# 2026-11-17\n\n## Log\n")
+            ("obsidian://daily?content=x&heading=Log", "Days/2026-11-17.md", "# 2026-11-17\n\n## Log\nx\n")
+            ("obsidian://new?name=c&content=x&heading=Gone&prepend", "New/c.md", "x\n")
+        ]
+        for (text, path, after) in all {
+            if path == "" { assert shows(vault, text).0 == "New/Idea.md"; continue }
+            let p = plan(vault, text, "")?
+            assert p.path == path
+            assert p.after == after
+            assert p.state == .New
+            assert !std.sys.Fs.exists("/v/$path")?
+        }
+    }
+}
+
+test "a note that is there changes as the address says, and only if it is as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let vault = vault_of([("a.md", "One\n"), ("Days/2026-11-17.md", "## Log\n")])?
+        defer vault.release()
+        let p = plan(vault, "obsidian://new?file=a&content=Two&append&silent", "")?
+        assert p.added == "Two"
+        assert p.after == "One\n\nTwo\n"
+        assert p.show is .None
+        assert p.state is .Held { text: "One\n", mode: .Append, .. }
+        assert plan(vault, "obsidian://new?file=a&content=Two&overwrite", "")?.after == "Two\n"
+        assert plan(vault, "obsidian://new?file=a&clipboard&prepend", "copied\n")?.after == "copied\n\nOne\n"
+        assert plan(vault, "obsidian://daily?content=x", "")?.after == "## Log\n\nx\n"
+        assert (try plan(vault, "obsidian://new?file=a&clipboard&prepend", " \n")) is .Err(.EmptyClipboard)
+        assert (try plan(vault, "obsidian://daily?content=x&append&heading=Gone", "")) is .Err(.NoHeading { path: "Days/2026-11-17.md", heading: "Gone" })
+        let .Save(writing) = p.order() else { assert false; return }
+        put_file("/v/a.md", "Else\n")?
+        assert (try vault.write(writing.note, writing.change, writing.kind)) is .Err(.Conflict { .. })
+        let .Act(.Create { path, text, clash }) = plan(vault, "obsidian://new?file=b&content=x", "")?.order() else { assert false; return }
+        assert clash == .Refuse
+        put_file("/v/b.md", "mine")?
+        assert (try vault.create(path, text)) is .Err(.Exists(_))
+        assert std.sys.Fs.read("/v/b.md")?.to_str()? == "mine"
+    }
+}
+
+test "a link that leads out of the vault takes no text out of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        put_file("$root/v/a.md", "a")?
+        std.sys.Fs.make_dir_all("$root/far")?
+        std.sys.Fs.symlink("$root/far", "$root/v/link")?
+        let vault = focus.core.Vault.open("$root/v", focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let .Act(.Create { path, text, .. }) = plan(vault, "obsidian://new?file=link/x&content=x", "")?.order() else { assert false; return }
+        assert (try vault.create(path, text)) is .Err(.OutsideVault(_))
+        assert std.sys.Fs.list("$root/far")?.is_empty()
+    }
+}

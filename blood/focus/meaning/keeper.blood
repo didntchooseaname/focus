@@ -1,0 +1,524 @@
+namespace focus.meaning
+
+@derive(Copy)
+priv struct Pace {
+    priv quiet: std.time.Duration = std.time.millis(1200)
+    priv retry: std.time.Duration = std.time.seconds(30)
+    priv save: std.time.Duration = std.time.seconds(30)
+    priv typing: std.time.Duration = std.time.millis(200)
+    priv typing_online: std.time.Duration = std.time.millis(700)
+    priv back_off: std.time.Duration = std.time.seconds(2)
+}
+
+priv const LOT: u64 = 32
+priv const READ_AT_ONCE: u64 = 64
+priv const A_FEW: u64 = 32
+priv const GLANCE: std.time.Duration = std.time.millis(20)
+priv const TELL_EVERY: std.time.Duration = std.time.millis(200)
+priv const CHANGED_EVERY: std.time.Duration = std.time.seconds(1)
+priv const WORTH_WRITING: u64 = 512
+
+priv linear struct Keeper {
+    priv vault: Option<Vault> = .None
+    priv setup: Setup = .Off
+    priv todo: Vec<Listed> = []
+    priv drafts: Vec<Draft> = []
+    priv total: u64 = 0
+    priv changed: Option<std.time.Timer> = .None
+    priv failed: Option<std.time.Timer> = .None
+    priv pause: Next = .WhenAsked
+    priv tries: u32 = 0
+    priv asking: Asking = Asking {}
+    priv account: focus.semantic.Account = focus.semantic.Account {}
+    priv fetch: Fetch = .NotAsked
+    priv told: focus.semantic.State = .Off
+    priv told_at: std.time.Timer
+    priv news: Growth = .Known
+    priv grew_at: std.time.Timer
+    priv unsaved: u64 = 0
+    priv saved_at: std.time.Timer
+}
+
+@derive(Copy, Eq)
+priv enum Fetch { NotAsked, Asked }
+
+@derive(Copy, Eq)
+priv enum Growth { Known, Untold }
+
+priv fn is_over(timer: std.time.Timer, wait: std.time.Duration) -> bool needs { std.sys.Clock } { left_of(timer, wait) == 0 }
+
+priv fn left_of(timer: std.time.Timer, wait: std.time.Duration) -> u64 needs { std.sys.Clock } { wait.ns.to_u64().saturating_sub(timer.elapsed_ns()) }
+
+priv fn keep(m: Meaning) needs { Vectors, focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let k = Keeper { told_at: std.time.Timer.start(), grew_at: std.time.Timer.start(), saved_at: std.time.Timer.start() }
+    loop {
+        let stop = m.lot.with_mutex { last => if last is .Some(source) { source.share() } else { std.tasks.CancelSource.new() } }
+        defer stop.close()
+        while move m.chores.try_recv() is .Ok(chore) { hear(m, mut k, chore) }
+        if m.chores.is_closed() { break }
+        if k.changed is .Some(since) && is_over(since, m.pace.quiet) {
+            if k.told is .Failed(.SecretsUnread { .. }) { start_over(m, mut k) } else { list(m, mut k) }
+        }
+        if is_worth_writing(m, k) && is_over(k.saved_at, m.pace.save) { save(m, mut k) }
+        if k.fetch == .Asked {
+            fetch_model(m, mut k, stop)
+        } else if has_work(k) && is_asking(k.setup) {
+            count_lot(m, mut k)
+        } else if has_work(k) && k.failed is .None && m.waiting.load(.Acquire) == 0 {
+            index_lot(m, mut k, stop)
+        } else {
+            rest(m, mut k)
+        }
+    }
+    leave(m, mut k)
+    let Keeper { vault, .. } = move k
+    if move vault is .Some(last) { close_vault(last) }
+}
+
+priv fn has_no_desk(m: Meaning) -> bool { m.desk.with_mutex { open => open.is_empty() } }
+
+priv fn fits_desk(m: Meaning, reading: focus.semantic.Reading) -> bool { m.desk.with_mutex { open => !open.is_empty() && open[0].index.fits(reading) } }
+
+priv fn has_work(k: Keeper) -> bool { !k.todo.is_empty() || !k.drafts.is_empty() }
+
+priv fn rest(m: Meaning, mut k: Keeper) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if k.failed is .Some(since) && k.pause is .Wait(pause) && is_over(since, pause) {
+        k.failed = .None
+        return
+    }
+    let due: Vec<u64> = []
+    if k.changed is .Some(since) { due.push(left_of(since, m.pace.quiet)) }
+    if k.failed is .Some(since) && k.pause is .Wait(pause) { due.push(left_of(since, pause)) }
+    if is_worth_writing(m, k) { due.push(left_of(k.saved_at, m.pace.save)) }
+    if has_work(k) && k.failed is .None { due.push(GLANCE.ns.to_u64()) }
+    if due.is_empty() {
+        if move (try m.chores.recv()) is .Ok(chore) { hear(m, mut k, chore) }
+        return
+    }
+    let first = due[0]
+    for wait in due { first = std.num.min(first, wait) }
+    if move m.chores.recv_timeout(first) is .Ok(chore) { hear(m, mut k, chore) }
+}
+
+priv fn hear(m: Meaning, mut k: Keeper, move chore: Chore) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match move chore {
+        .Open(vault) => {
+            leave(m, mut k)
+            if move std.mem.replace(mut k.vault, .Some(vault)) is .Some(last) { close_vault(last) }
+            let _ = m.unheard.fetch_sub(1, .AcqRel)
+            begin(m, mut k)
+        }
+        .SetUp(setup) => {
+            let is_new = setup != k.setup
+            if is_new { leave(m, mut k) }
+            k.setup = setup
+            let _ = m.unheard.fetch_sub(1, .AcqRel)
+            if is_new { begin(m, mut k) }
+        }
+        .CatchUp => k.changed = .Some(std.time.Timer.start())
+        .TryAgain => if k.setup is .Online(_) && k.failed is .None { start_over(m, mut k) } else { k.failed = .None }
+        .KeyChanged => if k.setup is .Online(_) { start_over(m, mut k) }
+        .FetchModel => if k.told is .Failed(.NoModel { .. } | .NotFetched { .. }) { k.fetch = .Asked }
+        .Discard => {
+            throw_away(m, mut k)
+            let _ = m.unheard.fetch_sub(1, .AcqRel)
+            begin(m, mut k)
+        }
+    }
+}
+
+priv fn start_over(m: Meaning, mut k: Keeper) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    leave(m, mut k)
+    begin(m, mut k)
+}
+
+priv fn throw_away(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    k.unsaved = 0
+    k.drafts.clear()
+    leave(m, mut k)
+    if file_of(k) is .Some(file) && (try focus.private.remove_file(file)) is .Err(_) { tell(m, .NotKept) }
+}
+
+priv fn begin(m: Meaning, mut k: Keeper) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match k.setup.clone() {
+        .Off => say(m, mut k, .Off)
+        .AiOff => say(m, mut k, .AiOff)
+        .On { address, model } => {
+            let .Some(embedder) = focus.ai.Embedder.local(address, model) else { return say(m, mut k, .NotLocal { address }) }
+            if k.vault is .Some(_) { open_index(m, mut k, embedder.model(), .Some(embedder), .None) }
+        }
+        .Online(online) => begin_online(m, mut k, online)
+    }
+    tell_account(m, mut k)
+}
+
+priv fn begin_online(m: Meaning, mut k: Keeper, online: Online) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    meter_set(m, online.words_a_day, online.ledger)
+    let service = online.name()
+    let .Some(vault) = k.vault else { return }
+    if vault.root != online.root { return say(m, mut k, .Loading) }
+    match online.standing {
+        .Untrusted => return say(m, mut k, .Untrusted { service })
+        .Declined => return say(m, mut k, .Declined { service })
+        .Unasked | .Agreed => ()
+    }
+    let .Some(reader) = online.reader() else {
+        return say(m, mut k, if is_unfinished(online) { .Unfinished } else { .NotSealed { address: online.service.address(online.address) } })
+    }
+    let .Some(plain) = embedder_with(online, .None) else { return }
+    let key = key_of(online) catch { error => return say(m, mut k, .Failed(online_failure(error, plain))) }
+    let cover = new_cover(online.hides) catch { Uncovered { why } => return say(m, mut k, .Failed(.SecretsUnread { why })) }
+    open_index(m, mut k, reader, if online.standing == .Agreed { embedder_with(online, move key) } else { .None }, .Some(cover))
+}
+
+priv fn open_index(m: Meaning, mut k: Keeper, name: str, move embedder: Option<focus.ai.Embedder>, move cover: Option<Cover>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.wire.tell(.State(.Loading), { move _ => () })
+    k.told = .Loading
+    let .Some(vault) = k.vault else { return }
+    let opened = try index_in(vault.root, file_of(k), name)
+    match move opened {
+        .Ok(index) => {
+            let next = Vec.new_linear<Desk>()
+            next.push(Desk { index, reader: vault.reader.share(), embedder, cover })
+            put_desk(m, next)
+            k.news = .Untold
+        }
+        .Err(refused) => return say(m, mut k, .Failed(.Refused { why: refused.kind.message() }))
+    }
+    list(m, mut k)
+}
+
+priv fn file_of(k: Keeper) -> Option<str> {
+    let vault = k.vault?
+    let folder = vault.folder?
+    .Some(std.path.join(folder, file_name_of(k.setup)))
+}
+
+priv fn index_in(root: str, place: Option<str>, model: str) -> focus.semantic.Index needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if place is .Some(file) {
+        let kept: Option<Option<focus.semantic.Index>> = try focus.semantic.Index.open(root, model, file)
+        match move kept {
+            .Some(.Some(known)) => return known
+            .Some(.None) | .None => ()
+        }
+    }
+    focus.semantic.Index.new(model.clone())?
+}
+
+priv fn leave(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    keep_parts(m, mut k)
+    if k.unsaved > 0 { save(m, mut k) }
+    k.todo.clear()
+    k.drafts.clear()
+    k.tries = 0
+    k.changed = .None
+    k.failed = .None
+    k.fetch = .NotAsked
+    k.unsaved = 0
+    put_desk(m, Vec.new_linear<Desk>())
+}
+
+priv fn list(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    k.changed = .None
+    k.asking = Asking {}
+    let .Some(vault) = k.vault else { return }
+    if has_no_desk(m) { return }
+    let notes = vault.reader.read { s => listed(s) }
+    if k.setup is .Online(online) {
+        if vault.root != online.root { return }
+        notes = sendable(vault.root, online.engagements, notes)
+        let secrets = engagement_secrets(vault.root, online.engagements) catch { Uncovered { why } => return close_desk_for(m, mut k, why) }
+        m.desk.with_mutex { mut open => for desk in mut open { if move std.mem.take(mut desk.cover) is .Some(cover) { cover.secrets = secrets.clone(); desk.cover = .Some(cover) } } }
+    }
+    let there: Map<str, focus.semantic.Stamp> = Map.new()
+    for note in notes { there.insert(note.path.clone(), note.stamp) }
+    k.drafts.retain { draft => there.get_cloned(draft.reading.path) == .Some(draft.reading.stamp) }
+    let drafted: Set<str> = []
+    for draft in k.drafts { let _ = drafted.insert(draft.reading.path.clone()) }
+    k.total = notes.len()
+    let (gone, todo) = m.desk.with_mutex { mut open =>
+        let (gone, todo): (u64, Vec<Listed>) = (0, [])
+        for desk in mut open {
+            follow_moves(mut desk.index, notes, there)
+            gone = desk.index.retain { path => there.contains(path) }
+            todo = [note.clone() for note in notes if desk.index.stamp(note.path) != .Some(note.stamp) && !drafted.contains(note.path)]
+        }
+        (gone, todo)
+    }
+    if gone > 0 { grow(mut k, gone) }
+    k.todo = todo
+    k.todo.sort_by { a, b => a.stamp.modified_ns.cmp(b.stamp.modified_ns).then(b.path.cmp(a.path)) }
+    tell_progress(m, mut k)
+}
+
+priv fn close_desk_for(m: Meaning, mut k: Keeper, why: str) needs { std.os.Libc, std.sys.Clock } {
+    put_desk(m, Vec.new_linear<Desk>())
+    k.todo.clear()
+    k.drafts.clear()
+    say(m, mut k, .Failed(.SecretsUnread { why: why.clone() }))
+}
+
+priv fn listed(s: focus.core.Snapshot) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for note in s.stamps() {
+        let path = s.path(note.id) ?? continue
+        if focus.core.is_canvas(path) { continue }
+        out.push(Listed { id: note.id, path: path.to_owned(), stamp: focus.semantic.Stamp { size: note.size, modified_ns: note.modified.ns } })
+    }
+    out
+}
+
+priv fn follow_moves(mut index: focus.semantic.Index, notes: [Listed], there: Map<str, focus.semantic.Stamp>) {
+    let new = [note.clone() for note in notes if index.stamp(note.path) is .None]
+    if new.is_empty() { return }
+    let left: Map<(u64, i64), str> = Map.new()
+    for (path, stamp) in move index.stamps() { if !there.contains(path) { left.insert((stamp.size, stamp.modified_ns), path) } }
+    if left.is_empty() { return }
+    for note in new {
+        let key = (note.stamp.size, note.stamp.modified_ns)
+        if left.get_cloned(key) is .Some(from) {
+            index.rename(from, note.path)
+            let _ = left.remove(key)
+        }
+    }
+}
+
+priv fn grow(mut k: Keeper, passages: u64) {
+    k.unsaved += passages
+    k.news = .Untold
+}
+
+priv fn index_lot(m: Meaning, mut k: Keeper, stop: std.tasks.CancelSource) needs { Vectors, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(embedder) = embedder_of(m) else {
+        k.todo.clear()
+        k.drafts.clear()
+        return
+    }
+    let size = if embedder.is_online() { std.num.max(embedder.service().spec().lot, 1) } else { LOT }
+    let most = if embedder.is_online() && k.tries == 0 { size * AT_ONCE } else { size }
+    read_notes(m, mut k, most)
+    let wanted = wanted_in(k.drafts, most)
+    let texts = [k.drafts[d].words[part].clone() for (d, part) in wanted]
+    let each = [words_in(text) for text in texts]
+    if embedder.is_online() && !wanted.is_empty() {
+        let paid = spend_first(m, each, .Document)
+        if paid == 0 {
+            rest_until(mut k, .Wait(std.num.min(until_tomorrow(), LONGEST_PAUSE)))
+            return say(m, mut k, .Spent { service: name_of(embedder), done: k.total.saturating_sub(k.todo.len() + k.drafts.len()), total: k.total })
+        }
+        wanted.truncate(paid)
+        texts.truncate(paid)
+    }
+    if !wanted.is_empty() {
+        let lots = vectors_at_once(m, embedder, texts, size, stop)
+        for lot in move lots.got { take_vectors(mut k.drafts, wanted[lot.from..lot.from + lot.vectors.len()], lot.vectors) }
+        if lots.trouble is .Some(trouble) {
+            if trouble is .Server(.Network(_)) && embedder.is_online() { give_back(m, sum_of(each[..wanted.len()])) }
+            keep_whole(m, mut k)
+            return meet(m, mut k, embedder, trouble)
+        }
+        k.tries = 0
+        tell_account(m, mut k)
+    }
+    keep_whole(m, mut k)
+    tell_progress(m, mut k)
+}
+
+priv fn sum_of(numbers: [u64]) -> u64 {
+    let sum: u64 = 0
+    for number in numbers { sum += number }
+    sum
+}
+
+priv fn name_of(embedder: focus.ai.Embedder) -> str { embedder.service().name_at(embedder.base_url().to_owned()) }
+
+priv fn rest_until(mut k: Keeper, pause: Next) needs { std.sys.Clock } {
+    k.failed = .Some(std.time.Timer.start())
+    k.pause = pause
+}
+
+priv fn meet(m: Meaning, mut k: Keeper, embedder: focus.ai.Embedder, trouble: Trouble) needs { std.os.Libc, std.sys.Clock } {
+    let error = match trouble {
+        .Spent => return
+        .Server(.Cancelled) => return
+        .Server(error) => error.clone()
+    }
+    let pause = if embedder.is_online() { next_try(error, k.tries, m.pace) } else { Next.Wait(m.pace.retry) }
+    rest_until(mut k, pause)
+    k.tries = k.tries.saturating_add(1)
+    let failure = failure_of(error, embedder)
+    if failure is .Busy { service } && pause is .Wait(wait) {
+        let left = k.todo.len() + k.drafts.len()
+        return say(m, mut k, .Waiting { service: service.clone(), seconds: std.num.max(wait.ns.to_u64() / 1_000_000_000, 1), done: k.total.saturating_sub(left), total: k.total })
+    }
+    if failure is .NoModel { .. } && k.told is .Failed(.NotFetched { .. }) { return }
+    say(m, mut k, .Failed(failure))
+}
+
+@derive(Copy)
+priv struct Asking { priv notes: u64 = 0, priv words: u64 = 0 }
+
+priv fn count_lot(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    read_notes(m, mut k, std.u64.MAX)
+    for draft in move std.mem.take(mut k.drafts) {
+        let words: u64 = 0
+        for text in draft.words { words += words_in(text) }
+        if words > 0 { k.asking = Asking { notes: k.asking.notes + 1, words: k.asking.words + words } }
+    }
+    tell_progress(m, mut k)
+}
+
+priv fn fetch_model(m: Meaning, mut k: Keeper, stop: std.tasks.CancelSource) needs { focus.http.Http, std.os.Libc, std.sys.Clock } {
+    k.fetch = .NotAsked
+    let .Some(embedder) = embedder_of(m) else { return }
+    say(m, mut k, .Fetching { done: 0, total: 0 })
+    let ended = fetch(embedder, stop) { came =>
+        if is_over(k.told_at, TELL_EVERY) { say(m, mut k, .Fetching { done: came.done, total: came.total }) }
+    }
+    rest_until(mut k, .Wait(m.pace.retry))
+    match ended {
+        .Done => k.failed = .None
+        .Stopped => say(m, mut k, .Failed(.NoModel { model: embedder.model() }))
+        .Failed { why } => say(m, mut k, .Failed(.NotFetched { model: embedder.model(), why: why.clone() }))
+    }
+}
+
+priv fn read_notes(m: Meaning, mut k: Keeper, most: u64) needs { std.sys.Fs } {
+    let .Some(vault) = k.vault else { return }
+    for _ in 0..READ_AT_ONCE {
+        if wanted_in(k.drafts, most).len() == most { return }
+        let note = k.todo.pop() catch { NotFound {} => return }
+        let text = vault.reader.text(note.id) ?? ""
+        let title = vault.reader.read { s => (s.title(note.id) ?? "").to_owned() }
+        let draft = if k.setup is .Online(_) { covered_draft(m, note, title, text) } else { draft_of(note, title, text) }
+        let is_known = m.desk.with_mutex { mut open =>
+            for desk in mut open {
+                if desk.index.confirm(note.path, note.stamp, draft.reading.text_hash) { return true }
+                spare(mut draft, desk.index)
+            }
+            false
+        }
+        if is_known { k.unsaved += 1 } else { k.drafts.push(draft) }
+    }
+}
+
+priv fn covered_draft(m: Meaning, note: Listed, title: str, text: str) -> Draft {
+    let (name, body) = m.desk.with_mutex { open => if !open.is_empty() && open[0].cover is .Some(cover) { hidden_note(cover, title, text) } else { ("", "") } }
+    draft_of(note, name, body)
+}
+
+priv fn keep_parts(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let parts: Vec<Draft> = []
+    for draft in move std.mem.take(mut k.drafts) {
+        let is_worth_it = draft.reading.parts.any({ part => part.vector is .Some(_) }) && fits_desk(m, draft.reading)
+        if is_worth_it {
+            draft.reading.stamp = focus.semantic.Stamp { size: 0, modified_ns: 0 }
+            draft.reading.text_hash = 0
+            for word in mut draft.words { word = "" }
+            parts.push(draft)
+        }
+    }
+    k.drafts = parts
+    keep_whole(m, mut k)
+}
+
+priv fn keep_whole(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let left: Vec<Draft> = []
+    let whole: Vec<focus.semantic.Reading> = []
+    let drafts = std.mem.take(mut k.drafts)
+    for draft in move drafts {
+        if is_whole(draft) {
+            let Draft { reading, .. } = move draft
+            whole.push(reading)
+        } else { left.push(draft) }
+    }
+    k.drafts = left
+    if whole.is_empty() { return }
+    if k.setup.clone() is .Online(online) && !whole.all({ reading => fits_desk(m, reading) }) { return withdraw(m, mut k, online) }
+    let passages: u64 = 1
+    for reading in whole { passages += reading.parts.len() }
+    let again = m.desk.with_mutex { mut open =>
+        let again = false
+        for reading in move whole {
+            if !open.is_empty() && open[0].index.put(reading) == .StartedAgain { again = true }
+        }
+        again
+    }
+    if again { k.changed = .Some(std.time.Timer.start()) }
+    grow(mut k, passages)
+}
+
+priv fn withdraw(m: Meaning, mut k: Keeper, online: Online) needs { std.os.Libc, std.sys.Fs } {
+    k.unsaved = 0
+    k.todo.clear()
+    k.drafts.clear()
+    put_desk(m, Vec.new_linear<Desk>())
+    if file_of(k) is .Some(file) && (try focus.private.remove_file(file)) is .Err(_) { tell(m, .NotKept) }
+    k.setup = .Online(Online { standing: .Declined, ..online.clone() })
+    tell(m, .Withdrawn { reader: online.reader() ?? "" })
+}
+
+priv fn tell_progress(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if has_no_desk(m) { return }
+    let left = k.todo.len() + k.drafts.len()
+    if left == 0 { k.failed = .None }
+    if is_asking(k.setup) {
+        if left == 0 && k.setup is .Online(online) { say(m, mut k, .Unasked(focus.semantic.Proposal { service: online.name(), reader: online.reader() ?? "", notes: k.asking.notes, words: k.asking.words })) }
+        return
+    }
+    if left == 0 { say(m, mut k, .Ready) } else if k.failed is .Some(_) { () } else if k.told != .Ready || left > A_FEW {
+        let is_new = !(k.told is .Indexing { .. })
+        if is_new || is_over(k.told_at, TELL_EVERY) { say(m, mut k, .Indexing { done: k.total.saturating_sub(left), total: k.total }) }
+    }
+    if k.news == .Untold && (left == 0 || is_over(k.grew_at, CHANGED_EVERY)) {
+        k.news = .Known
+        k.grew_at = std.time.Timer.start()
+        tell(m, .Changed)
+        tell_account(m, mut k)
+    }
+}
+
+priv fn account_of(m: Meaning) -> focus.semantic.Account {
+    let counts = m.desk.with_mutex { open => if open.is_empty() { Option.None } else { Option.Some(open[0].index.counts()) } } ?? return focus.semantic.Account { sent: sent_today(m) }
+    focus.semantic.Account { sent: sent_today(m), notes: counts.notes, passages: counts.passages, is_kept: counts.notes > 0 }
+}
+
+priv fn tell_account(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Fs } {
+    if !(k.setup is .Online(_)) { return }
+    let account = account_of(m)
+    if !account.is_kept && file_of(k) is .Some(file) { account.is_kept = (try std.sys.Fs.exists(file)).ok() ?? false }
+    if account == k.account { return }
+    k.account = account
+    tell(m, .Account(account))
+}
+
+priv fn say(m: Meaning, mut k: Keeper, state: focus.semantic.State) needs { std.os.Libc, std.sys.Clock } {
+    if k.told == state { return }
+    k.told = state.clone()
+    k.told_at = std.time.Timer.start()
+    tell(m, .State(state.clone()))
+}
+
+priv fn is_worth_writing(m: Meaning, k: Keeper) -> bool {
+    if k.unsaved == 0 || (k.vault is .Some(vault) && vault.folder is .None) { return false }
+    k.unsaved >= WORTH_WRITING || k.unsaved * 10 >= m.desk.with_mutex { open => if open.is_empty() { 0 } else { open[0].index.counts().passages } }
+}
+
+priv fn save(m: Meaning, mut k: Keeper) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    k.saved_at = std.time.Timer.start()
+    let .Some(vault) = k.vault else { return }
+    let .Some(file) = file_of(k) else { return }
+    let is_kept = m.desk.with_mutex { mut open =>
+        for desk in mut open {
+            let saved: Option<()> = try write_index(mut desk.index, vault.root, file)
+            if saved is .None { return false }
+        }
+        true
+    }
+    if is_kept { k.unsaved = 0 } else { tell(m, .NotKept) }
+}
+
+priv fn write_index(mut index: focus.semantic.Index, root: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    focus.private.ensure_folder(std.path.parent(file) ?? "")?
+    index.save(root, file)?
+}

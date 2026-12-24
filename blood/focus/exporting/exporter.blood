@@ -1,0 +1,78 @@
+namespace focus.exporting
+
+pub struct Exporter { priv wire: focus.wire.Wire<Order, News> }
+
+priv struct Order {
+    priv folder: str
+    priv options: focus.sysreptor.ExportOptions
+}
+
+@derive(Eq, Show)
+pub struct News {
+    pub folder: str
+    pub outcome: Outcome
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Written { path: str, summary: focus.sysreptor.Summary }
+    NotWritten(Failure)
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    Disk(std.sys.IoError)
+    Note { note: str, problem: focus.ops.NoteProblem }
+    Other(str)
+}
+
+pub fn Exporter.new() -> Exporter needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } { Exporter { wire: focus.wire.Wire.new()? } }
+
+pub fn Exporter.release(move e: Exporter) needs { std.os.Libc } {
+    let Exporter { wire } = move e
+    wire.release({ move _ => }, { move _ => })
+}
+
+pub fn Exporter.descriptor(e: Exporter) -> i32 { e.wire.descriptor() }
+
+pub fn Exporter.news(e: Exporter) -> Vec<News> needs { std.os.Libc } { e.wire.heard() }
+
+pub fn Exporter.export(e: Exporter, folder: str, options: focus.sysreptor.ExportOptions) {
+    e.wire.ask(Order { folder: folder.clone(), options: options.clone() }) { move _ => }
+}
+
+pub fn Exporter.close(e: Exporter) { e.wire.close() }
+
+pub fn Exporter.serve(e: Exporter) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    while e.wire.next() is .Some(order) { e.wire.tell(News { folder: order.folder.clone(), outcome: written(order) }) { move _ => } }
+}
+
+priv const README: str = "README.md"
+priv const JOURNAL: str = "Journal.md"
+priv const CREDENTIALS: str = "Loot/Credentials.md"
+
+priv fn written(order: Order) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let engagement = focus.ops.Engagement.load(order.folder) catch { problem => return .NotWritten(in_note(README, problem)) }
+    let archive = focus.sysreptor.export_project(engagement, order.options) catch {
+        focus.ops.NoteProblem.Io(cause) => return .NotWritten(.Disk(cause.clone()))
+        focus.ops.NoteProblem.NotText => return .NotWritten(.Note { note: unread_in(engagement.folder), problem: .NotText })
+        focus.ops.NoteProblem.MissingKey(key) => return .NotWritten(.Note { note: unread_in(engagement.folder), problem: .MissingKey(key.clone()) })
+        focus.ops.NoteProblem.UnknownValue { key, value } => return .NotWritten(.Note { note: unread_in(engagement.folder), problem: .UnknownValue { key: key.clone(), value: value.clone() } })
+        std.sys.IoError { kind, path } => return .NotWritten(.Disk(std.sys.io(kind, path.clone())))
+        regex.Refused { why, .. } => return .NotWritten(.Other(why.clone()))
+        std.os.Errno { code } => return .NotWritten(.Other("the system answered $code"))
+        focus.sysreptor.NotPacked { why } => return .NotWritten(.Other(why.clone()))
+    }
+    let path = archive.save(engagement.folder) catch { std.sys.IoError { kind, path } => return .NotWritten(.Disk(std.sys.io(kind, path.clone()))) }
+    .Written { path, summary: archive.summary }
+}
+
+priv fn in_note(note: str, problem: focus.ops.NoteProblem) -> Failure {
+    if problem is .Io(cause) { .Disk(cause.clone()) } else { .Note { note: note.clone(), problem: problem.clone() } }
+}
+
+priv fn unread_in(folder: str) -> str needs { std.sys.Fs } {
+    if (try focus.ops.credentials_of(folder)).ok() is .None { return CREDENTIALS }
+    for lost in focus.ops.hosts_of(folder).unreadable { return std.path.relative(folder, lost.path) }
+    JOURNAL
+}

@@ -1,0 +1,132 @@
+namespace focus.prefs
+
+priv fn at_work(body: Scribe -> ()) -> Vec<str> needs { focus.keyring.Keyring, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } {
+    let scribe = Scribe.new() ?? return ["no scribe"]
+    defer scribe.release()
+    scope {
+        let hands = fork { provide { std.sys.Env.Snapshot } { scribe.serve() } }
+        body(scribe)
+        scribe.close()
+        hands.join_ok()
+    }
+    [match news { .NotRead(_) => "not read", .NotSaved(why) => "$why", .InClear(keys) => "in clear: ${std.text.join(keys, " ")}", .Entered { settings, .. } => "entered: ${std.text.join(settings.recent_notes, " ")}", .Missing(gone) => "missing: ${std.text.join(gone, " ")}", .Refused(keys) => "refused: ${std.text.join(keys, " ")}" } for news in scribe.news()]
+}
+
+priv fn folders_in(folder: str) -> focus.settings.Folders { focus.settings.Folders { config: std.path.join(folder, "config"), data: std.path.join(folder, "data"), cache: std.path.join(folder, "cache") } }
+
+priv fn turn_light(scribe: Scribe, folders: focus.settings.Folders) needs { std.sys.Fs } {
+    let settings = scribe.open(focus.settings.Settings.open(folders))
+    settings.appearance.theme = .Light
+    scribe.save(settings)
+}
+
+test "the last of the settings that were given is the one that stays" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        let told = at_work { scribe =>
+            let settings = scribe.open(focus.settings.Settings.open(folders))
+            for theme in [focus.settings.Theme.Light, .System] {
+                settings.appearance.theme = theme
+                scribe.save(settings)
+            }
+        }
+        assert told.is_empty()
+        assert focus.settings.Settings.open(folders).settings.appearance.theme == .System
+    }
+}
+
+test "what a vault was given is written before another takes its place" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        let _ = at_work { scribe =>
+            for root in ["/one", "/two"] {
+                let settings = scribe.open_vault(focus.settings.VaultSettings.open(folders, root))
+                settings.visit("$root.md")
+                scribe.save_vault(settings)
+            }
+        }
+        for root in ["/one", "/two"] { assert focus.settings.VaultSettings.open(folders, root).settings.recent_notes == ["$root.md"] }
+    }
+}
+
+test "the settings of the next vault come once those of the last are written" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        let told = at_work { scribe =>
+            let settings = scribe.open_vault(focus.settings.VaultSettings.open(folders, "/one"))
+            settings.visit("a.md")
+            scribe.save_vault(settings)
+            scribe.enter(folders, "/two")
+            scribe.enter(folders, "/one")
+        }
+        assert told == ["entered: ", "entered: a.md"]
+    }
+}
+
+test "a secret leaves the file for the keyring, and stays without one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        let file = std.path.join(folders.config, "focus.json")
+        std.sys.Fs.make_dir_all(folders.config)?
+        std.sys.write_text(file, "{\"ai\": {\"servers\": [{\"name\": \"notes\", \"command\": \"notes\", \"env\": {\"TOKEN\": \"not-a-real-one\"}}]}}")?
+        let without = provide { focus.keyring.Keyring.Missing } { at_work { scribe => turn_light(scribe, folders) } }
+        assert without == ["in clear: ai.servers[0].env.TOKEN"]
+        assert std.sys.Fs.read_text(file)?.contains("not-a-real-one")
+        let with = provide { focus.keyring.Keyring.Memory } { at_work { scribe => turn_light(scribe, folders) } }
+        assert with.is_empty()
+        assert !std.sys.Fs.read_text(file)?.contains("not-a-real-one")
+    }
+}
+
+test "a file that cannot be read is told, and stays as it is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        let file = std.path.join(folders.config, "focus.json")
+        std.sys.Fs.make_dir_all(folders.config)?
+        std.sys.write_text(file, "{ not json")?
+        let told = at_work { scribe => turn_light(scribe, folders) }
+        assert told.len() == 2
+        assert told[0] == "not read"
+        assert std.sys.Fs.read_text(file)? == "{ not json"
+    }
+}
+
+test "the folders that are gone are told" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let (there, file, gone) = (folder.path(), folder.join("file")?, folder.join("gone")?)
+        std.sys.Fs.write(file, std.bytes.of_str("-"))?
+        assert (at_work { scribe => scribe.look([there.clone(), file.clone(), gone.clone()]) }) == ["missing: $file $gone"]
+    }
+}
+
+test "a setting whose value is none of its own is named, and its value stays in the file" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Missing } {
+        let folder = std.test.TempDir.with_prefix("prefs")?
+        defer folder.close_quiet()
+        let folders = folders_in(folder.path())
+        std.sys.Fs.make_dir_all(folders.config)?
+        let path = std.path.join(folders.config, "focus.json")
+        std.sys.write_text(path, "{\"appearance\": {\"theme\": \"purple\"}, \"general\": {\"language\": \"fr\"}}")?
+        let told = at_work { scribe => number_lines(scribe, folders) }
+        assert told == ["refused: appearance.theme"]
+        assert std.sys.Fs.read_text(path)?.contains("purple")
+    }
+}
+
+priv fn number_lines(scribe: Scribe, folders: focus.settings.Folders) needs { std.sys.Fs } {
+    let settings = scribe.open(focus.settings.Settings.open(folders))
+    settings.editor.line_numbers = !settings.editor.line_numbers
+    scribe.save(settings)
+}

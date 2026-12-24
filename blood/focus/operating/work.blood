@@ -1,0 +1,157 @@
+namespace focus.operating
+
+priv fn operate(o: Operator) needs { focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let next = first_ground(o)
+    while next is .Some((ground, folder)) {
+        let history: Option<focus.history.History> = if ground.history is .Some(versions) && versions.config.enabled { open_history(o, versions) } else { .None }
+        next = if move history is .Some(kept) {
+            provide { focus.ops.Past.InHistory(kept, ground.root.clone()) } { work_on(o, ground, folder) }
+        } else {
+            provide { focus.ops.Past.Forgotten } { work_on(o, ground, folder) }
+        }
+    }
+}
+
+priv fn open_history(o: Operator, versions: Versions) -> Option<focus.history.History> needs { std.os.Libc, std.sys.Fs } {
+    let opened = focus.history.History.open(versions.folder.clone(), versions.config) catch {
+        std.sys.IoError { kind, path } => {
+            tell(o, .NoHistory(std.sys.io(kind, path.clone())))
+            return .None
+        }
+    }
+    .Some(opened)
+}
+
+priv fn first_ground(o: Operator) -> Option<(Ground, Option<str>)> needs { std.os.Libc } {
+    while move o.work.next() is .Some(order) {
+        match move order {
+            .Ground { ground, folder } => return .Some((ground, folder))
+            .Create { number, .. } | .Do { number, .. } => tell(o, .NotDone { number, why: .NoneOpen })
+            .Habits(_) | .Choose(_) | .Look => ()
+        }
+    }
+    .None
+}
+
+priv struct Desk {
+    priv ground: Ground
+    priv listing: Option<Listing> = .None
+    priv board: Option<Board> = .None
+    priv stale: bool = false
+}
+
+priv fn work_on(o: Operator, ground: Ground, folder: Option<str>) -> Option<(Ground, Option<str>)>
+    needs { focus.ops.Interfaces, focus.ops.Past, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let desk = Desk { ground: ground.clone() }
+    desk.list(o)
+    desk.take_up(o, folder)
+    let next = o.work.next()
+    while move next is .Some(order) {
+        match move order {
+            .Ground { ground: other, folder: wanted } => return .Some((other, wanted))
+            .Habits(habits) => {
+                desk.ground.habits = habits
+                desk.stale = true
+            }
+            .Choose(wanted) => desk.take_up(o, .Some(wanted))
+            .Create { number, new, steps } => desk.create(o, number, new, steps)
+            .Do { number, deed } => desk.do(o, number, deed)
+            .Look => desk.stale = true
+        }
+        next = o.work.waiting()
+        if next is .None {
+            if desk.stale { desk.look(o) }
+            next = o.work.next()
+        }
+    }
+    .None
+}
+
+priv fn Desk.list(mut d: Desk, o: Operator) needs { std.os.Libc, std.sys.Fs } {
+    let listing = listing_of(d.ground.folder)
+    if d.listing is .Some(told) && told == listing { return }
+    tell(o, .Engagements(listing.clone()))
+    d.listing = .Some(listing)
+}
+
+priv fn Desk.take_up(mut d: Desk, o: Operator, folder: Option<str>) needs { focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let all: Vec<Brief> = if d.listing is .Some(listing) { listing.all.clone() } else { [] }
+    let wanted = folder ?? ""
+    if all.is_empty() {
+        d.board = .None
+        tell(o, .NoneOpen(.None))
+        return
+    }
+    let brief = all.find { b => b.folder == wanted } ?? all[0].clone()
+    d.read(o, brief.folder)
+}
+
+priv fn Desk.read(mut d: Desk, o: Operator, folder: str) needs { focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let board = board_of(folder, d.ground.habits) catch { problem => {
+        d.board = .None
+        tell(o, .NoneOpen(.Some((folder.clone(), failure_of(problem)))))
+        return
+    } }
+    if d.board is .Some(told) && told == board { return }
+    tell(o, .Open(board.clone()))
+    d.board = .Some(board)
+}
+
+priv fn Desk.look(mut d: Desk, o: Operator) needs { focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    d.stale = false
+    d.list(o)
+    let folder: Option<str> = if d.board is .Some(board) { .Some(board.engagement.folder.clone()) } else { .None }
+    d.take_up(o, folder)
+}
+
+priv fn Desk.do(mut d: Desk, o: Operator, number: u64, deed: Deed)
+    needs { focus.ops.Interfaces, focus.ops.Past, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(board) = d.board else {
+        tell(o, .NotDone { number, why: .NoneOpen })
+        return
+    }
+    let writes = changes_notes(deed)
+    let outcome = done(deed, board)
+    if writes { d.look(o) }
+    match move outcome {
+        .Ok(answer) => tell(o, .Answered { number, answer })
+        .Err(why) => tell(o, .NotDone { number, why })
+    }
+}
+
+priv fn Desk.create(mut d: Desk, o: Operator, number: u64, new: focus.ops.NewEngagement, steps: Option<str>)
+    needs { focus.ops.Interfaces, focus.ops.Past, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    match move created(d.ground.folder, new, steps) {
+        .Err(why) => tell(o, .NotDone { number, why })
+        .Ok(folder) => {
+            d.list(o)
+            d.take_up(o, .Some(folder.clone()))
+            tell(o, .Created { number, folder })
+        }
+    }
+}
+
+priv fn created(parent: str, new: focus.ops.NewEngagement, steps: Option<str>) -> Result<str, Failure> needs { focus.ops.Past, std.sys.Fs } {
+    let wanted = new.clone()
+    if steps is .Some(note) {
+        let text = text_in(.File(note.clone()), MAX_STEPS) catch {
+            std.sys.IoError { kind, path } => return .Err(.Disk(std.sys.io(kind, path.clone())))
+            Malformed { .. } => return .Err(.NotText)
+        }
+        wanted.checklist = .Some(.Own(text))
+    }
+    let engagement = focus.ops.create_engagement(parent, wanted) catch {
+        std.sys.IoError { kind, path } => return .Err(.Disk(std.sys.io(kind, path.clone())))
+        focus.ops.NoteProblem.Io(cause) => return .Err(.Disk(cause.clone()))
+        focus.ops.NoteProblem.NotText => return .Err(.Note(.NotText))
+        focus.ops.NoteProblem.MissingKey(key) => return .Err(.Note(.MissingKey(key.clone())))
+        focus.ops.NoteProblem.UnknownValue { key, value } => return .Err(.Note(.UnknownValue { key: key.clone(), value: value.clone() }))
+        focus.ops.AlreadyThere { path } => return .Err(.Taken(path.clone()))
+        focus.ops.Empty { .. } => return .Err(.Empty)
+    }
+    .Ok(engagement.folder.clone())
+}
+
+priv const MAX_STEPS: u64 = 4 * 1024 * 1024
+
+priv fn failure_of(problem: focus.ops.NoteProblem) -> Failure { if problem is .Io(cause) { .Disk(cause.clone()) } else { .Note(problem.clone()) } }

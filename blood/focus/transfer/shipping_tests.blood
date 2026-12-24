@@ -1,0 +1,252 @@
+namespace focus.transfer
+
+pub fn vault_with(files: Vec<(str, str)>) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    std.sys.Fs.make_dir_all("/v")?
+    for (path, text) in files { put_file("/v/$path", text)? }
+    let v = focus.core.Vault.open("/v", focus.core.VaultOptions {})?
+    let _ = v.scan()
+    v
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(focus.core.parent_dir(path).to_owned())?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing at $path" }
+
+priv fn files_under(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while folders.try_pop() is .Some(place) {
+        for entry in std.sys.Fs.list(std.path.join(folder, place)) ?? [] {
+            let path = if place.is_empty() { entry.name.clone() } else { "$place/${entry.name}" }
+            if entry.kind is .Dir { folders.push(path) } else { out.push(path) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn sent(v: focus.core.Vault, what: Shipment, go_on: Stage -> bool) -> Shipped
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ExportError }
+{
+    let r = v.reader()
+    defer r.release()
+    export_notes(r, "/v", "/fonts", what) { stage => go_on(stage) }?
+}
+
+priv fn id_at(v: focus.core.Vault, path: str) -> focus.core.NoteId {
+    let r = v.reader()
+    defer r.release()
+    r.read { s => s.note_at(path) } ?? focus.core.NoteId { raw: 0 }
+}
+
+priv fn bare(pictures: focus.md.Pictures) -> Look { Look { pictures, fonts: .OfSystem } }
+
+test "a note goes with the files that it names, in a folder beside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([
+            ("Labs/Box.md", "# Box\n\n![[shot one.png]] ![](../img/b%20c.png) [doc](../a?.pdf) [[Other]] [[#Box]]\n\n![[Other]]\n"), ("Labs/shot one.png", "1")
+            ("img/b c.png", "2"), ("a?.pdf", "3"), ("Other.md", "words [d](a?.pdf) ![[sub/shot one.png]]"), ("sub/shot one.png", "4"), ("not named.png", "5")
+        ])?
+        defer v.release()
+        let what = Shipment { extent: .Note(id_at(v, "Labs/Box.md")), folder: "/out/new", look: bare(.Beside) }
+        let first = sent(v, what) { _ => true }?
+        assert first == Shipped { notes: 1, files: 5, bytes: first.bytes, path: "/out/new/Box.html", missing: [] }
+        assert files_under("/out/new") == ["Box files/a?.pdf", "Box files/b c.png", "Box files/shot one 2.png", "Box files/shot one.png", "Box.html"]
+        let page = text_at("/out/new/Box.html")
+        for part in [" src=\"Box%20files/shot%20one.png\"", " src=\"Box%20files/b%20c.png\"", " src=\"Box%20files/shot%20one%202.png\"", "href=\"Box%20files/a%3F.pdf\"", "href=\"#box\""] {
+            assert page.contains(part)
+        }
+        assert !page.contains("Other.html")
+        assert page.contains("words")
+        std.sys.Fs.remove("/out/new/Box.html")?
+        assert sent(v, what) { _ => true }?.path == "/out/new/Box 2.html"
+        assert files_under("/out/new").len() == 9
+        let inside = sent(v, Shipment { extent: what.extent.clone(), folder: "/in", look: bare(.Inside) }) { _ => true }?
+        assert files_under("/in") == ["Box files/a?.pdf", "Box.html"]
+        assert inside.files == 2
+    }
+}
+
+test "a folder keeps its order, and its links lead to the same notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([
+            ("Red/a.md", "[[b#Part two]] [c](deep/c.md) [[Out]] [f](../x.pdf)"), ("Red/deep/b.md", "[[a]] ![](../p.png)\n\n## Part two\n"), ("Red/deep/c.md", "[[C#^x]]")
+            ("Red/deep/C 1.md", ""), ("Red/p.png", "1"), ("Red/not named.png", "2"), ("Red/map.canvas", "{}"), ("x.pdf", "3"), ("Out.md", "")
+        ])?
+        defer v.release()
+        for (name, text) in [("Inter-Regular.ttf", "font"), ("Sora-SemiBold.ttf", "other")] { put_file("/fonts/$name", text)? }
+        let look = Look { pictures: .Beside }
+        let stages: Vec<Stage> = []
+        let shipped = sent(v, Shipment { extent: .Folder("Red"), folder: "/out", look }) { stage => { stages.push(stage); true } }?
+        assert (shipped.notes, shipped.files, shipped.path.clone()) == (4, 7, "/out/Red")
+        assert shipped.missing == [Missing { path: "Red/map.canvas", why: .Canvas }]
+        assert files_under("/out/Red") == ["a.html", "deep/C 1.html", "deep/b.html", "deep/c.html", "files/fonts.css", "files/x.pdf", "p.png"]
+        let page = text_at("/out/Red/a.html")
+        for part in ["href=\"deep/b.html#part-two\"", "href=\"deep/c.html\"", "href=\"files/x.pdf\"", "<link rel=\"stylesheet\" href=\"files/fonts.css\">"] { assert page.contains(part) }
+        assert !page.contains("Out.html")
+        assert !page.contains("@font-face")
+        assert text_at("/out/Red/files/fonts.css").contains("font-family:\"Sora\"")
+        let deep = text_at("/out/Red/deep/b.html")
+        assert deep.contains("href=\"../a.html\"")
+        assert deep.contains(" src=\"../p.png\"")
+        assert deep.contains("href=\"../files/fonts.css\"")
+        assert stages[0] == Stage { phase: .Notes, done: 0, total: 5 }
+        assert stages[stages.len() - 1] == Stage { phase: .Files, done: 1, total: 2 }
+        assert sent(v, Shipment { extent: .Folder("Red"), folder: "/out", look }) { _ => true }?.path == "/out/Red 2"
+    }
+}
+
+priv const WAYS: str = r#"
+[part](Alpha.md#Plan)
+
+[[Alpha#Plan|wiki part]]
+
+[coded](Id%C3%A9es%20neuves.md)
+
+[hash](C%23%20notes.md)
+
+[hash part](C%23%20notes.md#Use%20it)
+
+[caret](x%5Ey.md)
+
+[percent](50%2525.md)
+
+[here](#Own%20part)
+
+![](a%20b.png)
+
+![[a b.png]]
+
+![](n%231.png)
+
+![[Alpha#Plan]]
+
+## Own part
+"#
+
+test "a link, a picture and an embed lead to what they name, however their target is written" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([
+            ("Start.md", WAYS.clone()), ("Alpha.md", "Not this.\n\n## Plan\n\nThe plan.\n"), ("Idées neuves.md", ""), ("C# notes.md", "## Use it\n"), ("C.md", ""), ("x^y.md", ""), ("x.md", "")
+            ("50%25.md", ""), ("a b.png", "1"), ("n#1.png", "2"), ("n", "3")
+        ])?
+        defer v.release()
+        let shipped = sent(v, Shipment { extent: .Vault, folder: "/out", look: bare(.Beside) }) { _ => true }?
+        assert shipped.missing.is_empty()
+        let page = text_at("/out/v/Start.html")
+        let lost = [part.clone() for part in [
+            "<a href=\"Alpha.html#plan\">part</a>", "<a href=\"Alpha.html#plan\">wiki part</a>", "<a href=\"Idées%20neuves.html\">coded</a>", "<a href=\"C%23%20notes.html\">hash</a>"
+            "<a href=\"C%23%20notes.html#use-it\">hash part</a>", "<a href=\"x%5Ey.html\">caret</a>", "<a href=\"50%2525.html\">percent</a>", "<a href=\"#own-part\">here</a>"
+            " src=\"a%20b.png\"", " src=\"n%231.png\"", "The plan."
+        ] if !page.contains(part)]
+        assert std.text.join(lost, ", ") == ""
+        assert !page.contains("Not this.")
+    }
+}
+
+test "standard Markdown has the names and the places that other programs know" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([("n/a.md", "[[b]] ![[p.png]] [q](../q.pdf)"), ("n/b.md", ""), ("n/p.png", "1"), ("q.pdf", "2"), ("m.canvas", "{}")])?
+        defer v.release()
+        let shipped = sent(v, Shipment { extent: .Vault, format: .Markdown, folder: "/out" }) { _ => true }?
+        assert shipped.path == "/out/v"
+        assert shipped.missing.is_empty()
+        assert files_under("/out/v") == ["m.canvas", "n/a.md", "n/b.md", "n/p.png", "q.pdf"]
+        assert text_at("/out/v/n/a.md") == "[b](b.md) ![p.png](p.png) [q](../q.pdf)"
+        let alone = sent(v, Shipment { extent: .Note(id_at(v, "n/a.md")), format: .Markdown, folder: "/one" }) { _ => true }?
+        assert alone.files == 3
+        assert text_at("/one/a.md") == "b ![p.png](a%20files/p.png) [q](a%20files/q.pdf)"
+    }
+}
+
+test "a PDF is printed with the fonts of Focus, for one note and for many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("print")?
+        defer temp.close_quiet()
+        let (root, out) = (temp.join("v")?, temp.join("out")?)
+        for (name, text) in [("a", "# A\n\n[[b]] [file](x.pdf) \u{13000}"), ("b", "words"), ("c", "")] { put_file("$root/$name.md", text)? }
+        put_file("$root/x.pdf", "x")?
+        let v = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        let shipped = export_notes(r, root, "../assets/fonts", Shipment { extent: .Vault, format: .Pdf, folder: out.clone(), engine: .Native }) { _ => true }?
+        assert shipped.printer == .Some(.Native)
+        assert shipped.refused is .None
+        assert files_under(shipped.path) == ["a.pdf", "b.pdf", "c.pdf"]
+        assert std.sys.Fs.read("${shipped.path}/a.pdf")?[..5].eq(b"%PDF-")
+        assert shipped.missing.len() == 1
+        assert shipped.missing[0].why is .Without(.Letters(_))
+        provide { std.sys.Env.Empty } {
+            assert (try export_notes(r, root, "../assets/fonts", Shipment { extent: .Vault, format: .Pdf, folder: out.clone(), engine: .Browser }) { _ => true }).err() == .Some(.NoBrowser)
+        }
+        assert std.sys.Fs.list(out)?.len() == 1
+    }
+}
+
+test "what cannot leave is told, and the rest does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("ship")?
+        defer temp.close_quiet()
+        let (root, away, out) = (temp.join("v")?, temp.join("away")?, temp.join("out")?)
+        for (path, text) in [("$root/a.md", "![[secret.png]] ![[gone.png]] [k](keys.txt) [s](secret.txt) [u](../away/x) [h](/etc/hostname)"), ("$root/bad.md", ""), ("$root/keys.txt", "k"), ("$away/x", "private"), ("$away/n.md", "private")] {
+            put_file(path, text)?
+        }
+        std.sys.Fs.write("$root/bad.md", b"\xff\xfe\x00")?
+        for (from, to) in [("$away/x", "$root/secret.png"), ("$away/x", "$root/secret.txt"), ("$away/n.md", "$root/linked.md")] { std.sys.Fs.symlink(from, to)? }
+        let v = focus.core.Vault.open(root, focus.core.VaultOptions { outside: .Follow })?
+        defer v.release()
+        let _ = v.scan()
+        let r = v.reader()
+        defer r.release()
+        let shipped = export_notes(r, root, temp.join("fonts")?, Shipment { extent: .Vault, folder: out.clone(), look: bare(.Inside) }) { _ => true }?
+        let told = [(one.path.clone(), one.why.clone()) for one in shipped.missing]
+        assert told.contains(("a.md", .Reaches("secret.png")))
+        assert told.contains(("a.md", .Reaches("secret.txt")))
+        assert told.contains(("linked.md", .Outside))
+        assert told.contains(("a.md", .Without(.Picture { address: "gone.png", why: .NotFound })))
+        assert told.any({ one => one.0 == "bad.md" && one.1 is .Unread(_) })
+        assert told.len() == 5
+        assert shipped.notes == 1
+        assert files_under(shipped.path) == ["a.html", "keys.txt"]
+        for file in files_under(shipped.path) { assert !text_at("${shipped.path}/$file").contains("private") }
+        let packed = export_notes(r, root, "", Shipment { extent: .Vault, format: .Archive, folder: out.clone() }) { _ => true }?
+        assert packed.missing.len() == 3
+        assert packed.missing.all({ one => one.why == .Outside })
+        assert packed.files == 3
+    }
+}
+
+test "a stop or a failure leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([("n/a.md", "![[p.png]]"), ("n/b.md", ""), ("p.png", "1"), ("n/c.canvas", "{}")])?
+        defer v.release()
+        put_file("/out/mine.txt", "x")?
+        let note = Extent.Note(id_at(v, "n/a.md"))
+        for format in [Format.Page, .Markdown, .Archive] {
+            for extent in [note.clone(), .Folder("n"), .Vault] {
+                for wanted in 0u64..3 {
+                    let seen: u64 = 0
+                    let what = Shipment { extent: extent.clone(), format, folder: "/out", look: bare(.Beside) }
+                    let outcome = try sent(v, what) { _ => { seen += 1; seen <= wanted } }
+                    if outcome is .Err(why) { assert why == .Stopped && files_under("/out") == ["mine.txt"] && std.sys.Fs.list("/out")?.len() == 1 } else {
+                        std.sys.Fs.remove_tree(outcome?.path)?
+                        std.sys.Fs.remove_tree("/out/a files") ?? ()
+                    }
+                }
+            }
+        }
+        for (extent, format, why) in [(Extent.Folder("none"), Format.Page, ExportError.NoNote), (.Folder("none"), .Archive, .NoNote), (.Note(id_at(v, "n/c.canvas")), .Page, .NoNote), (note.clone(), .Pdf, .NoPdf(.NoFont))] {
+            assert (try sent(v, Shipment { extent: extent.clone(), format, folder: "/out", engine: .Native }) { _ => true }).err() == .Some(why.clone())
+            assert files_under("/out") == ["mine.txt"]
+        }
+        std.sys.Fs.remove("/v/n/a.md")?
+        assert (try sent(v, Shipment { extent: move note, folder: "/out" }) { _ => true }).err() is .Some(.Unread(_))
+        assert files_under("/out") == ["mine.txt"]
+        assert (try sent(v, Shipment { extent: .Vault, folder: "/out/mine.txt/in" }) { _ => true }).err() is .Some(.Disk(_))
+    }
+}

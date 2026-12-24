@@ -1,0 +1,196 @@
+namespace focus.chat
+
+pub struct Chat {
+    priv wire: focus.wire.Wire<Order, News>
+    priv chores: std.sync.Channel<Chore>
+    priv decisions: std.sync.Channel<Decided>
+    priv keys: Shared<Mutex<Keys>>
+    priv stop: Shared<Mutex<Option<std.tasks.CancelSource>>>
+    priv asked: std.sync.Atomic<u64>
+    priv turn: std.sync.Atomic<u64>
+}
+
+pub enum News {
+    Standing { provider: focus.ai.Provider, standing: Standing }
+    Models { provider: focus.ai.Provider, models: Result<Vec<str>, focus.ai.Error> }
+    Turn { number: u64, event: Event }
+    Kept(Vec<focus.ai.Conversation.Summary>)
+    Opened(focus.ai.Conversation)
+    Removed(focus.ai.Conversation)
+    NotDone { id: str, why: str }
+}
+
+@derive(Eq, Show)
+pub enum Standing {
+    Ready
+    NoKey
+    NotAKey { variable: Option<str> }
+    KeyNotKept
+}
+
+pub enum Event {
+    Hidden(u64)
+    ServerFailed(focus.ai.McpError)
+    Thinks(str)
+    Says(str)
+    ToolsLeftOut
+    StepLimit
+    Calls(focus.ai.ToolCall)
+    Called { id: str, outcome: focus.ai.ToolOutcome }
+    Asks { question: u64, about: Matter }
+    Ends(Ending)
+}
+
+@derive(Eq, Show)
+pub enum Matter {
+    Write(focus.tools.Proposal)
+    Server(focus.ai.ToolConsent.Request)
+}
+
+pub enum Ending {
+    Finished { usage: focus.ai.Usage, said: Vec<focus.ai.Message> }
+    Failed(focus.ai.Error)
+    NotSent { why: str }
+}
+
+pub struct Question {
+    pub conversation: str
+    pub messages: Vec<focus.ai.Message>
+    pub config: focus.ai.Config
+    pub max_steps: u32
+    pub servers: Vec<focus.ai.McpServer.Config> = []
+    pub access: focus.tools.Access = .Read
+    pub hide: Option<focus.redact.Redactor.Options> = .Some(focus.redact.Redactor.Options {})
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Allow, Refuse }
+
+@derive(Copy)
+priv struct Decided { priv question: u64, priv decision: Decision }
+
+pub struct Ground {
+    pub reader: focus.core.Reader
+    pub index: focus.index.Index
+    pub root: str
+    pub engagements: str
+    pub fonts: str = ""
+}
+
+pub fn Ground.release(move g: Ground) {
+    let Ground { reader, index, .. } = move g
+    reader.release()
+    index.release()
+}
+
+priv enum Order {
+    Vault(Ground)
+    Ask(Asked)
+    Rest
+}
+
+priv struct Asked {
+    priv number: u64
+    priv question: Question
+    priv stop: std.tasks.CancelSource
+}
+
+priv fn drop_order(move order: Order) {
+    match move order {
+        .Vault(ground) => ground.release()
+        .Ask(asked) => drop_asked(asked)
+        .Rest => ()
+    }
+}
+
+priv fn drop_asked(move asked: Asked) {
+    let Asked { stop, .. } = move asked
+    stop.close()
+}
+
+pub fn Chat.new() -> Chat needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Chat {
+        wire: focus.wire.Wire.new()?, chores: std.sync.Channel.new(0), decisions: std.sync.Channel.new(0)
+        keys: Shared.new_mutex(Keys {}), stop: Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        asked: std.sync.Atomic.new(0), turn: std.sync.Atomic.new(0)
+    }
+}
+
+pub fn Chat.release(move c: Chat) needs { std.os.Libc } {
+    let Chat { wire, chores, decisions, keys, stop, .. } = move c
+    wire.release({ move order => drop_order(order) }, { move _news => () })
+    chores.release()
+    decisions.release()
+    keys.release_mutex()
+    stop.release_mutex_with { move last => if move last is .Some(source) { source.close() } }
+}
+
+pub fn Chat.serve(c: Chat)
+    needs { focus.http.Http, focus.keyring.Keyring, focus.ops.Past, focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let clerk = fork { do_chores(c) }
+        defer clerk.join_ok()
+        talk(c)
+    }
+}
+
+pub fn Chat.close(c: Chat) {
+    c.stop_turn()
+    c.wire.close()
+    c.chores.close()
+    c.decisions.close()
+}
+
+pub fn Chat.descriptor(c: Chat) -> i32 { c.wire.descriptor() }
+
+pub fn Chat.news(c: Chat) -> Vec<News> needs { std.os.Libc } { c.wire.heard() }
+
+pub fn Chat.open(c: Chat, move ground: Ground) { c.order(.Vault(ground)) }
+
+pub fn Chat.ask(c: Chat, question: Question) -> u64 {
+    let number = next_number(c)
+    let source = std.tasks.CancelSource.new()
+    let asked = Asked { number, question: question.clone(), stop: source.share() }
+    c.turn_to(.Some(source))
+    c.order(.Ask(asked))
+    number
+}
+
+pub fn Chat.stop_turn(c: Chat) { c.turn_to(.None) }
+
+priv fn Chat.turn_to(c: Chat, move next: Option<std.tasks.CancelSource>) {
+    let last = c.stop.with_mutex { mut held => std.mem.replace(mut held, next) }
+    if move last is .Some(source) {
+        source.cancel()
+        source.close()
+    }
+}
+
+pub fn Chat.decide(c: Chat, question: u64, decision: Decision) { let _ = c.decisions.try_send(Decided { question, decision }) }
+
+pub fn Chat.rest(c: Chat) { c.order(.Rest) }
+
+pub fn Chat.find_key(c: Chat, provider: focus.ai.Provider) { c.hand(.FindKey(provider)) }
+
+pub fn Chat.keep_key(c: Chat, provider: focus.ai.Provider, key: focus.ai.ApiKey) { c.hand(.KeepKey { provider, key: key.clone() }) }
+
+pub fn Chat.list_models(c: Chat, config: focus.ai.Config) { c.hand(.ListModels(config.clone())) }
+
+pub fn Chat.list(c: Chat, folder: str) { c.hand(.List { folder: folder.clone() }) }
+
+pub fn Chat.read(c: Chat, folder: str, id: str) { c.hand(.Read { folder: folder.clone(), id: id.clone() }) }
+
+pub fn Chat.keep(c: Chat, folder: str, conversation: focus.ai.Conversation) { c.hand(.Keep { folder: folder.clone(), conversation: conversation.clone() }) }
+
+pub fn Chat.remove(c: Chat, folder: str, id: str) { c.hand(.Remove { folder: folder.clone(), id: id.clone() }) }
+
+priv fn Chat.hand(c: Chat, move chore: Chore) { let _ = c.chores.try_send(chore) }
+
+priv fn Chat.order(c: Chat, move order: Order) { c.wire.ask(order, { move left => drop_order(left) }) }
+
+priv fn next_number(c: Chat) -> u64 { c.asked.fetch_add(1, .Relaxed) + 1 }
+
+priv fn tell(c: Chat, move news: News) needs { std.os.Libc } { c.wire.tell(news, { move _news => () }) }
+
+priv fn tell_event(c: Chat, move event: Event) needs { std.os.Libc } { tell(c, .Turn { number: c.turn.load(.Acquire), event }) }

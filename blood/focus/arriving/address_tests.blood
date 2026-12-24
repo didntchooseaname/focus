@@ -1,0 +1,83 @@
+namespace focus.arriving
+
+priv fn refused(text: str) -> Option<Refusal> { (try Address.read(text)).err() }
+
+priv fn wish(text: str) -> Wish fails { Refusal } {
+    match Address.read(text)?.deed { .Write(wish) => wish.clone(), _ => fail .Unreadable }
+}
+
+test "an address opens a note, by its name, by its path or as Obsidian copies it" {
+    let note: Target = .Named { name: "in/My note", anchor: .Some("Part") }
+    assert Address.read("obsidian://open?vault=My%20vault&file=in%2FMy%20note%23Part")? == Address { vault: .Some("My vault"), deed: .Open { target: note.clone(), tab: .Current } }
+    assert Address.read("Obsidian://vault/My%20vault/in/My%20note%23Part")? == Address { vault: .Some("My vault"), deed: .Open { target: note, tab: .Current } }
+    assert Address.read("obsidian://open/?file=a&paneType=split")? == Address { vault: .None, deed: .Open { target: .Named { name: "a", anchor: .None }, tab: .New } }
+    let whole: Target = .Whole { path: "/home/me/v/a.md", anchor: .None }
+    assert Address.read("obsidian:///home/me/v/a.md")? == Address { vault: .None, deed: .Open { target: whole.clone(), tab: .Current } }
+    assert Address.read("obsidian://open?path=%2Fhome%2Fme%2Fv%2Fa.md&file=other")? == Address { vault: .None, deed: .Open { target: whole, tab: .Current } }
+    assert Address.read("obsidian://open?vault=v")? == Address { vault: .Some("v"), deed: .Open { target: .Vault, tab: .Current } }
+    assert Address.read("obsidian://search?query=tag%3Ax+y")? == Address { vault: .None, deed: .Search("tag:x+y") }
+}
+
+test "an address says what it writes and where" {
+    assert wish("obsidian://new?name=Idea&content=One%0ATwo")? == Wish { place: .New(.Some("Idea")), content: .Given("One\nTwo"), mode: .None, heading: .None, spacing: .Paragraph, show: .Some(.Current) }
+    assert wish("obsidian://daily?content=x&append&heading=Log&spacing=newline&silent=true")? == Wish { place: .Day, content: .Given("x"), mode: .Some(.Append), heading: .Some("Log"), spacing: .Line, show: .None }
+    assert wish("obsidian://new?file=in/a&clipboard&content=x&overwrite&paneType=tab")? == Wish { place: .Named("in/a"), content: .Clipboard, mode: .Some(.Overwrite), heading: .None, spacing: .Paragraph, show: .Some(.New) }
+    assert wish("obsidian://unique?content=x&append=false&prepend=1&silent=False")? == Wish { place: .Moment, content: .Given("x"), mode: .Some(.Prepend), heading: .None, spacing: .Paragraph, show: .Some(.Current) }
+}
+
+test "a percent sign that starts no escape is one" {
+    for (written, meant) in [("100%", "100%"), ("5% of it", "5% of it"), ("%zz%41%4", "%zzA%4"), ("a%2Bb+c", "a+b+c")] {
+        assert wish("obsidian://new?content=$written")?.content == .Given(meant.clone())
+    }
+}
+
+test "what cannot be read or done is refused" {
+    let all: [(str, Refusal); 16] = [
+        ("https://example.org", .Unreadable), ("obsidian:open", .Unreadable), ("obsidian://", .Unreadable), ("obsidian://vault/", .Unreadable)
+        ("obsidian://open?file=%FF", .Unreadable), ("obsidian://${"a".repeat(70_000)}", .Unreadable)
+        ("obsidian://new?content=x&x-success=https%3A%2F%2Fexample.org", .NotDone("x-success")), ("obsidian://hook-get-address", .NotDone("hook-get-address"))
+        ("obsidian://choose-vault", .NotDone("choose-vault")), ("obsidian://advanced-uri?x=1", .Unknown("advanced-uri"))
+        ("obsidian://new?file=../out", .Outside("../out")), ("obsidian://open?path=%2Fv%2F..%2Fetc%2Fpasswd", .Outside("/v/../etc/passwd"))
+        ("obsidian://new?file=.obsidian/plugins/x", .BadName(".obsidian/plugins/x")), ("obsidian://new?name=a%0Ab", .BadName("a\u{FFFD}b"))
+        ("obsidian://new?name=fdp%E2%80%AEdm.x", .BadName("fdp\u{FFFD}dm.x")), ("obsidian://search?query=${"x".repeat(2_001)}", .TooLong)
+    ]
+    for (text, why) in all { assert refused(text) == .Some(why.clone()) }
+}
+
+test "no address stops the program" {
+    let pieces: [str; 14] = ["obsidian:", "//", "/", "?", "&", "=", "#", "%", "%2F", "%00", "new", "path", "é", "content"]
+    let r = std.rand.seeded(7)
+    for _ in 0..3_000 {
+        let text = "obsidian:"
+        for _ in 0..r.below(12) { text.push(pieces[r.below(pieces.len())]) }
+        let address = try Address.read(text)
+        assert address is .Err(_) || address is .Ok(read) && (try read.home(.None, [])) is .Err(_)
+    }
+}
+
+test "a name in Persian or in Arabic is one like the others" {
+    assert wish("obsidian://new?name=%D9%85%DB%8C%E2%80%8C%D8%B1%D9%88%D9%85")?.place == .New(.Some("می\u{200C}روم"))
+}
+
+priv fn home(text: str, open: Option<str>) -> Result<Home, Refusal> {
+    let known = ["/home/me/Notes", "/home/me/Notes/Work", "/data/Work"]
+    let address = try Address.read(text)
+    match address {
+        .Ok(address) => try address.home(open, known)
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+test "an address goes to the vault that it is for" {
+    let open: Option<str> = .Some("/home/me/Notes")
+    assert home("obsidian://daily", open) == .Ok(.Here)
+    assert home("obsidian://open?vault=Notes", open) == .Ok(.Here)
+    assert home("obsidian://open?vault=Work", open) == .Ok(.There("/home/me/Notes/Work"))
+    assert home("obsidian://open?vault=Work", .Some("/data/Work")) == .Ok(.Here)
+    assert home("obsidian://open?vault=Else", open) == .Err(.OtherVault("Else"))
+    assert home("obsidian://new?path=/home/me/Notes/Work/a&content=x", .Some("/data/Work")) == .Ok(.There("/home/me/Notes/Work"))
+    assert home("obsidian:///home/me/Notes2/a.md", open) == .Err(.Outside("/home/me/Notes2/a.md"))
+    assert home("obsidian://open?vault=Work", .None) == .Ok(.There("/home/me/Notes/Work"))
+    assert home("obsidian://open?vault=Else", .None) == .Err(.NoVault)
+    assert home("obsidian://daily", .None) == .Err(.NoVault)
+}

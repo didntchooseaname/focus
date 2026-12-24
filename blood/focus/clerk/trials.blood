@@ -1,0 +1,115 @@
+namespace focus.clerk
+
+priv const PATIENCE: std.time.Duration = std.time.seconds(15)
+
+priv layer Until(move stop: Mutex<std.tasks.CancelSource>): focus.http.Http needs { focus.http.Http } {
+    defer drop_stop(move stop)
+
+    fn open(request: focus.http.Request, _own: std.tasks.CancelSource) -> focus.http.Answer fails { focus.http.Failure } {
+        let shared = stop.with { mut source => source.share() }
+        defer shared.close()
+        focus.http.Http.open(request, shared)?
+    }
+    fn receive(mut answer: focus.http.Answer, _own: std.tasks.CancelSource) -> Option<std.bytes.Bytes> fails { focus.http.Failure } {
+        let shared = stop.with { mut source => source.share() }
+        defer shared.close()
+        focus.http.Http.receive(mut answer, shared)?
+    }
+    ..
+}
+
+priv layer Listing(move stop: Mutex<std.tasks.CancelSource>): std.sys.Fs needs { std.sys.Fs } {
+    defer drop_stop(move stop)
+
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if stop.with({ mut source => source.is_cancelled() }) { fail std.sys.io(.TimedOut, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv fn drop_stop(move stop: Mutex<std.tasks.CancelSource>) {
+    let source = Mutex.into_inner(move stop)
+    source.close()
+}
+
+priv fn hand_on(c: Clerk, move trial: Trial) {
+    if move c.trials.try_send(trial) is .Err(.Full { item } | .Closed { item }) { drop_trial(item) }
+}
+
+priv fn try_all(c: Clerk) needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    loop {
+        let trial = c.trials.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Trial { question, term, stop } = move trial
+        if !stop.is_cancelled() {
+            let news = answer(question, stop)
+            if !stop.is_cancelled() { tell_of(c, term, news) }
+        }
+        stop.close()
+    }
+}
+
+priv fn answer(question: Question, stop: std.tasks.CancelSource) -> News needs { focus.http.Http, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match question {
+        .Provider(config) => provide { Until(Mutex.new(stop.share())) } { models_of(config) }
+        .Server(server) => .Tools { server: server.name.clone(), found: tools_of(server, stop) }
+        .Repository { sync, token } => {
+            let access = provide { Until(Mutex.new(stop.share())) } { access_of(sync, token) }
+            .Repository { access, branches: branches_of(sync, token, stop) }
+        }
+        .Creation { sync, token } => provide { Until(Mutex.new(stop.share())) } { News.Created(try create(sync, token)) }
+        .Folder(root) => .Folder(focus.sync.inspect(root))
+        .Vault(root) => .Survey { root: root.clone(), survey: provide { Listing(Mutex.new(stop.share())) } { focus.core.survey(root) } }
+    }
+}
+
+priv fn models_of(config: focus.ai.Config) -> News needs { focus.http.Http, std.sys.Clock, std.sys.Process } {
+    let client = focus.ai.Client.new(config.clone())
+    let found = try client.models()
+    let balance: Option<focus.ai.Balance> = if found is .Ok(_) && config.provider.spec().balance { try client.balance() } else { .None }
+    client.close()
+    let left: Option<str> = if balance is .Some(account) { .Some(std.text.join(["${one.total} ${one.currency}" for one in account.amounts], ", ")) } else { .None }
+    .Models { provider: config.provider, found, balance: left }
+}
+
+priv fn tools_of(server: focus.ai.McpServer.Config, stop: std.tasks.CancelSource) -> Result<Vec<focus.ai.McpServer.Tool>, focus.ai.McpError>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    try {
+        let started = focus.ai.McpServer.start(server, focus.ai.McpServer.Patience {}, stop)?
+        let tools = started.tools.clone()
+        started.stop()
+        tools
+    }
+}
+
+priv fn server_of(sync: focus.settings.Sync) -> str { if sync.server is .Some(server) { server.text().to_owned() } else { "" } }
+
+priv fn account_of(sync: focus.settings.Sync, token: std.Redacted<str>) -> (focus.sync.Account, focus.sync.RepositoryName) fails { focus.sync.ApiError } {
+    let name = focus.sync.RepositoryName.parse(sync.repository) ?? fail focus.sync.ApiError.BadServer
+    (focus.sync.Account.new(sync.service, server_of(sync), token.expose().to_owned())?, name)
+}
+
+priv fn access_of(sync: focus.settings.Sync, token: Option<std.Redacted<str>>) -> Option<Result<focus.sync.Access, focus.sync.ApiError>> needs { focus.http.Http } {
+    let secret = token.clone()?
+    if !sync.service.has_api() { return .None }
+    .Some(try {
+        let (account, name) = account_of(sync, secret)?
+        account.check(name)?
+    })
+}
+
+priv fn create(sync: focus.settings.Sync, token: Option<std.Redacted<str>>) -> focus.sync.RepositoryInfo needs { focus.http.Http } fails { focus.sync.ApiError } {
+    let .Some(secret) = token else { fail focus.sync.ApiError.Unauthorized }
+    let (account, name) = account_of(sync, secret)?
+    let login = account.check(name)?.login
+    account.create(name, login)?
+}
+
+priv fn branches_of(sync: focus.settings.Sync, token: Option<std.Redacted<str>>, stop: std.tasks.CancelSource) -> Result<Vec<str>, focus.sync.Error>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let .Some(url) = sync.service.clone_url(server_of(sync), sync.repository) else { return .Err(.NotFound { message: sync.repository.clone() }) }
+    let known: Option<focus.sync.Token> = if token is .Some(secret) { .Some(focus.sync.Token { user: sync.service.git_user(.None), secret: secret.clone() }) } else { .None }
+    try focus.sync.probe(focus.sync.Remote { url, token: known }, stop)
+}

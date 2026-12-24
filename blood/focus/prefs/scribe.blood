@@ -1,0 +1,134 @@
+namespace focus.prefs
+
+pub struct Scribe { priv wire: focus.wire.Wire<Order, News> }
+
+priv enum Order {
+    Open { file: focus.settings.File<focus.settings.Settings>, secrets: Vec<focus.settings.FoundSecret>, origin: focus.settings.Origin, refused: Vec<str> }
+    OpenVault { file: focus.settings.File<focus.settings.VaultSettings>, secrets: Vec<focus.settings.FoundSecret>, origin: focus.settings.Origin, refused: Vec<str> }
+    Enter { folders: focus.settings.Folders, named: str }
+    Save(focus.settings.Settings)
+    SaveVault(focus.settings.VaultSettings)
+    Look(Vec<str>)
+}
+
+pub enum News {
+    NotRead(focus.settings.Unreadable)
+    NotSaved(focus.settings.SaveError)
+    Refused(Vec<str>)
+    Entered { named: str, root: str, settings: focus.settings.VaultSettings }
+    InClear(Vec<str>)
+    Missing(Vec<str>)
+}
+
+pub fn Scribe.new() -> Scribe needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } { Scribe { wire: focus.wire.Wire.new()? } }
+
+pub fn Scribe.release(move s: Scribe) needs { std.os.Libc } {
+    let Scribe { wire } = move s
+    wire.release({ move _ => }, { move _ => })
+}
+
+pub fn Scribe.descriptor(s: Scribe) -> i32 { s.wire.descriptor() }
+
+pub fn Scribe.news(s: Scribe) -> Vec<News> needs { std.os.Libc } { s.wire.heard() }
+
+pub fn Scribe.open(s: Scribe, move opened: focus.settings.Opened<focus.settings.Settings>) -> focus.settings.Settings {
+    let focus.settings.Opened { settings, file, secrets, origin, refused } = move opened
+    s.wire.ask(.Open { file, secrets, origin, refused: keys_of(refused) }, { move _ => })
+    settings
+}
+
+pub fn Scribe.open_vault(s: Scribe, move opened: focus.settings.Opened<focus.settings.VaultSettings>) -> focus.settings.VaultSettings {
+    let focus.settings.Opened { settings, file, secrets, origin, refused } = move opened
+    s.wire.ask(.OpenVault { file, secrets, origin, refused: keys_of(refused) }, { move _ => })
+    settings
+}
+
+pub fn Scribe.enter(s: Scribe, folders: focus.settings.Folders, named: str) { s.wire.ask(.Enter { folders: folders.clone(), named: named.clone() }, { move _ => }) }
+
+pub fn Scribe.save(s: Scribe, settings: focus.settings.Settings) { s.wire.ask(.Save(settings.clone()), { move _ => }) }
+
+pub fn Scribe.save_vault(s: Scribe, settings: focus.settings.VaultSettings) { s.wire.ask(.SaveVault(settings.clone()), { move _ => }) }
+
+pub fn Scribe.look(s: Scribe, folders: Vec<str>) { s.wire.ask(.Look(folders.clone()), { move _ => }) }
+
+pub fn Scribe.close(s: Scribe) { s.wire.close() }
+
+priv struct Sheet<T> {
+    priv file: Option<focus.settings.File<T>> = .None
+    priv wanted: Option<T> = .None
+}
+
+pub fn Scribe.serve(s: Scribe) needs { focus.keyring.Keyring, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let all: Sheet<focus.settings.Settings> = Sheet {}
+    let vault: Sheet<focus.settings.VaultSettings> = Sheet {}
+    while s.wire.next() is .Some(first) {
+        let next: Option<Order> = .Some(first)
+        while move next is .Some(order) {
+            match move order {
+                .Save(settings) => all.wanted = .Some(settings)
+                .SaveVault(settings) => vault.wanted = .Some(settings)
+                .Open { file, secrets, origin, refused } => {
+                    tell_origin(s, origin, refused)
+                    all.file = .Some(without_secrets(s, file, secrets))
+                }
+                .OpenVault { file, secrets, origin, refused } => turn_to(s, mut vault, file, secrets, origin, refused)
+                .Look(folders) => s.wire.tell(.Missing([folder.clone() for folder in folders if !is_folder(folder)]), { move _ => })
+                .Enter { folders, named } => {
+                    let root = std.sys.Fs.resolve(named) ?? named.clone()
+                    write(s, mut vault)
+                    let focus.settings.Opened { settings, file, secrets, origin, refused } = focus.settings.VaultSettings.open(folders, root)
+                    s.wire.tell(.Entered { named, root, settings }, { move _ => })
+                    turn_to(s, mut vault, file, secrets, origin, keys_of(refused))
+                }
+            }
+            next = s.wire.waiting()
+        }
+        write(s, mut all)
+        write(s, mut vault)
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(there) { there.kind is .Dir } else { false } }
+
+priv fn turn_to(s: Scribe, mut vault: Sheet<focus.settings.VaultSettings>, move file: focus.settings.File<focus.settings.VaultSettings>, secrets: Vec<focus.settings.FoundSecret>, move origin: focus.settings.Origin, move refused: Vec<str>)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    tell_origin(s, origin, refused)
+    write(s, mut vault)
+    vault.file = .Some(without_secrets(s, file, secrets))
+}
+
+priv fn tell_origin(s: Scribe, move origin: focus.settings.Origin, move refused: Vec<str>) needs { std.os.Libc } {
+    if move origin is .Unreadable(why) { s.wire.tell(.NotRead(why), { move _ => }) }
+    if !refused.is_empty() { s.wire.tell(.Refused(refused), { move _ => }) }
+}
+
+priv fn keys_of(refused: [focus.settings.Refused]) -> Vec<str> { [one.key.clone() for one in refused] }
+
+priv fn write<T: focus.settings.Section + std.Clone + std.Storable>(s: Scribe, mut sheet: Sheet<T>) needs { std.os.Libc, std.sys.Fs } {
+    let .Some(settings) = std.mem.take(mut sheet.wanted) else { return }
+    let .Some(file) = std.mem.take(mut sheet.file) else { return }
+    let saved = try file.save(settings)
+    if move saved is .Err(why) { s.wire.tell(.NotSaved(why), { move _ => }) }
+    sheet.file = .Some(file)
+}
+
+priv fn without_secrets<T>(s: Scribe, move file: focus.settings.File<T>, secrets: Vec<focus.settings.FoundSecret>) -> focus.settings.File<T>
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let left = [found.key.clone() for found in secrets if !is_kept(found)]
+    if left.is_empty() { file.drop_secrets() } else { s.wire.tell(.InClear(left), { move _ => }) }
+    file
+}
+
+priv fn is_kept(found: focus.settings.FoundSecret) -> bool needs { focus.keyring.Keyring, std.sys.Env, std.sys.Fs } {
+    let .Some(secret) = found.secret else { return false }
+    match secret.standing() {
+        .Held(place) => return place != .Environment
+        .Unfit(.Environment) => return false
+        .Unfit(_) | .Nowhere => ()
+    }
+    let _ = secret.keep(found.text.expose()) catch {
+        std.sys.IoError { .. } => return false
+        focus.ai.Secret.Refusal.Empty | focus.ai.Secret.Refusal.Unfit | focus.ai.Secret.Refusal.NoKeyring | focus.ai.Secret.Refusal.StillKept => return false
+    }
+    true
+}

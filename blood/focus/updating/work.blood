@@ -1,0 +1,116 @@
+namespace focus.updating
+
+priv const FIRST_AFTER: std.time.Duration = std.time.seconds(10)
+priv const EVERY: std.time.Duration = std.time.seconds(3600)
+priv const A_DAY: std.time.Duration = std.time.seconds(24 * 3600)
+priv const TOLD_EVERY: std.time.Duration = std.time.millis(250)
+
+priv struct Work {
+    priv installation: Option<focus.update.Installation>
+    priv habits: Habits = Habits {}
+    priv due: Option<u64> = .None
+    priv found: Option<focus.update.Release> = .None
+    priv is_over: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Reason { Asked, Regular }
+
+pub fn Updater.serve(u: Updater) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let installation = focus.update.Installation.detect()
+    provide { focus.http.Http.Curl(focus.http.curl_environment()) } { tend(u, installation) }
+}
+
+priv fn tend(u: Updater, installation: Option<focus.update.Installation>)
+    needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let w = Work { installation: installation.clone() }
+    if installation is .Some(place) {
+        place.tidy()
+        if place.look_back(u.running) is .Some(version) { tell(u, .PutBack("$version")) }
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        let wait = if w.due is .Some(at) { at.saturating_sub(now) } else { A_DAY.ns.to_u64() }
+        match move u.orders.recv_timeout(wait) {
+            .Ok(order) => obey(u, mut w, order)
+            .Err(.Timeout) => if w.due is .Some(_) { look(u, mut w, .Regular) }
+            .Err(.Closed) => return
+        }
+    }
+}
+
+priv fn obey(u: Updater, mut w: Work, move order: Order) needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match move order {
+        .Follow(habits) => follow(mut w, habits, std.sys.Clock.now())
+        .Look => look(u, mut w, .Asked)
+        .Install(stop) => {
+            install(u, mut w, stop)
+            stop.close()
+        }
+        .Started => if w.installation is .Some(place) { place.started(u.running) }
+    }
+}
+
+priv fn follow(mut w: Work, habits: Habits, now: u64) {
+    if !habits.looks || w.is_over { w.due = .None } else if w.due is .None { w.due = .Some(now + FIRST_AFTER.ns.to_u64()) }
+    w.habits = habits.clone()
+}
+
+priv fn look(u: Updater, mut w: Work, reason: Reason) needs { focus.http.Http, std.os.Libc, std.sys.Clock } {
+    if w.is_over { return }
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    end_all(u.looks)
+    put(u.looks, stop.share())
+    if u.orders.is_closed() { return }
+    let answer = try focus.update.check(u.source, u.running, stop)
+    if w.habits.looks { w.due = .Some(std.sys.Clock.now() + EVERY.ns.to_u64()) }
+    match answer {
+        .Ok(.Some(release)) => {
+            w.found = .Some(release.clone())
+            let offer = offer_of(u, w, release)
+            if reason == .Asked || w.habits.skipped != .Some(offer.version.clone()) { tell(u, .Found(offer)) }
+        }
+        .Ok(.None) => if reason == .Asked { tell(u, .Latest("${u.running}")) }
+        .Err(.Cancelled) => ()
+        .Err(why) => if reason == .Asked { tell(u, .NotChecked(why.clone())) }
+    }
+}
+
+priv fn offer_of(u: Updater, w: Work, release: focus.update.Release) -> Offer {
+    Offer {
+        version: "${release.version}"
+        running: "${u.running}"
+        page: release.page()
+        program: if w.installation is .Some(place) { .Some(place.program()) } else { .None }
+    }
+}
+
+priv fn install(u: Updater, mut w: Work, stop: std.tasks.CancelSource) needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if w.is_over { return }
+    let .Some(release) = w.found else { return }
+    let .Some(place) = w.installation else { return }
+    let told: Option<u64> = .None
+    let done = try focus.update.install(release, place, stop) { step =>
+        let now = std.sys.Clock.now()
+        let is_last = step.total == .Some(step.received)
+        if is_last || told is .None || now >= (told ?? 0) + TOLD_EVERY.ns.to_u64() {
+            told = .Some(now)
+            tell(u, .Received(step))
+        }
+    }
+    match done {
+        .Ok(_) => {
+            w.is_over = true
+            w.due = .None
+            tell(u, .Installed)
+        }
+        .Err(.Cancelled) => tell(u, .Stopped)
+        .Err(why) => tell(u, .NotInstalled(why.clone()))
+    }
+}
+
+priv fn tell(u: Updater, move news: News) needs { std.os.Libc } {
+    if u.news.try_send(news).is_ok() { u.bell.ring() }
+}

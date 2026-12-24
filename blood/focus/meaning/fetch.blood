@@ -1,0 +1,69 @@
+namespace focus.meaning
+
+priv const FETCH_SILENCE: std.time.Duration = std.time.seconds(300)
+priv const LONGEST_ACCOUNT: u64 = 64 << 20
+priv const LONGEST_LINE: u64 = 64 << 10
+
+@derive(std.Json)
+priv struct FetchOrder { priv model: str, priv stream: bool }
+
+@derive(std.Json)
+priv struct FetchLine {
+    priv error: Option<str>
+    priv status: Option<str>
+    priv digest: Option<str>
+    priv total: Option<u64>
+    priv completed: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Came { priv done: u64 = 0, priv total: u64 = 0 }
+
+priv struct Parts { priv all: Map<str, Came> = Map.new() }
+
+priv fn Parts.take(mut p: Parts, line: FetchLine) {
+    if line.digest is .Some(part) && line.total is .Some(total) { p.all.insert(part.clone(), Came { done: std.num.min(line.completed ?? 0, total), total }) }
+}
+
+priv fn Parts.sum(p: Parts) -> Came {
+    let sum = Came {}
+    for came in p.all.values_view() { sum = Came { done: sum.done.saturating_add(came.done), total: sum.total.saturating_add(came.total) } }
+    sum
+}
+
+@derive(Eq, Show)
+priv enum Fetched { Done, Stopped, Failed { why: str } }
+
+priv fn fetch_url(base: view str) -> str {
+    let end = if base.ends_with("/v1") { base.len() - 3 } else { base.len() }
+    "${base[..end]}/api/pull"
+}
+
+priv fn fetch(embedder: focus.ai.Embedder, stop: std.tasks.CancelSource, told: Came -> ()) -> Fetched needs { focus.http.Http } {
+    let request = focus.http.Request {
+        url: fetch_url(embedder.base_url())
+        schemes: [.Https, .LocalHttp]
+        redirects: .Refused([])
+        json: .Some(std.json.encode(FetchOrder { model: embedder.model(), stream: true }))
+        silence: FETCH_SILENCE
+        limit: LONGEST_ACCOUNT
+    }
+    let answer = request.send(stop) catch { failure => return ended_by(failure) }
+    defer focus.http.Answer.close(move answer)
+    let (lines, parts) = (focus.http.Lines.new(), Parts {})
+    loop {
+        let piece = (answer.next(stop) catch { failure => return ended_by(failure) }) ?? break
+        let at: u64 = 0
+        loop {
+            let text = (lines.next(piece, LONGEST_LINE, mut at) catch { failure => return ended_by(failure) }) ?? break
+            let line = std.json.decode<FetchLine>(text) catch { std.json.Bad => continue }
+            if line.error is .Some(why) { return .Failed { why: why.clone() } }
+            if line.status == .Some("success") { return .Done }
+            parts.take(line)
+            told(parts.sum())
+        }
+    }
+    .Failed { why: "HTTP ${answer.status}" }
+}
+
+priv fn ended_by(failure: focus.http.Failure) -> Fetched { if failure is .Stopped { .Stopped } else { .Failed { why: failure.message() } } }

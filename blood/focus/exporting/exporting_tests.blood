@@ -1,0 +1,54 @@
+namespace focus.exporting
+
+priv layer Machine = { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks }
+
+priv fn told_of(folders: [str], options: focus.sysreptor.ExportOptions) -> Vec<News>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno } {
+    let e = Exporter.new()?
+    defer e.release()
+    for folder in folders { e.export(folder, options) }
+    e.close()
+    scope {
+        let task = fork { e.serve() }
+        task.join_ok()
+    }
+    e.news()
+}
+
+test "a window gets the archive of an engagement, and what is not in it" {
+    provide { Machine, focus.ops.Past.Forgotten } {
+        let place = std.r#test.TempDir.with_prefix("focus-exporting")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let made = focus.ops.create_engagement(place.path(), focus.ops.NewEngagement { name: "Orchard", kind: .Lab })?
+        let _ = focus.ops.create_finding(made.folder, "Weak TLS", .Low) { mut f => f.cwe = ["CWE-99999"] }?
+        let news = told_of([made.folder.clone()], focus.sysreptor.ExportOptions {})?
+        assert news.len() == 1
+        assert news[0].folder == made.folder
+        let .Written { path, summary } = news[0].outcome else { assert false; return }
+        assert std.path.is_under_in(.Posix, path, std.path.join(made.folder, "SysReptor"))
+        assert std.sys.Fs.read(path)?.len() > 0
+        assert summary.findings == 1
+        assert summary.left_out.contains(.UnknownWeakness { finding: "F-001", written: "CWE-99999" })
+    }
+}
+
+test "an engagement that cannot be read says why, and the next one is written" {
+    provide { Machine, focus.ops.Past.Forgotten } {
+        let place = std.r#test.TempDir.with_prefix("focus-exporting")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let nowhere = std.path.join(place.path(), "nowhere")
+        let plain = std.path.join(place.path(), "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        std.sys.Fs.write_atomic(std.path.join(plain, "README.md"), "# A folder like another\n")?
+        let blind = focus.ops.create_engagement(place.path(), focus.ops.NewEngagement { name: "Blind", kind: .Lab })?.folder
+        std.sys.Fs.write_atomic(std.path.join(blind, "Loot/Credentials.md"), [0xFF, 0xFE])?
+        let made = focus.ops.create_engagement(place.path(), focus.ops.NewEngagement { name: "Orchard", kind: .Lab })?.folder
+        let news = told_of([nowhere, plain, blind.clone(), made], focus.sysreptor.ExportOptions {})?
+        assert news.len() == 4
+        assert news[0].outcome is .NotWritten(.Disk(_))
+        assert news[1].outcome == .NotWritten(.Note { note: "README.md", problem: .MissingKey("type") })
+        assert news[2].outcome == .NotWritten(.Note { note: "Loot/Credentials.md", problem: .NotText })
+        assert news[3].outcome is .Written { .. }
+        assert !std.sys.Fs.exists(std.path.join(blind, "SysReptor"))?
+    }
+}

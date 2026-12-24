@@ -1,0 +1,219 @@
+namespace focus.transfer
+
+priv struct Passenger {
+    priv id: focus.core.NoteId
+    priv path: str
+    priv title: str
+    priv outside: bool
+}
+
+priv struct Quay {
+    priv folder: str
+    priv shown: str
+    priv made: Vec<str>
+}
+
+pub fn export_notes(reader: focus.core.Reader, root: str, faces: str, what: Shipment, go_on: Stage -> bool) -> Shipped
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ExportError }
+{
+    let passengers = reader.read { s => passengers_of(s, what.extent) }
+    if passengers.is_empty() && what.format != .Archive { fail ExportError.NoNote }
+    let folder = prepared_folder(what.folder) catch { why => fail ExportError.Disk(why) }
+    let name = name_of(root, what.extent, passengers)
+    let quay = quay_for(folder, name, what) catch { why => fail ExportError.Disk(why) }
+    let outcome = if what.format == .Archive { try seal(reader, root, quay, what.extent) { stage => go_on(stage) } } else {
+        try ship(reader, root, faces, quay, what, passengers) { stage => go_on(stage) }
+    }
+    if outcome is .Err(_) { for path in quay.made { std.sys.Fs.remove_tree(path) ?? () } }
+    outcome?
+}
+
+priv fn passengers_of(s: focus.core.Snapshot, extent: Extent) -> Vec<Passenger> {
+    let ids: Vec<focus.core.NoteId> = match extent {
+        .Note(id) => [id]
+        .Folder(_) | .Vault => s.notes()
+    }
+    let base = base_of(extent)
+    let out: Vec<Passenger> = []
+    for id in ids {
+        let note = s.note(id) ?? continue
+        if note.path.starts_with(base) { out.push(Passenger { id, path: note.path.clone(), title: note.title.clone(), outside: note.outside }) }
+    }
+    out.sort_by({ a, b => focus.core.natural_order(a.path, b.path) })
+    out
+}
+
+priv fn base_of(extent: Extent) -> str {
+    match extent {
+        .Folder(path) => if path.is_empty() { "" } else { "$path/" }
+        .Note(_) | .Vault => ""
+    }
+}
+
+priv fn name_of(root: str, extent: Extent, passengers: Vec<Passenger>) -> str {
+    let name: str = match extent {
+        .Note(_) => focus.core.stem(passengers[0].path).to_owned()
+        .Folder(path) => focus.core.file_name(path).to_owned()
+        .Vault => ""
+    }
+    if !name.is_empty() { return name }
+    let vault = focus.core.file_name(root)
+    if vault.is_empty() { "Focus" } else { vault.to_owned() }
+}
+
+priv fn prepared_folder(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.resolve(folder)?
+}
+
+priv fn quay_for(folder: str, name: str, what: Shipment) -> Quay needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_alone = what.format == .Archive || what.extent is .Note(_)
+    let wanted = std.path.join(folder, name)
+    let number: u64 = 1
+    loop {
+        let numbered = "$wanted${if number == 1 { "" } else { " $number" }}"
+        number += 1
+        if !is_alone {
+            if is_taken(numbered) { continue }
+            std.sys.Fs.create_dir_mode(numbered, 0o755)?
+            return Quay { folder: numbered.clone(), shown: numbered.clone(), made: [numbered] }
+        }
+        let file = "$numbered.${extension_of(what.format)}"
+        let beside = "$numbered$BESIDE"
+        if !is_taken(file) && !is_taken(beside) { return Quay { folder: folder.clone(), shown: file.clone(), made: [file, beside] } }
+    }
+}
+
+priv const BESIDE: str = " files"
+
+priv const TOGETHER: str = "files"
+
+priv fn is_taken(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+priv fn extension_of(format: Format) -> view str {
+    match format {
+        .Page => "html"
+        .Markdown => "md"
+        .Pdf => "pdf"
+        .Archive => "zip"
+    }
+}
+
+priv fn seal(reader: focus.core.Reader, root: str, quay: Quay, extent: Extent, go_on: Stage -> bool) -> Shipped
+    needs { std.sys.Clock, std.sys.Fs } fails { ExportError }
+{
+    let cargo = reader.read { s => cargo_of(s, extent) }
+    if cargo.is_empty() { fail ExportError.NoNote }
+    let crate = open_crate(quay.shown) catch { why => fail ExportError.Disk(why) }
+    let shipped = shipped_at(quay)
+    let filled = try fill(mut crate, mut shipped, root, base_of(extent), cargo) { stage => go_on(stage) }
+    if filled is .Err(why) {
+        crate.abandon()
+        fail why.clone()
+    }
+    shipped.bytes = crate.close() catch { SealError.Source(why) | SealError.Target(why) => fail ExportError.Disk(why.clone()) }
+    shipped
+}
+
+priv fn cargo_of(s: focus.core.Snapshot, extent: Extent) -> Vec<str> {
+    if extent is .Note(id) {
+        let note = s.note(id) ?? return []
+        let out: Vec<str> = [note.path.clone()]
+        for link in s.links(id) {
+            let .File(file) = link.to else { continue }
+            let path = s.file_path(file).to_owned()
+            if !out.contains(path) { out.push(path) }
+        }
+        return out
+    }
+    let base = base_of(extent)
+    let out: Vec<str> = [file.path.clone() for file in s.files()]
+    for id in s.notes() { if s.path(id) is .Some(path) { out.push(path.to_owned()) } }
+    out.retain({ path => path.starts_with(base) })
+    out.sort_by({ a, b => focus.core.natural_order(a, b) })
+    out
+}
+
+priv fn fill(mut crate: Crate, mut shipped: Shipped, root: str, base: str, cargo: Vec<str>, go_on: Stage -> bool) needs { std.sys.Clock, std.sys.Fs } fails { ExportError } {
+    let folder = "${focus.core.stem(shipped.path)}/"
+    let done: u64 = 0
+    for path in cargo {
+        if !go_on(Stage { phase: .Files, done, total: cargo.len() }) { fail ExportError.Stopped }
+        done += 1
+        let Some(real) = real_path(root, path) else {
+            shipped.missing.push(Missing { path: path.clone(), why: .Outside })
+            continue
+        }
+        let name = "$folder${path[base.len()..]}"
+        match (try crate.add(name, real)) {
+            .Ok(_) => {
+                shipped.files += 1
+                if focus.core.is_markdown(path) { shipped.notes += 1 }
+            }
+            .Err(.Source(why)) => shipped.missing.push(Missing { path: path.clone(), why: .Disk(why.clone()) })
+            .Err(.Target(why)) => fail ExportError.Disk(why.clone())
+        }
+    }
+}
+
+priv fn shipped_at(quay: Quay) -> Shipped { Shipped { notes: 0, files: 0, bytes: 0, path: quay.shown.clone(), missing: [] } }
+
+priv fn ship(reader: focus.core.Reader, root: str, faces: str, quay: Quay, what: Shipment, passengers: Vec<Passenger>, go_on: Stage -> bool) -> Shipped
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ExportError }
+{
+    let made = berths_of(quay, what, passengers) catch { why => fail ExportError.Disk(why) }
+    let berths = Shared.new_mutex(move made)
+    defer drop_berths(move berths)
+    let press = press_for(faces, what, passengers.len())?
+    let shipped = shipped_at(quay)
+    if !press.options.fonts.files.is_empty() && what.format == .Page && passengers.len() > 1 {
+        let sheet = focus.md.font_sheet(press.options.fonts)
+        press.sheet = berths.with_mutex { mut b => b.free("$TOGETHER/fonts.css") }
+        shipped.put(quay, press.sheet, std.bytes.of_str(sheet))?
+    }
+    let done: u64 = 0
+    for one in passengers {
+        if !go_on(Stage { phase: .Notes, done, total: passengers.len() }) { fail ExportError.Stopped }
+        done += 1
+        press.print(reader, root, berths, quay, one, mut shipped)?
+    }
+    if shipped.notes == 0 {
+        for missing in shipped.missing { if missing.why is .Unread(why) { fail ExportError.Unread(why.clone()) } }
+        fail ExportError.NoNote
+    }
+    let files = berths.with_mutex { mut b => std.mem.take(mut b.files) }
+    shipped.bring(root, quay, files) { stage => go_on(stage) }?
+    shipped
+}
+
+priv fn berths_of(quay: Quay, what: Shipment, passengers: Vec<Passenger>) -> Berths needs { std.sys.Random } fails { std.sys.IoError } {
+    if what.extent is .Note(_) {
+        let made = berths("", "${focus.core.stem(quay.shown)}$BESIDE", .Gathered)?
+        made.place_at(passengers[0].path, focus.core.file_name(quay.shown).to_owned())
+        return made
+    }
+    let made = berths(base_of(what.extent), TOGETHER, .AsInVault)?
+    for one in passengers {
+        if one.outside { continue }
+        if focus.core.is_markdown(one.path) { let _ = made.add_note(one.path, extension_of(what.format).to_owned()) } else if what.format == .Markdown {
+            let _ = made.add_file(one.path)
+        }
+    }
+    made
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyForm { Page, Markdown }
+
+pub fn copy_of(reader: focus.core.Reader, root: str, id: focus.core.NoteId, form: CopyForm) -> str needs { std.sys.Fs, std.sys.Random } fails { focus.core.VaultError } {
+    let path = reader.read { s => path_inside(s, id) } ?? fail focus.core.VaultError.UnknownNote(id)
+    let file = focus.md.NoteFile { path: path.clone(), text: reader.text(id)? }
+    let made = berths("", "", .Gathered) catch { why => fail focus.core.VaultError.Io(why) }
+    let around = Around { reader: reader.share(), berths: Shared.new_mutex(move made), root: root.clone(), note: path.clone(), page: move path, company: .Nobody }
+    provide { focus.md.Nearby.Leaving(move around) } {
+        match form {
+            .Page => focus.md.to_html_piece(file)
+            .Markdown => focus.md.to_standard_markdown(file)
+        }
+    }
+}

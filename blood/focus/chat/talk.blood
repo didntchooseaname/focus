@@ -1,0 +1,215 @@
+namespace focus.chat
+
+priv linear struct Talk {
+    priv ground: Option<Ground> = .None
+    priv conversation: str = ""
+    priv veil: Option<Shared<Mutex<Veil>>> = .None
+}
+
+priv fn talk(c: Chat)
+    needs { focus.http.Http, focus.keyring.Keyring, focus.ops.Past, focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let t = Talk {}
+    let next = c.wire.next()
+    while move next is .Some(order) {
+        match move order {
+            .Vault(ground) => {
+                if move std.mem.replace(mut t.ground, .Some(ground)) is .Some(last) { last.release() }
+                next = c.wire.next()
+            }
+            .Ask(asked) => next = converse(c, mut t, asked)
+            .Rest => next = c.wire.next()
+        }
+    }
+    let Talk { ground, veil, .. } = move t
+    if move ground is .Some(last) { last.release() }
+    if move veil is .Some(last) { last.release_mutex() }
+}
+
+priv fn converse(c: Chat, mut t: Talk, move first: Asked) -> Option<Order>
+    needs { focus.http.Http, focus.keyring.Keyring, focus.ops.Past, focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    c.turn.store(first.number, .Release)
+    let (servers, access) = (first.question.servers.clone(), first.question.access)
+    let config = with_key(c, first.question.config) catch { why => return fail_turn(c, first, why) }
+    let veil = veil_of(mut t, first.question.conversation) catch { Unready { why } => return refuse(c, first, why) }
+    let tools = tools_of(t, access) catch { Unready { why } => { veil.release_mutex(); return refuse(c, first, why) } }
+    let started = focus.ai.McpServers.start(filled(servers), focus.ai.McpServer.Patience {}, first.stop) catch {
+        why => {
+            veil.release_mutex()
+            drop_tools(tools)
+            return refuse(c, first, "$why")
+        }
+    }
+    let focus.ai.McpServers.Started { servers: running, failed } = move started
+    for why in move failed { tell_event(c, .ServerFailed(why)) }
+    let client = focus.ai.Client.new(config)
+    let next: Option<Order> = .None
+    provide {
+        focus.tools.Approval.OfUser(c), focus.tools.Window.Closed, focus.ai.ToolConsent.OfUser(c, veil)
+        focus.ai.ToolHost.OfVault(tools, veil), focus.ai.ToolHost.WithServers(running), focus.ai.ToolHost.Veiled(veil)
+    } {
+        take_turns(c, t.ground, client, veil, first, mut next)
+    }
+    veil.release_mutex()
+    next
+}
+
+priv fn take_turns(c: Chat, ground: Option<Ground>, move client: focus.ai.Client, veil: Shared<Mutex<Veil>>, move first: Asked, mut next: Option<Order>)
+    needs { focus.ai.ToolHost, focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    let known = first.question.clone()
+    let asked = first
+    loop {
+        c.turn.store(asked.number, .Release)
+        answer(c, client, veil, ground, asked)
+        let order = c.wire.next()
+        match move order {
+            .Some(.Ask(more)) if known.has_tools_of(more.question) => {
+                match (try with_key(c, more.question.config)) {
+                    .Ok(config) => {
+                        let other = client.with_config(config)
+                        std.mem.replace(mut client, other).close()
+                        asked = more
+                    }
+                    .Err(why) => {
+                        client.close()
+                        if move std.mem.replace(mut next, fail_turn(c, more, why)) is .Some(order) { drop_order(order) }
+                        return
+                    }
+                }
+            }
+            other => {
+                client.close()
+                if move std.mem.replace(mut next, other) is .Some(order) { drop_order(order) }
+                return
+            }
+        }
+    }
+}
+
+priv fn Question.has_tools_of(q: Question, more: Question) -> bool { q.conversation == more.conversation && q.servers == more.servers && q.access == more.access }
+
+priv struct Unready { priv why: str }
+
+priv fn refuse(c: Chat, move asked: Asked, why: str) -> Option<Order> needs { std.os.Libc } { end_unsent(c, asked, .NotSent { why: why.clone() }) }
+
+priv fn fail_turn(c: Chat, move asked: Asked, why: focus.ai.Error) -> Option<Order> needs { std.os.Libc } { end_unsent(c, asked, .Failed(why.clone())) }
+
+priv fn end_unsent(c: Chat, move asked: Asked, move ending: Ending) -> Option<Order> needs { std.os.Libc } {
+    tell_event(c, .Ends(ending))
+    drop_asked(asked)
+    c.wire.next()
+}
+
+priv fn veil_of(mut t: Talk, conversation: str) -> Shared<Mutex<Veil>> needs { std.sys.Random } fails { Unready } {
+    if t.veil is .Some(known) && t.conversation == conversation { return known.share() }
+    let redactor = focus.redact.Redactor.new() catch {
+        std.os.Errno { .. } => fail Unready { why: "the system gives no random numbers" }
+        regex.Refused { .. } => fail Unready { why: "the forms of secrets cannot be looked for" }
+    }
+    let veil = Shared.new_mutex(Veil.new(redactor))
+    t.conversation = conversation.clone()
+    if move std.mem.replace(mut t.veil, .Some(veil.share())) is .Some(last) { last.release_mutex() }
+    veil
+}
+
+priv fn tools_of(t: Talk, access: focus.tools.Access) -> Option<focus.tools.Tools> needs { std.sys.Fs, std.sys.Random } fails { Unready } {
+    let .Some(ground) = t.ground else { return .None }
+    let guard = focus.tools.Guard.new(ground.root, .Some(ground.engagements.clone()), .Hidden) catch { why => fail Unready { why: "$why" } }
+    let options = focus.tools.Options { families: [.Notes, .Vault], access, fonts: ground.fonts.clone() }
+    .Some(focus.tools.Tools.new(ground.reader.share(), ground.index.share(), guard, options))
+}
+
+priv fn filled(servers: [focus.ai.McpServer.Config]) -> Vec<focus.ai.McpServer.Config> needs { focus.keyring.Keyring, std.sys.Env, std.sys.Fs } {
+    let all = servers.to_vec()
+    for server in mut all {
+        for (variable, value) in server.env.clone().entries() {
+            if !value.is_empty() { continue }
+            let secret = focus.ai.Secret.ServerVariable { server: server.name.clone(), variable: variable.clone() }
+            if (try secret.find()) is .Ok(.Some(found)) { let _ = server.env.insert(variable.clone(), found.text) }
+        }
+    }
+    all
+}
+
+priv fn with_key(c: Chat, config: focus.ai.Config) -> focus.ai.Config needs { focus.keyring.Keyring, std.sys.Env, std.sys.Fs } fails { focus.ai.Error } {
+    if config.api_key is .Some(_) { return config.clone() }
+    focus.ai.Config { api_key: key_of(c, config.provider)?, ..config.clone() }
+}
+
+priv fn answer(c: Chat, client: focus.ai.Client, veil: Shared<Mutex<Veil>>, ground: Option<Ground>, move asked: Asked)
+    needs { focus.ai.ToolHost, focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs }
+{
+    let q = asked.question.clone()
+    let secrets: Vec<str> = []
+    if q.hide is .Some(_) && ground is .Some(open) {
+        secrets = secrets_near(open) catch { Unready { why } => { tell_event(c, .Ends(.NotSent { why })); drop_asked(asked); return } }
+    }
+    let messages = veil.with_mutex { mut v =>
+        v.begin(q.hide, secrets)
+        [hidden_message(mut v, m) for m in q.messages]
+    }
+    let sent = messages.len()
+    tell_event(c, .Hidden(veil.with_mutex { v => v.count() }))
+    let speech = Speech {}
+    let outcome = try focus.ai.run_turn(client, mut messages, q.max_steps, asked.stop) { event => speech.hear(c, veil, event) }
+    speech.pause(c, veil)
+    let ending: Ending = match move outcome {
+        .Ok(usage) => .Finished { usage, said: veil.with_mutex { v => [lifted_message(v, m) for m in messages[sent..]] } }
+        .Err(why) => .Failed(why)
+    }
+    tell_event(c, .Ends(ending))
+    drop_asked(asked)
+}
+
+priv struct Speech { priv thought: Held = Held {}, priv said: Held = Held {} }
+
+priv fn Speech.hear(mut s: Speech, c: Chat, veil: Shared<Mutex<Veil>>, event: focus.ai.AgentEvent) needs { std.os.Libc } {
+    match event {
+        .Stream(.Reasoning(piece)) => {
+            let text = veil.with_mutex { v => take_piece(mut s.thought, v, piece) }
+            if !text.is_empty() { tell_event(c, .Thinks(text)) }
+        }
+        .Stream(.Content(piece)) => {
+            s.stop_thinking(c, veil)
+            let text = veil.with_mutex { v => take_piece(mut s.said, v, piece) }
+            if !text.is_empty() { tell_event(c, .Says(text)) }
+        }
+        .Stream(.ToolsDisabled) => tell_event(c, .ToolsLeftOut)
+        .ToolStarted(call) => {
+            s.pause(c, veil)
+            let arguments = veil.with_mutex { v => v.lift(call.arguments) }
+            tell_event(c, .Calls(focus.ai.ToolCall { arguments, ..call.clone() }))
+        }
+        .ToolFinished { call_id, outcome } => {
+            let shown = veil.with_mutex { v => lifted(v, outcome) }
+            tell_event(c, .Called { id: call_id.clone(), outcome: shown })
+        }
+        .StepLimit => tell_event(c, .StepLimit)
+        .Stream(_) | .TurnFinished => ()
+    }
+}
+
+priv fn Speech.stop_thinking(mut s: Speech, c: Chat, veil: Shared<Mutex<Veil>>) needs { std.os.Libc } {
+    let text = veil.with_mutex { v => take_rest(mut s.thought, v) }
+    if !text.is_empty() { tell_event(c, .Thinks(text)) }
+}
+
+priv fn Speech.pause(mut s: Speech, c: Chat, veil: Shared<Mutex<Veil>>) needs { std.os.Libc } {
+    s.stop_thinking(c, veil)
+    let text = veil.with_mutex { v => take_rest(mut s.said, v) }
+    if !text.is_empty() { tell_event(c, .Says(text)) }
+}
+
+priv fn lifted(v: Veil, outcome: focus.ai.ToolOutcome) -> focus.ai.ToolOutcome {
+    match outcome {
+        .Ok(text) => .Ok(v.lift(text))
+        .Error(text) => .Error(v.lift(text))
+        .Denied => .Denied
+    }
+}
+
+priv fn secrets_near(ground: Ground) -> Vec<str> needs { std.sys.Fs } fails { Unready } {
+    focus.ops.secrets_of_all(std.path.join(ground.root, ground.engagements)) catch { why => fail Unready { why: "$why" } }
+}

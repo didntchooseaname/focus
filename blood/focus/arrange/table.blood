@@ -1,0 +1,121 @@
+namespace focus.arrange
+
+priv struct Table {
+    priv wanted: Option<Wanted> = .None
+    priv scope: focus.graph.Scope
+    priv forces: focus.graph.Forces
+    priv freshness: Freshness = .Stale
+    priv number: u64 = 0
+    priv graph: focus.graph.Graph
+    priv layout: focus.graph.Layout
+    priv places: focus.graph.Places
+    priv held: Option<u32> = .None
+    priv film: Wish = .No
+    priv learned: Learned = .Kept
+}
+
+@derive(Copy, Eq)
+priv enum Freshness { Fresh, Stale }
+
+@derive(Copy, Eq)
+priv enum Wish { No, Asked }
+
+@derive(Copy, Eq)
+priv enum Learned {
+    No
+    Yes
+    Kept
+}
+
+priv const AT_ONCE: std.time.Duration = std.time.millis(120)
+priv const SLICE: std.time.Duration = std.time.millis(16)
+priv const STEPS_IN_HAND: u64 = 2
+
+priv fn new_table(move wanted: Option<Wanted>, move places: focus.graph.Places) -> Table {
+    Table {
+        wanted, places, scope: focus.graph.Scope {}, forces: focus.graph.Forces {}, graph: focus.graph.Graph {}
+        layout: focus.graph.Layout.new(0, [], Map.new(), focus.graph.Forces {})
+    }
+}
+
+priv fn table_has_work(t: Table) -> bool {
+    t.wanted is .Some(wanted) && (is_out_of_date(t, wanted) || wanted.has != t.number || !t.layout.is_settled() || t.film == .Asked)
+}
+
+priv fn is_out_of_date(t: Table, wanted: Wanted) -> bool { t.freshness == .Stale || t.number == 0 || wanted.scope != t.scope }
+
+priv fn lay_out(mut t: Table, move graph: focus.graph.Graph, forces: focus.graph.Forces) needs { std.sys.Clock, std.tasks.Tasks } {
+    learn_places(mut t)
+    t.layout = focus.graph.Layout.new(graph.nodes.len(), graph.links(), t.places.known(graph), forces)
+    t.graph = move graph
+    t.forces = forces
+    t.held = .None
+    t.film = .No
+    t.learned = .No
+    step_for(mut t, AT_ONCE)
+}
+
+priv fn step_for(mut t: Table, time: std.time.Duration) needs { std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    while !t.layout.is_settled() && timer.elapsed_ns() < time.ns.to_u64() { step_table(mut t, 1) }
+}
+
+priv fn step_table(mut t: Table, count: u64) needs { std.tasks.Tasks } {
+    t.layout.step(count)
+    t.learned = .No
+}
+
+priv fn learn_places(mut t: Table) {
+    if t.learned != .No || t.graph.nodes.is_empty() { return }
+    t.places.learn(t.graph, t.layout.places())
+    t.learned = .Yes
+}
+
+priv fn rest_of(t: Table) -> Rest { if t.layout.is_settled() { .AtRest } else { .Moving } }
+
+priv fn drawing_of(t: Table, was: focus.graph.Places) -> Drawing {
+    let known = was.known(t.graph)
+    let order = [i.to_u32() for i in 0..t.graph.nodes.len()]
+    order.sort_by { a, b => t.graph.nodes[b.to_u64()].degree.cmp(t.graph.nodes[a.to_u64()].degree).then(a.cmp(b)) }
+    Drawing {
+        number: t.number, graph: t.graph.clone(), places: t.layout.places()
+        was: [known.get_cloned(i.to_u32()) for i in 0..t.graph.nodes.len()], order: move order, rest: rest_of(t)
+    }
+}
+
+priv fn places_now(t: Table) -> focus.graph.Places {
+    let now = focus.graph.Places.new()
+    now.learn(t.graph, t.layout.places())
+    now
+}
+
+priv fn follow(mut t: Table, move order: Order) {
+    match move order {
+        .Show(wanted) => {
+            if t.number > 0 && t.forces != wanted.forces {
+                t.layout.set_forces(t.graph.links(), wanted.forces)
+                t.forces = wanted.forces
+            }
+            t.wanted = .Some(wanted)
+        }
+        .Hide => {
+            if t.held is .Some(node) { t.layout.let_go(node) }
+            t.wanted = .None
+            t.held = .None
+            t.film = .No
+        }
+        .Hold { number, node, at } => if is_about(t, number, node) {
+            if t.held is .Some(other) && other != node { t.layout.let_go(other) }
+            t.held = .Some(node)
+            t.layout.hold(node, at)
+            t.learned = .No
+        }
+        .LetGo { number, node } => if is_about(t, number, node) {
+            t.held = .None
+            t.layout.let_go(node)
+        }
+        .Film { number } => if number == t.number { t.film = .Asked }
+    }
+}
+
+priv fn is_about(t: Table, number: u64, node: u32) -> bool { number == t.number && node.to_u64() < t.graph.nodes.len() }

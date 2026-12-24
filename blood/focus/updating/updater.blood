@@ -1,0 +1,118 @@
+namespace focus.updating
+
+pub struct Updater {
+    priv source: focus.update.Source
+    priv running: semver.Version
+    priv orders: std.sync.Channel<Order>
+    priv news: std.sync.Channel<News>
+    priv bell: focus.wire.Bell
+    priv installs: std.sync.Channel<std.tasks.CancelSource>
+    priv looks: std.sync.Channel<std.tasks.CancelSource>
+}
+
+@derive(Eq, Show)
+pub struct Habits {
+    pub looks: bool = false
+    pub skipped: Option<str> = .None
+}
+
+priv linear enum Order {
+    Follow(Habits)
+    Look
+    Install(std.tasks.CancelSource)
+    Started
+}
+
+@derive(Eq, Show)
+pub enum News {
+    Found(Offer)
+    Latest(str)
+    NotChecked(focus.update.Error)
+    Received(focus.update.Progress)
+    Installed
+    NotInstalled(focus.update.Error)
+    Stopped
+    PutBack(str)
+}
+
+@derive(Eq, Show)
+pub struct Offer {
+    pub version: str
+    pub running: str
+    pub page: str
+    pub program: Option<str>
+}
+
+pub fn Updater.new(source: focus.update.Source, running: semver.Version) -> Updater needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Updater {
+        bell: focus.wire.Bell.new()?
+        source: source.clone()
+        running: running.clone()
+        orders: std.sync.Channel.new(0)
+        news: std.sync.Channel.new(0)
+        installs: std.sync.Channel.new(0)
+        looks: std.sync.Channel.new(0)
+    }
+}
+
+pub fn Updater.release(move u: Updater) needs { std.os.Libc } {
+    let Updater { orders, news, bell, installs, looks, .. } = move u
+    orders.close_drain { move order => drop_order(order) }
+    news.close_drain { move _ => }
+    bell.close()
+    installs.close_drain { move stop => end_waits(stop) }
+    looks.close_drain { move stop => end_waits(stop) }
+}
+
+priv fn drop_order(move order: Order) {
+    match move order {
+        .Install(stop) => stop.close()
+        .Follow(_) | .Look | .Started => ()
+    }
+}
+
+priv fn end_waits(move stop: std.tasks.CancelSource) {
+    stop.cancel()
+    stop.close()
+}
+
+priv fn end_all(among: std.sync.Channel<std.tasks.CancelSource>) { while move among.try_recv() is .Ok(stop) { end_waits(stop) } }
+
+priv fn put(among: std.sync.Channel<std.tasks.CancelSource>, move stop: std.tasks.CancelSource) {
+    if move among.try_send(stop) is .Err(.Full { item } | .Closed { item }) { end_waits(item) }
+}
+
+pub fn Updater.descriptor(u: Updater) -> i32 { u.bell.descriptor() }
+
+pub fn Updater.news(u: Updater) -> Vec<News> needs { std.os.Libc } {
+    u.bell.answer()
+    let out: Vec<News> = []
+    let _ = u.news.drain(mut out)
+    out
+}
+
+pub fn Updater.follow(u: Updater, habits: Habits) { u.hand(.Follow(habits.clone())) }
+
+pub fn Updater.look(u: Updater) { u.hand(.Look) }
+
+pub fn Updater.install(u: Updater) {
+    let stop = std.tasks.CancelSource.new()
+    let shared = stop.share()
+    end_all(u.installs)
+    put(u.installs, stop)
+    u.hand(.Install(shared))
+}
+
+pub fn Updater.started(u: Updater) { u.hand(.Started) }
+
+pub fn Updater.stop(u: Updater) { end_all(u.installs) }
+
+pub fn Updater.close(u: Updater) {
+    u.orders.close()
+    end_all(u.installs)
+    end_all(u.looks)
+}
+
+priv fn Updater.hand(u: Updater, move order: Order) {
+    if move u.orders.try_send(order) is .Err(.Full { item } | .Closed { item }) { drop_order(item) }
+}

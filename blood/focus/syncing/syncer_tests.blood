@@ -1,0 +1,253 @@
+namespace focus.syncing
+
+priv struct Stand {
+    priv here: str
+    priv there: str
+    priv server: str
+}
+
+@derive(Eq, Show)
+priv enum Trouble.OfTest {
+    NotTold { word: str, told: Vec<str> }
+    Disk(std.sys.IoError)
+    Git
+}
+
+priv fn word_of(news: News) -> str {
+    match news {
+        .Opened => "opened"
+        .Due => "due"
+        .Began => "began"
+        .Rested => "rested"
+        .Ended(Ending { did, trouble, .. }) => match trouble {
+            .None => "sent ${did.sent} received ${did.received} conflicts ${did.conflicts.len()}"
+            .Some(.Incomplete) => "incomplete"
+            .Some(.Held(deletions)) => "held ${deletions.paths.len()}"
+            .Some(.Failed { .. }) => "failed"
+        }
+        .Copies(paths) => "copies ${paths.len()}"
+        .Found(found) => "found ${found.repository}"
+        .Restored(count) => "restored $count"
+        .NotRestored(_) => "not restored"
+        .NotKept(_) => "not kept"
+    }
+}
+
+priv fn hear(s: Syncer, word: str) -> Vec<str> needs { std.os.Libc, std.sys.Clock } fails { Trouble.OfTest } {
+    let told: Vec<str> = []
+    for _ in 0..2000 {
+        for news in s.news() {
+            if news is .Due { s.ready() }
+            told.push(word_of(news))
+        }
+        if told.contains(word) { return told }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Trouble.OfTest.NotTold { word: word.clone(), told }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Trouble.OfTest } {
+    std.sys.write_text(path, text) catch { why => fail Trouble.OfTest.Disk(why) }
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "missing" }
+
+priv const MEETING: str = """
+    set -e
+    cd "$$1"
+    if [ ! -d .git ]; then git init -q -b main . && git remote add origin "$$2"; fi
+    export GIT_AUTHOR_NAME=there GIT_AUTHOR_EMAIL=there@test.invalid GIT_COMMITTER_NAME=there GIT_COMMITTER_EMAIL=there@test.invalid
+    git add -A
+    git diff --cached --quiet || git commit -q -m there
+    if git fetch -q origin main 2> /dev/null; then git merge -q --no-edit --allow-unrelated-histories FETCH_HEAD; fi
+    git push -q origin HEAD:main
+    """
+
+priv fn meet(at: Stand) needs { std.sys.Process } fails { Trouble.OfTest } {
+    let command = std.sys.command("sh")
+    command.args = ["-c", MEETING, "sh", at.there.clone(), at.server.clone()]
+    let _ = std.sys.Process.run(command) catch {
+        std.sys.IoError { kind, path } => fail Trouble.OfTest.Disk(std.sys.IoError { kind, path })
+        std.sys.Nonzero { .. } => fail Trouble.OfTest.Git
+    }
+}
+
+priv fn quiet(at: Stand) -> focus.settings.Sync {
+    focus.settings.Sync { enabled: true, service: .Other, repository: at.server.clone(), on_open: false, on_close: false, interval: .None, after_change: .None }
+}
+
+priv fn with_vault<T>(wanted: Stand -> focus.settings.Sync, body: (Syncer, Stand) -> T from {}) -> T from {}
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks }
+    fails { focus.core.VaultError, std.os.Errno, std.sys.IoError, std.sys.Nonzero }
+{
+    let folder = std.r#test.TempDir.with_prefix("focus-syncing")?
+    defer folder.close_quiet()
+    let at = Stand { here: std.path.join(folder.path(), "here"), there: std.path.join(folder.path(), "there"), server: std.path.join(folder.path(), "server.git") }
+    for place in [at.here.clone(), at.there.clone()] { std.sys.Fs.make_dir_all(place)? }
+    let make = std.sys.command("git")
+    make.args = ["init", "-q", "--bare", at.server.clone()]
+    let _ = std.sys.Process.run(make)?
+    std.sys.write_text("${at.here}/Plan.md", "# Plan\n\none\n")?
+    let vault = focus.core.Vault.open(at.here, focus.core.VaultOptions {})?
+    defer vault.release()
+    let _ = vault.scan()
+    let s = Syncer.new()?
+    defer s.release()
+    s.open(Opening {
+        root: at.here.clone()
+        reader: vault.reader()
+        settings: wanted(at)
+        versions: .Some(focus.desk.Versions { folder: std.path.join(folder.path(), "versions"), config: focus.history.Config {} })
+    })
+    scope {
+        let task = fork { provide { std.sys.Env.Snapshot } { s.serve() } }
+        defer {
+            s.close()
+            task.join_ok()
+        }
+        body(s, at)
+    }
+}
+
+test "a vault that opens gets what the other device sent, once its notes are saved" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let opened = with_vault({ at => focus.settings.Sync { on_open: true, ..quiet(at) } }) { s, at => try {
+            put("${at.there}/Other.md", "# Other\n")?
+            meet(at)?
+            let told = hear(s, "sent 1 received 1 conflicts 0")?
+            meet(at)?
+            (told, text_at("${at.here}/Other.md"), text_at("${at.there}/Plan.md"))
+        } }?
+        let (told, received, sent) = opened?
+        assert told == ["opened", "due", "began", "sent 1 received 1 conflicts 0"]
+        assert received == "# Other\n" && sent == "# Plan\n\none\n"
+    }
+}
+
+test "a change goes to the server, and nothing goes when nothing changed" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let went = with_vault({ at => focus.settings.Sync { after_change: .Some(std.time.millis(20)), ..quiet(at) } }) { s, _ => try {
+            s.changed()
+            let first = hear(s, "sent 1 received 0 conflicts 0")?
+            s.changed()
+            (first, hear(s, "rested")?)
+        } }?
+        let (first, second) = went?
+        assert first == ["opened", "due", "began", "sent 1 received 0 conflicts 0"] && second == ["due", "rested"]
+    }
+}
+
+test "deletions wait for the reader, who can take them back or send them" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let gone = with_vault({ at => focus.settings.Sync { confirm_deletions: 0, ..quiet(at) } }) { s, at => try {
+            s.now()
+            let _ = hear(s, "sent 1 received 0 conflicts 0")?
+            let plan = "${at.here}/Plan.md"
+            std.sys.Fs.remove(plan) catch { why => fail Trouble.OfTest.Disk(why) }
+            s.now()
+            let _ = hear(s, "held 1")?
+            s.answer(.Restore)
+            let back = hear(s, "sent 0 received 0 conflicts 0")?
+            let text = text_at(plan)
+            std.sys.Fs.remove(plan) catch { why => fail Trouble.OfTest.Disk(why) }
+            s.now()
+            let _ = hear(s, "held 1")?
+            s.answer(.Send)
+            let sent = hear(s, "sent 1 received 0 conflicts 0")?
+            (back, text, sent)
+        } }?
+        let (back, text, sent) = gone?
+        assert back == ["restored 1", "due", "began", "sent 0 received 0 conflicts 0"] && text == "# Plan\n\none\n"
+        assert sent == ["due", "began", "sent 1 received 0 conflicts 0"]
+    }
+}
+
+test "a note changed on both sides gets a copy, and what was replaced is among its versions" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let met = with_vault({ at => quiet(at) }) { s, at => try {
+            s.now()
+            let _ = hear(s, "sent 1 received 0 conflicts 0")?
+            meet(at)?
+            put("${at.there}/Plan.md", "# Plan\n\nthere\n")?
+            meet(at)?
+            s.now()
+            let _ = hear(s, "sent 0 received 1 conflicts 0")?
+            let versions = std.path.join(std.path.parent(at.here) ?? "", "versions")
+            let history = focus.history.History.open(versions, focus.history.Config {}) catch { why => fail Trouble.OfTest.Disk(why) }
+            let kept = history.list("Plan.md") catch { why => fail Trouble.OfTest.Disk(why) }
+            put("${at.there}/Plan.md", "# Plan\n\nfrom there\n")?
+            meet(at)?
+            put("${at.here}/Plan.md", "# Plan\n\nfrom here\n")?
+            s.now()
+            let _ = hear(s, "sent 1 received 1 conflicts 1")?
+            (kept.len(), text_at("${at.here}/Plan.md"))
+        } }?
+        let (kept, text) = met?
+        assert kept == 1 && text == "# Plan\n\nfrom here\n"
+    }
+}
+
+test "what was changed is sent while Focus closes" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-syncing-last")?
+        defer folder.close_quiet()
+        let there = std.path.join(folder.path(), "there")
+        std.sys.Fs.make_dir_all(there)?
+        let server = std.path.join(folder.path(), "server.git")
+        let make = std.sys.command("git")
+        make.args = ["init", "-q", "--bare", server.clone()]
+        let _ = std.sys.Process.run(make)?
+        with_vault({ at => focus.settings.Sync { on_close: true, repository: server.clone(), ..quiet(at) } }) { _, _ => }?
+        assert (try meet(Stand { here: "", there: there.clone(), server })) is .Ok(_)
+        assert text_at("$there/Plan.md") == "# Plan\n\none\n"
+    }
+}
+
+test "a vault that is a repository already is told, and settings without one are not enough" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let told = with_vault({ at => focus.settings.Sync { repository: "", ..quiet(at) } }) { s, _ => try {
+            s.now()
+            hear(s, "incomplete")?
+        } }?
+        assert told? == ["opened", "due", "incomplete"]
+        let folder = std.r#test.TempDir.with_prefix("focus-syncing-known")?
+        defer folder.close_quiet()
+        for args in [["init", "-q"].to_vec(), ["remote", "add", "origin", "https://git.example.org/me/notes.git"].to_vec()] {
+            let command = std.sys.command("git")
+            command.args = args.clone()
+            command.cwd = folder.path()
+            let _ = std.sys.Process.run(command)?
+        }
+        assert told_at_once(folder.path(), focus.settings.Sync {}, { _ => })? == ["opened", "found me/notes"]
+    }
+}
+
+priv fn told_at_once(root: str, settings: focus.settings.Sync, ask: Syncer -> ()) -> Vec<str>
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks }
+    fails { focus.core.VaultError, std.os.Errno }
+{
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    defer vault.release()
+    let s = Syncer.new()?
+    defer s.release()
+    s.open(Opening { root: root.clone(), reader: vault.reader(), settings: settings.clone() })
+    ask(s)
+    s.close()
+    s.serve()
+    [word_of(news) for news in s.news()]
+}
+
+test "a vault that is left is not synchronized any more" {
+    provide { focus.keyring.Keyring.Missing, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-syncing-left")?
+        defer folder.close_quiet()
+        let settings = focus.settings.Sync { enabled: true, repository: "", on_open: false, on_close: false }
+        let asked = told_at_once(folder.path(), settings, { s => s.now() })?
+        assert asked == ["opened", "due"]
+        let left = told_at_once(folder.path(), settings) { s =>
+            s.rest()
+            s.now()
+        }?
+        assert left == ["opened"]
+    }
+}

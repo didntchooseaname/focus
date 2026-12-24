@@ -1,0 +1,89 @@
+namespace focus.syncing
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Asked
+    Regular
+    Changed
+}
+
+priv const TRIED_AGAIN_AFTER: std.time.Duration = std.time.seconds(60)
+
+@derive(Eq, Show)
+priv struct Agenda {
+    priv mood: Mood = .Off
+    priv every: Option<std.time.Duration> = .None
+    priv after_change: Option<std.time.Duration> = .None
+    priv asked: Option<u64> = .None
+    priv regular: Option<u64> = .None
+    priv changed: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Mood {
+    Off
+    On
+    Holding
+}
+
+priv fn first_agenda(s: focus.settings.Sync, now: u64) -> Agenda {
+    let agenda = Agenda { every: s.interval, after_change: s.after_change }
+    if s.enabled {
+        agenda.mood = .On
+        agenda.regular = if s.on_open { .Some(now) } else { later(now, s.interval) }
+    }
+    agenda
+}
+
+priv fn later(now: u64, wait: Option<std.time.Duration>) -> Option<u64> { .Some(now.saturating_add(std.num.max(wait?.ns, 0).to_u64())) }
+
+priv fn follow_settings(mut a: Agenda, s: focus.settings.Sync, now: u64) {
+    let is_new_pace = a.every != s.interval
+    a.every = s.interval
+    a.after_change = s.after_change
+    if !s.enabled {
+        a.mood = .Off
+        a.regular = .None
+        a.changed = .None
+    } else if a.mood == .Off {
+        a.mood = .On
+        a.asked = .Some(now)
+        a.regular = later(now, a.every)
+    } else if is_new_pace {
+        a.regular = later(now, a.every)
+    }
+}
+
+priv fn touch(mut a: Agenda, now: u64) { if a.mood != .Off { a.changed = later(now, a.after_change) } }
+
+priv fn ask_for_one(mut a: Agenda, now: u64) { a.asked = .Some(now) }
+
+priv fn hold(mut a: Agenda) { if a.mood == .On { a.mood = .Holding } }
+
+priv fn let_go(mut a: Agenda) { if a.mood == .Holding { a.mood = .On } }
+
+priv fn try_again(mut a: Agenda, now: u64) {
+    if a.mood == .Off { return }
+    let soon = now.saturating_add(TRIED_AGAIN_AFTER.ns.to_u64())
+    a.regular = .Some(std.num.min(a.regular ?? soon, soon))
+}
+
+priv fn next_due(a: Agenda) -> Option<u64> {
+    if a.asked is .Some(at) { return .Some(at) }
+    if a.mood != .On { return .None }
+    match (a.regular, a.changed) {
+        (.Some(one), .Some(other)) => .Some(std.num.min(one, other))
+        (one, .None) => one
+        (.None, other) => other
+    }
+}
+
+priv fn take_due(mut a: Agenda, now: u64) -> Option<Reason> {
+    if next_due(a)? > now { return .None }
+    let is_regular = a.regular is .Some(at) && at <= now
+    let reason: Reason = if a.asked is .Some(_) { .Asked } else if is_regular { .Regular } else { .Changed }
+    a.asked = .None
+    a.changed = .None
+    if is_regular { a.regular = later(now, a.every) }
+    .Some(reason)
+}

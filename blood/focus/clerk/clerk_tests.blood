@@ -1,0 +1,345 @@
+namespace focus.clerk
+
+priv const KEY: focus.ai.Secret = .ProviderKey(.DeepSeek)
+
+priv fn token_for(server: str) -> focus.ai.Secret { .ServerVariable { server: server.clone(), variable: "TOKEN" } }
+
+priv fn typed(secret: focus.ai.Secret, text: str) -> Typed { Typed { secret: secret.clone(), text: std.Redacted.new(text.clone()) } }
+
+priv fn session() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home"), ("PATH", "/usr/bin:/bin")])? }
+
+priv fn secret_words(news: [News]) -> Vec<str> {
+    [match one {
+        .Secret { standing: .Held(.Keyring), .. } => "keyring"
+        .Secret { standing: .Held(.File), .. } => "file"
+        .Secret { standing: .Held(.Environment), .. } => "environment"
+        .Secret { standing: .Nowhere, .. } => "nowhere"
+        .Secret { standing: .Unfit(_), .. } => "unfit"
+        .NotKept(_) => "not kept"
+        .NotForgotten(_) => "not forgotten"
+        _ => "other"
+    } for one in news]
+}
+
+priv fn kept(c: Clerk) -> Vec<News> needs { focus.keyring.Keyring, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    c.wire.close()
+    keep_secrets(c)
+    c.news()
+}
+
+priv layer Locked: focus.keyring.Keyring {
+    fn find(_attributes: Vec<(str, str)>) -> Option<str> { .Some("made-up") }
+    fn keep(_attributes: Vec<(str, str)>, _label: str, _secret: str) -> bool { true }
+    fn remove(_attributes: Vec<(str, str)>) -> bool { false }
+    fn available() -> bool { true }
+}
+
+priv layer Forgetful: focus.keyring.Keyring {
+    fn find(attributes: Vec<(str, str)>) -> Option<str> { if attributes.contains(("server", "old")) { .Some("made-up") } else { .None } }
+    fn keep(_attributes: Vec<(str, str)>, _label: str, _secret: str) -> bool { true }
+    fn remove(_attributes: Vec<(str, str)>) -> bool {
+        assert false
+        true
+    }
+    fn available() -> bool { true }
+}
+
+priv layer Mute: focus.http.Http needs { focus.http.Http, std.sys.Clock } {
+    fn open(_request: focus.http.Request, stop: std.tasks.CancelSource) -> focus.http.Answer fails { focus.http.Failure } {
+        while !stop.is_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) }
+        fail focus.http.Failure.Stopped
+    }
+    ..
+}
+
+priv layer Bottomless: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn list(_dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(100))
+        [std.sys.DirEntry { name: "$i", kind: .Dir } for i in 0..1000]
+    }
+    ..
+}
+
+priv fn hear(c: Clerk, is_it: News -> bool) -> Vec<News> needs { std.os.Libc, std.sys.Clock } {
+    let told: Vec<News> = []
+    for _ in 0..4000 {
+        told.append_move(c.news())
+        if told.any({ news => is_it(news) }) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    told
+}
+
+test "a secret is kept, found and forgotten, and each time told where it is" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.look(KEY)
+        c.keep(typed(KEY, "made-up"))
+        c.look(KEY)
+        c.forget(KEY)
+        assert secret_words(kept(c)) == ["nowhere", "keyring", "keyring", "nowhere"]
+    }
+}
+
+test "a value that no keyring takes is told, then where the one from before is" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Missing, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.keep(typed(token_for("tickets"), "made-up"))
+        c.keep(typed(KEY, "made-up"))
+        assert secret_words(kept(c)) == ["not kept", "nowhere", "file"]
+    }
+}
+
+test "a secret that gets another name leaves nothing under the old one" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.keep(typed(token_for("old"), "made-up"))
+        c.move_secret(token_for("old"), token_for("new"))
+        c.look(token_for("old"))
+        c.move_secret(token_for("none"), token_for("other"))
+        assert secret_words(kept(c)) == ["keyring", "keyring", "nowhere", "nowhere"]
+        assert (try token_for("new").find()) is .Ok(.Some(found)) && found.text == "made-up"
+    }
+}
+
+test "the old name of a secret stays until the new one can be read" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, Forgetful, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.move_secret(token_for("old"), token_for("new"))
+        assert secret_words(kept(c)) == ["not kept", "nowhere"]
+    }
+}
+
+test "a secret that the keyring does not let go is told" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, Locked, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.forget(KEY)
+        c.move_secret(token_for("old"), token_for("new"))
+        assert secret_words(kept(c)) == ["not forgotten", "keyring", "not forgotten", "keyring"]
+    }
+}
+
+test "a question takes the secret that was kept just before it" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?) } {
+        let c = Clerk.new()?
+        defer c.release()
+        let env: Map<str, str> = Map.new()
+        env.insert("TOKEN", "")
+        env.insert("REGION", "")
+        env.insert("MODE", "in the file")
+        c.keep(typed(token_for("tickets"), "made-up"))
+        c.try_server(focus.ai.McpServer.Config { name: "tickets", command: "tickets", env })
+        let _ = kept(c)
+        let .Ok(trial) = move c.trials.try_recv() else { fail NotFound {} }
+        assert trial.question is .Server(server) && server.env.get_cloned("TOKEN") == .Some("made-up") && server.env.get_cloned("REGION") == .Some("") && server.env.get_cloned("MODE") == .Some("in the file")
+        drop_trial(trial)
+    }
+}
+
+priv fn is_idle(c: Clerk) -> bool {
+    match move c.trials.try_recv() {
+        .Ok(trial) => {
+            drop_trial(trial)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+test "what is no key and no token is the answer, and no server is asked" {
+    let unfit: Vec<(str, str)> = [("XDG_CONFIG_HOME", "/config"), ("OPENAI_API_KEY", "correct horse"), ("FOCUS_SYNC_TOKEN", "battery staple")]
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Memory, std.sys.Env.Fixed(std.sys.EnvMap.from(unfit)?) } {
+        let sync = focus.settings.Sync { service: .GitHub, repository: "me/notes" }
+        let c = Clerk.new()?
+        defer c.release()
+        c.try_provider(focus.settings.Endpoint { provider: .OpenAi })
+        c.try_repository(sync)
+        c.look(.ProviderKey(.OpenAi))
+        let told = kept(c)
+        assert told.len() == 3 && is_idle(c)
+        assert told[0] is .Models { found: .Err(.NotAKey { variable: .Some(name) }), .. } && name == "OPENAI_API_KEY"
+        assert told[1] is .Repository { access: .None, branches: .Err(.NotAToken) } && told[2] is .Secret { standing: .Unfit(.Environment), .. }
+        let other = Clerk.new()?
+        defer other.release()
+        other.create_repository(sync)
+        assert kept(other)[0] is .Created(.Err(.NotAToken)) && is_idle(other)
+    }
+}
+
+test "a provider says its models and what is left, and why it does not" {
+    let models = focus.http.Reply { pieces: [r#"{"object":"list","data":[{"id":"small"},{"id":"large"}]}"#] }
+    let balance = focus.http.Reply { pieces: [r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.34"}]}"#] }
+    provide { std.sys.Host, focus.http.Http.Written([models, balance]) } {
+        let config = focus.ai.Config.for_provider(.DeepSeek, focus.ai.ApiKey.parse("made-up"))
+        assert models_of(config) is .Models { provider: .DeepSeek, found: .Ok(names), balance: left } && names == ["small", "large"] && left == .Some("12.34 USD")
+        assert models_of(config) is .Models { found: .Err(.Network(_)), balance: .None, .. }
+        assert models_of(focus.ai.Config.for_provider(.DeepSeek, .None)) is .Models { found: .Err(.MissingKey), .. }
+        assert focus.http.Log.sent().len() == 3
+    }
+}
+
+test "the token says what it reaches, and git which branches there are" {
+    let user = focus.http.Reply { pieces: [r#"{"login":"me"}"#] }
+    let missing = focus.http.Reply { status: 404, pieces: [r#"{"message":"not found"}"#] }
+    let made = focus.http.Reply { status: 201, pieces: [r#"{"full_name":"team/notes","private":true}"#] }
+    provide { std.sys.Host, focus.http.Http.Written([user.clone(), missing.clone(), user, missing, made]) } {
+        let sync = focus.settings.Sync { service: .GitHub, repository: "team/notes" }
+        let token = Option.Some(std.Redacted.new("made-up"))
+        assert access_of(sync, token) is .Some(.Ok(reach)) && reach.login == .Some("me") && reach.repository is .None
+        assert (try create(sync, token)) is .Ok(info) && info.full_name == "team/notes"
+        let sent = focus.http.Log.sent()
+        assert sent[sent.len() - 1].url.ends_with("/orgs/team/repos")
+        assert access_of(sync, .None) is .None && (try create(sync, .None)) is .Err(.Unauthorized)
+    }
+}
+
+test "a server of tools is started, asked and stopped" {
+    provide { std.sys.Host } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        assert tools_of(focus.ai.mock_config("stateless"), stop) is .Ok(tools) && tools[0].name == "echo"
+        assert tools_of(focus.ai.mock_config("die"), stop) is .Err(why) && why.problem is .Exited { .. }
+    }
+}
+
+test "a provider that never answers holds up neither a secret nor a file, and the end does not wait for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?), focus.http.Http.Written([]) } {
+            let c = Clerk.new()?
+            defer c.release()
+            let began = std.sys.Clock.now()
+            let told = provide { Mute } { answers_beside_a_mute_server(c) }
+            assert told.count({ news => news is .Secret { standing: .Held(.Keyring), .. } }) == 2
+            assert told.any({ news => news is .Did { task: .ImportSettings, outcome: .Failed { .. } } }) && !told.any({ news => news is .Models { .. } })
+            assert told.any({ news => news is .Wrote { path, why: .Some(_) } && path == "/nowhere/journal.csv" })
+            assert std.sys.Clock.now() - began < 10_000_000_000
+            assert !c.news().any({ news => news is .Models { .. } | .Repository { .. } })
+        }
+    }
+}
+
+priv fn answers_beside_a_mute_server(c: Clerk) -> Vec<News>
+    needs { focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let work = fork { work(c) }
+        c.keep(typed(KEY, "made-up"))
+        c.try_provider(focus.settings.Endpoint { provider: .DeepSeek })
+        c.try_repository(focus.settings.Sync { service: .GitHub, repository: "me/notes" })
+        c.keep(typed(token_for("tickets"), "made-up"))
+        c.write_text("/nowhere/journal.csv", "text")
+        c.import_settings("/nowhere/settings.json")
+        let told = hear(c) { news => news is .Did { .. } }
+        while told.count({ news => news is .Secret { .. } }) < 2 {
+            let more = hear(c) { news => news is .Secret { .. } }
+            if more.is_empty() { break }
+            told.append_move(more)
+        }
+        c.close()
+        work.join_ok()
+        told
+    }
+}
+
+test "a new question ends the last one about the same thing, and no other" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.try_server(focus.ai.mock_config("mute"))
+        c.try_server(focus.ai.McpServer.Config { name: "other", command: "other" })
+        c.try_provider(focus.settings.Endpoint { provider: .DeepSeek })
+        c.try_server(focus.ai.mock_config("stateless"))
+        assert stopped_in(c) == [true, false, false, false]
+    }
+}
+
+priv fn stopped_in(c: Clerk) -> Vec<bool> {
+    let out: Vec<bool> = []
+    while move c.wire.waiting() is .Some(errand) {
+        if errand is .Try(trial) { out.push(trial.stop.is_cancelled()) }
+        drop_errand(errand)
+    }
+    while move c.trials.try_recv() is .Ok(trial) {
+        out.push(trial.stop.is_cancelled())
+        drop_trial(trial)
+    }
+    out
+}
+
+test "nothing is told of a vault once the window went to another one" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.ProcSys, focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?), std.sys.Random.Fixed } {
+        let c = Clerk.new()?
+        defer c.release()
+        c.survey(.Some("/first"))
+        c.try_repository(focus.settings.Sync { service: .GitHub, repository: "me/notes" })
+        c.empty_conversations("/data/first")
+        c.look(KEY)
+        c.papers.close()
+        write_papers(c)
+        c.survey(.Some("/second"))
+        assert stopped_in(c) == [true, true]
+        assert c.news().is_empty()
+        assert c.term.load(.Acquire) == 2
+        c.survey(.Some("/second"))
+        assert c.term.load(.Acquire) == 2
+    }
+}
+
+test "a look over a vault names what leads out of it, and does not wait for the keyring" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let folder = std.r#test.TempDir.with_prefix("focus-clerk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        std.sys.Fs.make_dir_all("$root/.obsidian/plugins/dataview")?
+        std.sys.Fs.symlink("/etc", "$root/shared")?
+        let c = Clerk.new()?
+        defer c.release()
+        c.look_over(root)
+        c.trials.close()
+        try_all(c)
+        let expected = focus.core.Survey { links_outside: ["shared"], plugins: ["dataview"] }
+        let told = c.news()
+        assert told.len() == 1 && told[0] is .Survey { root: looked, survey } && looked == root && survey == expected
+    }
+}
+
+test "a look over a vault without an end is ended by another one and by close" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/first")?
+        std.sys.Fs.make_dir_all("/second")?
+        provide { focus.keyring.Keyring.Memory, std.sys.Env.Fixed(session()?), focus.http.Http.Written([]) } {
+            let c = Clerk.new()?
+            defer c.release()
+            let began = std.sys.Clock.now()
+            provide { Bottomless } { look_twice(c) }
+            assert std.sys.Clock.now() - began < 10_000_000_000 && c.news().is_empty()
+        }
+        let c = Clerk.new()?
+        defer c.release()
+        c.look_over("/first")
+        c.look_over("/second")
+        assert stopped_in(c) == [true, false]
+        c.close()
+        c.look_over("/first")
+        assert stopped_in(c).is_empty()
+    }
+}
+
+priv fn look_twice(c: Clerk)
+    needs { focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let work = fork { work(c) }
+        for root in ["/first", "/second"] {
+            c.look_over(root)
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+        c.close()
+        work.join_ok()
+    }
+}

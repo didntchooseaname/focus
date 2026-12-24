@@ -1,0 +1,247 @@
+namespace focus.clerk
+
+priv struct Paper { priv writing: Writing, priv term: u64 }
+
+priv enum Writing {
+    Survey(Option<str>)
+    Skill
+    Agents(str)
+    Conversations(str)
+    Export { path: str, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings> }
+    Import(str)
+    Private { path: str, text: str }
+    ExportActions { path: str, actions: Vec<focus.ai.Template> }
+    ImportActions(str)
+}
+
+priv const MOST_BYTES: u64 = 16 << 20
+priv const RIGHTS: u32 = 0o777
+priv const NEW_FILE: u32 = 0o644
+priv const PRIVATE_FILE: u32 = 0o600
+
+priv const BEGIN: str = "<!-- focus:begin -->"
+priv const END: str = "<!-- focus:end -->"
+
+@derive(Show)
+priv enum Refusal {
+    Disk(std.sys.IoError)
+    NotText { path: str }
+    Outside { path: str }
+}
+
+priv fn Refusal.message(why: Refusal) -> str {
+    match why {
+        .Disk(error) => "$error"
+        .NotText(path) => "$path is not a text in UTF-8"
+        .Outside(path) => "it is a link to $path, outside of the vault"
+    }
+}
+
+priv fn write_papers(c: Clerk) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let root: Option<str> = .None
+    loop {
+        let paper = c.papers.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Paper { writing, term } = move paper
+        match move writing {
+            .Survey(folder) => {
+                root = folder
+                tell_of(c, .Some(term), .Agents(agents_of(root)))
+            }
+            .Skill => {
+                tell(c, .Did { task: .InstallSkill, outcome: outcome_of(try install_skill()) })
+                tell_of(c, .Some(term), .Agents(agents_of(root)))
+            }
+            .Agents(folder) => {
+                tell_of(c, .Some(term), .Did { task: .WriteAgents, outcome: outcome_of(try write_agents(folder)) })
+                tell_of(c, .Some(term), .Agents(agents_of(.Some(folder))))
+            }
+            .Conversations(folder) => tell_of(c, .Some(term), .Did { task: .EmptyConversations, outcome: empty(focus.ai.Conversations { folder }) })
+            .Export { path, settings, vault } => tell(c, .Did { task: .ExportSettings, outcome: export(path, settings, vault) })
+            .Private { path, text } => {
+                let done = try put_private(path, text)
+                tell(c, .Wrote { path, why: if done is .Err(why) { .Some(why) } else { .None } })
+            }
+            .Import(path) => match (try read_whole(path)) {
+                .Ok(text) => tell_of(c, .Some(term), .Document(text))
+                .Err(why) => tell(c, .Did { task: .ImportSettings, outcome: unread(why) })
+            }
+            .ExportActions { path, actions } => tell(c, .Did { task: .ExportActions, outcome: export_actions(path, actions) })
+            .ImportActions(path) => match (try read_whole(path)) {
+                .Ok(text) => tell(c, .Actions(text))
+                .Err(why) => tell(c, .Did { task: .ImportActions, outcome: unread(why) })
+            }
+        }
+    }
+}
+
+priv fn unread(why: Refusal) -> Outcome { .Failed { why: if why is .NotText { .. } { "" } else { why.message() } } }
+
+priv fn outcome_of(done: Result<(), Refusal>) -> Outcome { if done is .Err(why) { .Failed { why: why.message() } } else { .Done } }
+
+priv fn agents_of(root: Option<str>) -> Agents needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let .Some(folder) = root else { return Agents { skill: skill_state() } }
+    let path = agents_file(folder)
+    Agents { command: .Some(server_command(folder)), skill: skill_state(), file: .Some(Installed { state: agents_state((try read_whole(path)).ok()), path }) }
+}
+
+priv fn skill_file() -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let base = if set != "" { set } else { std.path.join(std.sys.home_dir()?, ".claude") }
+    .Some(std.path.join(base, "skills/focus/SKILL.md"))
+}
+
+priv fn skill_state() -> Option<Installed> needs { std.sys.Env, std.sys.Fs } {
+    let path = skill_file()?
+    let state: Install = if (try read_whole(path)) is .Ok(text) { if with_plain_ends(text) == SKILL { .Current } else { .Outdated } } else { .Missing }
+    .Some(Installed { path, state })
+}
+
+priv fn install_skill() needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let .Some(path) = skill_file() else { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+        put_text(path, SKILL)?
+    } catch { why => fail Refusal.Disk(why) }
+}
+
+priv fn agents_file(root: str) -> str { std.path.join(root, "AGENTS.md") }
+
+priv fn real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = std.sys.Fs.stat(path) catch {
+        why => if why.kind is .NotFound { return path.clone() } else { fail why }
+    }
+    if there.kind is .Symlink { std.sys.Fs.resolve(path)? } else { path.clone() }
+}
+
+priv fn put_text(path: str, text: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let real = real_path(path)?
+    let had: Option<u32> = if (try std.sys.Fs.stat(real)) is .Ok(found) { .Some(found.mode.to_u32() & RIGHTS) } else { .None }
+    let file = std.sys.AtomicFile.create(real, had ?? NEW_FILE)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        if had is .Some(mode) {
+            std.os.fchmod(file.borrow_fd().raw_fd(), mode) catch { std.os.Errno { code } => fail std.sys.io_of(code, real) }
+        }
+        file.write_all(text)?
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn put_private(path: str, text: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(real_path(path)?, PRIVATE_FILE)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        file.write_all(text)?
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn read_whole(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_BYTES) catch { why => fail Refusal.Disk(why) }
+    bytes.to_str() catch { std.Malformed { .. } => fail Refusal.NotText { path: path.clone() } }
+}
+
+priv fn write_agents(root: str) needs { std.os.Libc, std.sys.Fs } fails { Refusal } {
+    let path = agents_file(root)
+    let real = real_path(path) catch { why => fail Refusal.Disk(why) }
+    if real != path {
+        let whole = std.sys.Fs.resolve(root) catch { why => fail Refusal.Disk(why) }
+        if !real.starts_with("$whole/") { fail Refusal.Outside { path: real } }
+    }
+    let had: Option<str> = match (try read_whole(real)) {
+        .Ok(text) => .Some(text)
+        .Err(.Disk(why)) if why.kind is .NotFound => .None
+        .Err(why) => fail why.clone()
+    }
+    let text = merged(had ?? "")
+    if had == .Some(text.clone()) { return }
+    put_text(real, text) catch { why => fail Refusal.Disk(why) }
+}
+
+priv fn agents_block() -> str {
+    let head = SKILL.find("\n---\n") ?? 0
+    let body: view str = SKILL[head + "\n---\n".len()..]
+    let named = body.trim().replace("Tool names start with `mcp__focus__`.", "Tools are named as the server lists them (`search_notes`, `read_note`...); some clients show them with the name of the server in front.")
+    "$BEGIN\n${named.replace("mcp__focus__", "").replace(" on behalf of this skill", "")}\n$END\n"
+}
+
+priv fn with_plain_ends(text: str) -> str { text.replace("\r\n", "\n") }
+
+priv fn agents_state(text: Option<str>) -> Install {
+    let .Some(all) = text else { return .Missing }
+    if with_plain_ends(all).contains(agents_block()) { .Current } else if all.contains(BEGIN) { .Outdated } else { .Missing }
+}
+
+priv fn merged(text: str) -> str {
+    let end_of_line = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let block = agents_block().replace("\n", end_of_line)
+    if text.trim() == "" { return block }
+    if block_in(text) is .Some((from, to)) { return "${text[..from]}$block${text[to..]}" }
+    let gap = if text.ends_with("$end_of_line$end_of_line") { "" } else if text.ends_with(end_of_line) { end_of_line } else { "$end_of_line$end_of_line" }
+    "$text$gap$block"
+}
+
+priv fn block_in(text: str) -> Option<(u64, u64)> {
+    let begin: Option<u64> = .None
+    let at: u64 = 0
+    let end = loop {
+        let next = text.find_sub_in(at, text.len(), END)?
+        if (try text[at..next].rfind(BEGIN)) is .Ok(from) { begin = .Some(at + from) }
+        if begin is .Some(_) { break next + END.len() }
+        at = next + END.len()
+    }
+    let rest: view str = text[end..]
+    let after: u64 = if rest.starts_with("\r\n") { 2 } else if rest.starts_with("\n") { 1 } else { 0 }
+    .Some((begin?, end + after))
+}
+
+priv fn server_command(root: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let program = (try std.os.self_path()).ok() ?? ""
+    "${bridge_of(program, std.sys.Env.var("APPDIR") ?? "", std.sys.Env.var("APPIMAGE") ?? "")} --vault ${quoted(root)}"
+}
+
+priv fn bridge_of(program: str, mount: str, image: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let folder = (try std.path.parent(program)).ok() ?? return "focus-mcp"
+    if mount != "" && (folder == mount || folder.starts_with("$mount/")) { return if image.starts_with("/") && (std.sys.Fs.exists(image) ?? false) { "${quoted(image)} --mcp" } else { "focus-mcp" } }
+    let path = std.path.join(folder, if std.sys.host_is_windows() { "focus-mcp.exe" } else { "focus-mcp" })
+    if std.sys.Fs.exists(path) ?? false { quoted(path) } else { "focus-mcp" }
+}
+
+priv fn quoted(text: str) -> str {
+    let bytes: [u8] = text
+    let is_plain = text != "" && bytes.all { b => std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '_' || b == '-' }
+    if is_plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+priv fn empty(shelf: focus.ai.Conversations) -> Outcome needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(shelf.folder) catch {
+        why => return if why.kind is .NotFound { Outcome.Removed { count: 0 } } else { .Failed { why: "$why" } }
+    }
+    let count: u64 = 0
+    let left: Option<str> = .None
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        match (try shelf.delete(entry.name[..entry.name.len() - ".json".len()].clone())) {
+            .Ok(_) => count += 1
+            .Err(.BadId(_)) => ()
+            .Err(why) => if left is .None { left = .Some("$why") }
+        }
+    }
+    if left is .Some(why) { .Failed { why } } else { .Removed { count } }
+}
+
+priv fn write_export(path: str, made: focus.redact.Redactor -> focus.settings.Export) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let ready: Option<focus.redact.Redactor> = try focus.redact.Redactor.new()
+    let .Some(redactor) = ready else { return .Failed { why: "the secrets cannot be looked for" } }
+    let out = made(redactor)
+    put_text(path, out.text) catch { why => return .Failed { why: "$why" } }
+    .Wrote { path: path.clone(), cut: out.cut }
+}
+
+priv fn export_actions(path: str, actions: [focus.ai.Template]) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    write_export(path, { redactor => focus.settings.exported_actions(actions, redactor) })
+}
+
+priv fn export(path: str, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    write_export(path, { redactor => focus.settings.exported(settings, vault, redactor) })
+}

@@ -1,0 +1,65 @@
+namespace focus.meaning
+
+priv struct Known {
+    priv text: str
+    priv model: str
+    priv address: str
+    priv vector: Vec<f32>
+}
+
+priv fn seek(m: Meaning) needs { Vectors, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let known: Option<Known> = .None
+    while move m.wire.next() is .Some(question) {
+        let answer = answer_to(m, mut known, question)
+        if !question.stop.is_cancelled() && move answer is .Some(news) { tell(m, news) }
+        drop_question(question)
+        let _ = m.waiting.fetch_sub(1, .AcqRel)
+    }
+}
+
+priv fn answer_to(m: Meaning, mut known: Option<Known>, q: Question) -> Option<News> needs { Vectors, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if q.stop.is_cancelled() { return .None }
+    let nothing: Vec<focus.semantic.Near> = []
+    let text = q.text.trim()
+    if m.unheard.load(.Acquire) > 0 { return .Some(.Found { number: q.number, found: nothing }) }
+    let .Some(server) = embedder_of(m) else { return .Some(.Found { number: q.number, found: nothing }) }
+    if text == "" { return .Some(.Found { number: q.number, found: nothing }) }
+    if !is_known(known, text, server) {
+        let rest = if server.is_online() { m.pace.typing_online } else { m.pace.typing }
+        if q.stop.token().wait_timeout(rest.ns.to_u64()) { return .None }
+        let sent = if server.is_online() { hidden_question(m, text) } else { text.clone() }
+        if server.is_online() && !spend(m, words_in(sent), .Query) { return .Some(.NotFound { number: q.number, failure: .SpentToday { service: server.service().name_at(server.base_url().to_owned()) } }) }
+        let read = try Vectors.of(server, [sent], .Query, q.stop)
+        if server.is_online() { tell(m, .Account(account_of(m))) }
+        match move read {
+            .Ok(vectors) => known = .Some(Known { text: text.clone(), model: server.model(), address: server.base_url().to_owned(), vector: if vectors.is_empty() { [] } else { vectors[0].clone() } })
+            .Err(.Cancelled) => return .None
+            .Err(error) => return .Some(.NotFound { number: q.number, failure: failure_of(error, server) })
+        }
+    }
+    let .Some(question) = known else { return .None }
+    .Some(.Found { number: q.number, found: closest(m, question.vector, q.most) })
+}
+
+priv fn hidden_question(m: Meaning, text: str) -> str {
+    m.desk.with_mutex { open => if !open.is_empty() && open[0].cover is .Some(cover) { hidden_in(cover, text) } else { MASK } }
+}
+
+priv fn is_known(known: Option<Known>, text: str, server: focus.ai.Embedder) -> bool {
+    known is .Some(last) && last.text == text && last.model == server.model() && last.address == server.base_url()
+}
+
+priv fn closest(m: Meaning, vector: [f32], most: u64) -> Vec<focus.semantic.Near> needs { std.sys.Fs, std.tasks.Tasks } {
+    let found = m.desk.with_mutex { open => if open.is_empty() { [] } else { open[0].index.find(vector, most) } }
+    if found.is_empty() { return [] }
+    let reader = m.desk.with_mutex { open => if open.is_empty() { Option.None } else { Option.Some(open[0].reader.share()) } }
+    let .Some(vault) = move reader else { return [] }
+    defer vault.release()
+    let out: Vec<focus.semantic.Near> = []
+    for one in found {
+        let note = vault.read { s => s.note_at(one.path) } ?? continue
+        let text = vault.text(note) ?? continue
+        out.push(focus.semantic.Near { note, line: one.lines.first.to_u64(), excerpt: focus.semantic.excerpt_of(text, one.lines), score: one.score })
+    }
+    out
+}

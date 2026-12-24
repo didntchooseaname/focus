@@ -1,0 +1,189 @@
+namespace focus.transfer
+
+pub struct Porter {
+    priv wire: focus.wire.Wire<Errand, News>
+    priv asked: std.sync.Atomic<u64>
+    priv halted: std.sync.Atomic<u64>
+}
+
+@derive(Eq, Show)
+pub struct Places {
+    pub vault: str
+    pub cache: str
+    pub faces: str
+}
+
+pub struct News {
+    pub number: u64
+    pub what: Told
+}
+
+pub enum Told {
+    Reached(Stage)
+    Sent(Result<Shipped, ExportError>)
+    Looked(Result<Preview, ImportError>)
+    Brought(Result<Landed, ImportError>)
+    Planned(focus.core.TidyPlan)
+    Copied(Result<str, focus.core.VaultError>)
+}
+
+priv enum Errand {
+    Open { reader: focus.core.Reader, places: Places }
+    Export { number: u64, what: Shipment }
+    Look { number: u64, path: str, into: str }
+    Aim { number: u64, into: str }
+    Bring { number: u64, into: str }
+    Forget
+    PlanTidy { number: u64, scope: focus.core.TidyScope }
+    Copy { number: u64, note: focus.core.NoteId, form: CopyForm }
+}
+
+pub fn Porter.new() -> Porter needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } { Porter { wire: focus.wire.Wire.new()?, asked: std.sync.Atomic.new(0), halted: std.sync.Atomic.new(0) } }
+
+pub fn Porter.release(move p: Porter) needs { std.os.Libc } {
+    let Porter { wire, .. } = move p
+    wire.release({ move errand => drop_errand(errand) }, { move _ => })
+}
+
+priv fn drop_errand(move errand: Errand) { if move errand is .Open { reader, .. } { reader.release() } }
+
+pub fn Porter.descriptor(p: Porter) -> i32 { p.wire.descriptor() }
+
+pub fn Porter.news(p: Porter) -> Vec<News> needs { std.os.Libc } { p.wire.heard() }
+
+pub fn Porter.open(p: Porter, move reader: focus.core.Reader, places: Places) { p.hand(.Open { reader, places: places.clone() }) }
+
+pub fn Porter.export(p: Porter, what: Shipment) -> u64 {
+    let number = p.next_number()
+    p.hand(.Export { number, what: what.clone() })
+    number
+}
+
+pub fn Porter.look(p: Porter, path: str, into: str) -> u64 {
+    let number = p.next_number()
+    p.hand(.Look { number, path: path.clone(), into: into.clone() })
+    number
+}
+
+pub fn Porter.aim(p: Porter, into: str) -> u64 {
+    let number = p.next_number()
+    p.hand(.Aim { number, into: into.clone() })
+    number
+}
+
+pub fn Porter.bring(p: Porter, into: str) -> u64 {
+    let number = p.next_number()
+    p.hand(.Bring { number, into: into.clone() })
+    number
+}
+
+pub fn Porter.forget(p: Porter) { p.hand(.Forget) }
+
+pub fn Porter.copy_note(p: Porter, note: focus.core.NoteId, form: CopyForm) -> u64 {
+    let number = p.next_number()
+    p.hand(.Copy { number, note, form })
+    number
+}
+
+pub fn Porter.halt(p: Porter, number: u64) { if number > p.halted.load(.Relaxed) { p.halted.store(number, .Release) } }
+
+pub fn Porter.plan_tidy(p: Porter, scope: focus.core.TidyScope) -> u64 {
+    let number = p.next_number()
+    p.hand(.PlanTidy { number, scope })
+    number
+}
+
+pub fn Porter.next_number(p: Porter) -> u64 { p.asked.fetch_add(1, .Relaxed) + 1 }
+
+pub fn Porter.hand(p: Porter, move errand: Errand) { p.wire.ask(errand, { move lost => drop_errand(lost) }) }
+
+pub fn Porter.close(p: Porter) { p.wire.close() }
+
+priv struct Desk { priv reader: focus.core.Reader, priv places: Places }
+
+priv fn drop_desk(move desk: Desk) {
+    let Desk { reader, .. } = move desk
+    reader.release()
+}
+
+pub fn Porter.serve(p: Porter, take_in: (move focus.core.Import) -> Result<focus.core.ImportReport, focus.core.VaultError>) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let desk: Option<Desk> = .None
+    let arrival: Option<focus.md.Arrival> = .None
+    while move p.wire.next() is .Some(errand) {
+        match move errand {
+            .Open { reader, places } => {
+                arrival = .None
+                if move std.mem.replace(mut desk, .Some(Desk { reader, places })) is .Some(last) { drop_desk(last) }
+            }
+            .Forget => arrival = .None
+            other => if desk is .Some(at) { p.run(at, mut arrival, other, take_in) } else { drop_errand(other) }
+        }
+    }
+    if move desk is .Some(last) { drop_desk(last) }
+}
+
+pub fn Porter.run(p: Porter, desk: Desk, mut arrival: Option<focus.md.Arrival>, move errand: Errand, take_in: (move focus.core.Import) -> Result<focus.core.ImportReport, focus.core.VaultError>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let pace = Pace { told: std.time.Timer.start() }
+    match move errand {
+        .Export { number, what } => {
+            let sent = try export_notes(desk.reader, desk.places.vault, desk.places.faces, what) { stage => p.passes(number, stage, mut pace) }
+            p.tell(number, .Sent(sent))
+        }
+        .Look { number, path, into } => {
+            arrival = .None
+            let read = try focus.md.Arrival.read(path)
+            let seen: Result<Preview, ImportError> = match move read {
+                .Ok(fresh) => {
+                    let preview = try preview_of(fresh, desk.places.vault, into)
+                    arrival = .Some(fresh)
+                    preview
+                }
+                .Err(why) => .Err(.Source(why))
+            }
+            p.tell(number, .Looked(seen))
+        }
+        .Aim { number, into } => {
+            let seen: Result<Preview, ImportError> = if arrival is .Some(held) { try preview_of(held, desk.places.vault, into) } else { .Err(.Nothing) }
+            p.tell(number, .Looked(seen))
+        }
+        .Bring { number, into } => {
+            let landed: Result<Landed, ImportError> = if move std.mem.take(mut arrival) is .Some(held) {
+                let work = held
+                match move (try land(desk.reader, desk.places.vault, desk.places.cache, mut work, into) { stage => p.passes(number, stage, mut pace) }) {
+                    .Ok(there) => taken_in(there, take_in)
+                    .Err(why) => .Err(why)
+                }
+            } else { .Err(.Nothing) }
+            p.tell(number, .Brought(landed))
+        }
+        .PlanTidy { number, scope } => p.tell(number, .Planned(desk.reader.plan_tidy(scope)))
+        .Copy { number, note, form } => p.tell(number, .Copied(try copy_of(desk.reader, desk.places.vault, note, form)))
+        .Open { reader, .. } => reader.release()
+        .Forget => ()
+    }
+}
+
+priv fn taken_in(move there: Ashore, take_in: (move focus.core.Import) -> Result<focus.core.ImportReport, focus.core.VaultError>) -> Result<Landed, ImportError> {
+    let Ashore { import, notes, refused, tail } = move there
+    match move take_in(import) {
+        .Ok(report) => .Ok(landed(notes, refused, tail, report))
+        .Err(why) => .Err(.Folder(why))
+    }
+}
+
+@derive(Copy)
+priv struct Pace { priv told: std.time.Timer }
+
+priv const TELLING_MS: u64 = 40
+
+pub fn Porter.passes(p: Porter, number: u64, stage: Stage, mut pace: Pace) -> bool needs { std.os.Libc, std.sys.Clock } {
+    if stage.done == 0 || pace.told.elapsed_ms() >= TELLING_MS {
+        pace.told = std.time.Timer.start()
+        p.tell(number, .Reached(stage))
+    }
+    p.halted.load(.Acquire) < number
+}
+
+pub fn Porter.tell(p: Porter, number: u64, move what: Told) needs { std.os.Libc } { p.wire.tell(News { number, what }, { move _ => }) }

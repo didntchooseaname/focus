@@ -1,0 +1,133 @@
+namespace focus.arrange
+
+priv struct Desk {
+    priv vault: Option<Vault> = .None
+    priv whole: Table
+    priv near: Table
+    priv numbered: u64 = 0
+}
+
+priv const UNSEEN: u64 = 2
+
+priv fn work(a: Arranger) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let d = Desk { whole: new_table(.None, focus.graph.Places.new()), near: new_table(.None, focus.graph.Places.new()) }
+    while !(a.is_closed.load(.Acquire)) {
+        if !desk_has_work(d) {
+            keep(a, mut d)
+            let .Some(errand) = move a.wire.next() else { break }
+            hear(a, mut d, errand)
+        }
+        while move a.wire.waiting() is .Some(errand) { hear(a, mut d, errand) }
+        let timer = std.time.Timer.start()
+        take_turns(a, mut d)
+        if d.whole.held is .Some(_) || d.near.held is .Some(_) { wait_for_hand(timer) }
+    }
+    keep(a, mut d)
+    if move d.vault is .Some(vault) { close_vault(vault) }
+}
+
+priv fn desk_has_work(d: Desk) -> bool { d.vault is .Some(_) && (table_has_work(d.whole) || table_has_work(d.near)) }
+
+priv fn wait_for_hand(timer: std.time.Timer) needs { std.sys.Clock, std.tasks.Tasks } {
+    let left = SLICE.ns.to_u64().saturating_sub(timer.elapsed_ns())
+    if left > 0 { let _ = (try std.tasks.sleep(std.time.Duration { ns: left.to_i64() })).ok() }
+}
+
+priv fn hear(a: Arranger, mut d: Desk, move errand: Errand) needs { std.os.Libc, std.sys.Fs } {
+    match move errand {
+        .Vault(vault) => {
+            keep(a, mut d)
+            let places = match vault.file {
+                .Some(file) => vault.reader.read { s => (try focus.graph.Places.open(s, file)).ok() } ?? focus.graph.Places.new()
+                .None => focus.graph.Places.new()
+            }
+            if move std.mem.replace(mut d.vault, .Some(vault)) is .Some(last) { close_vault(last) }
+            d.whole = new_table(asked_again(std.mem.take(mut d.whole.wanted)), places)
+            d.near = new_table(asked_again(std.mem.take(mut d.near.wanted)), focus.graph.Places.new())
+        }
+        .CatchUp => {
+            d.whole.freshness = .Stale
+            d.near.freshness = .Stale
+        }
+        .Forget => {
+            forget(mut d.whole)
+            forget(mut d.near)
+            save(a, mut d)
+        }
+        .Chart { chart, order } => match chart {
+            .Whole => follow(mut d.whole, order)
+            .Near => follow(mut d.near, order)
+        }
+    }
+}
+
+priv fn asked_again(move wanted: Option<Wanted>) -> Option<Wanted> {
+    if move wanted is .Some(last) && last.scope.around is .None && last.scope.only is .None { .Some(last) } else { .None }
+}
+
+priv fn forget(mut t: Table) {
+    t.places = focus.graph.Places.new()
+    t.learned = .Kept
+    t.number = 0
+}
+
+priv fn take_turns(a: Arranger, mut d: Desk) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if d.vault is .Some(vault) {
+        take_turn(a, .Whole, mut d.whole, vault, mut d.numbered)
+        take_turn(a, .Near, mut d.near, vault, mut d.numbered)
+    }
+}
+
+priv fn take_turn(a: Arranger, chart: Chart, mut t: Table, vault: Vault, mut numbered: u64) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if !table_has_work(t) { return }
+    let wanted = t.wanted.clone() ?? return
+    if is_out_of_date(t, wanted) {
+        let graph = vault.reader.read { s => focus.graph.Graph.of(s, wanted.scope) }
+        let is_other = t.number == 0 || graph != t.graph
+        t.freshness = .Fresh
+        t.scope = wanted.scope.clone()
+        if is_other {
+            let was = places_now(t)
+            lay_out(mut t, graph, wanted.forces)
+            numbered += 1
+            t.number = numbered
+            show(a, chart, mut t, was)
+            return
+        }
+    }
+    if wanted.has != t.number { show(a, chart, mut t, focus.graph.Places.new()) }
+    if !t.layout.is_settled() {
+        if t.held is .Some(_) { step_table(mut t, STEPS_IN_HAND) } else { step_for(mut t, SLICE) }
+        let unseen = a.unseen.load(.Acquire)
+        if t.layout.is_settled() || unseen < UNSEEN {
+            let _ = a.unseen.fetch_add(1, .AcqRel)
+            tell(a, chart, .Moved { number: t.number, places: t.layout.places(), rest: rest_of(t) })
+        }
+    }
+    if t.film == .Asked && t.layout.is_settled() {
+        t.film = .No
+        tell(a, chart, .Film(film_of(t, vault)))
+    }
+}
+
+priv fn show(a: Arranger, chart: Chart, mut t: Table, was: focus.graph.Places) needs { std.os.Libc } {
+    if move std.mem.take(mut t.wanted) is .Some(wanted) { t.wanted = .Some(Wanted { has: t.number, ..wanted }) }
+    tell(a, chart, .Drawn(drawing_of(t, was)))
+}
+
+priv fn tell(a: Arranger, chart: Chart, move told: Told) needs { std.os.Libc } { a.wire.tell(.Of { chart, told }, { move _ => }) }
+
+priv fn keep(a: Arranger, mut d: Desk) needs { std.os.Libc, std.sys.Fs } {
+    learn_places(mut d.whole)
+    if d.whole.learned != .Kept { save(a, mut d) }
+}
+
+priv fn save(a: Arranger, mut d: Desk) needs { std.os.Libc, std.sys.Fs } {
+    d.whole.learned = .Kept
+    if d.vault is .Some(vault) && vault.file is .Some(file) {
+        let held = vault.reader.hold()
+        let saved = held.read { s => try d.whole.places.save(s, file) }
+        held.release()
+        if saved is .Err(e) { a.wire.tell(.NotKept(e), { move _ => }) }
+    }
+}

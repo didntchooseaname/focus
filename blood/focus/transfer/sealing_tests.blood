@@ -1,0 +1,81 @@
+namespace focus.transfer
+
+priv fn unsealed(archive: zip.Archive, name: str) -> str {
+    let bytes = archive.bytes(name, zip.Options.default()) ?? return "no $name"
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+test "an archive has the files where the vault has them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let long = std.text.repeat("the same words again\n", 4_000)
+        let v = vault_with([("Red/a.md", long.clone()), ("Red/été/b.md", "# B"), ("Red/p.png", long.clone()), ("Red/m.canvas", "{}"), ("Red/empty.txt", ""), ("Out.md", "[[a]] ![[p.png]]")])?
+        defer v.release()
+        let folder = sent(v, Shipment { extent: .Folder("Red"), format: .Archive, folder: "/out" }) { _ => true }?
+        assert (folder.notes, folder.files, folder.path.clone()) == (2, 5, "/out/Red.zip")
+        assert folder.missing.is_empty()
+        let bytes = std.sys.Fs.read(folder.path)?
+        assert folder.bytes == bytes.len()
+        assert bytes.len() > long.len()
+        assert bytes.len() < long.len() + 3_000
+        let archive = zip.Archive.from_bytes(bytes)?
+        assert [entry.path.clone() for entry in archive.entries()] == ["Red/a.md", "Red/empty.txt", "Red/m.canvas", "Red/p.png", "Red/été/b.md"]
+        assert unsealed(archive, "Red/a.md") == long
+        assert unsealed(archive, "Red/p.png") == long
+        assert unsealed(archive, "Red/été/b.md") == "# B"
+        assert unsealed(archive, "Red/empty.txt") == ""
+        let back = focus.md.Arrival.read(folder.path)?
+        assert back.name == "Red"
+        assert [file.place.clone() for file in back.files] == ["a.md", "empty.txt", "m.canvas", "p.png", "été/b.md"]
+        assert sent(v, Shipment { extent: .Vault, format: .Archive, folder: "/out" }) { _ => true }?.path == "/out/v.zip"
+        let note = sent(v, Shipment { extent: .Note(id_at(v, "Out.md")), format: .Archive, folder: "/out" }) { _ => true }?
+        assert [entry.path.clone() for entry in zip.Archive.from_bytes(std.sys.Fs.read(note.path)?)?.entries()] == ["Out/Out.md", "Out/Red/p.png"]
+        assert note.path == "/out/Out.zip"
+    }
+}
+
+test "a file that memory does not hold goes in parts" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("seal")?
+        defer temp.close_quiet()
+        let large = Vec.filled<u8>(HELD_BYTES + PART_BYTES / 2 + 7, 'x')
+        large[HELD_BYTES] = 'y'
+        let source = temp.join("large.bin")?
+        std.sys.Fs.write(source, large)?
+        let (target, none) = (temp.join("a.zip")?, temp.join("none")?)
+        let folder: str = focus.core.parent_dir(target).to_owned()
+        let crate = open_crate(target)?
+        assert (crate.add("large.bin", source) ?? 0) == large.len()
+        assert (try crate.add("none", none)) is .Err(.Source(_)) && (try crate.add("folder", folder)) is .Err(.Source(_))
+        assert (crate.add("again.bin", source) ?? 0) == large.len()
+        let closed = try crate.close()
+        let bytes = std.sys.Fs.read(target)?
+        let archive = zip.Archive.from_bytes(bytes)?
+        assert closed == .Ok(bytes.len())
+        assert archive.entries().len() == 2
+        assert archive.bytes("again.bin", zip.Options.default())? == large
+    }
+}
+
+test "the numbers that 32 bits do not hold have 64" {
+    provide { std.sys.Clock.Live } {
+        let sealed = Sealed { name: "a", modified: std.time.Timestamp { ns: 1_700_000_001_000_000_000 }, start: 5 << 30, width: .Wide, packed: 6 << 30, plain: 7 << 30 }
+        let index = std.bytes.Bytes.new()
+        push_index(mut index, sealed)
+        push_end(mut index, 5 << 31, 70_000)
+        let bytes = std.bytes.Bytes.into_vec(move index)
+        assert [std.bytes.load_u64_le(bytes, at) for at in [51u64, 59, 67]] == [7u64 << 30, 6 << 30, 5 << 30]
+        assert bytes[75..84].eq(b"UT\x05\x00\x01\x01\xf1\x53\x65")
+        assert std.bytes.load_u32_le(bytes, 20) == 0xffff_ffff
+        assert std.bytes.load_u32_le(bytes, 42) == 0xffff_ffff
+        let end = bytes.len() - 22
+        assert std.bytes.load_u32_le(bytes, end) == 0x0605_4b50
+        assert std.bytes.load_u16_le(bytes, end + 10) == 0xffff
+        assert std.bytes.load_u32_le(bytes, end + 16) == 0xffff_ffff
+        let far = end - 20 - 56
+        assert std.bytes.load_u32_le(bytes, far) == 0x0606_4b50
+        assert std.bytes.load_u64_le(bytes, far + 32) == 70_000
+        assert std.bytes.load_u64_le(bytes, far + 48) == 5 << 31
+        assert dos_moment(std.time.Timestamp { ns: 0 }) == (33, 0)
+        assert dos_moment(std.time.Timestamp { ns: 9_000_000_000_000_000_000 }) == (0xff9f, 0xbf7d)
+    }
+}

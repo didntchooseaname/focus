@@ -1,0 +1,146 @@
+namespace focus.transfer
+
+pub struct Press {
+    priv format: Format
+    priv options: focus.md.HtmlOptions
+    priv engine: focus.md.PdfEngine
+    priv browser: Option<focus.md.Browser>
+    priv company: Company
+    priv sheet: str = ""
+}
+
+priv const FEW_NOTES: u64 = 5
+
+priv fn press_for(faces: str, what: Shipment, count: u64) -> Press needs { std.sys.Env, std.sys.Fs } fails { ExportError } {
+    let look = what.look
+    let fonts = if what.format == .Pdf { focus.faces.paper_fonts(faces) } else if what.format == .Page && look.fonts == .Inside { focus.faces.page_fonts(faces) } else { focus.md.Fonts {} }
+    let options = focus.md.HtmlOptions {
+        language: what.language.clone(), theme: look.theme, code: look.code, pictures: look.pictures, drawings: look.drawings
+        fonts: move fonts, labels: what.labels.clone()
+    }
+    let engine = if what.engine == .Auto && count > FEW_NOTES { focus.md.PdfEngine.Native } else { what.engine }
+    let browser: Option<focus.md.Browser> = if what.format == .Pdf && engine != .Native { focus.md.find_browser() } else { .None }
+    let company: Company = if what.format == .Pdf {
+        let printer = focus.md.choose_printer(engine, browser) ?? fail ExportError.NoBrowser
+        if printer == .Browser { .Nobody } else { .Notes }
+    } else { .NotesAndFiles }
+    Press { format: what.format, options: move options, engine, browser, company }
+}
+
+pub fn Press.print(mut p: Press, reader: focus.core.Reader, root: str, berths: Shared<Mutex<Berths>>, quay: Quay, one: Passenger, mut shipped: Shipped)
+    needs { std.sys.Fs, std.sys.Process } fails { ExportError }
+{
+    if one.outside { return shipped.miss(one.path, .Outside) }
+    if !focus.core.is_markdown(one.path) {
+        if p.format != .Markdown { shipped.miss(one.path, .Canvas) }
+        return
+    }
+    let text = reader.text(one.id) catch { why => return shipped.miss(one.path, .Unread(why)) }
+    let place = berths.with_mutex { b => b.place_of(one.path) } ?? return
+    p.options.title = one.title.clone()
+    p.options.fonts.sheet = if p.sheet.is_empty() { "" } else { focus.core.relative_path(focus.core.parent_dir(place).to_owned(), p.sheet) }
+    let file = focus.md.NoteFile { path: one.path.clone(), text }
+    let around = Around { reader: reader.share(), berths: berths.share(), root: root.clone(), note: one.path.clone(), page: place.clone(), company: p.company }
+    let outcome = provide { focus.md.Nearby.Leaving(move around) } { try p.file_of(file, quay.folder) }
+    let made = outcome?
+    if made.printer is .Some(printer) {
+        shipped.printer = .Some(printer)
+        shipped.refused = made.refused.clone()
+    }
+    shipped.put(quay, place, made.bytes)?
+    shipped.notes += 1
+    let outside = berths.with_mutex { mut b => std.mem.take(mut b.outside) }
+    for target in outside { shipped.miss(one.path, .Reaches(target.clone())) }
+    for what in made.left_out {
+        let is_told = what is .Picture { address, why: .NotFound } && outside.contains(address)
+        if !is_told { shipped.miss(one.path, .Without(what.clone())) }
+    }
+}
+
+priv struct Printed {
+    priv bytes: Vec<u8>
+    priv left_out: Vec<focus.md.LeftOut>
+    priv printer: Option<focus.md.PdfPrinter> = .None
+    priv refused: Option<focus.md.PrintError> = .None
+}
+
+pub fn Press.file_of(p: Press, file: focus.md.NoteFile, folder: str) -> Printed needs { focus.md.Nearby, std.sys.Fs, std.sys.Process } fails { ExportError } {
+    match p.format {
+        .Page | .Archive => {
+            let page = focus.md.export_html(file, p.options)
+            Printed { bytes: std.slice.to_vec(std.bytes.of_str(page.file)), left_out: page.left_out.clone() }
+        }
+        .Markdown => {
+            let text = focus.md.export_markdown(file)
+            Printed { bytes: std.slice.to_vec(std.bytes.of_str(text.file)), left_out: text.left_out.clone() }
+        }
+        .Pdf => {
+            let note = focus.md.print_note(file, p.options, p.engine, p.browser, folder) catch {
+                focus.md.PdfError.NoFont => fail ExportError.NoPdf(.NoFont)
+                why => fail ExportError.Print(why)
+            }
+            Printed { bytes: note.bytes.clone(), left_out: note.left_out.clone(), printer: .Some(note.by), refused: note.refused.clone() }
+        }
+    }
+}
+
+pub fn Shipped.miss(mut s: Shipped, path: str, move why: MissingWhy) { s.missing.push(Missing { path: path.clone(), why }) }
+
+pub fn Shipped.put(mut s: Shipped, quay: Quay, place: str, bytes: [u8]) needs { std.sys.Fs } fails { ExportError } {
+    try {
+        let path = std.path.join(quay.folder, place)
+        std.sys.Fs.make_dir_all(focus.core.parent_dir(path).to_owned())?
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        let written = try std.sys.Fs.write_all(file, bytes)
+        std.sys.Fs.close(move file)?
+        written?
+    } catch { why => fail ExportError.Disk(why) }
+    s.files += 1
+    s.bytes += bytes.len()
+}
+
+pub fn Shipped.bring(mut s: Shipped, root: str, quay: Quay, files: Vec<(str, str)>, go_on: Stage -> bool) needs { std.sys.Fs } fails { ExportError } {
+    let done: u64 = 0
+    for (path, place) in files {
+        if !go_on(Stage { phase: .Files, done, total: files.len() }) { fail ExportError.Stopped }
+        done += 1
+        let Some(real) = real_path(root, path) else {
+            s.miss(path, .Outside)
+            continue
+        }
+        match (try copy_out(real, std.path.join(quay.folder, place))) {
+            .Ok(count) => {
+                s.files += 1
+                s.bytes += count
+            }
+            .Err(.Source(why)) => s.miss(path, .Disk(why.clone()))
+            .Err(.Target(why)) => fail ExportError.Disk(why.clone())
+        }
+    }
+}
+
+priv fn copy_out(source: str, target: str) -> u64 needs { std.sys.Fs } fails { SealError } {
+    let from = (try std.sys.Fs.open(source, .ReadNonBlockNoFollow)).map_err({ move why => SealError.Source(why) })?
+    defer std.sys.Fs.close(move from) ?? ()
+    let stat = (try std.sys.Fs.stat_fd(from)).map_err({ move why => SealError.Source(why) })?
+    if !(stat.kind is .File) { fail SealError.Source(std.sys.io(.Invalid, source)) }
+    (try std.sys.Fs.make_dir_all(focus.core.parent_dir(target).to_owned())).map_err({ move why => SealError.Target(why) })?
+    let to = (try std.sys.Fs.open(target, .CreateNew)).map_err({ move why => SealError.Target(why) })?
+    let poured = try pour_out(from, to)
+    let closed = try std.sys.Fs.close(move to)
+    let count = poured?
+    closed.map_err({ move why => SealError.Target(why) })?
+    count
+}
+
+priv fn pour_out(from: std.os.Fd, to: std.os.Fd) -> u64 needs { std.sys.Fs } fails { SealError } {
+    let part = std.bytes.Bytes.with_capacity(PART_BYTES)
+    let total: u64 = 0
+    loop {
+        part.clear()
+        let count = (try std.sys.Fs.read_some_max(from, mut part, PART_BYTES)).map_err({ move why => SealError.Source(why) })?
+        if count == 0 { return total }
+        (try std.sys.Fs.write_all(to, part.view_of())).map_err({ move why => SealError.Target(why) })?
+        total += count
+    }
+}

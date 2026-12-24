@@ -1,0 +1,289 @@
+namespace focus.syncing
+
+priv const SAVED_WITHIN: std.time.Duration = std.time.seconds(10)
+priv const CLOSED_WITHIN: std.time.Duration = std.time.seconds(10)
+priv const A_DAY: std.time.Duration = std.time.seconds(24 * 3600)
+priv const KEPT_AT_ONCE: u64 = 32
+
+priv struct Work {
+    priv root: str
+    priv settings: focus.settings.Sync
+    priv history: Option<focus.history.History>
+    priv agenda: Agenda
+    priv stage: Stage = .Resting
+    priv question: Option<focus.sync.Deletions> = .None
+    priv confirmed: focus.sync.Confirmed = focus.sync.Confirmed {}
+    priv token: Known = .Unknown
+    priv copies: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Resting
+    Saving { reason: Reason, until: u64 }
+}
+
+priv enum Known {
+    Unknown
+    Asked { server: str, secret: Option<std.Redacted<str>> }
+}
+
+pub fn Syncer.serve(s: Syncer)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let next: Next = .Rest
+    loop {
+        match move next {
+            .Tend(opened) => next = tend(s, opened)
+            .Rest => next = rest(s)
+            .End => return
+        }
+    }
+}
+
+priv linear enum Next {
+    Tend(Opened)
+    Rest
+    End
+}
+
+priv fn rest(s: Syncer) -> Next {
+    loop {
+        let order = s.orders.recv() catch { std.sync.ChannelClosed { .. } => return .End }
+        match move order {
+            .Open(opened) => return .Tend(opened)
+            .Rest | .Do(_) => ()
+        }
+    }
+}
+
+priv fn tend(s: Syncer, move opened: Opened) -> Next
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let Opened { opening, stop } = move opened
+    let Opening { root, reader, settings, versions } = move opening
+    defer {
+        reader.release()
+        stop.close()
+    }
+    let w = Work { agenda: first_agenda(settings, std.sys.Clock.now()), history: history_of(s, versions), root, settings }
+    tell(s, .Opened)
+    look_for_copies(s, mut w, reader)
+    look_for_repository(s, w)
+    loop {
+        match move s.orders.recv_timeout(w.wait(std.sys.Clock.now())) {
+            .Ok(order) => match move order {
+                .Open(next) => return .Tend(next)
+                .Rest => return .Rest
+                .Do(chore) => {
+                    if chore is .Changed { look_for_copies(s, mut w, reader) }
+                    obey(s, mut w, chore)
+                    if s.orders.len() > 0 { continue }
+                }
+            }
+            .Err(.Timeout) => ()
+            .Err(.Closed) => {
+                synchronize_last(s, mut w)
+                return .End
+            }
+        }
+        go_on(s, mut w, stop)
+    }
+}
+
+priv fn history_of(s: Syncer, versions: Option<focus.desk.Versions>) -> Option<focus.history.History> needs { std.os.Libc, std.sys.Fs } {
+    let kept = versions?
+    match (try focus.history.History.open(kept.folder.clone(), kept.config)) {
+        .Ok(history) => .Some(history)
+        .Err(why) => {
+            tell(s, .NotKept { why: "$why" })
+            .None
+        }
+    }
+}
+
+priv fn Work.wait(w: Work, now: u64) -> u64 {
+    let at: Option<u64> = match w.stage {
+        .Saving { until, .. } => .Some(until)
+        .Resting => next_due(w.agenda)
+    }
+    if at is .Some(due) { std.num.min(due.saturating_sub(now), A_DAY.ns.to_u64()) } else { A_DAY.ns.to_u64() }
+}
+
+priv fn obey(s: Syncer, mut w: Work, move chore: Chore) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    match move chore {
+        .Follow(settings) => {
+            if token_server(settings) != token_server(w.settings) { w.token = .Unknown }
+            follow_settings(mut w.agenda, settings, now)
+            w.settings = settings
+        }
+        .Now => {
+            w.token = .Unknown
+            ask_for_one(mut w.agenda, now)
+        }
+        .Changed => touch(mut w.agenda, now)
+        .Ready => if w.stage is .Saving { reason, .. } { w.stage = .Saving { reason, until: now } }
+        .Answer(answer) => take_answer(s, mut w, answer, now)
+    }
+}
+
+priv fn take_answer(s: Syncer, mut w: Work, answer: Answer, now: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(held) = std.mem.take(mut w.question) else { return }
+    let_go(mut w.agenda)
+    match answer {
+        .Send => w.confirmed.send.append_move(held.paths)
+        .Apply => w.confirmed.apply.append_move(held.paths)
+        .Keep => w.confirmed.keep.append_move(held.paths)
+        .Restore => match (try focus.sync.restore(w.root, held.paths)) {
+            .Ok(back) => tell(s, .Restored(back.len()))
+            .Err(why) => return tell(s, .NotRestored(why))
+        }
+    }
+    ask_for_one(mut w.agenda, now)
+}
+
+priv fn go_on(s: Syncer, mut w: Work, stop: std.tasks.CancelSource)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let now = std.sys.Clock.now()
+    match w.stage {
+        .Resting => if take_due(mut w.agenda, now) is .Some(reason) {
+            w.stage = .Saving { reason, until: now + SAVED_WITHIN.ns.to_u64() }
+            tell(s, .Due)
+        }
+        .Saving { reason, until } => if until <= now {
+            w.stage = .Resting
+            synchronize(s, mut w, reason, stop)
+        }
+    }
+}
+
+priv fn look_for_copies(s: Syncer, mut w: Work, reader: focus.core.Reader) needs { std.os.Libc } {
+    let copies = reader.read { snapshot =>
+        let out: Vec<str> = []
+        for node in snapshot.tree() {
+            let path = snapshot.node_path(node)
+            if focus.history.conflict_copy(focus.core.file_name(path)) is .Some(copy) && copy.origin == .FocusSync { out.push(path.to_owned()) }
+        }
+        out
+    }
+    if copies == w.copies { return }
+    w.copies = copies.clone()
+    tell(s, .Copies(copies))
+}
+
+priv fn look_for_repository(s: Syncer, w: Work) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !w.settings.repository.trim().is_empty() { return }
+    let .Some(repository) = focus.sync.inspect(w.root).repository else { return }
+    if repository.inside { return }
+    if repository.origin is .Some(address) && focus.sync.detect(address) is .Some(found) { tell(s, .Found(found)) }
+}
+
+priv fn synchronize(s: Syncer, mut w: Work, reason: Reason, stop: std.tasks.CancelSource)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    if reason == .Changed && focus.sync.pending_changes(w.root) == .Some(0) { return tell(s, .Rested) }
+    let .Some(target) = target_of(w.settings, w.confirmed) else {
+        return tell(s, .Ended(Ending { at: std.sys.Clock.wall(), reason, did: Did {}, trouble: .Some(.Incomplete) }))
+    }
+    tell(s, .Began)
+    let (report, cause) = run(mut w, target, stop)
+    keep_replaced(s, w, report.replaced)
+    let did = did_of(report, target.options.max_file_bytes)
+    let trouble: Option<Trouble> = match move cause {
+        .None => {
+            w.confirmed = focus.sync.Confirmed {}
+            .None
+        }
+        .Some(.Stopped) => return tell(s, .Rested)
+        .Some(.Held(deletions)) => {
+            w.question = .Some(deletions.clone())
+            hold(mut w.agenda)
+            .Some(.Held(deletions.clone()))
+        }
+        .Some(why) => {
+            if why is .Changed | .Busy { try_again(mut w.agenda, std.sys.Clock.now()) }
+            if why is .Auth { .. } && w.token is .Asked { secret: .Some(_), .. } { w.token = .Unknown }
+            .Some(.Failed { cause: why, repository: w.settings.repository.clone(), branch: target.options.branch.clone() })
+        }
+    }
+    tell(s, .Ended(Ending { at: std.sys.Clock.wall(), reason, did, trouble }))
+}
+
+priv fn run(mut w: Work, target: Target, stop: std.tasks.CancelSource) -> (focus.sync.Report, Option<focus.sync.Error>)
+    needs { focus.keyring.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let found = token_of(mut w) catch { why => return (focus.sync.Report {}, .Some(why)) }
+    let token: Option<focus.sync.Token> = if found is .Some(secret) { .Some(focus.sync.Token { user: target.user.clone(), secret }) } else { .None }
+    match move (try focus.sync.sync(w.root, focus.sync.Remote { url: target.url.clone(), token }, target.options, stop)) {
+        .Ok(report) => (report, .None)
+        .Err(focus.sync.Failure { cause, done }) => (done, .Some(cause))
+    }
+}
+
+priv fn token_of(mut w: Work) -> Option<std.Redacted<str>> needs { focus.keyring.Keyring, std.sys.Env, std.sys.Fs } fails { focus.sync.Error } {
+    let server = token_server(w.settings) ?? return .None
+    if w.token is .Asked { server: known, secret } && known == server { return secret.clone() }
+    let there = focus.ai.Secret.SyncToken(server.clone()).find() catch { focus.ai.Secret.Unfit { .. } => fail focus.sync.Error.NotAToken }
+    let secret: Option<std.Redacted<str>> = if there is .Some(found) { .Some(std.Redacted.new(found.text)) } else { .None }
+    w.token = .Asked { server, secret: secret.clone() }
+    secret
+}
+
+priv fn did_of(report: focus.sync.Report, limit: u64) -> Did {
+    Did {
+        sent: report.sent.len()
+        received: report.received.len()
+        kept: report.kept.len()
+        conflicts: [conflict.path.to_str_lossy() for conflict in report.conflicts if conflict.copy is .Some(_)]
+        too_large: report.too_large.len()
+        limit
+        recovered: report.recovered
+        started_repository: report.started_repository
+    }
+}
+
+priv fn keep_replaced(s: Syncer, w: Work, replaced: Vec<focus.sync.Replaced>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let .Some(history) = w.history else { return }
+    let some: Vec<focus.history.Before> = []
+    for one in replaced {
+        let .Ok(rel) = (try one.path.to_str()) else { continue }
+        if !focus.core.is_markdown(rel) { continue }
+        match (try focus.sync.blob(w.root, one.blob)) {
+            .Err(why) => tell(s, .NotKept { why: "$rel: ${why.message()}" })
+            .Ok(content) => {
+                if some.len() == KEPT_AT_ONCE || some.any({ before => before.rel == rel }) { keep(s, history, std.mem.take(mut some)) }
+                some.push(focus.history.Before { rel, content: content.view_of().to_vec() })
+            }
+        }
+    }
+    keep(s, history, some)
+}
+
+priv fn keep(s: Syncer, history: focus.history.History, notes: Vec<focus.history.Before>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    for outcome in history.keep_all(.Sync, notes) {
+        if outcome is .Err(why) { tell(s, .NotKept { why: "$why" }) }
+    }
+}
+
+priv fn synchronize_last(s: Syncer, mut w: Work)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let wants = w.settings.enabled && w.settings.on_close && w.settings.direction != .ReceiveOnly
+    if !wants || w.question is .Some(_) || focus.sync.pending_changes(w.root) == .Some(0) { return }
+    let .Some(target) = target_of(w.settings, w.confirmed) else { return }
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let done = std.sync.WaitFlag.new()
+    defer done.close()
+    scope {
+        let guard = fork { if !done.wait_timeout(CLOSED_WITHIN.ns.to_u64()) { stop.cancel() } }
+        defer guard.join_ok()
+        let (report, _) = run(mut w, target, stop)
+        done.notify_all()
+        keep_replaced(s, w, report.replaced)
+    }
+}

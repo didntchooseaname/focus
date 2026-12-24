@@ -1,0 +1,119 @@
+namespace focus.transfer
+
+pub struct Preview {
+    pub kind: focus.md.ArrivalKind
+    pub path: str
+    pub notes: u64
+    pub others: u64
+    pub bytes: u64
+    pub first: Vec<str>
+    pub refused: Vec<focus.md.Refused>
+}
+
+priv const NAMED_FILES: u64 = 200
+
+@derive(Eq, Show)
+pub enum ImportError {
+    Source(focus.md.ArrivalError)
+    Nothing
+    Folder(focus.core.VaultError)
+    Disk(std.sys.IoError)
+    Stopped
+}
+
+pub struct Ashore {
+    pub import: focus.core.Import
+    pub notes: u64
+    pub refused: Vec<focus.md.Refused>
+    pub tail: str
+}
+
+pub struct Landed {
+    pub path: str
+    pub notes: u64
+    pub refused: Vec<focus.md.Refused>
+    pub report: focus.core.ImportReport
+}
+
+pub fn landed(notes: u64, move refused: Vec<focus.md.Refused>, tail: str, move report: focus.core.ImportReport) -> Landed {
+    let path = if report.brought.is_empty() { tail.clone() } else { "${report.brought[0].path}$tail" }
+    Landed { path, notes, refused, report }
+}
+
+pub fn preview_of(arrival: focus.md.Arrival, root: str, into: str) -> Preview needs { std.sys.Fs } fails { ImportError } {
+    if arrival.files.is_empty() { fail ImportError.Nothing }
+    let folder = tidy_folder(into)?
+    let name = if arrival.name.is_empty() { arrival.files[0].place.clone() } else { arrival.name.clone() }
+    let path = free_name(root, folder, name)
+    let notes: u64 = 0
+    let bytes: u64 = 0
+    for file in arrival.files {
+        if file.kind == .Note { notes += 1 }
+        bytes += file.size
+    }
+    Preview {
+        kind: arrival.kind, path, notes, others: arrival.files.len() - notes, bytes
+        first: [arrival.files[i].place.clone() for i in 0..std.num.min(arrival.files.len(), NAMED_FILES)], refused: arrival.refused.clone()
+    }
+}
+
+priv fn tidy_folder(into: str) -> str fails { ImportError } {
+    let names: Vec<str> = []
+    for name in into.split("/") {
+        let word = name.trim()
+        if word.is_empty() || word == "." { continue }
+        if word == ".." { fail ImportError.Folder(.OutsideVault(into.clone())) }
+        if word.starts_with(".") { fail ImportError.Folder(.LeftOut(into.clone())) }
+        names.push(word.clone())
+    }
+    std.text.join(names, "/")
+}
+
+priv fn free_name(root: str, folder: str, name: str) -> str needs { std.sys.Fs } {
+    let stem = focus.core.stem(name)
+    let start = if folder.is_empty() { stem.to_owned() } else { "$folder/$stem" }
+    let number: u64 = 0
+    loop {
+        let path = "$start${if number == 0 { "" } else { " $number" }}${name[stem.len()..]}"
+        if !is_taken(std.path.join(root, path)) { return path }
+        number += 1
+    }
+}
+
+pub fn land(reader: focus.core.Reader, root: str, cache: str, mut arrival: focus.md.Arrival, into: str, go_on: Stage -> bool) -> Ashore
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { ImportError }
+{
+    if arrival.files.is_empty() { fail ImportError.Nothing }
+    let folder = tidy_folder(into)?
+    let staging = open_staging(cache) catch { why => fail ImportError.Disk(why) }
+    defer staging.close()
+    let (there, missing) = parted_folder(root, folder)
+    let total = arrival.files.len()
+    let place = std.path.join(staging.folder, "in")
+    let (parent, inner) = if missing.is_empty() { (staging.folder.clone(), "in") } else { (place.clone(), missing.clone()) }
+    let waiting = std.path.join(parent, inner)
+    let written = try {
+        std.sys.Fs.make_dir_all(focus.core.parent_dir(waiting).to_owned())?
+        arrival.write(waiting) { done => go_on(Stage { phase: .Unpacking, done: done.files, total }) }?
+    } catch { why => fail ImportError.Disk(why) }
+    let first = written ?? fail ImportError.Stopped
+    let source = if missing.is_empty() { first.clone() } else { std.path.join(place, missing.split("/")[0]) }
+    let import = reader.start_import([source], there, .Copy) catch { why => fail ImportError.Folder(why) }
+    let is_stopped = false
+    import.run { done =>
+        is_stopped = !go_on(Stage { phase: .Copying, done: done.files, total })
+        !is_stopped
+    }
+    if is_stopped { fail ImportError.Stopped }
+    let notes = arrival.files.count({ file => file.kind == .Note })
+    let whole = "$missing/${focus.core.file_name(first)}"
+    let tail = if missing.is_empty() { "" } else { whole[missing.split("/")[0].len()..].clone() }
+    Ashore { import, notes, refused: arrival.refused.clone(), tail }
+}
+
+priv fn parted_folder(root: str, folder: str) -> (str, str) needs { std.sys.Fs } {
+    let there = folder.clone()
+    while !there.is_empty() && !is_taken(std.path.join(root, there)) { there = focus.core.parent_dir(there).to_owned() }
+    let start: u64 = if there.is_empty() { 0 } else { std.num.min(there.len() + 1, folder.len()) }
+    (there, folder[start..].clone())
+}

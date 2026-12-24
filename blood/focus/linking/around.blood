@@ -1,0 +1,128 @@
+namespace focus.linking
+
+@derive(Eq, Show)
+pub struct Around {
+    pub note: focus.core.NoteId
+    pub from: Vec<Source>
+    pub to: Vec<Way>
+    pub lost: Vec<Lost>
+}
+
+@derive(Eq, Show)
+pub struct Source {
+    pub note: focus.core.NoteId
+    pub path: str
+    pub title: str
+    pub lines: Vec<Excerpt>
+}
+
+@derive(Eq, Show)
+pub struct Way {
+    pub end: End
+    pub name: str
+    pub line: u64
+    pub links: u64
+    pub missing: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum End {
+    Note(focus.core.NoteId)
+    File(str)
+    Address(str)
+}
+
+@derive(Eq, Show)
+pub struct Lost {
+    pub target: focus.core.BrokenTarget
+    pub near: Vec<Near>
+    pub places: Vec<LostPlace>
+}
+
+@derive(Eq, Show)
+pub struct LostPlace {
+    pub note: focus.core.NoteId
+    pub path: str
+    pub title: str
+    pub line: u64
+}
+
+priv fn around(reader: focus.core.Reader, mut known: Option<Names>, note: focus.core.NoteId) -> Option<Around> needs { std.sys.Fs, std.tasks.Tasks } {
+    if (reader.read { s => s.path(note) is .None }) { return .None }
+    let (from, to, targets) = reader.read { s => (sources_of(s, note), ways_of(s, note), s.broken_in(note)) }
+    let lines = std.tasks.par_map(from) { source => lines_between(reader, source.note, note) }
+    let at: u64 = 0
+    for source in mut from {
+        source.lines = lines[at].clone()
+        at += 1
+    }
+    let lost = lost_of(reader, mut known, targets)
+    .Some(Around { note, from, to, lost })
+}
+
+priv fn sources_of(s: focus.core.Snapshot, note: focus.core.NoteId) -> Vec<Source> {
+    let sources = [Source { note: id, path: (s.path(id) ?? "").to_owned(), title: (s.title(id) ?? "").to_owned(), lines: [] } for id in s.linked_from(note)]
+    sources.sort_by { a, b => focus.core.natural_order(a.path, b.path) }
+    sources
+}
+
+priv fn lines_between(reader: focus.core.Reader, from: focus.core.NoteId, to: focus.core.NoteId) -> Vec<Excerpt> needs { std.sys.Fs } {
+    let parser = focus.md.Parser.new()
+    let out: Vec<Excerpt> = []
+    for place in (try reader.links_between(from, to)).ok() ?? [] {
+        if out.len() > 0 && out[out.len() - 1].line == place.line { continue }
+        out.push(excerpt(mut parser, place.line, place.text, place.at, place.words))
+    }
+    out
+}
+
+priv fn ways_of(s: focus.core.Snapshot, note: focus.core.NoteId) -> Vec<Way> {
+    let ways: Vec<Way> = []
+    let known: Map<str, u64> = Map.new()
+    for linked in s.links(note) {
+        if linked.link.kind is .Include { continue }
+        let (key, end, name): (str, End, str) = match linked.to {
+            .Note(to) => {
+                if to == note { continue }
+                ("n${to.raw}", .Note(to), (s.title(to) ?? "").to_owned())
+            }
+            .File(file) => {
+                let path = s.file_path(file).to_owned()
+                ("f$path", .File(path.clone()), focus.core.file_name(path).to_owned())
+            }
+            .External => ("a${linked.link.target}", .Address(linked.link.target.clone()), linked.link.target.clone())
+            .Missing => continue
+        }
+        let missing = missing_part(s, linked)
+        if known.get_cloned(key) is .Some(at) {
+            ways[at].links += 1
+            if ways[at].missing is .None { ways[at].missing = missing }
+            continue
+        }
+        known.insert(key, ways.len())
+        ways.push(Way { end, name, line: linked.link.line, links: 1, missing })
+    }
+    ways
+}
+
+priv fn missing_part(s: focus.core.Snapshot, linked: focus.core.Linked) -> Option<str> {
+    let anchor = linked.link.anchor.clone()?
+    let .Note(to) = linked.to else { return .None }
+    if focus.core.is_canvas(s.path(to) ?? "") { return .None }
+    let meta = s.parsed(to)?
+    if meta.anchor_line(anchor) is .Some(_) { .None } else { .Some(anchor) }
+}
+
+priv fn lost_of(reader: focus.core.Reader, mut known: Option<Names>, targets: Vec<focus.core.BrokenTarget>) -> Vec<Lost> needs { std.tasks.Tasks } {
+    if targets.is_empty() { return [] }
+    let version = reader.read { s => s.version }
+    if !(known is .Some(names) && names.version == version) { known = .Some(reader.read { s => names_of(s) }) }
+    let .Some(names) = known else { return [] }
+    reader.read { s => std.tasks.par_map(targets) { target => lost_as(s, names, target) } }
+}
+
+priv fn lost_as(s: focus.core.Snapshot, names: Names, target: focus.core.BrokenTarget) -> Lost {
+    let places = [LostPlace { note: place.note, path: (s.path(place.note) ?? "").to_owned(), title: (s.title(place.note) ?? "").to_owned(), line: place.line } for place in target.places]
+    let near = [one.clone() for one in names_near(names, target) if !places.all({ place => place.path == one.path })]
+    Lost { target: target.clone(), near, places }
+}

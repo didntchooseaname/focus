@@ -1,0 +1,136 @@
+namespace focus.arriving
+
+priv fn places(root: str) -> focus.settings.Folders { focus.settings.Folders { config: "$root/config", data: "$root/data", cache: "$root/cache" } }
+
+priv fn settle(root: str, more: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("$root/config/focus.json", "{\"vaults\":{\"last\":\"$root/v\"}$more}")?
+    std.sys.Fs.make_dir_all("$root/v")?
+}
+
+priv fn run(root: str, source: Source, given: str) -> Result<str, NotCaptured>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.tasks.Tasks } fails { std.Malformed }
+{
+    let session = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", root.clone())])?
+    provide { std.sys.Env.Fixed(session), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(given)
+        try capture(source, .Some(places(root)), NOON)
+    }
+}
+
+test "without a window the line goes in the note of the day of the last vault, which begins with its template" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        settle(root, ",\"general\":{\"daily_folder\":\"Days\",\"daily_template\":\"Templates/Day\"}")?
+        put_file("$root/v/Templates/Day.md", "# {{title}}\n")?
+        assert run(root, .Words("call Sam"), "")? == .Ok("Days/2026-11-17.md")
+        assert run(root, .Input, "two\nlines\n")? == .Ok("Days/2026-11-17.md")
+        assert std.sys.Fs.read_text("$root/v/Days/2026-11-17.md")? == "# 2026-11-17\n- 14:30 call Sam\n- 14:30 two lines\n"
+        assert std.sys.Fs.exists("$root/data/history")?
+    }
+}
+
+test "a vault of Obsidian has the notes of its days where Obsidian does, until the settings say other" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        settle(root, "")?
+        put_file("$root/v/.obsidian/daily-notes.json", "{\"folder\":\"Journal\",\"format\":\"YYYY/MM-DD\",\"template\":\"Templates/Day\"}")?
+        put_file("$root/v/Templates/Day.md", "# Day\n")?
+        assert run(root, .Words("call"), "")? == .Ok("Journal/2026/11-17.md")
+        assert std.sys.Fs.read_text("$root/v/Journal/2026/11-17.md")? == "# Day\n- 14:30 call\n"
+        put_file("$root/v/.obsidian/daily-notes.json", "{\"folder\":\"../out\",\"format\":\"\"}")?
+        assert run(root, .Words("call"), "")? == .Ok("2026-11-17.md")
+        settle(root, ",\"general\":{\"daily_folder\":\"Days\"}")?
+        put_file("$root/v/.obsidian/daily-notes.json", "{\"folder\":\"Journal\"}")?
+        assert run(root, .Words("call"), "")? == .Ok("Days/2026-11-17.md")
+    }
+}
+
+test "the settings can name the note, and its line" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        settle(root, ",\"general\":{\"capture_note\":\"In/Box\",\"capture_format\":\"* {{text}}\"},\"files\":{\"history\":false}")?
+        put_file("$root/v/In/Box.md", "a\r\nb")?
+        assert run(root, .Words("c"), "")? == .Ok("In/Box.md")
+        assert std.sys.Fs.read_text("$root/v/In/Box.md")? == "a\r\nb\r\n* c\r\n"
+        assert !std.sys.Fs.exists("$root/data/history")?
+    }
+}
+
+test "what cannot be captured says why, and how the program ends" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        assert run(root, .Words("x"), "")? == .Err(.NoVault)
+        let all: [(Source, str, NotCaptured); 4] = [(.Input, " \n", .Empty), (.Input, "x".repeat(65_537), .TooLong), (.Words("x".repeat(65_537)), "", .TooLong), (.Words(" "), "", .Empty)]
+        for (source, given, why) in all {
+            assert run(root, source, given)? == .Err(why.clone())
+            assert why.exit_code() == 2
+        }
+        settle(root, "")?
+        std.sys.Fs.remove_tree("$root/v")?
+        assert run(root, .Words("x"), "")? == .Err(.NoVault)
+        put_file("$root/config/focus.json", "{ no")?
+        let told = run(root, .Words("x"), "")?
+        assert told is .Err(.Settings(why)) && (NotCaptured.Settings(why.clone())).exit_code() == 1
+        settle(root, ",\"general\":{\"capture_note\":\"Out/Box\"},\"files\":{\"exclude\":[\"Out\"]}")?
+        assert run(root, .Words("x"), "")? is .Err(.Vault(.LeftOut(_)))
+        assert !std.sys.Fs.exists("$root/v/Out")?
+    }
+}
+
+priv fn with_window(root: str, answer: Option<focus.link.Answer>) -> (Result<str, NotCaptured>, Vec<focus.link.Request>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.tasks.Tasks } fails { std.Malformed, focus.link.Error }
+{
+    let session = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", root.clone())])?
+    let socket = (provide { std.sys.Env.Fixed(session) } { focus.link.socket_of_launches("$root/config") }) ?? ""
+    let .Some(l) = move focus.link.enter(socket, focus.link.Arrival {})? else { fail .AlreadyOpen }
+    let heard: Vec<focus.link.Request> = []
+    let says = answer.clone() ?? .Done
+    let told: Result<str, NotCaptured> = .Err(.Empty)
+    scope {
+        let terminal = fork { asked(root) }
+        while heard.is_empty() {
+            for descriptor in l.descriptors() {
+                for call in move l.ready(descriptor) {
+                    heard.push(call.request.clone())
+                    let _ = l.answer(move call, says)
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        told = std.tasks.Task.join_ok(move terminal)
+    }
+    l.close()?
+    (told, heard)
+}
+
+priv fn asked(root: str) -> Result<str, NotCaptured> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    provide { std.sys.Unix.Live } {
+        run(root, .Words("call Sam"), "") catch { std.Malformed { .. } => .Err(.NotText) }
+    }
+}
+
+test "the window that is open writes the line, and nobody writes it a second time" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new_in("/tmp", "capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        settle(root, "")?
+        let day = "$root/v/2026-11-17.md"
+        let (told, heard) = with_window(root, .Some(.Written("In.md")))?
+        assert told == .Ok("In.md")
+        assert heard == [focus.link.Request.Capture("call Sam")]
+        assert with_window(root, .Some(.Failed("the disk is full")))?.0 == .Err(.Refused("the disk is full"))
+        assert with_window(root, .None)?.0 is .Err(.Unanswered(_))
+        assert !std.sys.Fs.exists(day)?
+        assert with_window(root, .Some(.NoVault))?.0 == .Ok("2026-11-17.md")
+        assert std.sys.Fs.exists(day)?
+    }
+}

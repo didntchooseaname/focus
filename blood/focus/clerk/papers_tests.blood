@@ -1,0 +1,189 @@
+namespace focus.clerk
+
+priv fn at_home(body: str -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.sys.IoError, E } {
+    let folder = std.r#test.TempDir.with_prefix("focus-clerk")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let home = std.sys.Fs.resolve(folder.path())?
+    std.sys.Fs.make_dir_all("$home/vault")?
+    body(home)?
+}
+
+priv fn session_at(home: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", home.clone())])? }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "missing" }
+
+test "the text of the skill is the one of the assets" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("../assets/skill/SKILL.md")? == SKILL }
+}
+
+test "the skill is written in its own folder, and is out of date once it is another text" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            provide { std.sys.Env.Fixed(session_at(home)?) } {
+                let path = "$home/.claude/skills/focus/SKILL.md"
+                assert skill_state() == .Some(Installed { path: path.clone(), state: .Missing })
+                install_skill()?
+                assert text_at(path) == SKILL && skill_state() == .Some(Installed { path: path.clone(), state: .Current })
+                std.sys.Fs.write_atomic(path, SKILL.replace("\n", "\r\n"))?
+                assert skill_state() == .Some(Installed { path: path.clone(), state: .Current })
+                std.sys.Fs.write_atomic(path, "$SKILL.")?
+                assert skill_state() == .Some(Installed { path: path.clone(), state: .Outdated })
+                install_skill()?
+                assert text_at(path) == SKILL
+            }
+        }?
+    }
+}
+
+test "the server for the agents is the one beside the program, or the image itself" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(session_at("/home")?) } {
+        for path in ["/opt/focus/bin/focus-mcp", "/home/a b/Focus.AppImage", "/run/mount_1/usr/bin/focus-mcp"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, [])?
+        }
+        assert bridge_of("/opt/focus/bin/focus", "", "") == "/opt/focus/bin/focus-mcp"
+        assert bridge_of("/usr/bin/focus", "", "") == "focus-mcp"
+        let inside = "/run/mount_1/usr/bin/focus"
+        assert bridge_of(inside, "/run/mount_1", "/home/a b/Focus.AppImage") == "'/home/a b/Focus.AppImage' --mcp"
+        assert bridge_of(inside, "/run/mount_1", "/home/gone.AppImage") == "focus-mcp"
+        assert bridge_of("/opt/focus/bin/focus", "/run/mount_1", "/home/a b/Focus.AppImage") == "/opt/focus/bin/focus-mcp"
+    }
+}
+
+test "the block for the agents has no word of the skill and no name of its tools" {
+    let block = agents_block()
+    assert block.starts_with("$BEGIN\n# Working with a Focus vault") && block.ends_with("\n$END\n")
+    assert !block.contains("mcp__") && !block.lower().contains("skill") && block.contains("`search_notes`")
+}
+
+test "the block is put at the end, replaced in its place, and never twice" {
+    let block = agents_block()
+    assert merged("") == block && merged(" \n") == block
+    let mine = "# My project\n\nRules of the project.\n"
+    let first = merged(mine)
+    assert first == "$mine\n$block" && merged(first) == first && merged(mine.trim()) == first
+    let old = first.replace("Search before reading", "Old text").replace("Rules", "Other rules")
+    let after = merged("$old\n## After\n")
+    assert after == "$mine\n$block\n## After\n".replace("Rules", "Other rules")
+    assert agents_state(.Some(old)) == .Outdated && agents_state(.Some(first)) == .Current && agents_state(.Some(mine)) == .Missing
+}
+
+test "a file with the ends of line of Windows keeps them" {
+    let mine = "# My project\r\n\r\nRules.\r\n"
+    let first = merged(mine)
+    assert first.starts_with("$mine\r\n$BEGIN\r\n") && !first.replace("\r\n", "").contains("\n")
+    assert merged(first) == first && agents_state(.Some(first)) == .Current
+}
+
+test "what stands between a mark that is alone and the block is not lost" {
+    let block = agents_block()
+    let broken = "$BEGIN\nHalf of it\n\nMy own rules.\n"
+    let once = merged(broken)
+    assert once == "$broken\n$block" && merged(once) == once
+    let ended = "My rules.\n$END\nMore rules.\n"
+    assert merged(ended) == "$ended\n$block" && merged(merged(ended)) == merged(ended)
+}
+
+test "a file that is no text, or a link out of the vault, stays as it is" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            let path = "$home/vault/AGENTS.md"
+            let odd: [u8] = [0x4D, 0x79, 0xFF, 0x0A]
+            std.sys.Fs.write_atomic(path, odd)?
+            assert (try write_agents("$home/vault")) is .Err(.NotText(_)) && std.sys.Fs.read(path)? == odd.to_vec()
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.write_atomic("$home/profile", "mine\n")?
+            std.sys.Fs.symlink("$home/profile", path)?
+            assert (try write_agents("$home/vault")) is .Err(.Outside(_)) && text_at("$home/profile") == "mine\n"
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.write_atomic("$home/vault/CLAUDE.md", "mine\n")?
+            std.sys.Fs.symlink("CLAUDE.md", path)?
+            write_agents("$home/vault")?
+            assert text_at("$home/vault/CLAUDE.md") == "mine\n\n${agents_block()}" && std.sys.Fs.read_link(path)? == "CLAUDE.md"
+            assert agents_of(.Some("$home/vault")).file == .Some(Installed { path: path.clone(), state: .Current })
+        }?
+    }
+}
+
+test "a file that was there keeps its rights" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            let path = "$home/vault/AGENTS.md"
+            for mode in [0o600u32, 0o664] {
+                std.sys.Fs.write_atomic(path, "mine\n")?
+                {
+                    let file = std.sys.Fs.open(path, .Read)?
+                    defer std.sys.Fs.close_quiet(move file)
+                    std.os.fchmod(file.borrow().raw_fd(), mode)?
+                }
+                write_agents("$home/vault")?
+                assert std.sys.Fs.stat(path)?.mode.to_u32() & RIGHTS == mode && text_at(path).contains(END)
+            }
+        }?
+    }
+}
+
+test "the conversations are deleted, and no other file" {
+    provide { std.sys.Host } {
+        at_home { home =>
+            for name in ["a1.json", "b2.json", "notes.txt", "not an id.json"] { std.sys.Fs.write_atomic("$home/$name", "{}")? }
+            assert empty(focus.ai.Conversations { folder: home.clone() }) == .Removed { count: 2 }
+            assert text_at("$home/notes.txt") == "{}" && text_at("$home/not an id.json") == "{}"
+            assert empty(focus.ai.Conversations { folder: "$home/none" }) == .Removed { count: 0 }
+        }?
+    }
+}
+
+test "the settings are written without their secrets, which are named, and read back" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            let settings = focus.settings.Settings {}
+            settings.ai.instructions = "Use password=hunter2example for the lab."
+            settings.editor.autosave = std.time.millis(1200)
+            let path = "$home/settings.json"
+            let outcome = export(path, settings, .None)
+            assert outcome is .Wrote { path: written, cut } && written == path && cut == ["ai.preprompt"]
+            let text = read_whole(path)?
+            assert !text.contains("hunter2example")
+            let back = focus.settings.Settings {}
+            let none: Option<focus.settings.VaultSettings> = .None
+            assert focus.settings.imported(text, mut back, mut none)?.taken > 0 && back.editor.autosave == settings.editor.autosave
+            assert export("$home/no/folder.json", settings, .None) is .Failed { .. }
+        }?
+    }
+}
+
+test "the actions are written in a file of their own, which can be read back" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            let path = "$home/actions.json"
+            let mine = focus.ai.Template { id: "mine", label: "Mine", prompt: "Log in with password=hunter2example", scope: .Note, output: .Chat, model: .None }
+            assert export_actions(path, [mine.clone()]) == .Wrote { path: path.clone(), cut: ["Mine"] }
+            let text = read_whole(path)?
+            assert !text.contains("hunter2example") && focus.settings.read_actions(text)?.actions.len() == 1
+            assert export_actions("$home/no/actions.json", [mine]) is .Failed { .. }
+        }?
+    }
+}
+
+test "a text that may hold secrets is for its owner alone, whatever was there" {
+    provide { std.sys.Host, std.os.Libc } {
+        at_home { home =>
+            let path = "$home/journal.csv"
+            for text in ["first", "second"] {
+                put_private(path, text)?
+                assert text_at(path) == text && std.sys.Fs.stat(path)?.mode.to_u32() & RIGHTS == PRIVATE_FILE
+                std.sys.Fs.write_atomic(path, "public")?
+                assert std.sys.Fs.stat(path)?.mode.to_u32() & RIGHTS != PRIVATE_FILE
+            }
+            assert (try put_private("$home/no/journal.csv", "text")) is .Err(_)
+            let names = [entry.name.clone() for entry in std.sys.Fs.list(home)?]
+            assert names.len() == 2 && names.contains("journal.csv") && names.contains("vault")
+        }?
+    }
+}
+
+test "the command names the vault as one word" {
+    assert quoted("/home/me/notes") == "/home/me/notes" && quoted("/home/me/my notes") == "'/home/me/my notes'" && quoted("it's") == "'it'\\''s'"
+    provide { std.sys.Host, std.os.Libc } { assert agents_of(.Some("/vaults/my vault")).command == .Some("focus-mcp --vault '/vaults/my vault'") && agents_of(.None).command is .None }
+}

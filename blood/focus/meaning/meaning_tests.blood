@@ -1,0 +1,411 @@
+namespace focus.meaning
+
+priv const THINGS: [str; 4] = ["cat", "dog", "tax", "boat"]
+
+@derive(Copy, Eq)
+priv enum Mood { Well, Slow, Away, WithoutModel, Stuck, Wider, Busy, Keyless, Broke, Down }
+
+priv struct Machine {
+    priv mood: Mood = .Well
+    priv asked: Vec<str> = []
+    priv longest: u64
+}
+
+priv fn new_machine(longest: u64) -> std.sync.Shared<std.sync.Mutex<Machine>> { std.sync.Shared.new_mutex(Machine { longest }) }
+
+priv shareable service Server {
+    fn become(mood: Mood)
+    fn asked() -> Vec<str>
+}
+
+priv layer ThingVectors(longest: u64): Vectors, Server needs { std.tasks.Tasks } {
+    let machine: std.sync.Shared<std.sync.Mutex<Machine>> = new_machine(longest)
+
+    fn of(embedder: focus.ai.Embedder, texts: [str], purpose: focus.ai.Purpose, stop: std.tasks.CancelSource) -> Vec<Vec<f32>> fails { focus.ai.Error } {
+        let (mood, longest) = machine.with_mutex { mut it =>
+            for text in texts { it.asked.push(if purpose == .Query { "? $text" } else { text.clone() }) }
+            (it.mood, it.longest)
+        }
+        match mood {
+            .Away => fail focus.ai.Error.Network("refused")
+            .WithoutModel => fail focus.ai.Error.BadRequest { status: 404, message: "model \"${embedder.model()}\" not found, try pulling it first" }
+            .Stuck => {
+                stop.token().wait()
+                fail focus.ai.Error.Cancelled
+            }
+            .Slow => { let _ = (try std.tasks.sleep(std.time.millis(30))).ok() }
+            .Busy => fail focus.ai.Error.RateLimited { retry_after: .Some(std.time.seconds(1)), message: "slow down" }
+            .Keyless => fail focus.ai.Error.InvalidKey("no such key")
+            .Broke => fail focus.ai.Error.InsufficientBalance("add credit")
+            .Down => fail focus.ai.Error.Server { status: 503, message: "" }
+            .Well | .Wider => ()
+        }
+        if texts.any({ text => text.len() > longest }) {
+            if embedder.is_online() { fail focus.ai.Error.BadRequest { status: 400, message: "too long" } }
+            fail focus.ai.Error.Server { status: 500, message: "" }
+        }
+        let out: Vec<Vec<f32>> = []
+        for text in texts {
+            let said = text.ascii_lower_str()
+            out.push([said.count(thing).to_f32() + 0.01 for thing in THINGS])
+            if mood == .Wider { out[out.len() - 1].push(0.0) }
+        }
+        out
+    }
+    fn become(mood: Mood) { machine.with_mutex { mut it => it.mood = mood } }
+    fn asked() -> Vec<str> { machine.with_mutex { mut it => std.mem.take(mut it.asked) } }
+}
+
+priv fn ollama() -> Vec<focus.http.Reply> {
+    [
+        focus.http.Reply { pieces: ["{\"status\":\"pulling manifest\"}\n{\"err", "or\":\"pull model manifest: file does not exist\"}\n"] }
+        focus.http.Reply { pieces: [
+            "{\"status\":\"pulling manifest\"}\n{\"status\":\"pulling aa\",\"digest\":\"sha256:aa\",\"total\":300}\n"
+            "{\"status\":\"pulling aa\",\"digest\":\"sha256:aa\",\"total\":300,\"completed\":300}\nnot json\n{\"status\":\"pulling bb\",\"digest\":\"sha256:bb\",\"total\":50,\"completed\":10}\n"
+            "{\"status\":\"verifying sha256 digest\"}\n{\"status\":\"success\"}\n"
+        ] }
+    ]
+}
+
+priv struct Heard {
+    priv states: Vec<focus.semantic.State> = []
+    priv changes: u64 = 0
+    priv found: Vec<(u64, Vec<focus.semantic.Near>)> = []
+    priv refused: Vec<(u64, focus.semantic.Failure)> = []
+    priv account: focus.semantic.Account = focus.semantic.Account {}
+    priv withdrawn: Vec<str> = []
+}
+
+priv fn hear_news(mut h: Heard, m: Meaning) needs { std.os.Libc } {
+    for news in move m.news() {
+        match move news {
+            .State(state) => h.states.push(state)
+            .Changed => h.changes += 1
+            .Found { number, found } => h.found.push((number, found))
+            .NotFound { number, failure } => h.refused.push((number, failure))
+            .Account(account) => h.account = account
+            .Withdrawn { reader } => h.withdrawn.push(reader)
+            .NotKept => h.states.push(.Failed(.Refused { why: "not kept" }))
+        }
+    }
+}
+
+priv fn wait(mut h: Heard, m: Meaning, enough: Heard -> bool) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        hear_news(mut h, m)
+        if enough(h) { return true }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+    false
+}
+
+priv fn wait_for(mut h: Heard, m: Meaning, state: focus.semantic.State) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    wait(mut h, m) { now => !now.states.is_empty() && now.states[now.states.len() - 1] == state }
+}
+
+priv fn has_answer(h: Heard, number: u64) -> bool {
+    for (n, _) in h.found { if n == number { return true } }
+    for (n, _) in h.refused { if n == number { return true } }
+    false
+}
+
+priv fn answer(mut h: Heard, m: Meaning, v: focus.core.Vault, text: str) -> str needs { std.os.Libc, std.tasks.Tasks } {
+    let number = m.ask(text, 5)
+    let _ = wait(mut h, m) { now => has_answer(now, number) }
+    let reader = v.reader()
+    defer reader.release()
+    for (n, found) in h.found {
+        if n == number { return std.text.join([reader.read { s => (s.path(one.note) ?? "").to_owned() } for one in found if one.score > 0.6], " ") }
+    }
+    for (n, failure) in h.refused { if n == number { return "$failure" } }
+    "no answer"
+}
+
+priv const FAST: Pace = Pace { quiet: std.time.millis(20), retry: std.time.seconds(60), save: std.time.seconds(60), typing: std.time.millis(1), typing_online: std.time.millis(2), back_off: std.time.millis(20) }
+
+priv fn here() -> Setup { .On { address: focus.ai.EMBED_BASE_URL, model: "m" } }
+
+priv fn vault_of(temp: std.test.TempDir, notes: [(str, str)]) -> focus.core.Vault
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError }
+{
+    let root = temp.join("vault")?
+    std.sys.Fs.make_dir_all("$root/deep")?
+    for i in 0..notes.len() {
+        let (name, text) = notes[notes.len() - 1 - i]
+        std.sys.Fs.write("$root/$name", std.bytes.of_str(text))?
+        let _ = (try std.tasks.sleep(std.time.millis(5))).ok()
+    }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn at_work(mut vault: focus.core.Vault, cache: str, setup: Setup, body: (Meaning, mut Heard, mut focus.core.Vault) -> Vec<str>) -> str
+    needs { Vectors, focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno }
+{
+    let m = new_at(FAST)?
+    defer m.release()
+    let heard = Heard {}
+    let told: Vec<str> = []
+    scope {
+        let task = fork { m.serve() }
+        m.set_up(setup)
+        m.open(vault.reader(), vault.root().to_owned(), .Some(cache.clone()))
+        told = body(m, mut heard, mut vault)
+        m.close()
+        task.join_ok()
+    }
+    std.text.join(told, "|")
+}
+
+priv fn change(mut h: Heard, m: Meaning, mut v: focus.core.Vault, step: str -> ()) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let before = h.changes
+    step(v.root().to_owned())
+    let _ = v.scan()
+    m.catch_up()
+    let _ = wait(mut h, m) { now => now.changes > before }
+}
+
+test "notes are found by what they mean, and only what changed is read again" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n"), ("Rex.md", "# Rex\n\nA dog.\n\n# Papers\n\nIts tax.\n"), ("deep/Money.md", "tax tax\n"), ("Board.canvas", "{}")])?
+            defer vault.release()
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut v =>
+                let told: Vec<str> = []
+                if !wait_for(mut h, m, .Ready) { told.push("never ready") }
+                told.push(std.text.join(Server.asked(), " / "))
+                told.push(answer(mut h, m, v, "cat"))
+                told.push(if h.found.is_empty() || h.found[0].1.is_empty() { "" } else { h.found[0].1[0].excerpt.clone() })
+                let _ = Server.asked()
+                change(mut h, m, mut v) { root => let _ = (try std.sys.Fs.write("$root/Rex.md", std.bytes.of_str("# Rex\n\nA dog.\n\n# Papers\n\nIts boat.\n"))).ok() }
+                told.push(std.text.join(Server.asked(), " / "))
+                told.push(answer(mut h, m, v, "boat"))
+                let _ = Server.asked()
+                change(mut h, m, mut v) { root => let _ = (try std.sys.Fs.rename("$root/Felix.md", "$root/deep/Felix.md")).ok() }
+                told.push(std.text.join(Server.asked(), " / "))
+                told.push(answer(mut h, m, v, "cat"))
+                change(mut h, m, mut v) { root => let _ = (try std.sys.Fs.remove("$root/deep/Felix.md")).ok() }
+                told.push(answer(mut h, m, v, "cat"))
+                told
+            }?
+            assert told == "Felix\nThe cat sleeps. / Rex\nA dog. / Rex\nPapers\nIts tax. / Money\ntax tax|Felix.md|The cat sleeps.|Rex\nPapers\nIts boat.|Rex.md||deep/Felix.md|"
+        }
+    }
+}
+
+priv fn state_in(h: Heard) -> str { if h.states.is_empty() { "none" } else { "${h.states[h.states.len() - 1]}" } }
+
+test "the note written last is read first, and a question does not wait for the others" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let names = ["note $i.md" for i in 0..100]
+            let notes: Vec<(str, str)> = [(name.clone(), "cat") for name in names]
+            let vault = vault_of(temp, notes)?
+            defer vault.release()
+            Server.become(.Slow)
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut v =>
+                let _ = wait(mut h, m) { now => !now.states.is_empty() && now.states[now.states.len() - 1] is .Indexing { .. } }
+                let _ = answer(mut h, m, v, "cat")
+                let _ = wait_for(mut h, m, .Ready)
+                let asked = Server.asked()
+                let notes = [text.clone() for text in asked if text != "? cat"]
+                let place = if asked[..2 * LOT + 1].any({ text => text == "? cat" }) { "soon" } else { "late" }
+                ["${notes.len()}", notes[0].clone(), notes[notes.len() - 1].clone(), place.clone()]
+            }?
+            assert told == "100|note 0\ncat|note 99\ncat|soon"
+        }
+    }
+}
+
+test "nothing is read or written while it is off, and nothing is sent to another machine" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let cache = temp.join("cache")?
+            let told = at_work(mut vault, cache, .AiOff) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .AiOff)
+                let told: Vec<str> = [answer(mut h, m, v, "cat")]
+                m.set_up(.Off)
+                let _ = wait_for(mut h, m, .Off)
+                m.set_up(.On { address: "https://example.org/v1", model: "m" })
+                let _ = wait_for(mut h, m, .NotLocal { address: "https://example.org/v1" })
+                told.push(state_in(h))
+                told.push(answer(mut h, m, v, "cat"))
+                told
+            }?
+            assert told == "|State.NotLocal { address: https://example.org/v1 }|"
+            assert Server.asked().is_empty() && !std.sys.Fs.exists(cache)?
+        }
+    }
+}
+
+test "a server that fails is told, and asked again when the reader says so" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            Server.become(.Away)
+            let away = focus.semantic.Failure.Unreachable { address: focus.ai.EMBED_BASE_URL, model: "m" }
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut v =>
+                let told: Vec<str> = []
+                if wait_for(mut h, m, .Failed(away.clone())) { told.push("away") }
+                told.push(if answer(mut h, m, v, "cat") == "$away" { "the question too" } else { "answered" })
+                Server.become(.WithoutModel)
+                m.try_again()
+                if wait_for(mut h, m, .Failed(.NoModel { model: "m" })) { told.push("no model") }
+                Server.become(.Well)
+                m.try_again()
+                if wait_for(mut h, m, .Ready) { told.push("ready") }
+                told.push(answer(mut h, m, v, "cat"))
+                told
+            }?
+            assert told == "away|the question too|no model|ready|Felix.md"
+        }
+    }
+}
+
+test "a passage that the model does not read is cut, and hides no other" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(130) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let long = "cat ".repeat(125)
+            let vault = vault_of(temp, [("Rex.md", "A dog.\n"), ("Long.md", long), ("Boat.md", "A boat.\n"), ("Never.md", "tax ".repeat(75))])?
+            defer vault.release()
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .Ready)
+                [state_in(h), answer(mut h, m, v, "dog"), answer(mut h, m, v, "cat"), answer(mut h, m, v, "boat"), answer(mut h, m, v, "tax")]
+            }?
+            assert told == "State.Ready|Rex.md|Long.md|Boat.md|"
+        }
+    }
+}
+
+test "the index is kept for its owner between two runs, and a damaged one is made again" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n"), ("Rex.md", "A dog.\n")])?
+            defer vault.release()
+            let cache = temp.join("cache")?
+            let file = std.path.join(cache, FILE)
+            for expected in [2u64, 0, 2] {
+                let told = at_work(mut vault, cache, here()) { m, mut h, mut v =>
+                    let _ = wait_for(mut h, m, .Ready)
+                    ["${Server.asked().len()}", answer(mut h, m, v, "dog")]
+                }?
+                assert told == "$expected|Rex.md"
+                let _ = Server.asked()
+                assert std.sys.Fs.stat(file)?.mode.to_u32() & 0o777 == 0o600
+                if expected == 0 {
+                    let whole = std.sys.Fs.read(file)?
+                    std.sys.Fs.write(file, whole.view_of()[..whole.len() / 2].to_vec())?
+                }
+            }
+        }
+    }
+}
+
+test "a server that says nothing holds up neither the settings nor the end" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            Server.become(.Stuck)
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut _ =>
+                let _ = wait(mut h, m) { now => !now.states.is_empty() && now.states[now.states.len() - 1] is .Indexing { .. } }
+                m.set_up(.Off)
+                let _ = wait_for(mut h, m, .Off)
+                let told: Vec<str> = [state_in(h)]
+                m.set_up(here())
+                let _ = wait(mut h, m) { now => now.states[now.states.len() - 1] is .Indexing { .. } }
+                let _ = m.ask("cat", 5)
+                told
+            }?
+            assert told == "State.Off"
+        }
+    }
+}
+
+test "every note is read again when the model gives vectors of another size" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n"), ("Rex.md", "# Rex\n\nA dog.\n\n# Papers\n\nIts tax.\n")])?
+            defer vault.release()
+            let told = at_work(mut vault, temp.join("cache")?, here()) { m, mut h, mut v =>
+                let _ = wait_for(mut h, m, .Ready)
+                Server.become(.Wider)
+                change(mut h, m, mut v) { root => let _ = (try std.sys.Fs.write("$root/Rex.md", std.bytes.of_str("# Rex\n\nA dog.\n\n# Papers\n\nIts boat.\n"))).ok() }
+                let _ = wait(mut h, m) { now => now.changes == 3 }
+                [answer(mut h, m, v, "cat"), answer(mut h, m, v, "dog"), answer(mut h, m, v, "boat")]
+            }?
+            assert told == "Felix.md|Rex.md|Rex.md"
+        }
+    }
+}
+
+test "the model is fetched only when the reader says so, and its failure is told" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), focus.http.Http.Written(ollama()), focus.keyring.Keyring.Memory, ThingVectors(1 << 20) } {
+            let temp = std.test.TempDir.with_prefix("meaning")?
+            defer temp.close_quiet()
+            let vault = vault_of(temp, [("Felix.md", "The cat sleeps.\n")])?
+            defer vault.release()
+            let cache = temp.join("cache")?
+            let quiet = at_work(mut vault, cache, here()) { m, mut h, mut _ =>
+                let _ = wait_for(mut h, m, .Ready)
+                m.fetch_model()
+                [state_in(h)]
+            }?
+            assert quiet == "State.Ready" && focus.http.Log.sent().is_empty()
+            std.sys.Fs.remove(std.path.join(cache, FILE))?
+            Server.become(.WithoutModel)
+            let missing = focus.semantic.Failure.NoModel { model: "m" }
+            let told = at_work(mut vault, cache, here()) { m, mut h, mut v =>
+                let told: Vec<str> = []
+                if wait_for(mut h, m, .Failed(missing.clone())) { told.push("no model") }
+                m.fetch_model()
+                if wait_for(mut h, m, .Failed(.NotFetched { model: "m", why: "pull model manifest: file does not exist" })) { told.push("not fetched") }
+                Server.become(.Well)
+                m.fetch_model()
+                if wait_for(mut h, m, .Ready) { told.push("ready") }
+                told.push(answer(mut h, m, v, "cat"))
+                told
+            }?
+            assert told == "no model|not fetched|ready|Felix.md"
+            let sent = focus.http.Log.sent()
+            assert sent.len() == 2 && sent[0].url == "http://127.0.0.1:11434/api/pull" && sent[0].json == .Some("{\"model\":\"m\",\"stream\":true}")
+        }
+    }
+}
+
+test "what came of a model is the sum of its parts" {
+    provide { std.sys.Process.Test, focus.http.Http.Written(ollama()) } {
+        let .Some(embedder) = focus.ai.Embedder.local("http://localhost:1234", "m") else { fail NotFound {} }
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let _ = fetch(embedder, stop) { _ => }
+        let seen: Vec<Came> = []
+        assert fetch(embedder, stop) { came => seen.push(came) } == .Done
+        assert seen[seen.len() - 1] == Came { done: 310, total: 350 }
+        assert fetch(embedder, stop) { _ => } is .Failed { .. }
+        stop.cancel()
+        assert fetch(embedder, stop) { _ => } == .Stopped
+        assert fetch_url(embedder.base_url()) == "http://localhost:1234/api/pull"
+    }
+}

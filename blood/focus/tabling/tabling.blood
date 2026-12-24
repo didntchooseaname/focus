@@ -1,0 +1,213 @@
+namespace focus.tabling
+
+pub struct Tabling {
+    priv wire: focus.wire.Wire<Order, News>
+    priv seats: std.sync.Shared<std.sync.Mutex<Seats>>
+    priv asked: std.sync.Atomic<u64>
+}
+
+priv struct Seats {
+    priv last: Map<u64, u64> = Map.new()
+    priv at_work: Option<Work> = .None
+}
+
+priv struct Work {
+    priv seat: u64
+    priv stop: std.tasks.CancelSource
+}
+
+@derive(Eq, Show)
+pub struct Question {
+    pub seat: u64
+    pub of: Origin
+    pub has: Option<Known> = .None
+    pub view_: Which = .At(0)
+    pub words: str = ""
+    pub shown_in: Option<str> = .None
+    pub types: Map<str, focus.core.PropertyType> = Map.new()
+}
+
+@derive(Eq, Show)
+pub enum Origin {
+    File(str)
+    Named(str)
+    Written(str)
+}
+
+@derive(Eq, Show)
+pub struct Known {
+    pub text: str
+    pub base: focus.bases.Base
+}
+
+@derive(Eq, Show)
+pub enum Which {
+    At(u64)
+    Named(str)
+}
+
+pub struct Answer {
+    pub seat: u64
+    pub number: u64
+    pub path: Option<str> = .None
+    pub read: Option<Known>
+    pub at: u64
+    pub made: Result<focus.bases.Table, focus.bases.BaseError>
+}
+
+pub enum News { Table(Answer) }
+
+priv enum Order {
+    Vault(Place)
+    Make { number: u64, question: Question }
+}
+
+priv struct Place {
+    priv index: focus.index.Index
+    priv root: str
+}
+
+pub fn Tabling.new() -> Tabling needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Tabling { wire: focus.wire.Wire.new()?, seats: std.sync.Shared.new_mutex(Seats {}), asked: std.sync.Atomic.new(0) }
+}
+
+pub fn Tabling.release(move t: Tabling) needs { std.os.Libc } {
+    let Tabling { wire, seats, .. } = move t
+    wire.release({ move order => drop_order(order) }, { move _ => () })
+    seats.release_mutex_with { move left =>
+        let Seats { at_work, .. } = move left
+        if move at_work is .Some(work) { drop_work(work) }
+    }
+}
+
+priv fn drop_order(move order: Order) { if move order is .Vault(place) { drop_place(place) } }
+
+priv fn drop_place(move place: Place) {
+    let Place { index, .. } = move place
+    index.release()
+}
+
+priv fn drop_work(move work: Work) {
+    let Work { stop, .. } = move work
+    stop.close()
+}
+
+pub fn Tabling.descriptor(t: Tabling) -> i32 { t.wire.descriptor() }
+
+pub fn Tabling.news(t: Tabling) -> Vec<News> needs { std.os.Libc } { t.wire.heard() }
+
+pub fn Tabling.open(t: Tabling, move index: focus.index.Index, root: str) {
+    t.wire.ask(.Vault(Place { index, root: root.clone() }), { move order => drop_order(order) })
+}
+
+pub fn Tabling.ask(t: Tabling, move question: Question) -> u64 {
+    let number = t.asked.fetch_add(1, .Relaxed) + 1
+    turn(t, question.seat, .Some(number))
+    t.wire.ask(.Make { number, question }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Tabling.leave(t: Tabling, seat: u64) { turn(t, seat, .None) }
+
+priv fn turn(t: Tabling, seat: u64, number: Option<u64>) {
+    t.seats.with_mutex { mut seats =>
+        if number is .Some(last) { let _ = seats.last.insert(seat, last) } else { let _ = seats.last.remove(seat) }
+        if seats.at_work is .Some(work) && work.seat == seat { work.stop.cancel() }
+    }
+}
+
+pub fn Tabling.close(t: Tabling) {
+    t.seats.with_mutex { mut seats =>
+        seats.last = Map.new()
+        if seats.at_work is .Some(work) { work.stop.cancel() }
+    }
+    t.wire.close()
+}
+
+pub fn Tabling.serve(t: Tabling) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let place: Option<Place> = .None
+    while move t.wire.next() is .Some(order) {
+        match move order {
+            .Vault(other) => if move std.mem.replace(mut place, .Some(other)) is .Some(last) { drop_place(last) }
+            .Make { number, question } => if place is .Some(known) { answer(t, known, number, question) }
+        }
+    }
+    if move place is .Some(last) { drop_place(last) }
+}
+
+priv fn answer(t: Tabling, place: Place, number: u64, question: Question) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    let is_wanted = t.seats.with_mutex { mut seats =>
+        if seats.last.get_cloned(question.seat) != .Some(number) { return false }
+        take_work(mut seats, .Some(Work { seat: question.seat, stop: stop.share() }))
+        true
+    }
+    if is_wanted {
+        let reader = place.index.reader()
+        defer reader.release()
+        let path = file_of(reader, question)
+        let (read, at, made) = made_of(reader, place.root, question, path, stop)
+        t.seats.with_mutex { mut seats => take_work(mut seats, .None) }
+        if !stop.is_cancelled() {
+            match move made {
+                .Ok(.Some(table)) => tell(t, Answer { seat: question.seat, number, path, read, at, made: .Ok(table) })
+                .Ok(.None) => ()
+                .Err(error) => tell(t, Answer { seat: question.seat, number, path, read, at, made: .Err(error) })
+            }
+        }
+    }
+    stop.close()
+}
+
+priv fn take_work(mut seats: Seats, move next: Option<Work>) { if move std.mem.replace(mut seats.at_work, move next) is .Some(last) { drop_work(last) } }
+
+priv fn tell(t: Tabling, move answer: Answer) needs { std.os.Libc } { t.wire.tell(.Table(answer), { move _ => () }) }
+
+priv fn file_of(reader: focus.core.Reader, question: Question) -> Option<str> {
+    match question.of {
+        .File(path) => .Some(path.clone())
+        .Named(name) => {
+            let from = question.shown_in ?? ""
+            reader.read { s =>
+                let .File(file) = (if s.note_at(from) is .Some(note) { s.resolve(note, name) } else { s.resolve_from_root(name) }) else { return .None }
+                .Some(s.file_path(file).to_owned())
+            }
+        }
+        .Written(_) => .None
+    }
+}
+
+priv fn made_of(reader: focus.core.Reader, root: str, question: Question, path: Option<str>, stop: std.tasks.CancelSource) -> (Option<Known>, u64, Result<Option<focus.bases.Table>, focus.bases.BaseError>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let text = match question.of {
+        .Written(text) => text.clone()
+        .File(name) | .Named(name) => {
+            let .Some(file) = path else { return (.None, 0, .Err(.Missing(name.clone()))) }
+            match (try focus.bases.base_text(root, file)) {
+                .Ok(text) => text
+                .Err(error) => return (.None, 0, .Err(error))
+            }
+        }
+    }
+    let known = match (try known_of(question, text)) {
+        .Ok(known) => known
+        .Err(error) => return (.None, 0, .Err(error))
+    }
+    let found: Result<u64, focus.bases.BaseError> = match question.view_ {
+        .At(at) => if known.base.views.is_empty() { .Err(.NoView) } else { .Ok(std.num.min(at, known.base.views.len() - 1)) }
+        .Named(name) => try known.base.view_named(.Some(name.clone()))
+    }
+    let at = match found {
+        .Ok(at) => at
+        .Err(error) => return (.Some(known), 0, .Err(error))
+    }
+    let request = focus.bases.Request { view_at: at, shown_in: question.shown_in.clone(), now: focus.bases.Moment.from_time(std.sys.Clock.wall()), words: question.words.clone(), types: question.types.clone() }
+    let made = provide { focus.bases.Births.OnDisk(root) } { reader.read { s => (try known.base.table(s, request, stop)) } }
+    (.Some(known), at, made)
+}
+
+priv fn known_of(question: Question, text: str) -> Known fails { focus.bases.BaseError } {
+    if question.has is .Some(known) && known.text == text { return known.clone() }
+    Known { base: focus.bases.Base.parse(text)?, text: text.clone() }
+}

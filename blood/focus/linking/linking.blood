@@ -1,0 +1,164 @@
+namespace focus.linking
+
+pub struct Linking {
+    priv wire: focus.wire.Wire<Order, News>
+    priv hunts: std.sync.Channel<Hunt>
+    priv last: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
+    priv asked: std.sync.Atomic<u64>
+}
+
+pub enum News {
+    Around { number: u64, around: Option<Around> }
+    Mentioned { number: u64, mentions: Mentions }
+    Broken { number: u64, lost: Vec<Lost> }
+    Renaming { number: u64, report: Result<focus.core.BulkReport, focus.core.VaultError> }
+}
+
+priv enum Order {
+    Vault(focus.index.Index)
+    Around { number: u64, note: focus.core.NoteId }
+    Broken { number: u64, without: str }
+    Renaming { number: u64, from: str, to: str }
+}
+
+priv enum Hunt {
+    Vault(focus.index.Index)
+    Look { number: u64, note: focus.core.NoteId, stop: std.tasks.CancelSource }
+}
+
+pub fn Linking.new() -> Linking needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Linking { wire: focus.wire.Wire.new()?, hunts: std.sync.Channel.new(0), last: std.sync.Shared.new_mutex(Option<std.tasks.CancelSource>.None), asked: std.sync.Atomic.new(0) }
+}
+
+pub fn Linking.release(move l: Linking) needs { std.os.Libc } {
+    let Linking { wire, hunts, last, .. } = move l
+    hunts.close_drain { move hunt => drop_hunt(hunt) }
+    wire.release({ move order => drop_order(order) }, { move _ => () })
+    last.release_mutex_with { move left => if move left is .Some(stop) { stop.close() } }
+}
+
+priv fn drop_order(move order: Order) { if move order is .Vault(index) { index.release() } }
+
+priv fn drop_hunt(move hunt: Hunt) {
+    match move hunt {
+        .Vault(index) => index.release()
+        .Look { stop, .. } => stop.close()
+    }
+}
+
+pub fn Linking.descriptor(l: Linking) -> i32 { l.wire.descriptor() }
+
+pub fn Linking.news(l: Linking) -> Vec<News> needs { std.os.Libc } { l.wire.heard() }
+
+pub fn Linking.open(l: Linking, move index: focus.index.Index) {
+    hand(l, .Vault(index.share()))
+    l.wire.ask(.Vault(index), { move order => drop_order(order) })
+}
+
+pub fn Linking.around(l: Linking, note: focus.core.NoteId) -> u64 {
+    let number = next_number(l)
+    l.wire.ask(.Around { number, note }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Linking.broken(l: Linking, without: str) -> u64 {
+    let number = next_number(l)
+    l.wire.ask(.Broken { number, without: without.clone() }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Linking.renaming(l: Linking, from: str, to: str) -> u64 {
+    let number = next_number(l)
+    l.wire.ask(.Renaming { number, from: from.clone(), to: to.clone() }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Linking.mentions(l: Linking, note: focus.core.NoteId) -> u64 {
+    let number = next_number(l)
+    let stop = std.tasks.CancelSource.new()
+    turn(l, .Some(stop.share()))
+    hand(l, .Look { number, note, stop })
+    number
+}
+
+priv fn next_number(l: Linking) -> u64 { l.asked.fetch_add(1, .Relaxed) + 1 }
+
+priv fn turn(l: Linking, move next: Option<std.tasks.CancelSource>) {
+    let before = l.last.with_mutex { mut last => std.mem.replace(mut last, move next) }
+    if move before is .Some(stop) {
+        stop.cancel()
+        stop.close()
+    }
+}
+
+priv fn hand(l: Linking, move hunt: Hunt) {
+    match move l.hunts.try_send(hunt) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_hunt(item)
+    }
+}
+
+pub fn Linking.close(l: Linking) {
+    turn(l, .None)
+    l.hunts.close()
+    l.wire.close()
+}
+
+pub fn Linking.serve(l: Linking) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let hunter = fork { hunt(l) }
+        defer hunter.join_ok()
+        read_on(l)
+    }
+}
+
+priv fn read_on(l: Linking) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let index: Option<focus.index.Index> = .None
+    let names: Option<Names> = .None
+    while move l.wire.next() is .Some(first) {
+        let (around_what, broken_without): (Option<(u64, focus.core.NoteId)>, Option<(u64, str)>) = (.None, .None)
+        let new_name: Option<(u64, str, str)> = .None
+        let next: Option<Order> = .Some(first)
+        while move next is .Some(order) {
+            match move order {
+                .Vault(other) => {
+                    names = .None
+                    if move std.mem.replace(mut index, .Some(other)) is .Some(last) { last.release() }
+                }
+                .Around { number, note } => around_what = .Some((number, note))
+                .Broken { number, without } => broken_without = .Some((number, without))
+                .Renaming { number, from, to } => new_name = .Some((number, from, to))
+            }
+            next = l.wire.waiting()
+        }
+        if index is .Some(known) {
+            let reader = known.reader()
+            defer reader.release()
+            if around_what is .Some((number, note)) { tell(l, .Around { number, around: around(reader, mut names, note) }) }
+            if broken_without is .Some((number, without)) { tell(l, .Broken { number, lost: lost_of(reader, mut names, reader.read { s => s.broken_targets(without) }) }) }
+            if new_name is .Some((number, from, to)) { tell(l, .Renaming { number, report: try reader.preview_rename_tag(from, to) }) }
+        }
+    }
+    if move index is .Some(last) { last.release() }
+}
+
+priv fn hunt(l: Linking) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let index: Option<focus.index.Index> = .None
+    loop {
+        let hunt = l.hunts.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match move hunt {
+            .Vault(other) => if move std.mem.replace(mut index, .Some(other)) is .Some(last) { last.release() }
+            .Look { number, note, stop } => {
+                if index is .Some(known) && !stop.is_cancelled() {
+                    known.catch_up()
+                    let found = mentions(known, note, stop.token())
+                    if !stop.is_cancelled() { tell(l, .Mentioned { number, mentions: found }) }
+                }
+                stop.close()
+            }
+        }
+    }
+    if move index is .Some(last) { last.release() }
+}
+
+priv fn tell(l: Linking, move news: News) needs { std.os.Libc } { l.wire.tell(news, { move _ => () }) }

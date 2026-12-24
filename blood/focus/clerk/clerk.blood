@@ -1,0 +1,202 @@
+namespace focus.clerk
+
+pub struct Clerk {
+    priv wire: focus.wire.Wire<Errand, Told>
+    priv papers: std.sync.Channel<Paper>
+    priv trials: std.sync.Channel<Trial>
+    priv stops: std.sync.Channel<Stop>
+    priv root: Shared<Mutex<Option<str>>>
+    priv term: std.sync.Atomic<u64>
+}
+
+priv struct Told { priv term: Option<u64>, priv news: News }
+
+priv linear enum Errand {
+    Look(focus.ai.Secret)
+    Keep(Typed)
+    Forget(focus.ai.Secret)
+    Move { from: focus.ai.Secret, to: focus.ai.Secret }
+    Try(Trial)
+}
+
+priv linear struct Trial { priv question: Question, priv term: Option<u64>, priv stop: std.tasks.CancelSource }
+
+priv enum Question {
+    Provider(focus.ai.Config)
+    Server(focus.ai.McpServer.Config)
+    Repository { sync: focus.settings.Sync, token: Option<std.Redacted<str>> = .None }
+    Creation { sync: focus.settings.Sync, token: Option<std.Redacted<str>> = .None }
+    Folder(str)
+    Vault(str)
+}
+
+@derive(Eq)
+priv enum Matter {
+    Provider
+    Repository
+    Folder
+    Vault
+    Server(str)
+}
+
+priv fn Matter.is_of_vault(m: Matter) -> bool { m is .Repository | .Folder }
+
+priv linear struct Stop { priv matter: Matter, priv source: std.tasks.CancelSource }
+
+pub fn Clerk.new() -> Clerk needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Clerk {
+        wire: focus.wire.Wire.new()?, papers: std.sync.Channel.new(0), trials: std.sync.Channel.new(0), stops: std.sync.Channel.new(0)
+        root: Shared.new_mutex<Option<str>>(.None), term: std.sync.Atomic.new(0)
+    }
+}
+
+pub fn Clerk.release(move c: Clerk) needs { std.os.Libc } {
+    let Clerk { wire, papers, trials, stops, root, .. } = move c
+    wire.release({ move errand => drop_errand(errand) }, { move _ => })
+    papers.close_drain { move _ => }
+    trials.close_drain { move trial => drop_trial(trial) }
+    stops.close_drain { move stop => stop.end() }
+    root.release_mutex()
+}
+
+priv fn drop_errand(move errand: Errand) {
+    match move errand {
+        .Try(trial) => drop_trial(trial)
+        .Look(_) | .Keep(_) | .Forget(_) | .Move { .. } => ()
+    }
+}
+
+priv fn drop_trial(move trial: Trial) {
+    let Trial { stop, .. } = move trial
+    stop.close()
+}
+
+priv fn Stop.end(move s: Stop) {
+    let Stop { source, .. } = move s
+    source.cancel()
+    source.close()
+}
+
+pub fn Clerk.descriptor(c: Clerk) -> i32 { c.wire.descriptor() }
+
+pub fn Clerk.news(c: Clerk) -> Vec<News> needs { std.os.Libc } {
+    let term = c.term.load(.Acquire)
+    let out: Vec<News> = []
+    for told in move c.wire.heard() { if told.term is .None || told.term == .Some(term) { out.push(told.news) } }
+    out
+}
+
+pub fn Clerk.look(c: Clerk, secret: focus.ai.Secret) { c.ask(.Look(secret.clone())) }
+
+pub fn Clerk.keep(c: Clerk, move typed: Typed) { c.ask(.Keep(typed)) }
+
+pub fn Clerk.forget(c: Clerk, secret: focus.ai.Secret) { c.ask(.Forget(secret.clone())) }
+
+pub fn Clerk.move_secret(c: Clerk, from: focus.ai.Secret, to: focus.ai.Secret) { c.ask(.Move { from: from.clone(), to: to.clone() }) }
+
+pub fn Clerk.try_provider(c: Clerk, endpoint: focus.settings.Endpoint) {
+    let start = focus.ai.Config.for_provider(endpoint.provider, .None)
+    c.put(.Provider, .Provider(focus.ai.Config { base_url: endpoint.address(), timeout: PATIENCE, ..start }))
+}
+
+pub fn Clerk.try_server(c: Clerk, server: focus.ai.McpServer.Config) { c.put(.Server(server.name.clone()), .Server(server.clone())) }
+
+pub fn Clerk.try_repository(c: Clerk, sync: focus.settings.Sync) { c.put(.Repository, .Repository { sync: sync.clone() }) }
+
+pub fn Clerk.create_repository(c: Clerk, sync: focus.settings.Sync) { c.put(.Repository, .Creation { sync: sync.clone() }) }
+
+pub fn Clerk.survey(c: Clerk, root: Option<str>) {
+    let last = c.root.with_mutex { mut held => std.mem.replace(mut held, root.clone()) }
+    if last != root {
+        let _ = c.term.fetch_add(1, .AcqRel)
+        c.end_all { matter => matter.is_of_vault() }
+    }
+    c.file(.Survey(root.clone()))
+    if root is .Some(folder) { c.put(.Folder, .Folder(folder.clone())) }
+}
+
+pub fn Clerk.look_over(c: Clerk, root: str) { c.put(.Vault, .Vault(root.clone())) }
+
+pub fn Clerk.install_skill(c: Clerk) { c.file(.Skill) }
+
+pub fn Clerk.write_agents(c: Clerk, root: str) { c.file(.Agents(root.clone())) }
+
+pub fn Clerk.empty_conversations(c: Clerk, folder: str) { c.file(.Conversations(folder.clone())) }
+
+pub fn Clerk.export_settings(c: Clerk, path: str, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>) {
+    c.file(.Export { path: path.clone(), settings: settings.clone(), vault: vault.clone() })
+}
+
+pub fn Clerk.import_settings(c: Clerk, path: str) { c.file(.Import(path.clone())) }
+
+pub fn Clerk.export_actions(c: Clerk, path: str, actions: [focus.ai.Template]) { c.file(.ExportActions { path: path.clone(), actions: actions.to_vec() }) }
+
+pub fn Clerk.import_actions(c: Clerk, path: str) { c.file(.ImportActions(path.clone())) }
+
+pub fn Clerk.write_text(c: Clerk, path: str, text: str) { c.file(.Private { path: path.clone(), text: text.clone() }) }
+
+pub fn Clerk.close(c: Clerk) {
+    c.wire.close()
+    c.papers.close()
+    c.end_all { _ => true }
+}
+
+priv fn Clerk.ask(c: Clerk, move errand: Errand) { c.wire.ask(errand, { move left => drop_errand(left) }) }
+
+priv fn Clerk.file(c: Clerk, move writing: Writing) { let _ = c.papers.try_send(Paper { writing, term: c.term.load(.Acquire) }) }
+
+priv fn Clerk.end_all(c: Clerk, goes: Matter -> bool) {
+    for _ in 0..c.stops.len() {
+        let .Ok(held) = move c.stops.try_recv() else { break }
+        if goes(held.matter) { held.end() } else { c.hold(held) }
+    }
+}
+
+priv fn Clerk.put(c: Clerk, matter: Matter, move question: Question) {
+    let source = std.tasks.CancelSource.new()
+    let stop = source.share()
+    c.end_all { other => other == matter }
+    let term: Option<u64> = if matter.is_of_vault() { .Some(c.term.load(.Acquire)) } else { .None }
+    let needs_secret = !(question is .Folder(_) | .Vault(_))
+    let trial = Trial { question, term, stop }
+    if c.papers.is_closed() {
+        drop_trial(trial)
+        source.close()
+        return
+    }
+    c.hold(Stop { matter: matter.clone(), source })
+    if needs_secret { c.ask(.Try(trial)) } else { hand_on(c, trial) }
+}
+
+priv fn Clerk.hold(c: Clerk, move stop: Stop) { if move c.stops.try_send(stop) is .Err(.Full { item } | .Closed { item }) { item.end() } }
+
+pub fn Clerk.serve(c: Clerk)
+    needs { focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    provide { focus.http.Http.Curl(focus.http.curl_environment()) } { work(c) }
+}
+
+priv fn work(c: Clerk)
+    needs { focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let writer = fork { write_papers(c) }
+        let first = fork { try_all(c) }
+        let second = fork { try_all(c) }
+        let third = fork { try_all(c) }
+        let fourth = fork { try_all(c) }
+        defer {
+            writer.join_ok()
+            first.join_ok()
+            second.join_ok()
+            third.join_ok()
+            fourth.join_ok()
+        }
+        keep_secrets(c)
+        c.trials.close()
+    }
+}
+
+priv fn tell(c: Clerk, move news: News) needs { std.os.Libc } { tell_of(c, .None, news) }
+
+priv fn tell_of(c: Clerk, term: Option<u64>, move news: News) needs { std.os.Libc } { c.wire.tell(Told { term, news }, { move _ => }) }

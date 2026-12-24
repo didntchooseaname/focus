@@ -1,0 +1,121 @@
+namespace focus.operating
+
+@derive(Eq, Show)
+pub struct Command { pub path: str, pub title: str, pub snippet: focus.ops.Snippet }
+
+pub const MOST_COMMANDS: u64 = 300
+
+priv enum Chore {
+    Vault { reader: focus.core.Reader, folders: Vec<str> }
+    CatchUp
+    Find(Question)
+}
+
+priv struct Question { priv number: u64, priv words: Vec<str>, priv context: Option<focus.ops.Context> }
+
+priv struct Shelf {
+    priv modified: std.time.Timestamp
+    priv size: u64
+    priv title: str
+    priv snippets: Vec<focus.ops.Snippet>
+}
+
+priv struct Library {
+    priv folders: Vec<str>
+    priv shelves: Map<str, Shelf> = Map.new()
+}
+
+priv fn drop_chore(move chore: Chore) { if move chore is .Vault { reader, .. } { reader.release() } }
+
+priv fn keep_commands(o: Operator) needs { std.os.Libc, std.sys.Fs } {
+    let snippets = focus.ops.SnippetReader.new() catch {
+        regex.Refused { why, .. } => {
+            tell(o, .NoCommands(why.clone()))
+            return
+        }
+    }
+    loop {
+        let chore = o.chores.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let following: Option<Chore> = .Some(chore)
+        while move following is .Some(next) {
+            following = match move next {
+                .Vault { reader, folders } => {
+                    let left = with_vault(o, snippets, reader, folders)
+                    reader.release()
+                    left
+                }
+                .Find(question) => {
+                    tell(o, .CommandsFound { number: question.number, found: [] })
+                    .None
+                }
+                .CatchUp => .None
+            }
+        }
+    }
+}
+
+priv fn with_vault(o: Operator, snippets: focus.ops.SnippetReader, reader: focus.core.Reader, folders: Vec<str>) -> Option<Chore> needs { std.os.Libc, std.sys.Fs } {
+    let library = Library { folders: folders.clone() }
+    library.catch_up(o, snippets, reader)
+    loop {
+        let chore = o.chores.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+        let asked: Option<Question> = .None
+        let stale = false
+        loop {
+            match move chore {
+                .Vault { reader: other, folders: places } => return .Some(.Vault { reader: other, folders: places })
+                .CatchUp => stale = true
+                .Find(question) => asked = .Some(question)
+            }
+            if move o.chores.try_recv() is .Ok(following) { chore = following } else { break }
+        }
+        if stale { library.catch_up(o, snippets, reader) }
+        if asked is .Some(question) { tell(o, .CommandsFound { number: question.number, found: library.find(question) }) }
+    }
+}
+
+priv fn Library.catch_up(mut l: Library, o: Operator, snippets: focus.ops.SnippetReader, reader: focus.core.Reader) needs { std.os.Libc, std.sys.Fs } {
+    let folders = l.folders.clone()
+    let notes = reader.read { s => [note for id in s.notes() if s.note(id) is .Some(note) && is_in(note.path, folders)] }
+    let last = std.mem.take(mut l.shelves)
+    let count: u64 = 0
+    for note in notes {
+        if o.chores.is_closed() { return }
+        let kept = last.remove(note.path)
+        let shelf = if kept is .Some(old) && old.modified == note.modified && old.size == note.size {
+            Shelf { title: note.title.clone(), ..old }
+        } else {
+            let text = (try reader.text(note.id)).ok() ?? { continue }
+            Shelf { modified: note.modified, size: note.size, title: note.title.clone(), snippets: snippets.snippets_in(text) }
+        }
+        count += shelf.snippets.len()
+        l.shelves.insert(note.path.clone(), shelf)
+    }
+    tell(o, .CommandsRead(count))
+}
+
+priv fn is_in(path: str, folders: Vec<str>) -> bool { folders.is_empty() || folders.any { folder => std.path.is_under_in(.Posix, path, folder) } }
+
+priv fn Library.find(l: Library, question: Question) -> Vec<Command> {
+    let paths = l.shelves.keys()
+    std.slice.sort_by(mut paths) { a, b => a.cmp(b) }
+    let found: Vec<(u32, Command)> = []
+    for path in paths {
+        let .Some(shelf) = l.shelves.get_view(path) else { continue }
+        for snippet in shelf.snippets {
+            let score = score_of(snippet, question) ?? { continue }
+            found.push((score, Command { path: path.clone(), title: shelf.title.clone(), snippet: snippet.clone() }))
+        }
+    }
+    std.slice.sort_by(mut found) { a, b => b.0.cmp(a.0) }
+    found.truncate(MOST_COMMANDS)
+    [one.1.clone() for one in found]
+}
+
+priv fn score_of(snippet: focus.ops.Snippet, question: Question) -> Option<u32> {
+    let .Some(context) = question.context else { return snippet.score(question.words) }
+    if snippet.variables.is_empty() || question.words.is_empty() { return snippet.score(question.words) }
+    let both = snippet.clone()
+    both.command = "${snippet.command}\n${focus.ops.substitute(snippet.command, context, .Hidden).text}"
+    both.score(question.words)
+}

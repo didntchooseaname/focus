@@ -1,0 +1,121 @@
+namespace focus.versions
+
+pub struct Versions {
+    priv wire: focus.wire.Wire<Order, News>
+    priv asked: std.sync.Atomic<u64>
+}
+
+pub struct Store {
+    pub folder: str
+    pub config: focus.history.Config
+}
+
+pub enum News {
+    Listed { number: u64, shelf: Result<Shelf, Problem> }
+    Compared { number: u64, comparison: Result<Comparison, Problem> }
+}
+
+priv enum Order {
+    Vault { reader: focus.core.Reader, store: Option<Store> }
+    List { number: u64, note: focus.core.NoteId }
+    Compare { number: u64, note: focus.core.NoteId, source: Source }
+}
+
+priv struct Shown {
+    priv reader: focus.core.Reader
+    priv history: Option<focus.history.History>
+}
+
+pub fn Versions.new() -> Versions needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Versions { wire: focus.wire.Wire.new()?, asked: std.sync.Atomic.new(0) }
+}
+
+pub fn Versions.release(move v: Versions) needs { std.os.Libc } {
+    let Versions { wire, .. } = move v
+    wire.release({ move order => drop_order(order) }, { move _ => () })
+}
+
+priv fn drop_order(move order: Order) { if move order is .Vault { reader, .. } { reader.release() } }
+
+pub fn Versions.descriptor(v: Versions) -> i32 { v.wire.descriptor() }
+
+pub fn Versions.news(v: Versions) -> Vec<News> needs { std.os.Libc } { v.wire.heard() }
+
+pub fn Versions.open(v: Versions, move reader: focus.core.Reader, move store: Option<Store>) {
+    v.wire.ask(.Vault { reader, store }, { move order => drop_order(order) })
+}
+
+pub fn Versions.list(v: Versions, note: focus.core.NoteId) -> u64 {
+    let number = v.asked.fetch_add(1, .Relaxed) + 1
+    v.wire.ask(.List { number, note }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Versions.compare(v: Versions, note: focus.core.NoteId, source: Source) -> u64 {
+    let number = v.asked.fetch_add(1, .Relaxed) + 1
+    v.wire.ask(.Compare { number, note, source: source.clone() }, { move order => drop_order(order) })
+    number
+}
+
+pub fn Versions.close(v: Versions) { v.wire.close() }
+
+pub fn Versions.serve(v: Versions) needs { std.os.Libc, std.sys.Fs } {
+    let shown: Option<Shown> = .None
+    while move v.wire.next() is .Some(first) {
+        let (list, compare): (Option<(u64, focus.core.NoteId)>, Option<(u64, focus.core.NoteId, Source)>) = (.None, .None)
+        let next: Option<Order> = .Some(first)
+        while move next is .Some(order) {
+            match move order {
+                .Vault { reader, store } => {
+                    list = .None
+                    compare = .None
+                    if move std.mem.replace(mut shown, .Some(Shown { reader, history: opened(store) })) is .Some(last) { last.leave() }
+                }
+                .List { number, note } => list = .Some((number, note))
+                .Compare { number, note, source } => compare = .Some((number, note, source))
+            }
+            next = v.wire.waiting()
+        }
+        if shown is .Some(vault) {
+            if list is .Some((number, note)) { v.tell(.Listed { number, shelf: try shelf_of(vault.reader, vault.history, note) }) }
+            if compare is .Some((number, note, source)) { v.tell(.Compared { number, comparison: try vault.compare(note, source) }) }
+        }
+    }
+    if move shown is .Some(last) { last.leave() }
+}
+
+priv fn Versions.tell(v: Versions, move news: News) needs { std.os.Libc } { v.wire.tell(news, { move _ => () }) }
+
+priv fn Shown.leave(move s: Shown) {
+    let Shown { reader, .. } = move s
+    reader.release()
+}
+
+priv fn opened(store: Option<Store>) -> Option<focus.history.History> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(place) = store else { return .None }
+    (try focus.history.History.open(place.folder.clone(), place.config)).ok()
+}
+
+priv fn Shown.compare(s: Shown, note: focus.core.NoteId, source: Source) -> Comparison needs { std.sys.Fs } fails { Problem } {
+    let now = text_of(s.reader, note)?
+    let then = match source {
+        .Copy { note: copy, .. } => text_of(s.reader, copy)?
+        .Version { id, .. } => {
+            let .Some(kept) = s.history else { fail .Gone }
+            let path = (s.reader.read { it => path_of(it, note) }) ?? fail .NoNote
+            kept.read(path, id) catch {
+                focus.history.VersionError.Unknown(_) => fail .Gone
+                focus.history.VersionError.Damaged(_) => fail .Damaged
+                std.sys.IoError { kind, path } => fail .Unread(std.sys.io(kind, path))
+            }
+        }
+    }
+    Comparison.of(note, source, now, then)
+}
+
+priv fn text_of(reader: focus.core.Reader, note: focus.core.NoteId) -> str needs { std.sys.Fs } fails { Problem } {
+    reader.text(note) catch {
+        focus.core.VaultError.UnknownNote(_) => fail .NoNote
+        why => fail .NoText(why)
+    }
+}

@@ -1,0 +1,75 @@
+namespace focus.transfer
+
+priv fn answer(p: Porter, number: u64) -> (Option<Told>, u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let stages: u64 = 0
+    for _ in 0..1_000 {
+        let last: Option<Told> = .None
+        for news in move p.news() {
+            let News { number: about, what } = move news
+            if about != number { continue }
+            if what is .Reached(_) { stages += 1 } else { last = .Some(what) }
+        }
+        if last is .Some(_) { return (last, stages) }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+    (.None, stages)
+}
+
+priv fn opened(desk: focus.desk.Desk, path: str) -> focus.core.Reader needs { std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let reader: Option<focus.core.Reader> = .None
+        for news in move desk.news() {
+            match move news {
+                .Opened(one) => if move std.mem.replace(mut reader, .Some(one)) is .Some(before) { before.release() }
+                other => other.release()
+            }
+        }
+        if move reader is .Some(one) {
+            while (one.read { s => s.note_at(path) }) is .None { let _ = (try std.tasks.sleep(std.time.millis(5))).ok() }
+            return one
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(5))).ok()
+    }
+}
+
+test "a window sends notes out and brings files in without waiting" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("porter")?
+        defer temp.close_quiet()
+        let places = Places { vault: temp.join("v")?, cache: temp.join("cache")?, faces: temp.join("fonts")? }
+        for (path, text) in [("${places.vault}/a.md", "![[p.png]]"), ("${places.vault}/p.png", "1"), (temp.join("in/b.md")?, "[[a]]")] { put_file(path, text)? }
+        let desk = focus.desk.Desk.new()?
+        defer desk.release()
+        let p = Porter.new()?
+        defer p.release()
+        let (none, coming) = (temp.join("none.zip")?, temp.join("in")?)
+        let out = Shipment { extent: .Vault, folder: temp.join("out")?, look: bare(.Beside) }
+        scope {
+            let keeper = fork { desk.serve() }
+            let task = fork { provide { std.sys.Env.Snapshot } { p.serve { move import => try desk.take_in(import) } } }
+            desk.ask(.Open(focus.desk.Opening { root: places.vault.clone(), options: focus.core.VaultOptions {} }))
+            let r = opened(desk, "a.md")
+            p.open(r.share(), places)
+            let (sent, stages) = answer(p, p.export(out))
+            assert sent is .Some(.Sent(.Ok(shipped))) && shipped.notes == 1 && shipped.files == 2 && stages >= 2
+            let unwanted = p.export(out)
+            p.halt(unwanted)
+            assert answer(p, unwanted).0 is .Some(.Sent(.Err(.Stopped)))
+            let note = r.read { s => s.note_at("a.md") } ?? focus.core.NoteId { raw: 9 }
+            assert answer(p, p.copy_note(note, .Markdown)).0 is .Some(.Copied(.Ok(text))) && text == "![p.png](p.png)"
+            assert answer(p, p.look(none, "")).0 is .Some(.Looked(.Err(.Source(.Unread(_)))))
+            assert answer(p, p.bring("")).0 is .Some(.Brought(.Err(.Nothing)))
+            assert answer(p, p.look(coming, "")).0 is .Some(.Looked(.Ok(preview))) && preview.path == "in"
+            assert answer(p, p.aim("New")).0 is .Some(.Looked(.Ok(preview))) && preview.path == "New/in"
+            assert answer(p, p.bring("New")).0 is .Some(.Brought(.Ok(landed))) && landed.path == "New/in" && landed.report.files == 1
+            assert r.read { s => s.note_at("New/in/b.md") } is .Some(_)
+            assert answer(p, p.aim("")).0 is .Some(.Looked(.Err(.Nothing)))
+            assert answer(p, p.plan_tidy(.Vault)).0 is .Some(.Planned(_))
+            r.release()
+            p.close()
+            task.join_ok()
+            desk.close()
+            keeper.join_ok()
+        }
+    }
+}

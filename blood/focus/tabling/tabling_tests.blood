@@ -1,0 +1,110 @@
+namespace focus.tabling
+
+@derive(Copy, Eq, Show)
+priv struct Silence {}
+
+priv const FILES: [(str, str); 4] = [
+    ("Work.base", "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: All\n    order: [file.name, status]\n  - type: table\n    name: Done\n    filters: 'status == \"done\"'\n")
+    ("One.md", "---\nstatus: done\n---\n"), ("Two.md", "---\nstatus: open\n---\n"), ("Three.md", "")
+]
+
+priv fn with_task<R>(ask: (Tabling, str) -> R) -> R
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, focus.core.VaultError }
+{
+    let temp = std.test.TempDir.with_prefix("tabling")?
+    defer temp.close_quiet()
+    for (name, text) in FILES { std.sys.Fs.write("${temp.path()}/$name", std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?
+    defer vault.release()
+    let _ = vault.scan()
+    let t = Tabling.new()?
+    defer t.release()
+    scope {
+        let task = fork { t.serve() }
+        defer {
+            t.close()
+            task.join_ok()
+        }
+        t.open(focus.index.Index.open(vault.reader(), .None), temp.path())
+        ask(t, temp.path())
+    }
+}
+
+priv fn answers(t: Tabling, count: u64) -> Vec<Answer> needs { std.os.Libc, std.sys.Clock } fails { Silence } {
+    let out: Vec<Answer> = []
+    for _ in 0..2000 {
+        for told in move t.news() { if move told is .Table(answer) { out.push(answer) } }
+        if out.len() >= count { return out }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Silence {}
+}
+
+priv fn told(answer: Answer) -> str {
+    match answer.made {
+        .Ok(table) => std.text.join([focus.core.stem(row.file.path).to_owned() for row in table.rows], " ")
+        .Err(error) => error.message()
+    }
+}
+
+priv fn asked(t: Tabling, move question: Question) -> Answer needs { std.os.Libc, std.sys.Clock } fails { Silence } {
+    let number = t.ask(move question)
+    let heard = answers(t, 1)?
+    let answer = (try heard.pop()).ok() ?? fail Silence {}
+    if answer.number != number { fail Silence {} }
+    answer
+}
+
+test "a view of a file is made by its place or its name, and a base that the reader changed is kept" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let heard = (with_task { t, root => try {
+            let first = asked(t, Question { seat: 1, of: .File("Work.base") })?
+            let done = asked(t, Question { seat: 1, of: .File("Work.base"), view_: .Named("Done") })?
+            let known = first.read.clone() ?? fail Silence {}
+            known.base.change(0, .Sort([focus.bases.SortKey { property: "file.name", direction: .Descending }]))
+            let changed = asked(t, Question { seat: 1, of: .File("Work.base"), has: .Some(known.clone()) })?
+            let written = std.bytes.of_str("filters: 'status == \"open\"'\nviews:\n  - type: table\n")
+            if (try std.sys.Fs.write("$root/Work.base", written)) is .Err(_) { fail Silence {} }
+            let theirs = asked(t, Question { seat: 1, of: .File("Work.base"), has: .Some(known), view_: .At(4) })?
+            ["${one.at} ${told(one)}" for one in [first, done, changed, theirs]]
+        } }?)?
+        assert heard == ["0 One Three Two", "1 One", "0 Two Three One", "0 Two"]
+    }
+}
+
+test "why there is no table is told with what can still be shown" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let heard = (with_task { t, _root => try {
+            [
+                asked(t, Question { seat: 1, of: .File("Gone.base") })?
+                asked(t, Question { seat: 1, of: .File("Work.base"), view_: .Named("Nothing") })?
+                asked(t, Question { seat: 1, of: .Written("views: 3\n") })?
+                asked(t, Question { seat: 1, of: .Named("gone.base"), shown_in: .Some("One.md") })?
+                asked(t, Question { seat: 1, of: .Named("work.base"), shown_in: .Some("One.md") })?
+            ].to_vec()
+        } }?)?
+        assert heard[0].read is .None && heard[0].made is .Err(.Unreadable { .. })
+        assert heard[1].made is .Err(.NoView) && heard[1].read is .Some(known) && known.base.views.len() == 2
+        assert heard[2].read is .None && heard[2].made is .Err(_)
+        assert heard[3].made is .Err(.Missing(_)) && heard[3].path is .None && heard[4].made is .Ok(_) && heard[4].path == .Some("Work.base")
+    }
+}
+
+test "each seat gets the answer to its last question, and one that left gets none" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let (heard, last, other) = (with_task { t, _root => try {
+            for _ in 0..20 { let _ = t.ask(Question { seat: 1, of: .File("Work.base") }) }
+            let last = t.ask(Question { seat: 1, of: .File("Work.base"), words: "tw" })
+            let _ = t.ask(Question { seat: 3, of: .File("Work.base") })
+            t.leave(3)
+            let other = t.ask(Question { seat: 2, of: .Written(FILES[0].1), view_: .Named("Done") })
+            let heard: Vec<Answer> = []
+            while heard.is_empty() || heard[heard.len() - 1].number != other { heard.append_move(answers(t, 1)?) }
+            (heard, last, other)
+        } }?)?
+        assert !heard.any({ one => one.seat == 3 })
+        let mine = [one.number for one in heard if one.seat == 1]
+        assert mine[mine.len() - 1] == last && heard[heard.len() - 1].number == other
+        assert told(heard[heard.len() - 1]) == "One"
+    }
+}

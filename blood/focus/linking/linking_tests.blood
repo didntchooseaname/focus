@@ -1,0 +1,135 @@
+namespace focus.linking
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(focus.core.parent_dir(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn note_at(vault: focus.core.Vault, path: str) -> focus.core.NoteId {
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => s.note_at(path) } ?? focus.core.NoteId { raw: 999 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Silence {}
+
+priv fn heard(l: Linking) -> Option<News> needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0..2000 {
+        for told in move l.news() { return .Some(told) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+priv fn opened(files: [(str, str)], root: str) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    for (path, text) in files { put("$root/$path", text)? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn with_tasks<R>(vault: focus.core.Vault, ask: Linking -> Option<R>) -> R needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Silence, std.os.Errno } {
+    let l = Linking.new()?
+    defer l.release()
+    scope {
+        let tasks = fork { l.serve() }
+        defer {
+            l.close()
+            tasks.join_ok()
+        }
+        l.open(focus.index.Index.open(vault.reader(), .None))
+        ask(l) ?? fail Silence {}
+    }
+}
+
+test "what is around a note is told: where it is linked from, where it leads, and what is broken" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("linking")?
+        defer temp.close_quiet()
+        let vault = opened([
+            ("Kerberos.md", "# Kerberos\n[[Tickets]] [[Tickets#Golden]] ![[pic.png]] [site](https://example.org) [x](https://example.org) [[#Kerberos]] [[Tikets]] [[10.10.11.6]]")
+            ("Tickets.md", "# Tickets\n- about [[Kerberos|the protocol]] and [[Kerberos]]\n\nmore [[kerberos]]"), ("a 10.md", "[[Kerberos]]"), ("a 9.md", "[[Kerberos]]")
+            ("10.10.11.5.md", ""), ("pic.png", "p"), ("b.canvas", "{\"nodes\":[{\"type\":\"file\",\"file\":\"Kerberos.md\"}]}")
+        ], temp.path())?
+        defer vault.release()
+        let note = note_at(vault, "Kerberos.md")
+        let told = with_tasks(vault) { l =>
+            let _ = l.around(focus.core.NoteId { raw: 999 })
+            let _ = heard(l)?
+            let number = l.around(note)
+            let .Around { number: answered, around: .Some(around) } = heard(l)? else { return .None }
+            if answered != number { return .None }
+            .Some(around)
+        }?
+        assert [source.path.clone() for source in told.from] == ["a 9.md", "a 10.md", "b.canvas", "Tickets.md"]
+        assert told.from[2].lines.is_empty()
+        assert [line.text.clone() for line in told.from[3].lines] == ["about the protocol and Kerberos", "more kerberos"]
+        assert ["${way.name} ${way.links} ${way.missing ?? "-"}" for way in told.to] == ["Tickets 2 Golden", "pic.png 1 -", "https://example.org 2 -"]
+        assert ["${lost.target.name}: ${std.text.join([near.path.clone() for near in lost.near], " ")}" for lost in told.lost] == ["Tikets: Tickets.md", "10.10.11.6: "]
+    }
+}
+
+test "the mentions are told with the words to make links of, and those of a canvas are not" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("linking")?
+        defer temp.close_quiet()
+        let vault = opened([
+            ("Kerberos.md", "---\naliases: [krb]\n---\n"), ("a.md", "# On *KRB*\n\n[[Kerberos]] or Kerberos"), ("b.canvas", "{\"nodes\":[{\"type\":\"text\",\"text\":\"Kerberos\"}]}")
+        ], temp.path())?
+        defer vault.release()
+        let note = note_at(vault, "Kerberos.md")
+        let told = with_tasks(vault) { l =>
+            let number = l.mentions(note)
+            let .Mentioned { number: answered, mentions } = heard(l)? else { return .None }
+            if answered != number { return .None }
+            .Some(mentions)
+        }?
+        assert told.total == 2
+        assert told.extent == .Whole
+        assert told.from.len() == 1
+        assert told.from[0].path == "a.md"
+        assert [place.excerpt.text.clone() for place in told.from[0].places] == ["On KRB", "Kerberos or Kerberos"]
+        let words = [place.words.clone() for place in told.from[0].places]
+        let report = vault.link_words(note, words, focus.core.LinkStyle { markup: .Wiki, path: .Shortest }) { _ => true }?
+        assert report.failed.is_empty()
+        assert std.sys.Fs.read_text("${temp.path()}/a.md")? == "# On *[[Kerberos|KRB]]*\n\n[[Kerberos]] or [[Kerberos]]"
+    }
+}
+
+test "the notes that another name of a tag would change are told, and nothing is written" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("linking")?
+        defer temp.close_quiet()
+        let vault = opened([("a.md", "#red"), ("b.md", "#red/ad and #red"), ("c.md", "#blue")], temp.path())?
+        defer vault.release()
+        let told = with_tasks(vault) { l =>
+            let number = l.renaming("red", "crimson")
+            let .Renaming { number: answered, report: .Ok(report) } = heard(l)? else { return .None }
+            if answered != number { return .None }
+            .Some(report)
+        }?
+        assert [one.path.clone() for one in told.rewritten] == ["a.md", "b.md"] && told.failed.is_empty()
+        assert std.sys.Fs.read_text("${temp.path()}/a.md")? == "#red"
+    }
+}
+
+test "the broken links of the vault are told with what they may have meant" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("linking")?
+        defer temp.close_quiet()
+        let vault = opened([
+            ("Active Directory.md", ""), ("a.md", "[[active-directory]] [[Activ Directory]] [[Zebra]] ![[Shot 1.PNG]]"), ("b.md", "[[Zebra]]"), ("img/shot1.png", "p"), ("templates/t.md", "[[Name]]")
+        ], temp.path())?
+        defer vault.release()
+        let told = with_tasks(vault) { l =>
+            let _ = l.broken("templates")
+            let .Broken { lost, .. } = heard(l)? else { return .None }
+            .Some(lost)
+        }?
+        let lines = ["${lost.target.name} ${lost.places.len()}: ${std.text.join([near.path.clone() for near in lost.near], " ")}" for lost in told]
+        assert lines == ["Zebra 2: ", "Activ Directory 1: Active Directory.md", "active-directory 1: Active Directory.md", "Shot 1.PNG 1: img/shot1.png"]
+        assert told[0].places[1].path == "b.md"
+        assert told[0].places[1].line == 0
+    }
+}

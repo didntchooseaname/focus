@@ -1,0 +1,117 @@
+namespace focus.arriving
+
+@derive(Eq, Show)
+pub enum NotCaptured {
+    Empty
+    TooLong
+    NotText
+    Unread(std.sys.IoError)
+    NoVault
+    Settings(focus.settings.Unreadable)
+    Refused(str)
+    Unanswered(focus.link.Error)
+    Vault(focus.core.VaultError)
+}
+
+pub fn NotCaptured.exit_code(why: NotCaptured) -> u8 {
+    match why {
+        .Empty | .TooLong | .NotText | .Unread(_) | .NoVault => 2
+        .Settings(_) | .Refused(_) | .Unanswered(_) | .Vault(_) => 1
+    }
+}
+
+pub fn capture(source: Source, folders: Option<focus.settings.Folders>, now: std.time.DateTime) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks }
+    fails { NotCaptured }
+{
+    let line = line_from(source)?
+    let .Some(places) = folders else { fail .NoVault }
+    if focus.link.socket_of_launches(places.config) is .Some(socket) {
+        let answer = try focus.link.ask(socket, .Capture(line.clone()))
+        match answer {
+            .Ok(.Written(path)) => return path.clone()
+            .Ok(.Failed(why)) => fail .Refused(why.clone())
+            .Ok(.NoVault) | .Err(.NotOpen) | .Err(.NotPrivate) => ()
+            .Ok(_) => fail .Unanswered(.HungUp)
+            .Err(why) => fail .Unanswered(why.clone())
+        }
+    }
+    write_line(line, places, now)?
+}
+
+priv fn line_from(source: Source) -> str needs { std.sys.Stdio } fails { NotCaptured } {
+    let text = match source {
+        .Words(words) => words.clone()
+        .Input => {
+            let read = try std.sys.Stdio.read_all_bytes(focus.link.MAX_CAPTURE)
+            match move read {
+                .Ok(bytes) => bytes.to_str() catch { std.Malformed { .. } => fail .NotText }
+                .Err(error) if error.kind is .Invalid => fail .TooLong
+                .Err(error) => fail .Unread(error.clone())
+            }
+        }
+    }
+    if text.len() > focus.link.MAX_CAPTURE { fail .TooLong }
+    if text.trim().is_empty() { fail .Empty }
+    text.trim_end().clone()
+}
+
+priv const TRIES: u64 = 3
+
+priv fn write_line(line: str, places: focus.settings.Folders, now: std.time.DateTime) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { NotCaptured }
+{
+    let opened = focus.settings.Settings.open(places)
+    if opened.origin is .Unreadable(why) { fail .Settings(why.clone()) }
+    let settings = opened.settings
+    let root = settings.vaults.last.clone() ?? fail .NoVault
+    if folder_at(root) is .None { fail .NoVault }
+    try {
+        let vault = focus.core.Vault.open(root, vault_options(settings.files))?
+        defer vault.release()
+        if settings.files.history { vault.keep_history(versions_of(settings.files, places, root)) }
+        add_line(mut vault, line, settings.general, now)?
+    } catch { why => fail .Vault(why) }
+}
+
+priv fn versions_of(files: focus.settings.Files, places: focus.settings.Folders, root: str) -> Option<focus.history.History>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    (try focus.history.History.open(places.for_vault(root).history.clone(), versions_kept(files))).ok()
+}
+
+priv fn add_line(mut vault: focus.core.Vault, typed: str, given: focus.settings.General, now: std.time.DateTime) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError }
+{
+    let reader = vault.reader()
+    defer reader.release()
+    let general = with_obsidian(given, reader.obsidian())
+    let days = focus.daily.Days.new(general.daily_folder.text(), general.daily_format.text())
+    let path = capture_path(general, days, now.date)
+    let template = if general.capture_note is .None && general.daily_template is .Some(named) { with_ending(named.text().to_owned()) } else { "" }
+    let _ = vault.refresh(if template.is_empty() { [path.clone()] } else { [path.clone(), template.clone()] })
+    let title = focus.core.stem(path).to_owned()
+    let line = capture_line(general, path, typed, now)
+    let tries: u64 = 1
+    loop {
+        let written = try {
+            if note_in(reader, path) is .Some(note) {
+                let seen = reader.text(note)?
+                let _ = vault.write(note, focus.core.TextChange { seen: seen.clone(), text: focus.daily.appended(seen, line) }, .Edit)?
+            } else {
+                let begins = if note_in(reader, template) is .Some(note) { focus.daily.filled(reader.text(note)?, title, now) } else { "" }
+                let _ = vault.create(path, focus.daily.appended(begins, line))?
+            }
+        }
+        match written {
+            .Ok(_) => return path
+            .Err(.Conflict { .. }) | .Err(.Exists(_)) if tries < TRIES => {
+                tries += 1
+                let _ = vault.refresh([path.clone()])
+            }
+            .Err(why) => fail why.clone()
+        }
+    }
+}
+
+priv fn note_in(reader: focus.core.Reader, path: str) -> Option<focus.core.NoteId> { reader.read { s => s.note_at(path) } }

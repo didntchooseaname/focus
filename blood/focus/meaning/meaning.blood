@@ -1,0 +1,195 @@
+namespace focus.meaning
+
+pub struct Meaning {
+    priv wire: focus.wire.Wire<Question, News>
+    priv chores: std.sync.Channel<Chore>
+    priv desk: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>
+    priv lot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
+    priv last: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
+    priv asked: std.sync.Atomic<u64>
+    priv waiting: std.sync.Atomic<u64>
+    priv unheard: std.sync.Atomic<u64>
+    priv given: std.sync.Shared<std.sync.Mutex<Setup>>
+    priv meter: std.sync.Shared<std.sync.Mutex<Meter>>
+    priv pace: Pace
+}
+
+pub enum News {
+    State(focus.semantic.State)
+    Changed
+    Found { number: u64, found: Vec<focus.semantic.Near> }
+    NotFound { number: u64, failure: focus.semantic.Failure }
+    Account(focus.semantic.Account)
+    Withdrawn { reader: str }
+    NotKept
+}
+
+priv struct Question {
+    priv number: u64
+    priv text: str
+    priv most: u64
+    priv stop: std.tasks.CancelSource
+}
+
+priv enum Chore {
+    Open(Vault)
+    SetUp(Setup)
+    CatchUp
+    TryAgain
+    FetchModel
+    KeyChanged
+    Discard
+}
+
+priv linear struct Vault {
+    priv reader: focus.core.Reader
+    priv root: str
+    priv folder: Option<str>
+}
+
+priv linear struct Desk {
+    priv index: focus.semantic.Index
+    priv reader: focus.core.Reader
+    priv embedder: Option<focus.ai.Embedder>
+    priv cover: Option<Cover>
+}
+
+priv const FILE: str = "meaning.bin"
+
+pub fn Meaning.new() -> Meaning needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } { new_at(Pace {})? }
+
+priv fn new_at(pace: Pace) -> Meaning needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Meaning {
+        wire: focus.wire.Wire.new()?, chores: std.sync.Channel.new(0), desk: std.sync.Shared.new_mutex(Vec.new_linear<Desk>())
+        lot: std.sync.Shared.new_mutex(Option.Some(std.tasks.CancelSource.new())), last: std.sync.Shared.new_mutex(Option<std.tasks.CancelSource>.None)
+        asked: std.sync.Atomic.new(0), waiting: std.sync.Atomic.new(0), unheard: std.sync.Atomic.new(0)
+        given: std.sync.Shared.new_mutex(Setup.Off), meter: std.sync.Shared.new_mutex(Meter {}), pace
+    }
+}
+
+pub fn Meaning.release(move m: Meaning) needs { std.os.Libc } {
+    let Meaning { wire, chores, desk, lot, last, given, meter, .. } = move m
+    chores.close_drain { move chore => drop_chore(chore) }
+    wire.release({ move question => drop_question(question) }, { move _ => () })
+    desk.release_mutex_with { move left => for open in move left { close_desk(open) } }
+    drop_stop(lot)
+    drop_stop(last)
+    given.release_mutex()
+    meter.release_mutex()
+}
+
+priv fn drop_stop(move place: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    place.release_mutex_with { move left => if move left is .Some(stop) { stop.close() } }
+}
+
+priv fn drop_question(move question: Question) {
+    let Question { stop, .. } = move question
+    stop.close()
+}
+
+priv fn drop_chore(move chore: Chore) { if move chore is .Open(vault) { close_vault(vault) } }
+
+priv fn close_vault(move vault: Vault) {
+    let Vault { reader, .. } = move vault
+    reader.release()
+}
+
+priv fn put_desk(m: Meaning, move next: Vec<Desk>) {
+    let before = m.desk.with_mutex { mut open => std.mem.replace(mut open, move next) }
+    for last in move before { close_desk(last) }
+}
+
+priv fn embedder_of(m: Meaning) -> Option<focus.ai.Embedder> {
+    m.desk.with_mutex { open => if open.is_empty() { Option.None } else { open[0].embedder.clone() } }
+}
+
+priv fn close_desk(move desk: Desk) {
+    let Desk { index, reader, .. } = move desk
+    reader.release()
+    let _ = (try index.close()).err()
+}
+
+pub fn Meaning.serve(m: Meaning) needs { Vectors, focus.http.Http, focus.keyring.Keyring, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let keeper = fork { keep(m) }
+        defer keeper.join_ok()
+        seek(m)
+    }
+}
+
+pub fn Meaning.close(m: Meaning) {
+    m.chores.close()
+    turn(m.lot, .None)
+    turn(m.last, .None)
+    m.wire.close()
+}
+
+pub fn Meaning.descriptor(m: Meaning) -> i32 { m.wire.descriptor() }
+
+pub fn Meaning.news(m: Meaning) -> Vec<News> needs { std.os.Libc } { m.wire.heard() }
+
+pub fn Meaning.open(m: Meaning, move reader: focus.core.Reader, root: str, move cache: Option<str>) {
+    let _ = m.unheard.fetch_add(1, .AcqRel)
+    hand(m, .Open(Vault { reader, root: root.clone(), folder: move cache }))
+    stop_both(m)
+}
+
+priv fn stop_both(m: Meaning) {
+    turn(m.lot, .Some(std.tasks.CancelSource.new()))
+    turn(m.last, .None)
+}
+
+pub fn Meaning.set_up(m: Meaning, setup: Setup) {
+    let last = m.given.with_mutex { mut given => std.mem.replace(mut given, setup.clone()) }
+    if last == setup { return }
+    let _ = m.unheard.fetch_add(1, .AcqRel)
+    hand(m, .SetUp(setup.clone()))
+    stop_both(m)
+}
+
+pub fn Meaning.key_changed(m: Meaning) { hand(m, .KeyChanged) }
+
+pub fn Meaning.discard(m: Meaning) {
+    let _ = m.unheard.fetch_add(1, .AcqRel)
+    hand(m, .Discard)
+    stop_both(m)
+}
+
+pub fn Meaning.catch_up(m: Meaning) { hand(m, .CatchUp) }
+
+pub fn Meaning.try_again(m: Meaning) { hand(m, .TryAgain) }
+
+pub fn Meaning.fetch_model(m: Meaning) { hand(m, .FetchModel) }
+
+pub fn Meaning.stop_fetching(m: Meaning) { turn(m.lot, .Some(std.tasks.CancelSource.new())) }
+
+pub fn Meaning.ask(m: Meaning, text: str, most: u64) -> u64 {
+    let number = m.asked.fetch_add(1, .Relaxed) + 1
+    let stop = std.tasks.CancelSource.new()
+    let _ = m.waiting.fetch_add(1, .AcqRel)
+    turn(m.last, .Some(stop.share()))
+    m.wire.ask(Question { number, text: text.clone(), most, stop }, { move question =>
+        let _ = m.waiting.fetch_sub(1, .AcqRel)
+        drop_question(question)
+    })
+    number
+}
+
+pub fn Meaning.cancel(m: Meaning) { turn(m.last, .None) }
+
+priv fn turn(place: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>, move next: Option<std.tasks.CancelSource>) {
+    let before = place.with_mutex { mut last => std.mem.replace(mut last, move next) }
+    if move before is .Some(stop) {
+        stop.cancel()
+        stop.close()
+    }
+}
+
+priv fn hand(m: Meaning, move chore: Chore) {
+    match move m.chores.try_send(chore) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_chore(item)
+    }
+}
+
+priv fn tell(m: Meaning, move news: News) needs { std.os.Libc } { m.wire.tell(news, { move _ => () }) }

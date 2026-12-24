@@ -1,0 +1,260 @@
+namespace focus.chat
+
+priv const SECRET: str = "Pl4inBareSecret"
+
+priv fn reply(deltas: Vec<str>, finish: str) -> focus.http.Reply {
+    let pieces = ["data: {\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n" for delta in deltas]
+    pieces.push("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$finish\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n")
+    pieces.push("data: [DONE]\n\n")
+    focus.http.Reply { pieces }
+}
+
+priv fn says(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("content", text)
+    w.end_object()
+    (move w).finish()
+}
+
+priv fn wants(tool: str, arguments: str) -> focus.http.Reply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tool_calls")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.field_str("id", "c1")
+    w.field_str("type", "function")
+    w.field_object("function") { mut o =>
+        o.field_str("name", tool)
+        o.field_str("arguments", arguments)
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    reply([(move w).finish()], "tool_calls")
+}
+
+priv fn question(text: str) -> Question {
+    let config = focus.ai.Config.for_provider(.Vllm, .None)
+    config.model = .Some("m")
+    Question { conversation: "one", messages: [focus.ai.Message { role: .User, content: text.clone() }], config, max_steps: 4, access: .Write }
+}
+
+priv fn watch(c: Chat, number: u64, decision: Decision) -> Vec<str> needs { std.os.Libc, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    for _ in 0..1000 {
+        for news in c.news() {
+            let .Turn { number: turn, event } = news else { continue }
+            if turn != number { continue }
+            match event {
+                .Hidden(count) => seen.push("hidden $count")
+                .Says(text) => seen.push("says $text")
+                .Thinks(text) => seen.push("thinks $text")
+                .Calls(call) => seen.push("calls ${call.name} ${call.arguments}")
+                .Called { outcome, .. } => seen.push("called $outcome")
+                .Asks { question, about } => {
+                    seen.push(match about { .Write(p) => "asks ${p.tool} ${p.path}", .Server(r) => "asks ${r.server} ${r.arguments}" })
+                    c.decide(question, decision)
+                }
+                .Ends(.Finished { said, .. }) => { seen.push("ends with ${said.len()}"); return seen }
+                .Ends(.Failed(why)) => { seen.push("fails: $why"); return seen }
+                .Ends(.NotSent { why }) => { seen.push("not sent: $why"); return seen }
+                .ServerFailed(why) => seen.push("no server: ${why.message()}")
+                .ToolsLeftOut | .StepLimit => ()
+            }
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+    seen.push("no end")
+    seen
+}
+
+priv fn make_vault(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let engagement = std.path.join(root, "Engagements/Demo")
+    std.sys.Fs.make_dir_all(std.path.join(engagement, "Loot"))?
+    std.sys.Fs.write(std.path.join(root, "Plan.md"), std.bytes.of_str("# Plan\n\nThe password is $SECRET.\n"))?
+    std.sys.Fs.write(std.path.join(engagement, "README.md"), std.bytes.of_str("---\nvars:\n  PASSWORD: $SECRET\n---\n# Demo\n"))?
+}
+
+priv fn drop_vault(move vault: Shared<Mutex<focus.core.Vault>>) { vault.release_mutex_with { move last => last.release() } }
+
+priv fn at_work<R>(vault: Shared<Mutex<focus.core.Vault>>, root: str, during: Chat -> R from {}) -> R
+    needs { focus.http.Http, focus.keyring.Keyring, focus.ops.Past, focus.tools.Keeper, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks }
+    fails { std.os.Errno }
+{
+    let c = Chat.new()?
+    defer c.release()
+    let _ = vault.with_mutex { mut v => v.scan() }
+    let index = focus.index.Index.open(vault.with_mutex { v => v.reader() }, .None)
+    index.catch_up()
+    c.open(Ground { reader: vault.with_mutex { v => v.reader() }, index, root: root.clone(), engagements: "Engagements", fonts: "focus/tools/fixtures/fonts" })
+    scope {
+        let work = fork { c.serve() }
+        let given = during(c)
+        c.close()
+        work.join_ok()
+        given
+    }
+}
+
+test "a secret never reaches the provider, and the answer has it back" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let replies: Vec<focus.http.Reply> = [
+            reply([says("Use ‹CR"), says("ED_1› "), says("now.")], "stop")
+            wants("read_note", r#"{"path":"Plan.md"}"#)
+            reply([says("Done.")], "stop")
+        ]
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written(replies), focus.tools.Keeper.OfVault(vault.share()) } {
+            let (first, second) = at_work(vault, temp.path()) { c =>
+                (watch(c, c.ask(question("Is $SECRET right?")), .Refuse), watch(c, c.ask(question("Read the plan")), .Refuse))
+            }?
+            assert first == ["hidden 1", "says Use ", "says $SECRET ", "says now.", "ends with 1"]
+            assert second.len() == 5 && second[1] == r#"calls read_note {"path":"Plan.md"}"# && second[2].contains(SECRET)
+            assert second[3] == "says Done." && second[4] == "ends with 3"
+            let sent = focus.http.Log.sent()
+            assert sent.len() == 3
+            for request in sent { assert !(request.json ?? "").contains(SECRET) }
+            assert (sent[2].json ?? "").contains("CRED_1")
+        }
+    }
+}
+
+test "a note changes when the user allows it, and not otherwise" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let create = r#"{"path":"New.md","content":"The word is ‹CRED_1›."}"#
+        let replies: Vec<focus.http.Reply> = [wants("create_note", create), wants("create_note", create), reply([says("Yes.")], "stop"), wants("create_note", create), reply([says("Not allowed.")], "stop")]
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written(replies), focus.tools.Keeper.OfVault(vault.share()) } {
+            let made = temp.join("New.md")?
+            let (refused, was_made, allowed, reading) = at_work(vault, temp.path()) { c =>
+                let refused = watch(c, c.ask(question("Write it")), .Refuse)
+                let was_made = std.sys.Fs.exists(made) ?? true
+                let allowed = watch(c, c.ask(question("Write it")), .Allow)
+                (refused, was_made, allowed, watch(c, c.ask(Question { access: .Read, ..question("Write it") }), .Allow))
+            }?
+            assert refused.contains("asks create_note New.md") && refused.contains("called ToolOutcome.Denied") && !was_made
+            assert allowed.contains("asks create_note New.md") && !allowed.contains("called ToolOutcome.Denied")
+            assert !reading.contains("asks create_note New.md")
+            assert std.sys.Fs.read_text(made)?.contains("The word is $SECRET.")
+        }
+    }
+}
+
+test "the model writes a PDF with the fonts that the window has" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let replies: Vec<focus.http.Reply> = [wants("export_note", r#"{"path":"Plan.md","format":"pdf"}"#), reply([says("Done.")], "stop")]
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written(replies), focus.tools.Keeper.OfVault(vault.share()) } {
+            let seen = at_work(vault, temp.path()) { c => watch(c, c.ask(question("Print the plan")), .Allow) }?
+            assert seen.len() == 6 && seen[2].starts_with("asks export_note ") && seen[2].ends_with("/Export/Plan.pdf")
+            let made = std.sys.Fs.read(temp.join("Export/Plan.pdf")?)?
+            assert made[..4] == std.bytes.of_str("%PDF")
+        }
+    }
+}
+
+test "nothing is sent when what to hide cannot be read" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        std.sys.Fs.remove(temp.join("Engagements/Demo/README.md")?)?
+        std.sys.Fs.make_dir_all(temp.join("Engagements/Demo/README.md")?)?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written([reply([says("Hello.")], "stop")]), focus.tools.Keeper.OfVault(vault.share()) } {
+            let (seen, open) = at_work(vault, temp.path()) { c =>
+                (watch(c, c.ask(question("Hello")), .Refuse), watch(c, c.ask(Question { hide: .None, ..question("Hello") }), .Refuse))
+            }?
+            assert seen.len() == 1 && seen[0].starts_with("not sent: ") && seen[0].contains("README.md")
+            assert open == ["hidden 0", "says Hello.", "ends with 1"] && focus.http.Log.sent().len() == 1
+        }
+    }
+}
+
+priv fn wait_for<T: std.Clone>(c: Chat, pick: News -> Option<T>) -> Option<T> needs { std.os.Libc, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        for news in c.news() { if pick(news) is .Some(found) { return .Some(found.clone()) } }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+    .None
+}
+
+priv fn next_standing(c: Chat) -> Option<Standing> needs { std.os.Libc, std.tasks.Tasks } {
+    wait_for<Standing>(c) { news => if news is .Standing { standing, .. } { .Some(standing.clone()) } else { .None } }
+}
+
+priv fn next_count(c: Chat) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks } {
+    wait_for<u64>(c) { news => if news is .Kept(all) { .Some(all.len()) } else { .None } }
+}
+
+test "a passphrase in the place of the key ends the turn, and nothing is sent" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        assert focus.keyring.Keyring.keep([("service", "focus"), ("account", "provider-openai")], "label", "correct horse battery")
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written([]), focus.tools.Keeper.OfVault(vault.share()) } {
+            let (standing, listed, ended) = at_work(vault, temp.path()) { c =>
+                c.find_key(.OpenAi)
+                let standing = next_standing(c)
+                c.list_models(focus.ai.Config.for_provider(.OpenAi, .None))
+                let listed = wait_for<focus.ai.Error>(c) { news => if news is .Models { models: .Err(why), .. } { .Some(why.clone()) } else { .None } }
+                let _ = c.ask(Question { conversation: "c", messages: [focus.ai.Message { role: .User, content: "hello" }], config: focus.ai.Config.for_provider(.OpenAi, .None), max_steps: 4, access: .Read })
+                let ended = wait_for<focus.ai.Error>(c) { news => if news is .Turn { event: .Ends(.Failed(why)), .. } { .Some(why.clone()) } else { .None } }
+                (standing, listed, ended)
+            }?
+            assert standing == .Some(.NotAKey { variable: .None })
+            assert listed == .Some(.NotAKey { variable: .None }) && ended == .Some(.NotAKey { variable: .None })
+            assert focus.http.Log.sent().is_empty()
+        }
+    }
+}
+
+test "a key is kept without being told, and conversations are kept, read and removed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.keyring.Keyring.Memory, focus.ops.Past.Forgotten } {
+        let temp = std.test.TempDir.with_prefix("chat")?
+        defer temp.close_quiet()
+        make_vault(temp.path())?
+        let vault = Shared.new_mutex(focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?)
+        defer drop_vault(vault)
+        let folder = temp.join("conversations")?
+        provide { std.sys.Env.Snapshot, focus.http.Http.Written([]), focus.tools.Keeper.OfVault(vault.share()) } {
+            let (before, after, kept, opened, refused, removed, left) = at_work(vault, temp.path()) { c =>
+                c.find_key(.OpenAi)
+                let before = next_standing(c)
+                if focus.ai.ApiKey.parse("sk-0123456789") is .Some(key) { c.keep_key(.OpenAi, key) }
+                let after = next_standing(c)
+                c.keep(folder, focus.ai.Conversation { id: "c1", title: "First", updated: 7, model: "m", messages: [] })
+                let kept = next_count(c)
+                c.read(folder, "c1")
+                let opened = wait_for<str>(c) { news => if news is .Opened(one) { .Some(one.title.clone()) } else { .None } }
+                c.read(folder, "../secret")
+                let refused = wait_for<str>(c) { news => if news is .NotDone { id, .. } { .Some(id.clone()) } else { .None } }
+                c.remove(folder, "c1")
+                let removed = wait_for<str>(c) { news => if news is .Removed(one) { .Some(one.title.clone()) } else { .None } }
+                c.list(folder)
+                (before, after, kept, opened, refused, removed, next_count(c))
+            }?
+            assert before == .Some(.NoKey) && after == .Some(.Ready)
+            assert kept == .Some(1) && opened == .Some("First") && refused == .Some("../secret") && removed == .Some("First") && left == .Some(0)
+        }
+    }
+}

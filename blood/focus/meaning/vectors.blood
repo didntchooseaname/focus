@@ -1,0 +1,155 @@
+namespace focus.meaning
+
+pub shareable service Vectors {
+    fn of(embedder: focus.ai.Embedder, texts: [str], purpose: focus.ai.Purpose, stop: std.tasks.CancelSource) -> Vec<Vec<f32>> from {} fails { focus.ai.Error }
+}
+
+pub layer Vectors.Asked: Vectors needs { focus.http.Http, std.sys.Clock } {
+    fn of(embedder: focus.ai.Embedder, texts: [str], purpose: focus.ai.Purpose, stop: std.tasks.CancelSource) -> Vec<Vec<f32>> fails { focus.ai.Error } {
+        embedder.embed(texts, purpose, stop)?
+    }
+}
+
+priv enum Trouble { Server(focus.ai.Error), Spent }
+
+priv const PROBE: str = "note"
+priv const SHORT: u64 = 200
+
+priv const AT_ONCE: u64 = 3
+
+priv struct Lot { priv from: u64, priv vectors: Vec<Option<Vec<f32>>> }
+
+priv struct Lots { priv got: Vec<Lot> = [], priv trouble: Option<Trouble> = .None }
+
+priv fn vectors_at_once(m: Meaning, embedder: focus.ai.Embedder, texts: [str], size: u64, stop: std.tasks.CancelSource) -> Lots
+    needs { Vectors, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } requires size > 0
+{
+    let lots = Lots {}
+    let starts = [from for from in 0..texts.len() if from % size == 0]
+    scope {
+        let asking: Vec<std.tasks.Task<Lot, Trouble>> = []
+        for from in starts {
+            let end = std.num.min(from + size, texts.len())
+            asking.push(fork { Lot { from, vectors: vectors_of(m, embedder, texts[from..end], stop)? } })
+        }
+        Vec.drain_with(move asking) { move task =>
+            match move std.tasks.Task.join(move task) {
+                .Ok(lot) => lots.got.push(lot)
+                .Err(trouble) => if lots.trouble is .None | .Some(.Server(.Cancelled)) { lots.trouble = .Some(trouble) }
+            }
+        }
+    }
+    lots
+}
+
+priv fn vectors_of(m: Meaning, embedder: focus.ai.Embedder, texts: [str], stop: std.tasks.CancelSource) -> Vec<Option<Vec<f32>>>
+    needs { Vectors, std.sys.Clock, std.sys.Fs } fails { Trouble }
+{
+    match (try Vectors.of(embedder, texts, .Document, stop)) {
+        .Ok(vectors) => [Option.Some(vector.clone()) for vector in vectors]
+        .Err(refused) => {
+            if !may_be_the_texts(refused, embedder) { fail Trouble.Server(refused) }
+            if (try ask_again(m, embedder, [PROBE], stop)) is .Err(_) { fail Trouble.Server(refused) }
+            halved(m, embedder, texts, stop)?
+        }
+    }
+}
+
+priv fn ask_again(m: Meaning, embedder: focus.ai.Embedder, texts: [str], stop: std.tasks.CancelSource) -> Vec<Vec<f32>>
+    needs { Vectors, std.sys.Clock, std.sys.Fs } fails { Trouble }
+{
+    let words: u64 = 0
+    for text in texts { words += words_in(text) }
+    if embedder.is_online() && !spend(m, words, .Document) { fail Trouble.Spent }
+    Vectors.of(embedder, texts, .Document, stop) catch { error => fail Trouble.Server(error) }
+}
+
+priv fn may_be_the_texts(error: focus.ai.Error, embedder: focus.ai.Embedder) -> bool {
+    match error {
+        .BadRequest { status, .. } if embedder.is_online() => status is 400 | 403 | 413 | 422
+        .BadRequest { status, .. } => status != 404
+        .Server { status, .. } => status == 500 && !embedder.is_online()
+        _ => false
+    }
+}
+
+priv fn halved(m: Meaning, embedder: focus.ai.Embedder, texts: [str], stop: std.tasks.CancelSource) -> Vec<Option<Vec<f32>>>
+    needs { Vectors, std.sys.Clock, std.sys.Fs } fails { Trouble }
+{
+    if texts.len() == 1 { return [cut_until_read(m, embedder, texts[0], stop)?] }
+    let half = texts.len() / 2
+    let out: Vec<Option<Vec<f32>>> = []
+    for part in [texts[..half], texts[half..]] {
+        match (try ask_again(m, embedder, part, stop)) {
+            .Ok(vectors) => for vector in vectors { out.push(.Some(vector.clone())) }
+            .Err(.Server(refused)) if may_be_the_texts(refused, embedder) => for vector in move halved(m, embedder, part, stop)? { out.push(vector) }
+            .Err(other) => fail other
+        }
+    }
+    out
+}
+
+priv fn cut_until_read(m: Meaning, embedder: focus.ai.Embedder, text: str, stop: std.tasks.CancelSource) -> Option<Vec<f32>>
+    needs { Vectors, std.sys.Clock, std.sys.Fs } fails { Trouble }
+{
+    let size = text.len()
+    while size > SHORT {
+        size /= 2
+        match (try ask_again(m, embedder, [text[..text.floor_char_boundary(size)].clone()], stop)) {
+            .Ok(vectors) => return if vectors.is_empty() { .None } else { .Some(vectors[0].clone()) }
+            .Err(.Server(refused)) if may_be_the_texts(refused, embedder) => ()
+            .Err(other) => fail other
+        }
+    }
+    .None
+}
+
+priv fn failure_of(error: focus.ai.Error, embedder: focus.ai.Embedder) -> focus.semantic.Failure {
+    if embedder.is_online() { return online_failure(error, embedder) }
+    match error {
+        .Network(_) => .Unreachable { address: embedder.base_url().to_owned(), model: embedder.model() }
+        .Protocol(why) => .Unreadable { why: why.clone() }
+        .BadRequest { message, .. } => if is_about_the_model(message) { .NoModel { model: embedder.model() } } else { .Refused { why: message.clone() } }
+        other => .Refused { why: other.message() }
+    }
+}
+
+priv fn online_failure(error: focus.ai.Error, embedder: focus.ai.Embedder) -> focus.semantic.Failure {
+    let service = embedder.service().name_at(embedder.base_url().to_owned())
+    match error {
+        .Network(_) => .Offline { service }
+        .Protocol(why) => .Unreadable { why: why.clone() }
+        .MissingKey => .NoKey { service }
+        .NotAKey(_) => .KeyRefused { service, why: error.message() }
+        .InvalidKey(message) => .KeyRefused { service, why: message.clone() }
+        .InsufficientBalance(message) => .NoCredit { service, why: message.clone() }
+        .RateLimited { .. } | .Server { .. } => .Busy { service }
+        .BadRequest { status, message } => if status == 404 || is_about_the_model(message) { .UnknownModel { service, model: embedder.model() } } else { .Refused { why: message.clone() } }
+        .KeyInClear | .Refused(_) | .NoModel | .Interrupted(_) | .Cancelled => .Refused { why: error.message() }
+    }
+}
+
+priv const MODEL_WORDS: [str; 9] = [
+    "not found", "does not exist", "not loaded", "no models", "invalid model", "not a valid model", "not supported", "no endpoints", "unknown model"
+]
+
+priv fn is_about_the_model(message: str) -> bool {
+    let said = message.ascii_lower_str()
+    said.contains("model") && MODEL_WORDS.any({ words => said.contains(words) })
+}
+
+@derive(Copy)
+priv enum Next { Wait(std.time.Duration), WhenAsked }
+
+priv const LONGEST_PAUSE: std.time.Duration = std.time.seconds(300)
+
+priv fn next_try(error: focus.ai.Error, tries: u32, pace: Pace) -> Next {
+    let doubled = std.time.nanos(pace.back_off.ns.to_u64().saturating_mul(1 << std.num.min(tries, 12).to_u64()))
+    let pause = std.num.min(doubled, LONGEST_PAUSE)
+    match error {
+        .RateLimited { retry_after, .. } => .Wait(std.num.max(retry_after ?? pause, pace.back_off))
+        .Server { .. } => .Wait(pause)
+        .Network(_) | .Protocol(_) => .Wait(std.num.max(pause, pace.retry))
+        .MissingKey | .NotAKey(_) | .InvalidKey(_) | .KeyInClear | .InsufficientBalance(_) | .Refused(_) | .NoModel | .BadRequest { .. } | .Interrupted(_) | .Cancelled => .WhenAsked
+    }
+}

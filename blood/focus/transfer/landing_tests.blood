@@ -1,0 +1,103 @@
+namespace focus.transfer
+
+priv fn brought(mut v: focus.core.Vault, path: str, into: str) -> (focus.core.ImportReport, Vec<focus.md.Refused>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { ImportError }
+{
+    let arrival = focus.md.Arrival.read(path) catch { why => fail ImportError.Source(why) }
+    let preview = preview_of(arrival, "/v", into)?
+    let r = v.reader()
+    let outcome = try land(r, "/v", "/cache", mut arrival, into) { _ => true }
+    r.release()
+    let Ashore { import, notes, refused, tail } = outcome?
+    let landing = landed(notes, refused, tail, v.finish_import(import) { _ => true })
+    assert (std.sys.Fs.exists("/v/${preview.path}") ?? false)
+    assert landing.notes == preview.notes
+    assert landing.path == preview.path
+    (landing.report, landing.refused)
+}
+
+priv fn waiting() -> Vec<str> needs { std.sys.Fs } { [entry.name.clone() for entry in std.sys.Fs.list("/cache/imports") ?? [] if entry.kind is .Dir] }
+
+test "a page and a folder come where the reader wants, beside what is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([("Box.md", "mine"), ("Labs/x.md", "")])?
+        defer v.release()
+        for (path, text) in [("/out/Box.html", "<h1>Box</h1><p>words"), ("/out/Trip/a.md", "[[b]]"), ("/out/Trip/deep/b.md", "B"), ("/out/Trip/.hidden", "h"), ("/out/Trip/p.png", "1")] { put_file(path, text)? }
+        assert brought(mut v, "/out/Box.html", "")?.0.brought[0].path == "Box 1.md"
+        assert text_at("/v/Box 1.md").starts_with("# Box\n")
+        assert text_at("/v/Box.md") == "mine"
+        let (report, refused) = brought(mut v, "/out/Trip", " Labs/New// folder ")?
+        assert report.files == 3
+        assert refused == [focus.md.Refused { path: ".hidden", why: .Hidden }]
+        assert report.brought[0].path == "Labs/New"
+        assert files_under("/v/Labs") == ["New/folder/Trip/a.md", "New/folder/Trip/deep/b.md", "New/folder/Trip/p.png", "x.md"]
+        let r = v.reader()
+        defer r.release()
+        assert r.read { s => s.linked_from(s.note_at("Labs/New/folder/Trip/deep/b.md") ?? focus.core.NoteId { raw: 0 }).len() } == 1
+        assert brought(mut v, "/out/Trip", "Labs/New/folder")?.0.brought[0].path == "Labs/New/folder/Trip 1"
+        assert waiting().is_empty()
+        for (into, why) in [("../out", ImportError.Folder(.OutsideVault("../out"))), (".obsidian", .Folder(.LeftOut(".obsidian"))), ("Labs/.x/y", .Folder(.LeftOut("Labs/.x/y")))] {
+            assert (try brought(mut v, "/out/Trip", into)).err() == .Some(why.clone())
+        }
+        assert (try brought(mut v, "/out/Trip", "Box.md")).err() == .Some(.Folder(.NotAFolder("/v/Box.md")))
+        assert waiting().is_empty()
+    }
+}
+
+test "a preview says what comes, where, and what does not" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for (path, text) in [("/v/Trip.v2/x", ""), ("/out/Trip.v2/a.md", "four"), ("/out/Trip.v2/p.png", "1"), ("/out/Trip.v2/.git/x", ""), ("/out/one.txt", "text")] { put_file(path, text)? }
+        let preview = preview_of(focus.md.Arrival.read("/out/Trip.v2")?, "/v", "")?
+        assert (preview.kind, preview.notes, preview.others, preview.bytes) == (.Folder, 1, 1, 5)
+        assert preview.first == ["a.md", "p.png"]
+        assert preview.path == "Trip 1.v2"
+        assert preview.refused.len() == 1
+        assert preview_of(focus.md.Arrival.read("/out/one.txt")?, "/v", "New")?.path == "New/one.md"
+    }
+}
+
+test "a stop at any moment leaves the vault and the cache as they were" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let v = vault_with([("x.md", "")])?
+        defer v.release()
+        for name in ["a", "b", "c"] { put_file("/out/Trip/$name.md", name)? }
+        let r = v.reader()
+        defer r.release()
+        let ended = false
+        let wanted: u64 = 0
+        while !ended {
+            let (seen, arrival) = (0u64, focus.md.Arrival.read("/out/Trip")?)
+            let outcome = try land(r, "/v", "/cache", mut arrival, "New/deep") { _ => { seen += 1; seen <= wanted } }
+            ended = outcome is .Ok(_)
+            if !ended { assert outcome.err() == .Some(.Stopped) && files_under("/v") == ["x.md"] && !std.sys.Fs.exists("/v/New")? }
+            assert waiting().is_empty()
+            assert files_under("/out/Trip").len() == 3
+            wanted += 1
+        }
+        assert wanted > 4
+        assert files_under("/v") == ["New/deep/Trip/a.md", "New/deep/Trip/b.md", "New/deep/Trip/c.md", "x.md"]
+    }
+}
+
+test "what a cut left in the cache goes at the next import, and nothing else does" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("stage")?
+        defer temp.close_quiet()
+        let cache = temp.join("cache")?
+        let all = "$cache/imports"
+        let first = open_staging(cache)?
+        let held = first.folder.clone()
+        defer first.close()
+        let left = std.text.repeat("0a", 16)
+        for name in [left.clone(), "mine", std.text.repeat("0A", 16)] { put_file("$all/$name/a", "x")? }
+        let second = open_staging(cache)?
+        let mode = (try std.sys.Fs.stat(second.folder)).ok()
+        let is_new = second.folder != held && (std.sys.Fs.exists(held) ?? false)
+        second.close()
+        assert is_new && mode is .Some(stat) && stat.mode & 0o777 == 0o700
+        assert std.sys.Fs.exists("$all/mine/a")?
+        assert std.sys.Fs.exists("$all/${std.text.repeat("0A", 16)}/a")?
+        assert !std.sys.Fs.exists("$all/$left")?
+        assert std.sys.Fs.list(all)?.len() == 4
+    }
+}

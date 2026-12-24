@@ -1,0 +1,164 @@
+namespace focus.syncing
+
+pub struct Syncer {
+    priv orders: std.sync.Channel<Order>
+    priv news: std.sync.Channel<News>
+    priv bell: focus.wire.Bell
+    priv stops: std.sync.Channel<std.tasks.CancelSource>
+}
+
+pub linear struct Opening {
+    pub root: str
+    pub reader: focus.core.Reader
+    pub settings: focus.settings.Sync
+    pub versions: Option<focus.desk.Versions> = .None
+}
+
+pub fn Opening.new(root: str, move reader: focus.core.Reader, settings: focus.settings.Sync, versions: Option<focus.desk.Versions>) -> Opening {
+    Opening { root: root.clone(), reader, settings: settings.clone(), versions: versions.clone() }
+}
+
+priv linear struct Opened {
+    priv opening: Opening
+    priv stop: std.tasks.CancelSource
+}
+
+priv linear enum Order {
+    Open(Opened)
+    Rest
+    Do(Chore)
+}
+
+priv enum Chore {
+    Follow(focus.settings.Sync)
+    Now
+    Changed
+    Ready
+    Answer(Answer)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Restore
+    Send
+    Keep
+    Apply
+}
+
+pub enum News {
+    Opened
+    Due
+    Began
+    Rested
+    Ended(Ending)
+    Copies(Vec<str>)
+    Found(focus.sync.Detected)
+    Restored(u64)
+    NotRestored(focus.sync.Error)
+    NotKept { why: str }
+}
+
+pub struct Ending {
+    pub at: std.time.Timestamp
+    pub reason: Reason
+    pub did: Did
+    pub trouble: Option<Trouble>
+}
+
+@derive(Eq, Show)
+pub struct Did {
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub kept: u64 = 0
+    pub conflicts: Vec<str> = []
+    pub too_large: u64 = 0
+    pub limit: u64 = 0
+    pub recovered: bool = false
+    pub started_repository: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Trouble {
+    Incomplete
+    Held(focus.sync.Deletions)
+    Failed { cause: focus.sync.Error, repository: str, branch: str }
+}
+
+pub fn Syncer.new() -> Syncer needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Syncer { bell: focus.wire.Bell.new()?, orders: std.sync.Channel.new(0), news: std.sync.Channel.new(0), stops: std.sync.Channel.new(0) }
+}
+
+pub fn Syncer.release(move s: Syncer) needs { std.os.Libc } {
+    let Syncer { orders, news, bell, stops } = move s
+    orders.close_drain { move order => drop_order(order) }
+    news.close_drain { move _ => }
+    bell.close()
+    stops.close_drain { move stop => end_waits(stop) }
+}
+
+priv fn drop_order(move order: Order) {
+    match move order {
+        .Open(opened) => drop_opened(opened)
+        .Rest | .Do(_) => ()
+    }
+}
+
+priv fn drop_opened(move opened: Opened) {
+    let Opened { opening, stop } = move opened
+    let Opening { reader, .. } = move opening
+    reader.release()
+    stop.close()
+}
+
+priv fn end_waits(move stop: std.tasks.CancelSource) {
+    stop.cancel()
+    stop.close()
+}
+
+priv fn Syncer.leave(s: Syncer) { while move s.stops.try_recv() is .Ok(stop) { end_waits(stop) } }
+
+pub fn Syncer.descriptor(s: Syncer) -> i32 { s.bell.descriptor() }
+
+pub fn Syncer.news(s: Syncer) -> Vec<News> needs { std.os.Libc } {
+    s.bell.answer()
+    let out: Vec<News> = []
+    let _ = s.news.drain(mut out)
+    out
+}
+
+pub fn Syncer.open(s: Syncer, move opening: Opening) {
+    let stop = std.tasks.CancelSource.new()
+    let shared = stop.share()
+    s.leave()
+    if move s.stops.try_send(stop) is .Err(.Full { item } | .Closed { item }) { end_waits(item) }
+    s.hand(.Open(Opened { opening, stop: shared }))
+}
+
+pub fn Syncer.rest(s: Syncer) {
+    s.leave()
+    s.hand(.Rest)
+}
+
+pub fn Syncer.follow(s: Syncer, settings: focus.settings.Sync) { s.hand(.Do(.Follow(settings.clone()))) }
+
+pub fn Syncer.now(s: Syncer) { s.hand(.Do(.Now)) }
+
+pub fn Syncer.changed(s: Syncer) { s.hand(.Do(.Changed)) }
+
+pub fn Syncer.ready(s: Syncer) { s.hand(.Do(.Ready)) }
+
+pub fn Syncer.answer(s: Syncer, answer: Answer) { s.hand(.Do(.Answer(answer))) }
+
+pub fn Syncer.close(s: Syncer) {
+    s.orders.close()
+    s.leave()
+}
+
+priv fn Syncer.hand(s: Syncer, move order: Order) {
+    match move s.orders.try_send(order) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_order(item)
+    }
+}
+
+priv fn tell(s: Syncer, move told: News) needs { std.os.Libc } { if s.news.try_send(told) is .Ok(_) { s.bell.ring() } }

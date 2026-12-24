@@ -1,0 +1,101 @@
+namespace focus.syncing
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn settings() -> focus.settings.Sync { focus.settings.Sync { enabled: true } }
+
+priv fn made(mut a: Agenda, from: u64, until: u64) -> Vec<(u64, Reason)> {
+    let out: Vec<(u64, Reason)> = []
+    for second in from..until {
+        if take_due(mut a, second * SECOND) is .Some(reason) { out.push((second, reason)) }
+    }
+    out
+}
+
+test "a vault is synchronized when it opens, then regularly" {
+    let a = first_agenda(settings(), 0)
+    assert made(mut a, 0, 700) == [(0, .Regular), (300, .Regular), (600, .Regular)]
+    let later = first_agenda(focus.settings.Sync { on_open: false, ..settings() }, 0)
+    assert made(mut later, 0, 400) == [(300, .Regular)]
+}
+
+test "a change is sent once nothing changed for a minute" {
+    let a = first_agenda(settings(), 0)
+    let _ = made(mut a, 0, 10)
+    for second in [10u64, 40, 95] {
+        let before = made(mut a, second, second + 1)
+        assert before.is_empty()
+        touch(mut a, second * SECOND)
+    }
+    assert made(mut a, 96, 299) == [(155, .Changed)]
+}
+
+test "nothing is made by itself when the settings do not want it" {
+    let quiet = focus.settings.Sync { interval: .None, after_change: .None, on_open: false, ..settings() }
+    let a = first_agenda(quiet, 0)
+    touch(mut a, 0)
+    assert next_due(a) is .None
+    let off = first_agenda(focus.settings.Sync {}, 0)
+    touch(mut off, 0)
+    try_again(mut off, 0)
+    assert next_due(off) is .None
+    ask_for_one(mut off, 5)
+    assert take_due(mut off, 5) == .Some(.Asked) && next_due(off) is .None
+}
+
+test "turning it on synchronizes at once, and another pace counts from now" {
+    let a = first_agenda(focus.settings.Sync {}, 0)
+    follow_settings(mut a, settings(), 20 * SECOND)
+    assert made(mut a, 20, 330) == [(20, .Asked), (320, .Regular)]
+    follow_settings(mut a, focus.settings.Sync { interval: .Some(std.time.seconds(60)), ..settings() }, 330 * SECOND)
+    assert made(mut a, 330, 400) == [(390, .Regular)]
+    follow_settings(mut a, focus.settings.Sync {}, 400 * SECOND)
+    assert made(mut a, 400, 2000).is_empty()
+}
+
+test "a question for the reader stops all but what the reader asks for" {
+    let a = first_agenda(settings(), 0)
+    let _ = made(mut a, 0, 1)
+    hold(mut a)
+    touch(mut a, SECOND)
+    assert made(mut a, 1, 1000).is_empty()
+    ask_for_one(mut a, 1000 * SECOND)
+    assert made(mut a, 1000, 1100) == [(1000, .Asked)]
+    let_go(mut a)
+    assert made(mut a, 1100, 1400) == [(1300, .Regular)]
+}
+
+test "one that something stood in the way of comes again within a minute" {
+    let a = first_agenda(focus.settings.Sync { interval: .None, ..settings() }, 0)
+    assert made(mut a, 0, 5) == [(0, .Regular)]
+    try_again(mut a, 5 * SECOND)
+    assert made(mut a, 5, 1000) == [(65, .Regular)]
+}
+
+priv fn keeps(a: Agenda, change: Option<u64>) -> bool {
+    let .Some(at) = change else { return true }
+    next_due(a) is .Some(due) && due <= at + 60 * SECOND
+}
+
+test "whatever happens, a change is never forgotten" {
+    verify.property(verify.TrialOptions { trials: 300 }) { tape =>
+        let a = first_agenda(settings(), 0)
+        let (now, waits): (u64, Option<u64>) = (0, .None)
+        let kept = true
+        for _ in 0..40 {
+            now += tape.pick(97) * SECOND
+            if take_due(mut a, now) is .Some(_) { waits = .None }
+            match tape.pick(4) {
+                0 => ask_for_one(mut a, now)
+                1 => try_again(mut a, now)
+                _ => {
+                    touch(mut a, now)
+                    waits = .Some(now)
+                }
+            }
+            tape.show("at ${now / SECOND}", "$a")
+            kept = kept && keeps(a, waits)
+        }
+        kept
+    }
+}

@@ -1,0 +1,128 @@
+namespace focus.transfer
+
+priv const LARGEST_PICTURE: u64 = 32 << 20
+
+@derive(Copy, Eq)
+priv enum Company {
+    NotesAndFiles
+    Notes
+    Nobody
+}
+
+pub struct Around {
+    priv reader: focus.core.Reader
+    priv berths: Shared<Mutex<Berths>>
+    priv root: str
+    priv note: str
+    priv page: str
+    priv company: Company
+}
+
+pub layer focus.md.Nearby.Leaving(move around: Around): focus.md.Nearby needs { std.sys.Fs } {
+    defer drop_around(move around)
+    fn address(from: view str, to: focus.md.Target) -> Option<str> { around.address(from.to_owned(), to) }
+    fn note(from: view str, name: view str) -> Option<focus.md.NoteFile> { around.shown_note(from.to_owned(), name.to_owned()) }
+    fn included(from: view str, path: view str) -> Option<focus.md.NoteFile> { around.included(from.to_owned(), path.to_owned()) }
+    fn picture(from: view str, target: view str) -> Option<Vec<u8>> { around.picture(from.to_owned(), target.to_owned()) }
+}
+
+priv fn drop_around(move around: Around) {
+    let Around { reader, berths, .. } = move around
+    reader.release()
+    drop_berths(move berths)
+}
+
+priv fn drop_berths(move berths: Shared<Mutex<Berths>>) { berths.release_mutex() }
+
+pub fn Around.address(a: Around, from: str, to: focus.md.Target) -> Option<str> {
+    let anchor = if to.anchor is .Some(part) { "#${focus.md.page_anchor(part)}" } else { "" }
+    let place = match a.named(from, to.note.to_owned())? {
+        .Note(path) => {
+            if path == a.note && !anchor.is_empty() { return .Some(anchor) }
+            if a.company == .Nobody { return .None }
+            a.berths.with_mutex { b => b.place_of(path) }?
+        }
+        .File(path) => {
+            if a.company != .NotesAndFiles { return .None }
+            a.berths.with_mutex { mut b => b.add_file(path) }
+        }
+        .Outside => return .None
+    }
+    let address = focus.core.encode_link_path(focus.core.relative_path(focus.core.parent_dir(a.page).to_owned(), place)).replace("?", "%3F")
+    .Some("$address$anchor")
+}
+
+pub fn Around.named(a: Around, from: str, target: str) -> Option<Named> {
+    let named = a.reader.read { s => named_in(s, from, target) }?
+    if named is .Outside { a.berths.with_mutex { mut b => b.add_outside(target) } }
+    .Some(named)
+}
+
+pub fn Around.shown_note(a: Around, from: str, name: str) -> Option<focus.md.NoteFile> needs { std.sys.Fs } {
+    let id = a.reader.read { s => note_named(s, from, name) }?
+    note_file(a.reader, id)
+}
+
+pub fn Around.included(a: Around, from: str, path: str) -> Option<focus.md.NoteFile> needs { std.sys.Fs } {
+    let whole = path_from(from, path)?
+    let id = a.reader.read { s => s.note_at(whole) }?
+    note_file(a.reader, id)
+}
+
+pub fn Around.picture(a: Around, from: str, target: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .File(path) = a.named(from, target)? else { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(real_path(a.root, path)?, LARGEST_PICTURE) ?? return .None
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+pub enum Named { Note(str), File(str), Outside }
+
+pub fn named_in(s: focus.core.Snapshot, from: str, target: str) -> Option<Named> {
+    let origin = s.note_at(from)?
+    let to = s.resolve(origin, target)
+    let file: focus.core.FileRef = match to {
+        .Note(id) => {
+            let note = s.note(id)?
+            return .Some(if note.outside { .Outside } else { .Note(note.path) })
+        }
+        .File(file) => file
+        .External => return .None
+        .Missing => s.file_at(path_from(from, target)?)?
+    }
+    let found = s.file(file)?
+    .Some(if found.outside { .Outside } else { .File(found.path) })
+}
+
+priv fn note_named(s: focus.core.Snapshot, from: str, name: str) -> Option<focus.core.NoteId> {
+    let .Note(id) = s.resolve(s.note_at(from)?, name) else { return .None }
+    .Some(id)
+}
+
+priv fn note_file(reader: focus.core.Reader, id: focus.core.NoteId) -> Option<focus.md.NoteFile> needs { std.sys.Fs } {
+    let path = reader.read { s => path_inside(s, id) }?
+    if !focus.core.is_markdown(path) { return .None }
+    let text = reader.text(id) ?? return .None
+    .Some(focus.md.NoteFile { path, text })
+}
+
+priv fn path_inside(s: focus.core.Snapshot, id: focus.core.NoteId) -> Option<str> {
+    let note = s.note(id)?
+    if note.outside { .None } else { .Some(note.path) }
+}
+
+priv fn path_from(from: str, path: str) -> Option<str> {
+    let names: Vec<str> = []
+    for name in "${focus.core.parent_dir(from)}/$path".split("/") {
+        match name {
+            "" | "." => {}
+            ".." => { let _ = names.try_pop()? }
+            _ => names.push(name.clone())
+        }
+    }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, "/")) }
+}
+
+priv fn real_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(std.path.join(root, path)) ?? return .None
+    if real.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" }) { .Some(real) } else { .None }
+}
