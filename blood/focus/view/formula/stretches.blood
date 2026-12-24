@@ -1,0 +1,168 @@
+namespace focus.view.formula
+
+@derive(Copy)
+priv struct Stretch {
+    priv arrow: focus.tex.Arrow
+    priv color: Option<math.tex.Color>
+    priv reach: Option<Reach> = .None
+}
+
+@derive(Copy)
+priv struct Reach { priv left: f32, priv right: f32, priv low: f32, priv high: f32, priv size: f32 }
+
+@derive(Copy)
+priv enum Inking { Own(Option<math.tex.Color>), OfStretch(u64) }
+
+priv const PLAIN: u8 = 7
+priv const STRETCHED: u8 = 8
+
+priv fn color_kept(outer: Option<math.tex.Color>) -> math.tex.Color { outer ?? math.tex.Color { r: PLAIN, g: 0, b: 0, a: 0 } }
+
+priv fn color_of_stretch(number: u64) -> math.tex.Color { math.tex.Color { r: STRETCHED, g: (number >> 8 & 0xFF).to_u8(), b: (number & 0xFF).to_u8(), a: 0 } }
+
+priv fn inking_of(color: Option<math.tex.Color>, stretches: u64) -> Inking {
+    let .Some(c) = color else { return .Own(.None) }
+    if c.a != 0 { return .Own(color) }
+    if c.r == PLAIN { return .Own(.None) }
+    let number = c.g.to_u64() << 8 | c.b.to_u64()
+    if c.r == STRETCHED && number < stretches { .OfStretch(number) } else { .Own(color) }
+}
+
+priv fn with_stretches(mut doc: math.tex.MathDoc) -> Vec<Stretch> {
+    let found: Vec<Stretch> = []
+    if doc.nodes.any({ node => node is .Color { color, .. } && focus.tex.arrow_of(color) is .Some(_) }) { mark_stretches(mut doc, mut found, doc.root, .None) }
+    found
+}
+
+priv fn mark_stretches(mut doc: math.tex.MathDoc, mut found: Vec<Stretch>, id: math.tex.NodeId, outer: Option<math.tex.Color>) {
+    let i = id.raw.to_u64()
+    match doc.nodes[i] {
+        .Color { color, body } => {
+            let .Some(arrow) = focus.tex.arrow_of(color) else { return mark_stretches(mut doc, mut found, body, .Some(color)) }
+            mark_stretches(mut doc, mut found, body, outer)
+            let number = found.len()
+            found.push(Stretch { arrow, color: outer })
+            let covered = match arrow.place {
+                .Along => with_plain_labels(mut doc, body, outer)
+                .Over => with_two_bars(mut doc, body, .Bar, outer)
+                .Under => with_two_bars(mut doc, body, .Underline, outer)
+            }
+            doc.nodes[i] = .Color { color: color_of_stretch(number), body: covered }
+        }
+        .Row { items } | .Group { items, .. } => {
+            let color = outer
+            for k in items.start..items.start + items.len {
+                let child = doc.children[k.to_u64()]
+                if doc.nodes[child.raw.to_u64()] is .SetColor { color: next } { color = .Some(next) } else { mark_stretches(mut doc, mut found, child, color) }
+            }
+        }
+        .Matrix { cells, .. } => for k in cells.start..cells.start + cells.len { mark_stretches(mut doc, mut found, doc.children[k.to_u64()], outer) }
+        _ => for child in children_of(doc.nodes[i]) { mark_stretches(mut doc, mut found, child, outer) }
+    }
+}
+
+priv fn children_of(node: math.tex.Node) -> Vec<math.tex.NodeId> {
+    match node {
+        .Scripts { base, sub, sup, .. } => {
+            let all = [base]
+            if sub is .Some(one) { all.push(one) }
+            if sup is .Some(one) { all.push(one) }
+            all
+        }
+        .Frac { num, den } | .Binom { num, den } | .ContinuedFrac { num, den, .. } => [num, den]
+        .Stack { base, annotation, .. } => [base, annotation]
+        .Sqrt { degree: .Some(degree), body } => [degree, body]
+        .ExtensibleArrow { above, below: .Some(below), .. } => [above, below]
+        .ExtensibleArrow { above, .. } => [above]
+        .Negate { body } | .Sqrt { body, .. } | .Delimited { body, .. } | .Accent { body, .. } | .Phantom { body, .. } | .Boxed { body } | .Cancel { body, .. } | .Color { body, .. } => [body]
+        .Empty | .Glyph { .. } | .Space { .. } | .StyleSpace { .. } | .Row { .. } | .Group { .. } | .TextRun { .. } | .SetStyle { .. } | .Middle { .. } | .SizedDelimiter { .. } | .SetColor { .. } | .Matrix { .. } => []
+    }
+}
+
+priv fn add_node(mut doc: math.tex.MathDoc, node: math.tex.Node) -> math.tex.NodeId {
+    doc.nodes.push(node)
+    math.tex.NodeId { raw: (doc.nodes.len() - 1).to_u32() }
+}
+
+priv fn with_two_bars(mut doc: math.tex.MathDoc, body: math.tex.NodeId, kind: math.tex.AccentKind, outer: Option<math.tex.Color>) -> math.tex.NodeId {
+    let plain = add_node(mut doc, .Color { color: color_kept(outer), body })
+    let near = add_node(mut doc, .Accent { kind, body: plain })
+    add_node(mut doc, .Accent { kind, body: near })
+}
+
+priv fn with_plain_labels(mut doc: math.tex.MathDoc, body: math.tex.NodeId, outer: Option<math.tex.Color>) -> math.tex.NodeId {
+    let .Group { items, .. } = doc.nodes[body.raw.to_u64()] else { return body }
+    if items.len != 1 { return body }
+    let arrow = doc.children[items.start.to_u64()]
+    let .ExtensibleArrow { direction, above, below } = doc.nodes[arrow.raw.to_u64()] else { return body }
+    let over = add_node(mut doc, .Color { color: color_kept(outer), body: above })
+    let under: Option<math.tex.NodeId> = if below is .Some(label) { .Some(add_node(mut doc, .Color { color: color_kept(outer), body: label })) } else { .None }
+    doc.nodes[arrow.raw.to_u64()] = .ExtensibleArrow { direction, above: over, below: under }
+    body
+}
+
+priv fn cover(mut s: Stretch, reach: Reach) {
+    let size: f32 = if s.arrow.place == .Along && reach.high > reach.low { 0.0 } else { reach.size }
+    s.reach = .Some(match s.reach {
+        .None => Reach { size, ..reach }
+        .Some(old) => Reach {
+            left: std.f32.min(old.left, reach.left), right: std.f32.max(old.right, reach.right)
+            low: std.f32.min(old.low, reach.low), high: std.f32.max(old.high, reach.high), size: std.f32.max(old.size, size)
+        }
+    })
+}
+
+priv const SMALLER: f32 = 0.8
+priv const LEAST_SHARE: f32 = 0.6
+priv const NEARER: f32 = 0.06
+
+priv fn add_stretch(mut f: Formula, face: MathFace, s: Stretch) fails { Error } {
+    let .Some(reach) = s.reach else { return }
+    let glyph = face.metrics.lookup_glyph(s.arrow.sign)
+    if glyph == 0 { fail Error { at: 0, why: .Letter } }
+    let lines = outlines_of(face, glyph.to_u64()) ?? fail Error { at: 0, why: .Letter }
+    let frame = frame_of(lines) ?? return
+    let size = if s.arrow.place == .Along { reach.size } else { reach.size * SMALLER }
+    if size <= 0.0 { return }
+    let whole = (reach.right - reach.left) / size * 1_000.0
+    let side = if s.arrow.place == .Along { std.f32.max((advance_of(face, glyph) * 1_000.0 - (frame.right - frame.left)) / 2.0, 0.0) } else { 0.0 }
+    let natural = frame.right - frame.left
+    let wide = std.f32.max(whole - side * 2.0, natural * LEAST_SHARE)
+    let middle = (reach.left + reach.right) / 2.0
+    let start = middle - (wide / 2.0 + frame.left) * size / 1_000.0
+    let baseline = match s.arrow.place {
+        .Along => reach.low
+        .Over => reach.low - (NEARER + frame.low / 1_000.0 * SMALLER) * reach.size
+        .Under => reach.high + (NEARER - frame.high / 1_000.0 * SMALLER) * reach.size
+    }
+    add_facets(mut f, facets_of(widened(lines, wide - natural)), ui.canvas.Pt { x: start, y: -baseline }, size / 1_000.0, s.color)?
+}
+
+@derive(Copy)
+priv struct Frame { priv left: f32, priv right: f32, priv low: f32, priv high: f32 }
+
+priv fn frame_of(lines: Vec<Vec<Spot>>) -> Option<Frame> {
+    if lines.is_empty() { return .None }
+    let first = lines[0][0]
+    let frame = Frame { left: first.x, right: first.x, low: first.y, high: first.y }
+    for line in lines { for spot in line {
+        frame = Frame {
+            left: std.f32.min(frame.left, spot.x), right: std.f32.max(frame.right, spot.x), low: std.f32.min(frame.low, spot.y), high: std.f32.max(frame.high, spot.y)
+        }
+    } }
+    .Some(frame)
+}
+
+priv fn widened(lines: Vec<Vec<Spot>>, by: f32) -> Vec<Vec<Spot>> {
+    let places: Vec<f32> = []
+    for line in lines { for spot in line { places.push(spot.x) } }
+    places.sort_by({ a, b => order_of(a, b) })
+    let (cut, gap): (f32, f32) = (0.0, -1.0)
+    for i in 1..places.len() {
+        if places[i] - places[i - 1] <= gap { continue }
+        gap = places[i] - places[i - 1]
+        cut = (places[i] + places[i - 1]) / 2.0
+    }
+    let moved = std.f32.max(by, 1.0 - gap)
+    [[Spot { x: if spot.x > cut { spot.x + moved } else { spot.x }, y: spot.y } for spot in line] for line in lines]
+}

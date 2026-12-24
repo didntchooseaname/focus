@@ -1,0 +1,207 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+pub enum TableAct {
+    RowAbove
+    RowBelow
+    ColumnLeft
+    ColumnRight
+    DeleteRow
+    DeleteColumn
+    Align(focus.md.Align)
+    Tidy
+}
+
+priv struct Grid {
+    priv lines: Vec<GridLine>
+    priv row: u64
+    priv column: u64
+    priv within: u64
+}
+
+priv struct GridLine {
+    priv lead: str
+    priv cells: Vec<str>
+}
+
+priv fn has_outer_pipes(text: str) -> bool {
+    let start: u64 = 0
+    while start < text.len() {
+        let end = line_end(text, start)
+        let line = text[after_lead(text, start, ANY_LEAD)..end].trim_view()
+        if !line.starts_with("|") || !line.ends_with("|") || line.ends_with("\\|") { return false }
+        start = end + 1
+    }
+    true
+}
+
+priv const DASHES: u64 = 1
+
+priv fn read_grid(text: str, at: u64) -> Option<Grid> {
+    let g = Grid { lines: [], row: 0, column: 0, within: 0 }
+    let start: u64 = 0
+    while start < text.len() {
+        let end = before_return(text, start, line_end(text, start))
+        let from = if start == 0 { 0 } else { std.num.min(after_lead(text, start, ANY_LEAD), end) }
+        if at >= from && at <= end { g.row = g.lines.len() }
+        g.lines.push(GridLine { lead: text[start..from].clone(), cells: read_cells(mut g, text[from..end], if at >= from && at <= end { .Some(at - from) } else { .None }) })
+        start = line_end(text, start) + 1
+    }
+    if g.lines.len() <= DASHES || !is_dashes(g.lines[DASHES]) { return .None }
+    .Some(g)
+}
+
+priv fn is_dashes(line: GridLine) -> bool { line.cells.all { cell => cell.contains("-") && cell.trim_view().skip_bytes(0) { b => b == '-' || b == ':' } == cell.trim_view().len() } }
+
+priv fn read_cells(mut g: Grid, line: view str, at: Option<u64>) -> Vec<str> {
+    let end = line.trim_end_view().len()
+    let start = line.skip_bytes(0) { b => b == ' ' || b == '\t' }
+    let from = if start < end && line.byte(start) == '|' { start + 1 } else { start }
+    let cells: Vec<str> = []
+    while from <= end {
+        let to = next_pipe(line, from, end)
+        if to == end && from == end && !cells.is_empty() { break }
+        let words: view str = line[from..to]
+        if at is .Some(caret) && caret >= from && caret <= to {
+            g.column = cells.len()
+            g.within = caret - from - std.num.min(blank_at(words), caret - from)
+        }
+        cells.push(if from == start || to == end { " ${words.trim_view()} " } else { words.to_owned() })
+        from = to + 1
+    }
+    cells
+}
+
+priv fn next_pipe(line: view str, from: u64, end: u64) -> u64 {
+    for at in from..end { if line.byte(at) == '|' && (at == 0 || line.byte(at - 1) != '\\') { return at } }
+    end
+}
+
+priv fn blank_at(cell: view str) -> u64 { if cell.trim_view() == "" { std.num.min(cell.len(), 1) } else { cell.len() - cell.trim_start_view().len() } }
+
+priv fn written(g: Grid, line_break: str) -> (str, u64) {
+    let (out, caret): (str, u64) = ("", 0)
+    for i in 0..g.lines.len() {
+        if i > 0 { out.push(line_break) }
+        out.push("${g.lines[i].lead}|")
+        for c in 0..g.lines[i].cells.len() {
+            let cell = g.lines[i].cells[c]
+            if i == g.row && c == g.column { caret = out.len() + blank_at(cell) + std.num.min(g.within, cell.trim_view().len()) }
+            out.push("$cell|")
+        }
+    }
+    (out, caret)
+}
+
+priv fn Grid.columns(g: Grid) -> u64 { g.lines[DASHES].cells.len() }
+
+priv fn alignment(g: Grid, column: u64) -> focus.md.Align {
+    if column >= g.columns() { return .None }
+    let dashes = g.lines[DASHES].cells[column].trim_view()
+    match (dashes.starts_with(":"), dashes.ends_with(":")) { (true, true) => .Center, (true, false) => .Left, (false, true) => .Right, (false, false) => .None }
+}
+
+priv fn allows(g: Grid, act: TableAct) -> bool {
+    match act {
+        .RowAbove | .DeleteRow => g.row > DASHES
+        .DeleteColumn => g.columns() > 1 && g.column < g.columns()
+        _ => true
+    }
+}
+
+priv fn Grid.act(mut g: Grid, act: TableAct) {
+    match act {
+        .RowAbove => g.add_row(g.row)
+        .RowBelow => g.add_row(std.num.max(g.row, DASHES) + 1)
+        .ColumnLeft => g.add_column(g.column)
+        .ColumnRight => g.add_column(g.column + 1)
+        .DeleteRow => {
+            take_at(mut g.lines, g.row)
+            g.row = if g.row < g.lines.len() { g.row } else if g.row - 1 > DASHES { g.row - 1 } else { 0 }
+        }
+        .DeleteColumn => {
+            for line in mut g.lines { take_at(mut line.cells, g.column) }
+            g.column = std.num.min(g.column, g.columns() - 1)
+        }
+        .Align(align) => if g.column < g.columns() { g.lines[DASHES].cells[g.column] = " ${dashes(align, g.lines[DASHES].cells[g.column].trim_view().len())} " }
+        .Tidy => g.tidy()
+    }
+}
+
+priv fn take_at<T>(mut all: Vec<T>, at: u64) { let _ = (try all.remove(at)).ok() }
+
+priv fn Grid.add_row(mut g: Grid, at: u64) {
+    let row = GridLine { lead: g.lines[DASHES].lead.clone(), cells: ["  " for _ in 0..g.columns()] }
+    g.lines.insert(at, row) ?? ()
+    g.row = at
+    g.column = std.num.min(g.column, g.columns() - 1)
+    g.within = 0
+}
+
+priv fn Grid.add_column(mut g: Grid, at: u64) {
+    let is_tight = g.lines[DASHES].cells.all { cell => !cell.starts_with(" ") }
+    let dash = if is_tight { "---" } else { " --- " }
+    for i in 0..g.lines.len() {
+        while g.lines[i].cells.len() < at { g.lines[i].cells.push("  ") }
+        g.lines[i].cells.insert(at, if i == DASHES { dash } else { "  " }) ?? ()
+    }
+    g.column = at
+    g.within = 0
+}
+
+priv fn Grid.tidy(mut g: Grid) { for column in 0..g.columns() { g.tidy_column(column) } }
+
+priv fn Grid.tidy_column(mut g: Grid, column: u64) {
+    let align = alignment(g, column)
+    let widest: u64 = 3
+    for i in 0..g.lines.len() { if i != DASHES && column < g.lines[i].cells.len() { widest = std.num.max(widest, columns_of(g.lines[i].cells[column].trim_view())) } }
+    for i in 0..g.lines.len() {
+        if i == DASHES { g.lines[i].cells[column] = " ${dashes(align, widest)} "; continue }
+        while g.lines[i].cells.len() <= column { g.lines[i].cells.push("  ") }
+        let words = g.lines[i].cells[column].trim_view().to_owned()
+        let room = widest - columns_of(words)
+        let before = match align { .Right => room, .Center => room / 2, .Left | .None => 0 }
+        g.lines[i].cells[column] = " ${" ".repeat(before)}$words${" ".repeat(room - before)} "
+    }
+}
+
+priv fn dashes(align: focus.md.Align, width: u64) -> str {
+    let wide = std.num.max(width, 3)
+    match align {
+        .None => "-".repeat(wide)
+        .Left => ":${"-".repeat(wide - 1)}"
+        .Right => "${"-".repeat(wide - 1)}:"
+        .Center => ":${"-".repeat(wide - 2)}:"
+    }
+}
+
+priv fn columns_of(text: view str) -> u64 {
+    let count: u64 = 0
+    for c in text.chars() { count += columns_of_char(c) }
+    count
+}
+
+priv fn columns_of_char(c: u32) -> u64 {
+    if (c >= 0x300 && c <= 0x36F) || (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0x1F3FB && c <= 0x1F3FF) { return 0 }
+    let is_wide = (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F)
+        || (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x3FFFD)
+    if is_wide { 2 } else { 1 }
+}
+
+priv fn table_after(text: str, at: u64, act: TableAct) -> Option<(str, u64)> {
+    let g = read_grid(text, at)?
+    if !allows(g, act) { return .None }
+    let is_tidy = is_tidy(text)
+    g.act(act)
+    if is_tidy { g.tidy() }
+    .Some(written(g, line_break_of(text)))
+}
+
+priv fn is_tidy(text: str) -> bool {
+    let .Some(g) = read_grid(text, 0) else { return false }
+    g.tidy()
+    written(g, line_break_of(text)).0 == text
+}
+
+priv fn line_break_of(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }

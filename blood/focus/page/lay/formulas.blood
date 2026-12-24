@@ -1,0 +1,114 @@
+namespace focus.page
+
+@derive(Copy, Eq)
+priv struct Setting { priv style: focus.view.formula.Style, priv size: f32 }
+
+priv struct Equation {
+    priv tex: str
+    priv setting: Setting
+    priv state: EquationState = .Unknown
+}
+
+priv enum EquationState {
+    Unknown
+    Measured(focus.view.formula.Size)
+    Laid(focus.view.formula.Formula)
+    Wrong(str)
+}
+
+priv fn equation_of(mut equations: Shelf<Equation>, tex: view str, setting: Setting) -> u32 {
+    let mark = if setting.style == .Inline { "i" } else { "d" }
+    number_on(mut equations, "$mark${ui.engine.units(setting.size)} $tex", Equation { tex: tex.to_owned(), setting })
+}
+
+priv fn size_known(state: EquationState) -> Option<focus.view.formula.Size> {
+    match state {
+        .Measured(size) => .Some(size)
+        .Laid(formula) => .Some(focus.view.formula.size_of(formula))
+        .Unknown | .Wrong(_) => .None
+    }
+}
+
+priv const MATH_SCALE: f32 = 1.12
+
+priv fn setting_of(style: focus.view.formula.Style, voice: Voice) -> Setting { Setting { style, size: voice.size * MATH_SCALE } }
+
+priv fn style_of_math(display: bool) -> focus.view.formula.Style { if display { .Display } else { .Inline } }
+
+priv fn source_of_math(tex: focus.md.Words, whole: Piece) -> Piece {
+    match tex {
+        .Source(place) => Piece { source: if whole.source is .Some(_) { .Some(place) } else { .None }, ..whole }
+        .Made(_) | .Defined(_) => whole
+    }
+}
+
+priv fn add_math(mut s: Story, part: focus.md.Part, tex: focus.md.Words, style: focus.view.formula.Style, whole: Piece, voice: Voice) {
+    let number = equation_of(mut s.equations, part.words(tex), setting_of(style, voice))
+    s.said.push(number)
+    if add_equation(mut s, number, source_of_math(tex, whole), voice) == .Laid { return }
+    if s.equations.all[number.to_u64()].state is .Wrong(_) {
+        add_text(mut s, focus.kit.Icon.Alert.glyph(), Voice { face: .Lucide, ink: .Danger, trim: .None, ..voice }, Piece {})
+        add_text(mut s, "\u{a0}", voice, Piece {})
+    }
+    add_words(mut s, part, tex, slanted(in_mono(voice)), whole)
+}
+
+@derive(Copy, Eq)
+priv enum Added { Laid, Missing }
+
+priv fn add_equation(mut s: Story, number: u32, piece: Piece, voice: Voice) -> Added {
+    let .Some(size) = size_known(s.equations.all[number.to_u64()].state) else { return .Missing }
+    let atom = Atom { what: .Formula(number), piece, at: s.doc.text.len().to_u32(), size: ui.Size { w: size.w, h: size.ascent + size.descent } }
+    let style_ix = style_of(mut s, voice)
+    let _ = s.doc.push_atom(ui.tokens.InlineAtom {
+        id: s.atoms.len().to_u32(), width: ui.engine.units(size.w), height: ui.engine.units(atom.size.h), baseline: ui.engine.units(size.ascent), style_ix
+    })
+    s.atoms.push(atom)
+    .Laid
+}
+
+priv fn formula_atom(atom: ui.tokens.InlineAtom, size: focus.view.formula.Size, line: LineRoom, room: f32) -> ui.tokens.InlineAtom {
+    let scale = std.f32.min(room / std.f32.max(size.w, 1.0), 1.0)
+    let over = std.f32.max(size.ascent * scale, line.over)
+    let under = std.f32.max(size.descent * scale, line.under)
+    ui.tokens.InlineAtom { width: ui.engine.units(size.w * scale), height: ui.engine.units(over + under), baseline: ui.engine.units(over), ..atom }
+}
+
+priv fn set_formula(mut p: Press, number: u32, run: ui.tokens.PositionedRun, baseline: f32, at: Column) {
+    let item = p.story.doc.items[run.item_ix.to_u64()]
+    let .Atom { atom } = item else { return }
+    let voice = p.story.voices[run.style_ix.to_u64()]
+    let piece = p.story.atoms[run.atom_id.to_u64()].piece
+    let box = ui.Rect { x: at.x + ui.engine.points(run.x), y: p.y + ui.engine.points(run.y), w: ui.engine.points(run.width), h: ui.engine.points(atom.height) }
+    push_atom_run(mut p, run, box, piece.source, at)
+    trim(mut p.sheet, box, baseline, voice)
+    if piece.act is .Some(act) { p.sheet.spots.push(Spot { at: box, act }) }
+    let wide = p.story.atoms[run.atom_id.to_u64()].size.w
+    p.sheet.formulas.push(PlacedFormula { number, at: box, baseline, scale: if wide > 0.0 { box.w / wide } else { 1.0 }, ink: voice.ink })
+}
+
+priv fn lay_math(mut p: Press, ctx: Inside, tex: focus.md.Words, place: focus.md.Place, at: Column) needs { Ruler } {
+    let whole = Piece { source: .Some(place) }
+    clear_story(mut p.story, .Center, ctx.voice)
+    let number = equation_of(mut p.story.equations, ctx.part.words(tex), setting_of(.Display, ctx.voice))
+    p.story.said.push(number)
+    if add_equation(mut p.story, number, source_of_math(tex, whole), ctx.voice) == .Laid { return set_story(mut p, at) }
+    lay_plain(mut p, ctx, tex, place, slanted(code_voice(p.type)), .Center, at)
+    lay_wrong(mut p, number, at)
+}
+
+priv fn lay_math_under(mut p: Press, ctx: Inside, tex: focus.md.Words, at: Column) needs { Ruler } {
+    clear_story(mut p.story, .Center, ctx.voice)
+    let number = equation_of(mut p.story.equations, ctx.part.words(tex), setting_of(.Display, ctx.voice))
+    p.story.said.push(number)
+    if add_equation(mut p.story, number, Piece {}, ctx.voice) == .Laid { return set_story(mut p, at) }
+    lay_wrong(mut p, number, at)
+}
+
+priv fn lay_wrong(mut p: Press, number: u32, at: Column) needs { Ruler } {
+    let .Wrong(words) = p.story.equations.all[number.to_u64()].state else { return }
+    let said = words.clone()
+    let own = facing(at, side_of(said))
+    clear_story(mut p.story, .Center, small_voice(p.type))
+    set_fault(mut p, said, own)
+}

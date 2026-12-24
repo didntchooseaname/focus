@@ -1,0 +1,469 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Stretch {
+    priv from: u64
+    priv to: u64
+    priv source: focus.md.Place
+}
+
+priv struct HeardRow {
+    priv passage: focus.heard.Passage = focus.heard.Passage {}
+    priv fields: Vec<(u64, Field, Vec<Stretch>)> = []
+}
+
+priv struct Telling {
+    priv row: HeardRow = HeardRow {}
+    priv sheet: Sheet
+    priv text: str
+    priv fields: Vec<Field>
+    priv next: u64 = 0
+    priv caret: Option<u32> = .None
+    priv x: f32
+    priv y: f32
+    priv drawings: Vec<SaidDrawing> = []
+}
+
+priv struct SaidDrawing { priv at: ui.Rect, priv words: str, priv links: Vec<(ui.Rect, str)> }
+
+priv const DRAWING_WORDS: u64 = 4000
+
+pub fn Page.heard_sizes(p: Page) -> Vec<u32> {
+    let text = p.text()
+    let sizes: Vec<u32> = []
+    for row in 0..=p.note.len() {
+        let (from, to) = part_span(p.note, text, row)
+        if row == 0 && !has_head(p) { continue }
+        sizes.push((to - from).to_u32())
+    }
+    sizes
+}
+
+priv fn has_head(p: Page) -> bool { (p.lent is .None && p.note.properties() is .Some(_)) || p.note.is_empty() }
+
+priv fn row_of_passage(p: Page, passage: u64) -> u64 { if has_head(p) { passage } else { passage + 1 } }
+
+pub fn Page.heard_look(p: Page) -> u64 {
+    let look = std.hash.FNV_BASIS
+    for part in [p.version(), p.rows.offset().to_u64(), p.room.w.to_u64(), p.room.h.to_u64(), p.selection().anchor, p.selection().caret, p.opened ?? 0, p.fonts, if p.hand.is_there { 1 } else { 0 }, if p.mode == .Source { 1 } else { 0 }, p.greetings] {
+        look = (look ^ part).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    look
+}
+
+pub fn Page.heard(mut p: Page, passage: u64, handle: u64) -> Option<focus.heard.Passage> needs { ui.WindowHost } {
+    provide { Ruler.Window(handle) } { if heard_row(mut p, row_of_passage(p, passage)) is .Some(row) { .Some(row.passage) } else { .None } }
+}
+
+pub fn Page.heard_caret(mut p: Page, handle: u64) -> Option<focus.heard.Spot> needs { ui.WindowHost } {
+    if !p.hand.is_there { return .None }
+    let caret = p.selection().caret
+    provide { Ruler.Window(handle) } { spot_of(mut p, caret) }
+}
+
+pub fn Page.heard_selection(mut p: Page, handle: u64) -> Option<(focus.heard.Spot, focus.heard.Spot)> needs { ui.WindowHost } {
+    let selection = p.selection()
+    if selection.anchor == selection.caret { return .None }
+    let (from, to) = (std.num.min(selection.anchor, selection.caret), std.num.max(selection.anchor, selection.caret))
+    provide { Ruler.Window(handle) } { .Some((spot_of(mut p, from)?, spot_of(mut p, to)?)) }
+}
+
+pub fn Page.select_heard(mut p: Page, from: focus.heard.Spot, to: focus.heard.Spot, handle: u64) needs { ui.WindowHost } {
+    give_up(mut p)
+    provide { Ruler.Window(handle) } {
+        let anchor = byte_of(mut p, from) ?? return
+        let caret = byte_of(mut p, to) ?? return
+        p.select(Selection { anchor, caret })
+        p.hand.is_there = true
+    }
+}
+
+pub fn Page.press_heard(mut p: Page, at: focus.heard.Spot, handle: u64) needs { ui.WindowHost } {
+    give_up(mut p)
+    provide { Ruler.Window(handle), Clipboard.Window(handle) } { press_piece(mut p, at) }
+}
+
+priv fn press_piece(mut p: Page, at: focus.heard.Spot) needs { Clipboard, Ruler } {
+    let row = row_of_passage(p, at.passage)
+    let told = heard_row(mut p, row) ?? return
+    if at.piece >= told.passage.pieces.len() { return }
+    let piece = told.passage.pieces[at.piece]
+    let place = piece.at ?? return
+    let .Some(sheet) = p.leaves[row].sheet else { return }
+    let (left, top) = (words_left(p), top_in_page(p, row))
+    for spot in sheet.spots {
+        let seen = spot.at.offset(p.place.x + left, p.place.y + top)
+        let (x, y) = (seen.x + 1.0, seen.y + seen.h / 2.0)
+        let is_it = match spot.act {
+            .Tick(_) => piece.kind is .Item { .. } && y >= place.y && y < place.bottom()
+            .Follow { .. } | .Picture { .. } | .Tag(_) | .Note(_) => place.contains(x, y)
+            .Lead { .. } => piece.kind == .Link && place.contains(x, y)
+            _ => false
+        }
+        if is_it { return do_act(mut p, row, spot.act, .Here) }
+    }
+}
+
+priv fn top_in_page(p: Page, row: u64) -> f32 { ui.engine.points(top_of(p.leaves, row) - p.rows.offset()) }
+
+priv fn spot_of(mut p: Page, at: u64) -> Option<focus.heard.Spot> needs { Ruler } {
+    let row = row_of(p, at)
+    let told = heard_row(mut p, row)?
+    let (from, _) = part_span(p.note, p.text(), row)
+    let here = (at - from).to_u32()
+    let best = told.fields.find_index { one => is_near(one.1, here) }?
+    let (piece, _, stretches) = told.fields[best]
+    .Some(focus.heard.Spot { passage: if has_head(p) { row } else { row - 1 }, piece, at: said_at(stretches, here) })
+}
+
+priv fn said_at(stretches: Vec<Stretch>, at: u32) -> u64 {
+    let last: u64 = 0
+    for one in stretches {
+        if at < one.source.start { return last }
+        if at <= one.source.end {
+            let is_exact = one.to - one.from == (one.source.end - one.source.start).to_u64()
+            if is_exact { return one.from + (at - one.source.start).to_u64() }
+            return if at == one.source.end { one.to } else { one.from }
+        }
+        last = one.to
+    }
+    last
+}
+
+priv fn byte_of(mut p: Page, spot: focus.heard.Spot) -> Option<u64> needs { Ruler } {
+    let row = row_of_passage(p, spot.passage)
+    let told = heard_row(mut p, row)?
+    let (from, _) = part_span(p.note, p.text(), row)
+    let at = told.fields.find_index { one => one.0 == spot.piece }?
+    let (_, field, stretches) = told.fields[at]
+    let best = field.from
+    for one in stretches {
+        if spot.at < one.from { break }
+        let is_exact = one.to - one.from == (one.source.end - one.source.start).to_u64()
+        best = if spot.at >= one.to || !is_exact { one.source.end } else { one.source.start + (spot.at - one.from).to_u32() }
+        if spot.at == one.from { best = one.source.start }
+        if spot.at < one.to { break }
+    }
+    .Some(from + best.to_u64())
+}
+
+priv fn heard_row(mut p: Page, row: u64) -> Option<HeardRow> needs { Ruler } {
+    if row > p.note.len() || row >= p.leaves.len() { return .None }
+    if p.leaves[row].sheet is .None { lay_leaf(mut p, row) }
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let (from, to) = part_span(p.note, p.text(), row)
+    let caret = p.selection().caret
+    let t = Telling {
+        fields: sheet.fields.clone(), sheet: sheet.clone(), text: p.text()[from..to].clone()
+        caret: if p.hand.is_there && caret >= from && caret <= to { .Some((caret - from).to_u32()) } else { .None }
+        x: p.place.x + words_left(p), y: p.place.y + top_in_page(p, row), drawings: said_drawings(p.press.charts, sheet)
+    }
+    let whole = ui.Rect { x: t.x, y: t.y, w: text_width(p), h: sheet.height }
+    t.row.passage.pieces.push(focus.heard.Piece { kind: .Section, at: .Some(whole) })
+    if row > 0 && p.bare != .Some(row) && p.mode != .Source {
+        let part = p.note.part(p.text(), row - 1)
+        tell_blocks(mut t, part, part.roots(), 0, 0)
+    }
+    tell_loose(mut t, std.u32.MAX, 0)
+    place_holders(mut t.row.passage)
+    unwrap_only(mut t.row)
+    .Some(move t.row)
+}
+
+priv fn said_drawings(charts: Charts, sheet: Sheet) -> Vec<SaidDrawing> {
+    let out: Vec<SaidDrawing> = []
+    for one in sheet.drawings {
+        let .Laid { drawing, .. } = charts.shelf.all[one.number.to_u64()].state else { continue }
+        out.push(SaidDrawing { at: one.at, words: drawing.words(), links: [(focus.view.drawing.place_in(link.rect, drawing, one.at), link.target.clone()) for link in drawing.links] })
+    }
+    out
+}
+
+priv fn unwrap_only(mut r: HeardRow) {
+    if r.passage.inside(0).len() != 1 { return }
+    let _ = (try r.passage.pieces.remove(0)).ok()
+    for piece in mut r.passage.pieces { piece.inside = piece.inside.saturating_sub(1) }
+    for field in mut r.fields { field.0 -= 1 }
+}
+
+priv fn place_holders(mut p: focus.heard.Passage) {
+    for n in 1..p.pieces.len() {
+        let i = p.pieces.len() - n
+        let (at, holder) = (p.pieces[i].at ?? continue, p.pieces[i].inside)
+        if holder == 0 || p.pieces[i].covers is .Some(_) { continue }
+        p.pieces[holder].at = .Some(if p.pieces[holder].at is .Some(all) { united(all, at) } else { at })
+    }
+}
+
+priv fn tell_loose(mut t: Telling, to: u32, inside: u64) {
+    while t.next < t.fields.len() && t.fields[t.next].from < to {
+        let field = t.fields[t.next]
+        t.next += 1
+        if is_parting(field) && !(t.caret is .Some(at) && is_near(field, at)) { continue }
+        let piece = add_piece(mut t, .Paragraph, inside, 0)
+        tell_field(mut t, piece, field)
+    }
+}
+
+priv fn add_piece(mut t: Telling, kind: focus.heard.Kind, inside: u64, level: u8) -> u64 {
+    t.row.passage.pieces.push(focus.heard.Piece { kind, inside, level })
+    t.row.passage.pieces.len() - 1
+}
+
+priv fn tell_blocks(mut t: Telling, part: focus.md.Part, blocks: [focus.md.Block], inside: u64, depth: u8) {
+    for block in blocks {
+        tell_loose(mut t, block.place.start, inside)
+        tell_block(mut t, part, block, inside, depth)
+    }
+}
+
+priv fn take_words(mut t: Telling, part: focus.md.Part, piece: u64, place: focus.md.Place, words: [focus.md.Inline]) {
+    if t.next >= t.fields.len() || t.fields[t.next].from < place.start || t.fields[t.next].from > place.end { return }
+    let field = t.fields[t.next]
+    t.next += 1
+    tell_field(mut t, piece, field)
+    tell_inlines(mut t, part, piece, words)
+}
+
+priv fn tell_block(mut t: Telling, part: focus.md.Part, block: focus.md.Block, inside: u64, depth: u8) {
+    let place = block.place
+    match block.kind {
+        .Heading { level, words, .. } => take_words(mut t, part, add_piece(mut t, .Heading, inside, level), place, part.inlines(words))
+        .Paragraph(words) => take_words(mut t, part, add_piece(mut t, .Paragraph, inside, 0), place, part.inlines(words))
+        .List { items, .. } => {
+            let list = add_piece(mut t, .List, inside, 0)
+            tell_blocks(mut t, part, part.blocks(items), list, depth + 1)
+        }
+        .Item { task, inside: held, .. } => tell_item(mut t, part, task, held, inside, depth)
+        .Quote(held) => tell_blocks(mut t, part, part.blocks(held), add_piece(mut t, .Quote, inside, 0), depth)
+        .Callout { family, title, inside: held, .. } => {
+            let quote = add_named(mut t, .Quote, inside, part.words(family))
+            take_words(mut t, part, quote, place, part.inlines(title))
+            tell_blocks(mut t, part, part.blocks(held), quote, depth)
+        }
+        .Code { language, .. } => {
+            let code = add_named(mut t, .Code, inside, part.words(language))
+            tell_raw(mut t, code, place)
+            if part.words(language) == DRAWN { tell_drawing(mut t, code) }
+            tell_fault(mut t, code, inside)
+        }
+        .Math(tex) => {
+            let formula = add_named(mut t, .Formula, inside, part.words(tex))
+            tell_raw(mut t, formula, place)
+            tell_fault(mut t, formula, inside)
+        }
+        .Table(rows) => tell_blocks(mut t, part, part.blocks(rows), add_piece(mut t, .Table, inside, 0), depth)
+        .Row(cells) => tell_row(mut t, part, cells, inside)
+        .Cell { .. } => ()
+        .Embed { target } => {
+            tell_picture(mut t, inside, place, part.words(target).to_owned())
+            tell_guest_words(mut t, inside, place, part.words(target).to_owned())
+        }
+        .Image { image, caption } => {
+            let name = ""
+            part.push_plain(caption, mut name)
+            if name == "" { name = part.words(image.alt).to_owned() }
+            tell_picture(mut t, inside, place, if name == "" { part.words(image.target).to_owned() } else { name })
+        }
+        .Rule => {
+            let rule = add_piece(mut t, .Rule, inside, 0)
+            take_words(mut t, part, rule, place, [])
+            t.row.passage.pieces[rule].words = focus.heard.Words {}
+        }
+        .Html(_) | .Directive { .. } => tell_loose(mut t, place.end, inside)
+        .Details { summary, inside: held, .. } => {
+            let details = add_piece(mut t, .Quote, inside, 0)
+            take_words(mut t, part, details, place, part.inlines(summary))
+            tell_blocks(mut t, part, part.blocks(held), details, depth)
+        }
+        .Tabs { tabs, .. } => tell_blocks(mut t, part, part.blocks(tabs), add_piece(mut t, .Section, inside, 0), depth)
+        .Tab { title, inside: held } => tell_blocks(mut t, part, part.blocks(held), add_named(mut t, .Section, inside, part.words(title)), depth)
+        .Footnote { label, inside: held, .. } => tell_blocks(mut t, part, part.blocks(held), add_named(mut t, .Section, inside, part.words(label)), depth)
+    }
+}
+
+priv fn add_named(mut t: Telling, kind: focus.heard.Kind, inside: u64, name: view str) -> u64 {
+    let piece = add_piece(mut t, kind, inside, 0)
+    t.row.passage.pieces[piece].name = name.to_owned()
+    piece
+}
+
+priv fn tell_item(mut t: Telling, part: focus.md.Part, task: Option<focus.md.Place>, held: focus.md.Blocks, inside: u64, depth: u8) {
+    let state: focus.heard.Task = if task is .Some(box) { if part.words(.Source(box)) == " " { .Open } else { .Done } } else { .None }
+    let item = add_piece(mut t, .Item { task: state }, inside, depth)
+    let blocks = part.blocks(held)
+    let is_said = blocks.len() > 0 && blocks[0].kind is .Paragraph(_)
+    if is_said && blocks[0].kind is .Paragraph(words) { take_words(mut t, part, item, blocks[0].place, part.inlines(words)) }
+    tell_blocks(mut t, part, if is_said { blocks[1..] } else { blocks }, item, depth)
+}
+
+priv fn tell_row(mut t: Telling, part: focus.md.Part, cells: focus.md.Blocks, inside: u64) {
+    let row = add_piece(mut t, .Row, inside, 0)
+    let is_head = t.row.passage.inside(inside).len() == 1
+    let list = part.blocks(cells)
+    for column in 0..list.len() {
+        let cell = list[column]
+        let .Cell { words, .. } = cell.kind else { continue }
+        take_words(mut t, part, add_piece(mut t, .Cell { column: column.to_u32(), is_head }, row, 0), cell.place, part.inlines(words))
+    }
+}
+
+priv fn tell_drawing(mut t: Telling, piece: u64) {
+    if t.row.passage.pieces[piece].words.text != "\u{fffc}" { return }
+    let y = (t.row.passage.pieces[piece].at ?? return).y - t.y
+    let at = t.drawings.find_index { one => std.f32.abs(one.at.y - y) < 1.0 } ?? return
+    let words = t.drawings[at].words.clone()
+    t.row.passage.pieces[piece].kind = .Picture
+    t.row.passage.pieces[piece].name = words[..words.floor_char_boundary(DRAWING_WORDS)].clone()
+    for (place, target) in t.drawings[at].links.clone() {
+        t.row.passage.pieces.push(focus.heard.Piece { kind: .Link, inside: piece, name: target.clone(), target: target.clone(), at: .Some(place.offset(t.x, t.y)) })
+    }
+}
+
+priv fn tell_fault(mut t: Telling, piece: u64, inside: u64) {
+    let top = (t.row.passage.pieces[piece].at ?? return).y - t.y
+    let below = std.f32.INFINITY
+    for next in t.fields[t.next..] {
+        if below != std.f32.INFINITY { break }
+        for run in t.sheet.runs { if run.source is .Some(source) && source.start >= next.from && source.end <= next.to { below = std.f32.min(below, run.y) } }
+    }
+    let at = t.sheet.faults.find_index { one => one.0.y > top && one.0.y < below } ?? return
+    let (place, said) = t.sheet.faults[at].clone()
+    let shown = place.offset(t.x, t.y)
+    let words = focus.heard.Words { text: said.clone(), strips: [focus.heard.Strip { from: 0, to: said.len(), at: shown }] }
+    t.row.passage.pieces.push(focus.heard.Piece { kind: .Paragraph, inside, words, at: .Some(shown) })
+}
+
+priv fn tell_raw(mut t: Telling, piece: u64, place: focus.md.Place) {
+    while t.next < t.fields.len() && t.fields[t.next].from < place.end {
+        let field = t.fields[t.next]
+        t.next += 1
+        if field.kind == .Language {
+            if t.caret is .Some(at) && is_near(field, at) { tell_field(mut t, add_piece(mut t, .Paragraph, piece, 0), field) }
+            continue
+        }
+        tell_field(mut t, piece, field)
+    }
+}
+
+priv fn tell_picture(mut t: Telling, inside: u64, place: focus.md.Place, name: str) {
+    let around = add_piece(mut t, .Paragraph, inside, 0)
+    if t.next < t.fields.len() && t.fields[t.next].from >= place.start && t.fields[t.next].from <= place.end {
+        let field = t.fields[t.next]
+        t.next += 1
+        tell_field(mut t, around, field)
+    }
+    add_covered(mut t, around, .Picture, place, name, "")
+}
+
+priv fn tell_guest_words(mut t: Telling, inside: u64, place: focus.md.Place, name: str) {
+    let host = t.sheet.hosted.find { one => one.start == place.start } ?? return
+    let words = focus.heard.Words {}
+    let box: Option<ui.Rect> = .None
+    let line: Option<u32> = .None
+    for run in t.sheet.runs[host.from..host.to] {
+        if run.from == run.to { continue }
+        if line is .Some(last) && last != run.line {
+            words.text.push("\n")
+            words.lines.push(words.text.len())
+        }
+        line = .Some(run.line)
+        let from = words.text.len()
+        words.text.push(t.sheet.text[run.from.to_u64()..run.to.to_u64()])
+        let at = ui.Rect { x: run.x + t.x, y: run.y + t.y, w: run.w, h: run.h }
+        words.strips.push(focus.heard.Strip { from, to: words.text.len(), at, is_from_right: run.start == .Right })
+        box = .Some(if box is .Some(all) { united(all, at) } else { at })
+        mark_run(mut words, run.voice, from)
+    }
+    let section = add_piece(mut t, .Section, inside, 0)
+    t.row.passage.pieces[section].name = name.clone()
+    let piece = add_piece(mut t, .Paragraph, section, 0)
+    t.row.passage.pieces[piece].words = move words
+    t.row.passage.pieces[piece].at = box
+}
+
+priv fn tell_field(mut t: Telling, piece: u64, field: Field) {
+    let runs: Vec<Run> = [run for run in t.sheet.runs if run.source is .Some(source) && source.start >= field.from && source.end <= field.to]
+    runs.sort_by { a, b => start_of_run(a).cmp(start_of_run(b)) }
+    let (words, stretches): (focus.heard.Words, Vec<Stretch>) = (focus.heard.Words {}, [])
+    let box: Option<ui.Rect> = .None
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let source = run.source ?? continue
+        if i > 0 && runs[i - 1].line != run.line { break_line(mut words, mut stretches, t.text, source.start) }
+        let from = words.text.len()
+        let is_atom = run.from == run.to && source.end > source.start
+        words.text.push(if is_atom { "\u{fffc}" } else { t.sheet.text[run.from.to_u64()..run.to.to_u64()] })
+        stretches.push(Stretch { from, to: words.text.len(), source })
+        let at = ui.Rect { x: run.x + t.x, y: run.y + t.y, w: run.w, h: run.h }
+        words.strips.push(focus.heard.Strip { from, to: words.text.len(), at, is_from_right: run.start == .Right })
+        box = .Some(if box is .Some(all) { united(all, at) } else { at })
+        if t.row.passage.pieces[piece].kind != .Code { mark_run(mut words, run.voice, from) }
+    }
+    t.row.passage.pieces[piece].words = move words
+    t.row.passage.pieces[piece].at = box
+    t.row.fields.push((piece, field, move stretches))
+}
+
+priv fn start_of_run(run: Run) -> u32 { if run.source is .Some(source) { source.start } else { 0 } }
+
+priv fn united(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+    ui.Rect { x, y, w: std.f32.max(a.x + a.w, b.x + b.w) - x, h: std.f32.max(a.y + a.h, b.y + b.h) - y }
+}
+
+priv fn break_line(mut words: focus.heard.Words, mut stretches: Vec<Stretch>, text: str, next: u32) {
+    let last = if stretches.is_empty() { next } else { stretches[stretches.len() - 1].source.end }
+    if last < next {
+        let hidden: view str = text[last.to_u64()..next.to_u64()]
+        let from = words.text.len()
+        if hidden.contains("\n") { words.text.push("\n") } else if hidden.contains(" ") { words.text.push(" ") }
+        if words.text.len() > from { stretches.push(Stretch { from, to: words.text.len(), source: focus.md.Place { start: last, end: next } }) }
+    }
+    words.lines.push(words.text.len())
+}
+
+priv fn mark_run(mut words: focus.heard.Words, voice: Voice, from: u64) {
+    let to = words.text.len()
+    match voice.trim {
+        .Strike => words.marks.push(focus.heard.Mark { from, to, is: .Struck })
+        .Chip => words.marks.push(focus.heard.Mark { from, to, is: .Code })
+        .Marker => words.marks.push(focus.heard.Mark { from, to, is: .Lit })
+        _ => ()
+    }
+    if voice.face is .SansBold | .SansSemibold | .SansSemiboldItalic | .ArabicSemibold { words.marks.push(focus.heard.Mark { from, to, is: .Bold }) }
+    if voice.face is .SansItalic | .SansSemiboldItalic { words.marks.push(focus.heard.Mark { from, to, is: .Italic }) }
+}
+
+priv fn tell_inlines(mut t: Telling, part: focus.md.Part, piece: u64, words: [focus.md.Inline]) {
+    for one in words {
+        match one.kind {
+            .Strong(held) | .Emphasis(held) | .Strike(held) | .Highlight(held) => tell_inlines(mut t, part, piece, part.inlines(held))
+            .Link { target, .. } => add_covered(mut t, piece, .Link, one.place, "", part.words(target).to_owned())
+            .Tag(word) => add_covered(mut t, piece, .Link, one.place, "", "#${part.words(word)}")
+            .Image(image) => add_covered(mut t, piece, .Picture, one.place, (if part.words(image.alt).is_empty() { part.words(image.target) } else { part.words(image.alt) }).to_owned(), "")
+            .Math { tex, .. } => add_covered(mut t, piece, .Formula, one.place, part.words(tex).to_owned(), "")
+            _ => ()
+        }
+    }
+}
+
+priv fn add_covered(mut t: Telling, piece: u64, kind: focus.heard.Kind, place: focus.md.Place, name: str, target: str) {
+    let (from, to): (u64, u64) = (std.u64.MAX, 0)
+    let owner = t.row.fields.find_index { one => one.0 == piece } ?? return
+    for one in t.row.fields[owner].2 {
+        if one.source.start < place.start || one.source.end > place.end { continue }
+        from = std.num.min(from, one.from)
+        to = std.num.max(to, one.to)
+    }
+    if from >= to { return }
+    let whole = t.row.passage.pieces[piece].words
+    let said = whole.text[from..to].clone()
+    let words = focus.heard.Words { text: said.clone(), strips: [focus.heard.Strip { from: strip.from - from, to: strip.to - from, at: strip.at, is_from_right: strip.is_from_right } for strip in whole.strips if strip.from >= from && strip.to <= to] }
+    let box: Option<ui.Rect> = .None
+    for strip in words.strips { box = .Some(if box is .Some(all) { united(all, strip.at) } else { strip.at }) }
+    t.row.passage.pieces.push(focus.heard.Piece {
+        kind, inside: piece, name: if kind == .Link { said } else { name.clone() }, target: target.clone(), words, at: box
+        covers: .Some(focus.heard.Reach { from, to })
+    })
+}

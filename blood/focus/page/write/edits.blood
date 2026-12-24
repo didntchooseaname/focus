@@ -1,0 +1,315 @@
+namespace focus.page
+
+priv fn put(mut p: Page, span: focus.md.Span, text: str, after: Selection, stroke: Stroke, now_ns: u64) {
+    if p.lift is .Some(_) { return }
+    let edit = if is_beside_properties(p, span) {
+        p.draft.put_with(span, "\n$text", Selection { anchor: after.anchor + 1, caret: after.caret + 1 }, .Other, now_ns)
+    } else {
+        p.draft.put_with(span, text, after, stroke, now_ns)
+    }
+    reread(mut p, edit)
+    p.hand.reveals = true
+    p.hand.goal = .None
+    p.hand.side = .Right
+}
+
+priv fn is_beside_properties(p: Page, span: focus.md.Span) -> bool {
+    let text = p.draft.text()
+    p.note.is_empty() && !text.is_empty() && span.start == text.len() && !text.ends_with("\n") && p.note.properties() is .Some(_)
+}
+
+priv fn put_habit(mut p: Page, from: u64, what: Put) {
+    put(mut p, focus.md.Span { start: from + what.span.start, end: from + what.span.end }, what.text, Selection.at(from + what.caret), .Other, 0)
+}
+
+priv fn edit_asked(key: ui.KeyIn, mods: ui.Mods) -> ui.EditKey {
+    if key != .Insert { return ui.edit_key(key, mods) }
+    if mods.ctrl || mods.opt || mods.cmd == mods.shift { return .Pass }
+    if mods.shift { .Paste } else { .Copy }
+}
+
+priv fn press_key(mut p: Page, key: ui.KeyIn, mods: ui.Mods, now_ns: u64) needs { Ruler, Clipboard } {
+    if !p.hand.is_there {
+        if p.mode != .Read || !calls_caret(key, mods) { return browse(mut p, key, mods) }
+        bring_caret(mut p)
+        if !mods.shift && p.draft.selection.is_empty() { return }
+    }
+    if p.mode == .Read && press_reading(mut p, key) == .Changed { return }
+    if mods.cmd && (key is .Home | .End) {
+        let to = if key is .Home { come_to_rest(p, 0, .Right) } else { come_to_rest(p, p.draft.text().len(), .Left) }
+        return go_to(mut p, to ?? 0, reach_of(mods))
+    }
+    if mods.cmd && mods.shift && key is .Char { ch } && (ch == 'v' || ch == 'V') { return do_clip(mut p, .PastePlain) }
+    if key is .Enter && !mods.shift && open_taken(mut p) { return }
+    match edit_asked(key, mods) {
+        .Move { unit, right, extend } => move_caret(mut p, unit, if right { .Right } else { .Left }, if extend { .Extends } else { .Moves })
+        .Delete { unit, right } => erase(mut p, unit, if right { .Right } else { .Left }, now_ns)
+        .SelectAll => do_clip(mut p, .SelectAll)
+        .Copy => do_clip(mut p, .Copy)
+        .Cut => do_clip(mut p, .Cut)
+        .Paste => do_clip(mut p, .Paste)
+        .Undo if p.mode != .Read => if p.draft.undo() is .Some(edit) { show_edit(mut p, edit) }
+        .Redo if p.mode != .Read => if p.draft.redo() is .Some(edit) { show_edit(mut p, edit) }
+        .Undo | .Redo => {}
+        .Pass => press_other(mut p, key, mods, now_ns)
+    }
+}
+
+priv fn browse(mut p: Page, key: ui.KeyIn, mods: ui.Mods) needs { Clipboard } {
+    let line = body_voice(p.press.type).line
+    match key {
+        .Up => p.scroll(line * -2.0)
+        .Down => p.scroll(line * 2.0)
+        .PageUp => p.scroll(line * 2.0 - p.room.h)
+        .PageDown => p.scroll(p.room.h - line * 2.0)
+        .Home => { let _ = p.rows.scroll_to(0) }
+        .End => { let _ = p.rows.scroll_to(top_of(p.leaves, p.leaves.len())) }
+        _ => match edit_asked(key, mods) {
+            .SelectAll => do_clip(mut p, .SelectAll)
+            .Copy => do_clip(mut p, .Copy)
+            _ => {}
+        }
+    }
+}
+
+priv fn press_other(mut p: Page, key: ui.KeyIn, mods: ui.Mods, now_ns: u64) needs { Ruler } {
+    match key {
+        .Up => go_across(mut p, .Left, reach_of(mods))
+        .Down => go_across(mut p, .Right, reach_of(mods))
+        .PageUp => go_page(mut p, .Left, reach_of(mods))
+        .PageDown => go_page(mut p, .Right, reach_of(mods))
+        .Enter => new_line(mut p, mods, now_ns)
+        .Tab => tab(mut p, if mods.shift { .Left } else { .Right }, now_ns)
+        .Space => type_text(mut p, " ", now_ns)
+        .Escape => {
+            go_to(mut p, p.draft.selection.caret, .Moves)
+            p.hand.frees_tab = true
+        }
+        _ => {}
+    }
+}
+
+priv fn show_edit(mut p: Page, edit: focus.md.Edit) {
+    reread(mut p, edit)
+    p.hand.reveals = true
+    p.hand.goal = .None
+}
+
+priv fn copy(p: Page) needs { Clipboard } {
+    let span = p.draft.selection.span()
+    if !span.is_empty() { Clipboard.write(p.draft.text()[span.start..span.end].clone()) }
+}
+
+priv fn erase_selection(mut p: Page) {
+    let span = p.draft.selection.span()
+    if !span.is_empty() { put_over(mut p, "", .Other, 0) }
+}
+
+priv fn field_written(p: Page) -> (u64, Option<Field>) {
+    let at = p.draft.selection.span().start
+    let (from, _) = part_span(p.note, p.draft.text(), row_of(p, at))
+    (from, if field_near(p, .Some(at)) is .Some((_, field)) { .Some(field) } else { .None })
+}
+
+priv fn field_meant(p: Page, at: u64) -> Option<Field> {
+    let row = row_of(p, at)
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let fields = fields_meant(p, row)
+    .Some(fields[field_at(fields.view_of(), (at - from).to_u32())?])
+}
+
+priv fn fields_meant(p: Page, row: u64) -> Vec<Field> {
+    if p.mode != .Source || row > p.note.len() { return fields_in(p, row) }
+    let text = p.draft.text()
+    let (from, to) = part_span(p.note, text, row)
+    let next = next_text(text, from, to)
+    if row == 0 { head_fields(text[from..to], p.note.properties(), next) } else { fields_of(p.note.part(text, row - 1), text[from..to], next) }
+}
+
+priv fn erase(mut p: Page, unit: ui.CaretUnit, side: Side, now_ns: u64) {
+    if p.mode == .Read { return }
+    if !p.draft.selection.is_empty() { return erase_selection(mut p) }
+    let caret = p.draft.selection.caret
+    if side == .Left && unit == .Grapheme && p.aids.pairs == .On && pair_around(p.draft.text(), caret) is .Some(pair) {
+        return put(mut p, pair, "", Selection.at(pair.start), .Other, 0)
+    }
+    let to = step_from(p, caret, side, unit)
+    if to == caret && side == .Right { return }
+    let (from, field) = field_written(p)
+    if field is .Some(f) && to >= from + f.from.to_u64() && to <= from + f.to.to_u64() && to != caret {
+        let (span, turns) = pipe_up(mut p, Selection { anchor: caret, caret: to }.span())
+        put(mut p, span, "", Selection.at(span.start), .Erase, now_ns)
+        for _ in 0..turns { let _ = p.draft.join_turns() }
+        return
+    }
+    if p.mode == .Source { return if to == caret { } else { put(mut p, Selection { anchor: caret, caret: to }.span(), "", Selection.at(std.num.min(caret, to)), .Erase, now_ns) } }
+    if field is .Some(f) && f.kind == .Cell { return go_to(mut p, to, .Moves) }
+    if fenced_here(p) is .Some(f) { return erase_fence(mut p, f, side, to) }
+    match side {
+        .Left => erase_break_before(mut p, from, caret, to)
+        .Right => erase_break_after(mut p, caret, to)
+    }
+}
+
+priv fn erase_break_before(mut p: Page, from: u64, caret: u64, before: u64) {
+    let text = p.draft.text()
+    if erase_mark(text[from..], caret - from) is .Some(what) { return put_habit(mut p, from, in_order(text[from..], what, what.caret)) }
+    if caret == 0 { return }
+    if block_end_near(p, before) is .Some(end) && end + 2 >= line_start(text, caret) { return go_to(mut p, before, .Moves) }
+    let start = before_return(text, 0, caret - 1)
+    put_in_order(mut p, focus.md.Span { start, end: caret })
+}
+
+priv fn erase_break_after(mut p: Page, caret: u64, after: u64) {
+    let text = p.draft.text()
+    let end = line_end(text, caret)
+    if end >= text.len() { return }
+    let next = end + 1
+    let is_empty_line = after_lead(text, next, ANY_LEAD) >= before_return(text, next, line_end(text, next))
+    if !is_empty_line && block_end_near(p, after) is .Some(_) { return go_to(mut p, after, .Moves) }
+    put_in_order(mut p, focus.md.Span { start: caret, end: if is_empty_line { next } else { std.num.max(after, next) } })
+}
+
+priv fn put_in_order(mut p: Page, span: focus.md.Span) {
+    let text = p.draft.text()
+    let (from, _) = part_span(p.note, text, row_of(p, span.start))
+    let what = put_at(focus.md.Span { start: span.start - from, end: span.end - from }, "")
+    let ordered = in_order(text[from..], what, what.caret)
+    if ordered != what { return put_habit(mut p, from, ordered) }
+    put(mut p, span, "", Selection.at(span.start), .Erase, 0)
+}
+
+priv fn block_end_near(p: Page, at: u64) -> Option<u64> {
+    let (row, field) = field_near(p, .Some(at))?
+    if is_block(field) { .Some(part_span(p.note, p.draft.text(), row).0 + field.close.to_u64()) } else { .None }
+}
+
+priv fn type_text(mut p: Page, text: str, now_ns: u64) {
+    if p.mode == .Read || text.is_empty() { return }
+    let span = p.draft.selection.span()
+    let (_, field) = field_written(p)
+    let kind: FieldKind = if field is .Some(f) { f.kind } else { .Words }
+    if kind == .Language && (text.contains("`") || text == " ") { return }
+    if kind == .Raw && span.is_empty() && close_again(mut p, text) { return }
+    let words = if kind == .Cell { cell_words(text) } else { "${missing_lead(p, span.start)}$text" }
+    if closing(p.draft.text(), span.start, words) is .Some(end) && span.is_empty() {
+        let after = Selection.at(span.start + words.len())
+        return put(mut p, span, "$words$end", after, .Other, now_ns)
+    }
+    if p.aids.pairs == .On && pair_up(mut p, text) { return }
+    put_over(mut p, words, .Type, now_ns)
+}
+
+priv fn new_line(mut p: Page, mods: ui.Mods, now_ns: u64) {
+    if p.mode == .Read { return }
+    if p.mode == .Source { return new_line_of_source(mut p, mods, now_ns) }
+    let span = p.draft.selection.span()
+    let (from, field) = field_written(p)
+    if field is .Some(f) && f.kind == .Cell { return if mods.shift { put_over(mut p, "<br>", .Other, now_ns) } else { go_under(mut p) } }
+    let at = focus.md.Span { start: span.start - from, end: span.end - from }
+    let text: view str = p.draft.text()[from..]
+    if field is .Some(f) && f.kind == .Language && span.is_empty() {
+        if fenced_here(p) is .Some(block) { return enter_fence(mut p, block) }
+    }
+    if remains(p, span) != "" || with_marks(p, span) != span { return put_over(mut p, "\n", .Other, now_ns) }
+    let what: Option<Put> = match field {
+        .Some(f) if f.kind == .Raw => .Some(enter_code(text, f, at))
+        _ => if mods.shift { .Some(enter_same(text, at)) } else if p.aids.lists == .On { enter(text, at) } else { .None }
+    }
+    if what is .Some(what) { return put_habit(mut p, from, in_order(text, what, what.caret)) }
+    put(mut p, span, "\n", Selection.at(span.start + 1), .Type, now_ns)
+}
+
+priv fn new_line_of_source(mut p: Page, mods: ui.Mods, now_ns: u64) {
+    let span = p.draft.selection.span()
+    let (from, _) = part_span(p.note, p.draft.text(), row_of(p, span.start))
+    let at = focus.md.Span { start: span.start - from, end: span.end - from }
+    let text: view str = p.draft.text()[from..]
+    let field = field_meant(p, span.start)
+    let what: Option<Put> = if field is .Some(f) && f.kind == .Raw {
+        .Some(enter_code(text, f, at))
+    } else if mods.shift || p.aids.lists == .Off || !(field is .Some(f) && f.kind is .Words | .Blank { .. }) {
+        .None
+    } else {
+        enter(text, at)
+    }
+    if what is .Some(what) { return put_habit(mut p, from, in_order(text, what, what.caret)) }
+    put(mut p, span, "\n", Selection.at(span.start + 1), .Type, now_ns)
+}
+
+priv fn tab(mut p: Page, side: Side, now_ns: u64) {
+    if p.mode == .Read { return }
+    let (from, field) = field_written(p)
+    let .Some(f) = field else { return }
+    match f.kind {
+        .Cell => go_beside(mut p, side)
+        .Raw => shift_code(mut p, from, f, side, now_ns)
+        .Source => {
+            let text: view str = p.draft.text()[from..]
+            let lines = lines_of(text)
+            let is_item = field_meant(p, p.draft.selection.span().start) is .Some(own) && own.kind == .Words && owner_of(lines, line_at(lines, p.draft.selection.span().start - from)) is .Some(_)
+            if is_item { shift_items(mut p, from, side) } else { shift_code(mut p, from, f, side, now_ns) }
+        }
+        .Language => if fenced_here(p) is .Some(block) { enter_fence(mut p, block) }
+        _ => shift_items(mut p, from, side)
+    }
+}
+
+priv fn go_beside(mut p: Page, side: Side) {
+    let caret = p.draft.selection.caret
+    let row = row_of(p, caret)
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let fields = fields_in(p, row)
+    let .Some(i) = field_at(fields.view_of(), (caret - from).to_u32()) else { return }
+    let next = if side == .Right { i + 1 } else if i > 0 { i - 1 } else { return }
+    if next < fields.len() && fields[next].kind == .Cell { return go_to(mut p, from + fields[next].from.to_u64(), .Moves) }
+    if side == .Right { add_row(mut p) }
+}
+
+priv fn go_under(mut p: Page) { if cell_under(p) is .Some(byte) { go_to(mut p, byte, .Moves) } else { add_row(mut p) } }
+
+priv fn cell_under(p: Page) -> Option<u64> {
+    let caret = p.draft.selection.caret
+    let row = row_of(p, caret)
+    let text = p.draft.text()
+    let (from, _) = part_span(p.note, text, row)
+    let fields = fields_in(p, row)
+    let own = field_at(fields.view_of(), (caret - from).to_u32())?
+    let line = line_start(text, caret) - from
+    let column: u64 = 0
+    while column < own && fields[own - column - 1].kind == .Cell && fields[own - column - 1].from.to_u64() >= line { column += 1 }
+    let first = own + 1
+    while first < fields.len() && fields[first].kind == .Cell && fields[first].from.to_u64() < line_end(text, caret) - from { first += 1 }
+    if first >= fields.len() || !is_with(fields[first], fields[own]) { return .None }
+    let end = line_end(text, from + fields[first].from.to_u64()) - from
+    let to = first
+    while to < first + column && to + 1 < fields.len() && fields[to + 1].kind == .Cell && fields[to + 1].from.to_u64() < end { to += 1 }
+    .Some(from + fields[to].from.to_u64())
+}
+
+priv fn add_row(mut p: Page) {
+    let text = p.draft.text()
+    let caret = p.draft.selection.caret
+    let start = line_start(text, caret)
+    let end = before_return(text, start, line_end(text, caret))
+    let first = text.find_byte_in(start, end, '|')
+    let cells: u64 = 0
+    for at in first..end { if text.byte(at) == '|' && (at == 0 || text.byte(at - 1) != '\\') { cells += 1 } }
+    let lead: view str = if after_lead(text, start, ANY_LEAD) == first { text[start..first] } else { "" }
+    let row = "\n$lead|${"  |".repeat(std.num.max(cells, 2) - 1)}"
+    let at = end + 1 + lead.len() + 2
+    put(mut p, focus.md.Span { start: end, end }, row, Selection.at(at), .Other, 0)
+}
+
+pub fn Page.insert(mut p: Page, text: str) {
+    give_up(mut p)
+    insert_plain(mut p, text)
+}
+
+pub fn Page.fill(mut p: Page, span: focus.md.Span, text: str, caret: u64) {
+    give_up(mut p)
+    if p.mode == .Read { return }
+    p.draft.select(Selection { anchor: span.start, caret: span.end })
+    let (words, before) = (fitted(p, text), fitted(p, text[..caret].clone()))
+    put(mut p, span, words, Selection.at(span.start + before.len()), .Other, 0)
+}

@@ -1,0 +1,361 @@
+namespace focus.page
+
+pub service Clipboard {
+    fn read() -> Option<str>
+    fn write(move text: str)
+}
+
+pub layer Clipboard.Window(handle: u64): Clipboard needs { ui.WindowHost } {
+    fn read() -> Option<str> { ui.engine.host_clipboard_read(handle) }
+    fn write(move text: str) { let _ = ui.engine.host_clipboard_write(handle, text) }
+}
+
+priv struct Hand {
+    priv is_there: bool = false
+    priv has_keys: bool = false
+    priv frees_tab: bool = false
+    priv open: Option<u64> = .None
+    priv reveals: bool = false
+    priv goal: Option<f32> = .None
+    priv side: Side = .Right
+    priv drag: Option<Drag> = .None
+    priv pointer: Option<Pointer> = .None
+    priv pulls: bool = false
+    priv pressed: Option<Pressed> = .None
+    priv pick: Pick = .Nothing
+    priv sizing: Option<EdgeHeld> = .None
+    priv over: Option<Pointer> = .None
+    priv hearing: Hearing = .Anew
+    priv kept: Option<Kept> = .None
+}
+
+@derive(Copy)
+priv struct Pointer {
+    priv x: f32
+    priv y: f32
+}
+
+@derive(Copy, Eq, Show)
+priv enum Grain { Letter, Word, Field }
+
+@derive(Copy)
+priv struct Drag {
+    priv from: focus.md.Span
+    priv grain: Grain
+}
+
+@derive(Copy)
+priv struct Pressed {
+    priv row: u64
+    priv act: Act
+    priv x: f32
+    priv y: f32
+    priv how: Opening
+}
+
+priv const DRAG_FROM: f32 = 4.0
+
+@derive(Copy)
+priv struct Point {
+    priv row: u64
+    priv x: f32
+    priv y: f32
+}
+
+priv fn point_at(p: Page, x: f32, y: f32) -> Point {
+    let shown = p.rows.shown()
+    let top = ui.engine.points(top_of(p.leaves, shown.first) - p.rows.offset())
+    let row = shown.first
+    while row + 1 < p.leaves.len() && row + 1 < shown.end && y >= top + p.leaves[row].height {
+        top += p.leaves[row].height
+        row += 1
+    }
+    Point { row, x: x - words_left(p), y: y - top }
+}
+
+priv fn answer(mut p: Page, event: ui.InputEvent) needs { Ruler, Clipboard } {
+    p.place = event.rect
+    note_pointer(mut p, event)
+    if is_other_deed(event.kind) { give_up(mut p) }
+    if is_other_deed(event.kind) || (event.kind is .Text { .. } | .Composing { .. } | .Focus) { p.hand.frees_tab = false }
+    if p.lift is .Some(_) { return carry_on(mut p, event) }
+    if p.hand.sizing is .Some(held) { return size_on(mut p, held, event) }
+    match event.kind {
+        .Wheel { dx, dy, .. } if is_uncut(p) => {
+            let is_turned = event.mods.shift && dx == 0.0
+            slide_by(mut p, if is_turned { dy } else { dx })
+            if !is_turned { p.scroll(dy) }
+        }
+        .Wheel { dy, .. } => p.scroll(dy)
+        .Down { button: .Left, clicks } => press(mut p, event, clicks)
+        .Down { button: .Right, .. } => ask_menu(mut p, event)
+        .Move => drag_to(mut p, event)
+        .Up { .. } => release(mut p)
+        .Cancel => {
+            p.hand.drag = .None
+            p.hand.pressed = .None
+        }
+        .Key { key, .. } => press_key(mut p, key, event.mods, event.time_ns)
+        .Text { text } => if p.hand.is_there {
+            drop_composed(mut p)
+            type_text(mut p, text, event.time_ns)
+        }
+        .Composing { text, caret } => if p.hand.is_there { compose(mut p, text, caret) }
+        .FilesOver => p.hand.over = .Some(Pointer { x: event.x, y: event.y })
+        .FilesLeft => p.hand.over = .None
+        .Files { paths } => drop_files(mut p, paths, event.x, event.y)
+        .Focus => {
+            p.hand.has_keys = true
+            p.hand.hearing = .Anew
+        }
+        .Blur => p.hand.has_keys = false
+        _ => {}
+    }
+}
+
+priv fn is_other_deed(kind: ui.InputKind) -> bool { kind is .Down { .. } | .Key { .. } | .Files { .. } | .Blur | .Cancel }
+
+priv fn note_pointer(mut p: Page, event: ui.InputEvent) {
+    match event.kind {
+        .Move | .Down { .. } | .Up { .. } | .Wheel { .. } => p.hand.pointer = .Some(Pointer { x: event.x, y: event.y })
+        .Leave | .Text { .. } | .Composing { .. } | .Key { .. } => if p.lift is .None && p.hand.drag is .None { p.hand.pointer = .None }
+        _ => {}
+    }
+}
+
+priv fn carry_on(mut p: Page, event: ui.InputEvent) needs { Ruler } {
+    match event.kind {
+        .Move => follow(mut p, event.x, event.y)
+        .Wheel { dy, .. } => {
+            p.scroll(dy)
+            let _ = lay_shown(mut p)
+            follow(mut p, event.x, event.y)
+        }
+        .Up { .. } => {
+            follow(mut p, event.x, event.y)
+            drop_lift(mut p)
+        }
+        .Cancel | .Key { key: .Escape, .. } => cancel_lift(mut p)
+        .Focus => p.hand.has_keys = true
+        .Blur => p.hand.has_keys = false
+        _ => {}
+    }
+}
+
+priv fn press(mut p: Page, event: ui.InputEvent, clicks: u32) needs { Ruler, Clipboard } {
+    let _ = lay_shown(mut p)
+    if is_lent(p, event.y) { return }
+    let at = point_at(p, event.x, event.y)
+    p.hand.goal = .None
+    if grip_at(p, event.x, event.y) is .Some(grip) {
+        match grip.look {
+            .Pointed => return take_grip(mut p, grip, event)
+            .Adding => return add_under(mut p, grip.unit)
+            .Beside | .Carried => {}
+        }
+    }
+    if edge_at(p, event.x, event.y) is .Some((row, picture)) {
+        p.hand.sizing = .Some(EdgeHeld { row, picture, x: event.x })
+        return
+    }
+    if at.row < p.leaves.len() && p.leaves[at.row].sheet is .Some(sheet) && sheet.spot(at.x, at.y) is .Some(spot) {
+        if press_spot(mut p, at.row, spot.act, event) { return }
+    }
+    start_drag(mut p, at, clicks, reach_of(event.mods))
+}
+
+priv fn press_spot(mut p: Page, row: u64, act: Act, event: ui.InputEvent) -> bool needs { Clipboard } {
+    match act {
+        .Tick(_) | .Fold(_) | .Turn { .. } | .Copy { .. } | .Back(_) | .Lent(_) => {
+            do_act(mut p, row, act, .Here)
+            true
+        }
+        .Picture { .. } | .Lead { .. } => {
+            if event.mods.shift { return false }
+            p.hand.pressed = .Some(Pressed { row, act, x: event.x, y: event.y, how: opening_of(event.mods) })
+            true
+        }
+        .Follow { .. } | .Tag(_) | .Note(_) => {
+            let is_open = is_open_row(p, row)
+            if (is_open && !event.mods.cmd) || event.mods.shift { return false }
+            p.hand.pressed = .Some(Pressed { row, act, x: event.x, y: event.y, how: if is_open { .Here } else { opening_of(event.mods) } })
+            true
+        }
+    }
+}
+
+priv fn is_open_row(p: Page, row: u64) -> bool { p.mode == .Source || (field_near(p, p.hand.open) is .Some((open, _)) && open == row) }
+
+priv fn opening_of(mods: ui.Mods) -> Opening { if mods.cmd { .Beside } else { .Here } }
+
+priv fn do_act(mut p: Page, row: u64, act: Act, how: Opening) needs { Clipboard } {
+    if row == 0 || row > p.note.len() { return }
+    let part = p.note.part(p.draft.text(), row - 1)
+    let start = part.start
+    match act {
+        .Follow { form, target } => p.errands.push(.Follow { form, target: part.words(target).to_owned(), beside: how == .Beside })
+        .Picture { print, place } => press_picture(mut p, row, print, place, how)
+        .Lead { drawing, link } => follow_lead(mut p, drawing, link, how)
+        .Lent(number) => do_lent(mut p, row, number, how)
+        .Tag(word) => p.errands.push(.Tag(part.words(word).to_owned()))
+        .Copy { code, place } => match code_copied(p, row, code, place) {
+            .Words(text) => Clipboard.write(text)
+            .Secret(text) => p.errands.push(.Secret(text.clone()))
+        }
+        .Note(number) => show_footnote(mut p, number)
+        .Back(number) => if first_call(p.note, p.draft.text(), number) is .Some(place) { go_to(mut p, place, .Moves) }
+        .Tick(place) => {
+            let mark = if part.words(.Source(place)) == " " { "x" } else { " " }
+            let selection = p.draft.selection
+            put(mut p, place.span(start), mark, selection, .Other, 0)
+        }
+        .Fold(at) => {
+            let key = start + at.to_u64()
+            if p.folds.turned.contains(key) { let _ = p.folds.turned.remove(key) } else { p.folds.turned.insert(key, 1) }
+            forget(mut p, row)
+        }
+        .Turn { tabs, to } => {
+            p.folds.turned.insert(start + tabs.to_u64(), to)
+            forget(mut p, row)
+        }
+    }
+}
+
+priv fn show_footnote(mut p: Page, number: u32) {
+    let notes = p.note.footnotes()
+    if number == 0 || number.to_u64() > notes.len() { return }
+    let row = notes[number.to_u64() - 1].part.to_u64() + 1
+    let _ = p.rows.scroll_to(top_of(p.leaves, row))
+}
+
+priv fn start_drag(mut p: Page, at: Point, clicks: u32, reach: Reach) needs { Ruler } {
+    if at.row > p.note.len() { return go_below(mut p) }
+    let .Some((byte, side)) = byte_near(mut p, at) else { return }
+    if p.mode != .Read { p.hand.is_there = true }
+    if reach == .Extends {
+        p.hand.drag = .Some(Drag { from: focus.md.Span { start: p.draft.selection.anchor, end: p.draft.selection.anchor }, grain: .Letter })
+        return extend_to(mut p, byte, side)
+    }
+    let grain: Grain = match clicks { 0 | 1 => .Letter, 2 => .Word, _ => .Field }
+    let from = grain_at(p, byte, grain)
+    p.hand.drag = .Some(Drag { from, grain })
+    p.hand.side = side
+    p.draft.select(Selection { anchor: from.start, caret: from.end })
+}
+
+priv fn byte_near(mut p: Page, at: Point) -> Option<(u64, Side)> needs { Ruler } {
+    if p.leaves[at.row].sheet is .None { lay_leaf(mut p, at.row) }
+    let .Some(sheet) = p.leaves[at.row].sheet else { return .None }
+    let (from, to) = part_span(p.note, p.draft.text(), at.row)
+    if place_at(sheet, at.x, at.y, ALL) is .Some(to) {
+        let byte = from + to.byte.to_u64()
+        return .Some((if is_in_pipe(p.draft.text(), byte) && field_near(p, .Some(byte)) is .Some((_, Field { kind: .Cell, .. })) { byte + 1 } else { byte }, to.side))
+    }
+    if come_to_rest(p, to, .Right) is .Some(byte) { .Some((byte, .Right)) } else { .Some((from, .Right)) }
+}
+
+priv fn grain_at(p: Page, at: u64, grain: Grain) -> focus.md.Span {
+    let text = p.draft.text()
+    match grain {
+        .Letter => focus.md.Span { start: at, end: at }
+        .Word => {
+            let start = line_start(text, at)
+            let (from, to) = ui.edit_run(text, start, line_end(text, at) - start, at - start)
+            focus.md.Span { start: start + from, end: start + to }
+        }
+        .Field if p.mode == .Source => {
+            let start = line_start(text, at)
+            focus.md.Span { start, end: before_return(text, start, line_end(text, at)) }
+        }
+        .Field => {
+            let .Some((row, field)) = field_near(p, .Some(at)) else { return focus.md.Span { start: at, end: at } }
+            let (from, _) = part_span(p.note, text, row)
+            focus.md.Span { start: from + field.from.to_u64(), end: from + field.to.to_u64() }
+        }
+    }
+}
+
+priv fn drag_to(mut p: Page, event: ui.InputEvent) needs { Ruler } {
+    if p.hand.pressed is .Some(pressed) {
+        if std.f32.abs(event.x - pressed.x) + std.f32.abs(event.y - pressed.y) < DRAG_FROM { return }
+        p.hand.pressed = .None
+        start_drag(mut p, point_at(p, pressed.x, pressed.y), 1, .Moves)
+    }
+    if p.hand.drag is .Some(_) { select_to(mut p, event.x, event.y) }
+}
+
+priv fn select_to(mut p: Page, x: f32, y: f32) needs { Ruler } {
+    let at = point_at(p, x, std.f32.min(std.f32.max(y, 0.0), p.room.h))
+    if byte_near(mut p, Point { row: std.num.min(at.row, p.note.len()), ..at }) is .Some((byte, side)) { extend_to(mut p, byte, side) }
+}
+
+priv fn extend_to(mut p: Page, at: u64, side: Side) {
+    let .Some(drag) = p.hand.drag else { return }
+    let to = grain_at(p, at, drag.grain)
+    let is_after = at >= drag.from.start
+    p.hand.side = if drag.grain == .Letter { side } else if is_after { .Left } else { .Right }
+    p.draft.select(if is_after {
+        Selection { anchor: drag.from.start, caret: std.num.max(to.end, drag.from.end) }
+    } else {
+        Selection { anchor: drag.from.end, caret: to.start }
+    })
+}
+
+priv fn release(mut p: Page) needs { Clipboard } {
+    p.hand.drag = .None
+    let .Some(pressed) = p.hand.pressed else { return }
+    p.hand.pressed = .None
+    do_act(mut p, pressed.row, pressed.act, pressed.how)
+}
+
+priv fn ask_menu(mut p: Page, event: ui.InputEvent) needs { Ruler } {
+    if is_lent(p, event.y) { return }
+    let at = point_at(p, event.x, event.y)
+    let link: Option<(focus.md.LinkForm, str)> = .None
+    if at.row > 0 && at.row <= p.note.len() && p.leaves[at.row].sheet is .Some(sheet) && sheet.spot(at.x, at.y) is .Some(spot) {
+        if spot.act is .Follow { form, target } { link = .Some((form, p.note.part(p.draft.text(), at.row - 1).words(target).to_owned())) }
+        if spot.act is .Lead { drawing, link: number } { link = link_drawn(p, drawing, number) }
+        if spot.act is .Picture { print, place } {
+            link = .Some((picture_form(p, p.note.part(p.draft.text(), at.row - 1).span(place)), p.press.story.prints.all[print.to_u64()].target.clone()))
+            if p.mode == .Write { take_picture(mut p, at.row, trimmed_span(p.draft.text(), p.note.part(p.draft.text(), at.row - 1).span(place))) }
+        }
+    }
+    if at.row <= p.note.len() && byte_near(mut p, at) is .Some((byte, side)) && !p.draft.selection.span().has(byte) {
+        if p.mode != .Read { p.hand.is_there = true }
+        p.hand.side = side
+        p.draft.select(Selection.at(byte))
+    }
+    p.errands.push(.Menu { x: event.rect.x + event.x, y: event.rect.y + event.y, link: move link })
+}
+
+priv fn go_below(mut p: Page) {
+    if p.mode == .Read { return }
+    p.hand.is_there = true
+    p.hand.reveals = true
+    if p.mode == .Source { return p.draft.select(Selection.at(p.draft.text().len())) }
+    let row = p.note.len()
+    let fields = fields_in(p, row)
+    let end = p.draft.text().len()
+    let missing = lines_missing(fields.view_of())
+    if missing > 0 { return put(mut p, focus.md.Span { start: end, end }, "\n".repeat(missing), Selection.at(end + missing), .Other, 0) }
+    let last = come_to_rest(p, end, .Left) ?? end
+    let is_block = fields.len() > 0 && !(fields[fields.len() - 1].kind is .Words)
+    p.draft.select(Selection.at(if is_block { end } else { last }))
+}
+
+priv fn lines_missing(fields: [Field]) -> u64 {
+    let lines: u64 = 0
+    for i in 0..fields.len() {
+        let wanted: u64 = match fields[fields.len() - 1 - i].kind {
+            .Blank { .. } => {
+                lines += 1
+                continue
+            }
+            .Words | .Silent | .Source => 0
+            .Raw | .Language => 1
+            .Cell => 2
+        }
+        return wanted - std.num.min(lines, wanted)
+    }
+    0
+}

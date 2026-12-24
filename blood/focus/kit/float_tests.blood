@@ -1,0 +1,212 @@
+namespace focus.kit.float_tests
+
+priv const WINDOW: ui.Size = ui.Size { w: 800.0, h: 600.0 }
+
+priv fn at(x: f32, y: f32) -> ui.Rect { ui.Rect { x, y, w: 0.0, h: 0.0 } }
+
+test "a box opens under its anchor, over it when there is no room, and never leaves the window" {
+    let size = ui.Size { w: 200.0, h: 100.0 }
+    let under = focus.kit.placed(ui.Rect { x: 50.0, y: 40.0, w: 60.0, h: 20.0 }, size, WINDOW, .BottomStart, 4.0)
+    assert (under.x, under.y) == (50.0, 64.0)
+    let over = focus.kit.placed(ui.Rect { x: 50.0, y: 560.0, w: 60.0, h: 20.0 }, size, WINDOW, .BottomStart, 4.0)
+    assert (over.x, over.y) == (50.0, 456.0)
+    let corner = focus.kit.placed(at(790.0, 590.0), size, WINDOW, .BottomStart, 0.0)
+    assert corner.x == 800.0 - 200.0 - focus.kit.FLOAT_MARGIN
+    assert corner.y + corner.h <= 600.0
+    let tall = focus.kit.placed(at(10.0, 10.0), ui.Size { w: 200.0, h: 900.0 }, WINDOW, .BottomStart, 0.0)
+    assert tall.h <= 600.0 - focus.kit.FLOAT_MARGIN
+}
+
+priv fn rows() -> Vec<focus.kit.MenuItem> {
+    [
+        .Row(focus.kit.MenuRow { label: "Open", icon: .Some(.File), keys: "Enter" }),
+        .Row(focus.kit.MenuRow { label: "Rename", access: .Disabled }),
+        .Line,
+        .Row(focus.kit.MenuRow { label: "Élargir", kind: .Choice(.On) }),
+        .Row(focus.kit.MenuRow { label: "Delete", kind: .Danger }),
+        .Row(focus.kit.MenuRow { label: "Export", access: .Disabled }),
+    ]
+}
+
+test "the cursor of a menu skips lines and closed rows, and goes around the ends" {
+    let items = rows()
+    let m = focus.kit.Menu { from: at(0.0, 0.0) }
+    let walk: [(focus.kit.MenuMove, u64); 8] = [
+        (.Next, 0), (.Next, 3), (.Next, 4), (.Next, 0), (.Previous, 4), (.First, 0), (.Last, 4), (.Letter("e"), 3),
+    ]
+    for (by, row) in walk {
+        m.move_by(items.view_of(), by.clone())
+        assert m.cursor == .Some(row)
+    }
+    m.move_by(items.view_of(), .Letter("z"))
+    assert m.cursor == .Some(3)
+    let closed: Vec<focus.kit.MenuItem> = [.Line]
+    let none = focus.kit.Menu { from: at(0.0, 0.0) }
+    none.move_by(closed.view_of(), .Next)
+    assert none.cursor is .None
+}
+
+test "the letters typed in a menu find a name, and one that goes on with none starts another" {
+    let names = ["Refine", "Rephrase", "Correct", "Translate to French", "Translate to English", "Évaluer"]
+    let items: Vec<focus.kit.MenuItem> = [.Row(focus.kit.MenuRow { label: name.clone() }) for name in names]
+    let m = focus.kit.Menu { from: at(0.0, 0.0) }
+    let typed: [(str, u64); 13] = [
+        ("c", 2), ("o", 2), ("r", 2), ("r", 2), ("i", 2), ("r", 0), ("e", 0), ("p", 1), ("t", 3), ("r", 3), ("E", 5), ("v", 5), ("é", 5),
+    ]
+    for (letter, row) in typed {
+        m.move_by(items.view_of(), .Letter(letter.clone()))
+        assert m.cursor == .Some(row)
+    }
+}
+
+@derive(Eq, Show)
+priv enum Msg {
+    Under
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    Close
+    Act(u64)
+    End(u64)
+}
+
+priv struct App {
+    priv menu: Option<focus.kit.Menu> = .None
+    priv items: Vec<focus.kit.MenuItem> = []
+    priv picked: Vec<u64> = []
+    priv closed: u64 = 0
+    priv under: u64 = 0
+    priv toasts: focus.kit.Toasts = focus.kit.Toasts.new()
+    priv acted: Vec<u64> = []
+}
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    let t = focus.kit.Mode.Dark.tokens()
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button_box("under", "Under", .Fill, .Fill, ui.StyleId.none(), .Under)
+        if app.menu is .Some(m) {
+            focus.kit.menu(mut v, t, "menu", m, app.items.view_of(), { move by => .Steer(move by) }, { i => .Pick(i) }, .Close)
+        }
+        focus.kit.toasts(mut v, t, "toasts", app.toasts.shown(), "Close", 0.0, { id => .Act(id) }, { id => .End(id) })
+    }
+}
+
+priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Under => app.under += 1
+        .Steer(by) => if app.menu is .Some(m) {
+            let moved = m
+            moved.move_by(app.items.view_of(), move by)
+            app.menu = .Some(moved)
+        }
+        .Pick(i) => {
+            app.picked.push(i)
+            app.menu = .None
+        }
+        .Close => {
+            app.closed += 1
+            app.menu = .None
+        }
+        .Act(id) => app.acted.push(id)
+        .End(id) => app.toasts.end(id)
+    }
+    cmds
+}
+
+priv fn play(mut app: App, inputs: [ui.Input]) {
+    let w = ui.Scene.open<Msg>(256, WINDOW.w, WINDOW.h)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut shell, text, draw)
+    for input in inputs {
+        w.input_with(mut app, input, draw, on)
+        let _ = w.step_with(app, mut shell, text, draw)
+    }
+}
+
+priv fn open_at(x: f32, y: f32) -> App { App { items: rows(), menu: .Some(focus.kit.Menu { from: at(x, y) }) } }
+
+test "a menu is driven by the keyboard alone" {
+    let app = open_at(100.0, 100.0)
+    play(mut app, [.Key { key: .Enter }, .Key { key: .Down }, .Key { key: .Char { ch: 100 } }, .Key { key: .Enter }])
+    assert app.picked.view_of() == [4]
+    assert app.menu is .None
+    let escaped = open_at(100.0, 100.0)
+    play(mut escaped, [.Key { key: .Escape }])
+    assert escaped.closed == 1
+    assert escaped.picked.is_empty()
+}
+
+test "a space goes on with a name, and chooses the row when none has one there" {
+    let names = ["Translate to French", "Translate to English", "Correct"]
+    let app = App { items: [.Row(focus.kit.MenuRow { label: name.clone() }) for name in names], menu: .Some(focus.kit.Menu { from: at(10.0, 10.0) }) }
+    play(mut app, [letter_in(c) for c in "translate to e".chars()].view_of())
+    assert app.picked.is_empty() && app.menu is .Some(m) && m.cursor == .Some(1)
+    play(mut app, [letter_in(c) for c in "c ".chars()].view_of())
+    assert app.picked == [2]
+}
+
+priv fn letter_in(c: u32) -> ui.Input { if c == 32 { .Key { key: .Space } } else { .Key { key: .Char { ch: c } } } }
+
+test "Tab walks a menu as the arrows do, and Enter and Space choose the row that it is on" {
+    let back = ui.Mods { shift: true }
+    let app = open_at(100.0, 100.0)
+    play(mut app, [.Key { key: .Down }, .Key { key: .Tab }, .Key { key: .Enter }])
+    let around = open_at(100.0, 100.0)
+    play(mut around, [.Key { key: .Down }, .Key { key: .Tab, mods: back }, .Key { key: .Space }])
+    assert app.picked == [3]
+    assert around.picked == [4]
+    assert app.under + around.under == 0
+}
+
+test "a press on a row chooses it, on a closed row does nothing, outside closes the menu" {
+    let app = open_at(100.0, 100.0)
+    play(mut app, [.Down { x: 160.0, y: 118.0 }, .Up { x: 160.0, y: 118.0 }])
+    assert app.picked.view_of() == [0]
+    let closed_row = open_at(100.0, 100.0)
+    play(mut closed_row, [.Down { x: 160.0, y: 144.0 }, .Up { x: 160.0, y: 144.0 }])
+    assert closed_row.picked.is_empty()
+    assert closed_row.menu is .Some(_)
+    let outside = open_at(100.0, 100.0)
+    play(mut outside, [.Down { x: 700.0, y: 500.0 }, .Up { x: 700.0, y: 500.0 }])
+    assert outside.closed == 1
+    assert outside.under == 0
+}
+
+test "the keyboard reaches both buttons of a message, and Enter does what each one says" {
+    let app = App {}
+    let id = app.toasts.show(.Ok, "Deleted", "Undo")
+    play(mut app, [.Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Enter }])
+    assert app.acted == [id]
+    assert app.under == 0
+    play(mut app, [.Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Enter }])
+    assert app.acted == [id]
+    assert app.toasts.shown().is_empty()
+}
+
+test "the same words are shown once, and only the newest messages stay" {
+    let all = focus.kit.Toasts.new()
+    let first = all.show(.Ok, "Saved", "")
+    let again = all.show(.Ok, "Saved", "")
+    assert all.shown().len() == 1
+    assert first != again
+    all.end(first)
+    assert all.shown().len() == 1
+    for i in 0..focus.kit.TOASTS { let _ = all.show(.Neutral, "note ${i}", "") }
+    assert all.shown().len() == focus.kit.TOASTS
+    assert all.shown()[0].words == "note 0"
+}
+
+test "the thumb of a scroll bar follows the pointer from where it was taken" {
+    let track = focus.kit.Track { top: 300.0, view: 100.0, total: 1000.0 }
+    let .Some(thumb) = track.thumb(200.0) else { assert false; return }
+    assert thumb.h == 24.0
+    assert focus.kit.Track { top: 0.0, view: 100.0, total: 80.0 }.thumb(200.0) is .None
+    let grip = focus.kit.Grip.new()
+    assert grip.pull(track, 200.0, .Press(thumb.y + 5.0)) == 300.0
+    assert grip.pull(track, 200.0, .Move(0.0)) == 300.0
+    assert grip.pull(track, 200.0, .Move(1000.0)) == 900.0
+    assert grip.pull(track, 200.0, .Move(-1000.0)) == 0.0
+    assert grip.pull(track, 200.0, .Press(199.0)) == 400.0
+    assert grip.pull(track, 200.0, .Press(0.0)) == 200.0
+}

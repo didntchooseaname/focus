@@ -1,0 +1,96 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Reserved {
+    priv number: u64
+    priv span: focus.md.Span
+}
+
+pub fn Page.hold(mut p: Page, number: u64, span: focus.md.Span) { p.reserved.push(Reserved { number, span }) }
+
+pub fn Page.land(mut p: Page, number: u64, text: str) -> bool {
+    let .Some(at) = p.reserved.find_index { one => one.number == number } else { return false }
+    let .Ok(place) = try p.reserved.remove(at) else { return false }
+    if p.mode == .Read { return false }
+    cancel_lift(mut p)
+    give_up(mut p)
+    let (before, length) = (p.draft.selection, p.draft.text().len())
+    p.draft.select(Selection { anchor: place.span.start, caret: place.span.end })
+    paste(mut p, text)
+    if before.span() == place.span { return true }
+    let (end, grown) = (p.draft.selection.caret, p.draft.text().len())
+    let ends: [u64; 2] = [before.anchor, before.caret]
+    for at in mut ends { at = if at <= place.span.start { at } else if at >= place.span.end { grown - (length - at) } else { end } }
+    p.draft.select(Selection { anchor: ends[0], caret: ends[1] })
+    true
+}
+
+pub fn Page.let_go(mut p: Page, number: u64) { p.reserved.retain { one => one.number != number } }
+
+priv fn move_reserved(mut places: Vec<Reserved>, edit: focus.md.Edit) {
+    for one in mut places {
+        let is_gone = edit.removed > 0 && edit.at <= one.span.start && edit.at + edit.removed >= one.span.end
+        one.span = if is_gone { focus.md.Span { start: edit.at, end: edit.at } } else { focus.md.Span { start: moved_by(edit, one.span.start), end: moved_by(edit, one.span.end) } }
+    }
+}
+
+priv fn paste_any(mut p: Page, move text: Option<str>) {
+    if p.mode == .Read { return }
+    let (words, span) = (text ?? "", p.draft.selection.span())
+    let is_plain = !(has_marks_at(p, span.start) && has_marks_at(p, span.end))
+    if words != "" && (is_plain || is_in_cell(p, span.start) && !names_files(words)) { return paste(mut p, words) }
+    p.errands.push(.Paste { text: if words == "" { .None } else { .Some(words) }, span })
+}
+
+priv fn is_in_cell(p: Page, at: u64) -> bool { field_meant(p, at) is .Some(field) && field.kind == .Cell }
+
+priv fn has_marks_at(p: Page, at: u64) -> bool {
+    let row = row_of(p, at)
+    if row == 0 { return !(p.note.properties() is .Some(own) && at < own.whole.end) }
+    if field_meant(p, at) is .Some(field) && field.kind is .Raw | .Language { return false }
+    let part = p.note.part(p.draft.text(), row - 1)
+    !part.all_inlines().any({ one =>
+        let span = match one.kind {
+            .Code(_) | .Math { .. } | .Html(_) => part.span(one.place)
+            .Link { target: .Source(place), .. } | .Image(focus.md.Image { target: .Source(place), .. }) => widened(part.span(place))
+            _ => focus.md.Span { start: at, end: at }
+        }
+        span.start < at && at < span.end
+    })
+}
+
+priv fn widened(span: focus.md.Span) -> focus.md.Span { focus.md.Span { start: span.start - std.num.min(span.start, 1), end: span.end + 1 } }
+
+priv fn names_files(text: str) -> bool {
+    for line in text.split("\n") {
+        let one = line.trim_view()
+        if !(one.is_empty() || one.starts_with("/") || one.starts_with("file://")) { return false }
+    }
+    true
+}
+
+priv fn landing_at(mut p: Page, x: f32, y: f32) -> Option<(u64, Side)> needs { Ruler } {
+    let point = point_at(p, x, std.f32.min(std.f32.max(y, 0.0), p.room.h))
+    let (at, side) = byte_near(mut p, Point { row: std.num.min(point.row, p.note.len()), ..point })?
+    let text = p.draft.text()
+    let line = read_line(text, line_start(text, at), line_end(text, at))
+    .Some((std.num.max(at, words_of(text, line, .Heading)), side))
+}
+
+priv fn drop_files(mut p: Page, paths: [str], x: f32, y: f32) needs { Ruler } {
+    p.hand.over = .None
+    let .Some((at, side)) = landing_at(mut p, x, y) else { return }
+    p.hand.is_there = true
+    go_to(mut p, at, .Moves)
+    p.hand.side = side
+    p.errands.push(.Drop { paths: [path.clone() for path in paths], span: focus.md.Span { start: at, end: at } })
+}
+
+priv fn mark_landing(mut p: Page, mut out: Option<Spread>) needs { Ruler } {
+    let .Some(over) = p.hand.over else { return }
+    let .Some((at, side)) = landing_at(mut p, over.x, over.y) else { return }
+    let row = row_of(p, at)
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let .Some(sheet) = p.leaves[row].sheet else { return }
+    if caret_in(sheet, (at - from).to_u32(), side) is .Some(place) { out = .Some(Spread { row, at: place }) }
+}

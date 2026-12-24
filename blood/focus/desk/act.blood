@@ -1,0 +1,130 @@
+namespace focus.desk
+
+@derive(Eq, Show)
+pub enum Act {
+    Create { path: str, text: str, clash: Clash }
+    CreateFolder { path: str, clash: Clash }
+    Append { path: str, line: str, begins: str }
+    Duplicate(focus.core.NoteId)
+    Rename { from: str, to: str, links: focus.core.LinkUpdate }
+    RenameTag { from: str, to: str }
+    Merge { source: focus.core.NoteId, into: focus.core.NoteId, placement: focus.core.Placement }
+    Extract { from: focus.core.NoteId, what: focus.core.Extraction }
+    Trash(str)
+    ToggleTask { note: focus.core.NoteId, task: focus.core.TaskLine }
+    SetProperty(focus.core.PropertyChange)
+    WriteBase { path: str, change: focus.core.TextChange }
+    CreateBase { path: str, text: str, clash: Clash }
+    LinkWords { to: focus.core.NoteId, words: Vec<focus.core.Words>, style: focus.core.LinkStyle }
+    PointLinks { key: str, to: str }
+    Replace { words: str, with: str, edits: Vec<focus.core.NoteEdits> }
+    Tidy(focus.core.TidyPlan)
+    Attach { note: focus.core.NoteId, what: Vec<focus.core.Handed>, heading: Option<str> = .None, folder: Option<str> = .None, prefix: Option<str> = .None }
+    BringIn { folder: str, files: Vec<str> }
+    TakeBack(Vec<focus.core.Made>)
+    Undo(focus.core.Undo)
+    Finish(focus.core.Unfinished)
+    Forget(focus.core.Unfinished)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Clash {
+    Refuse
+    Number
+}
+
+pub enum Acted {
+    Note(focus.core.NoteId)
+    Folder(str)
+    Rewritten(focus.core.BulkReport)
+    Merged(focus.core.MergeReport)
+    Extracted(focus.core.ExtractReport)
+    Trashed(focus.core.Trashed)
+    Toggled(bool)
+    Saved(focus.core.Saved)
+    Made(focus.core.Made)
+    Arrived(Vec<focus.core.Arrived>)
+    TakenBack(focus.core.TakenBack)
+    Forgotten
+}
+
+priv const MOST_TRIES: u64 = 1000
+
+priv fn perform(desk: Desk, mut v: focus.core.Vault, act: Act) -> Acted needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError } {
+    match act {
+        .Create { path, text, clash } => {
+            let n: u64 = 1
+            loop {
+                let made = try v.create(numbered(path, n), text)
+                if made is .Err(.Exists(_)) && clash == .Number && n < MOST_TRIES { n += 1; continue }
+                return .Note(made?)
+            }
+        }
+        .CreateFolder { path, clash } => {
+            focus.core.check_name(focus.core.file_name(path))?
+            let n: u64 = 1
+            loop {
+                let made = try v.create_folder(numbered(path, n))
+                if made is .Err(.Exists(_)) && clash == .Number && n < MOST_TRIES { n += 1; continue }
+                made?
+                return .Folder(numbered(path, n))
+            }
+        }
+        .Append { path, line, begins } => .Note(append(mut v, path, line, begins)?)
+        .Duplicate(note) => .Note(v.duplicate(note)?)
+        .Rename { from, to, links } => {
+            if focus.core.file_name(to) != focus.core.file_name(from) { focus.core.check_name(focus.core.file_name(to))? }
+            .Rewritten((v.rename(from, to, links) { steps => goes_on(desk, steps) })?)
+        }
+        .RenameTag { from, to } => .Rewritten((v.rename_tag(from, to) { steps => goes_on(desk, steps) })?)
+        .Merge { source, into, placement } => .Merged((v.merge(source, into, placement) { steps => goes_on(desk, steps) })?)
+        .Extract { from, what } => .Extracted((v.extract(from, what) { steps => goes_on(desk, steps) })?)
+        .Trash(path) => .Trashed(v.trash(path)?)
+        .ToggleTask { note, task } => .Toggled(v.turn_task(note, task)?)
+        .SetProperty(change) => .Saved(v.set_property(change)?)
+        .WriteBase { path, change } => .Saved(v.write_base(path, change)?)
+        .CreateBase { path, text, clash } => {
+            let n: u64 = 1
+            loop {
+                let made = try v.create_base(numbered(path, n), text)
+                if made is .Err(.Exists(_)) && clash == .Number && n < MOST_TRIES { n += 1; continue }
+                return .Made(made?)
+            }
+        }
+        .LinkWords { to, words, style } => .Rewritten((v.link_words(to, words, style) { steps => goes_on(desk, steps) })?)
+        .PointLinks { key, to } => .Rewritten((v.point_links(key, to) { steps => goes_on(desk, steps) })?)
+        .Replace { words, with, edits } => .Rewritten((v.replace_words(words, with, edits) { steps => goes_on(desk, steps) })?)
+        .Tidy(plan) => .Rewritten((v.tidy(plan) { steps => goes_on(desk, steps) })?)
+        .Attach { .. } | .BringIn { .. } => .Arrived([])
+        .TakeBack(made) => .TakenBack(v.take_back(made))
+        .Undo(undo) => .Rewritten((v.undo(undo) { steps => goes_on(desk, steps) })?)
+        .Finish(work) => .Rewritten((v.finish(work) { steps => goes_on(desk, steps) })?)
+        .Forget(work) => {
+            v.forget(work)?
+            .Forgotten
+        }
+    }
+}
+
+priv fn append(mut v: focus.core.Vault, path: str, line: str, begins: str) -> focus.core.NoteId needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError } {
+    let reader = v.reader()
+    defer reader.release()
+    let note = reader.read { s => s.note_at(path) } ?? v.create(path, begins)?
+    let seen = reader.text(note)?
+    let text = focus.daily.appended(seen, line)
+    let _ = v.write(note, focus.core.TextChange { seen, text }, .Edit)?
+    note
+}
+
+priv fn goes_on(desk: Desk, steps: focus.core.Steps) -> bool needs { std.os.Libc } {
+    tell(desk, .Going(steps))
+    !desk.halted.load(.Acquire)
+}
+
+priv fn numbered(path: str, n: u64) -> str {
+    if n < 2 { return path.clone() }
+    let name = focus.core.file_name(path)
+    let stem = focus.core.stem(path)
+    let folder = path.len() - name.len()
+    "${path[..folder]}$stem $n${name[stem.len()..]}"
+}

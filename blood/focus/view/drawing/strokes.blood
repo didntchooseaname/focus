@@ -1,0 +1,124 @@
+namespace focus.view.drawing
+
+priv const NEAR: f32 = 0.1
+priv const THINNEST: f32 = 0.8
+priv const MOST_DASHES: f32 = 2_000.0
+priv const MOST_STEPS: f32 = 64.0
+
+priv fn paint_stroke<Msg>(mut v: ui.View<Msg>, mut tris: Vec<ui.engine.TriInst>, stroke: mermaid.Stroke, frame: Frame) {
+    let straight = stroke.kind is .Line && (stroke.p0.x == stroke.p1.x || stroke.p0.y == stroke.p1.y)
+    if !straight { return add_stroke(mut tris, stroke, frame) }
+    let half = half_of(stroke, frame)
+    for dash in pieces_of(stroke, frame) {
+        let (a, b) = (dash[0], dash[dash.len() - 1])
+        let (wide, high) = if stroke.p0.x == stroke.p1.x { (half, 0.0f32) } else { (0.0f32, half) }
+        let corner = ui.canvas.Pt { x: std.f32.min(a.x, b.x) - wide, y: std.f32.min(a.y, b.y) - high }
+        let at = ui.Rect { x: corner.x, y: corner.y, w: std.f32.abs(a.x - b.x) + 2.0 * wide, h: std.f32.abs(a.y - b.y) + 2.0 * high }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: frame.ink(stroke.color), radius: SOFT })
+    }
+}
+
+priv fn add_stroke(mut tris: Vec<ui.engine.TriInst>, stroke: mermaid.Stroke, frame: Frame) {
+    for dash in pieces_of(stroke, frame) { add_band(mut tris, dash, half_of(stroke, frame), frame.ink(stroke.color)) }
+}
+
+priv fn half_of(stroke: mermaid.Stroke, frame: Frame) -> f32 { std.f32.max(stroke.width * frame.scale, THINNEST) / 2.0 }
+
+priv fn pieces_of(stroke: mermaid.Stroke, frame: Frame) -> Vec<Vec<ui.canvas.Pt>> {
+    let points = points_of(stroke, frame)
+    let period = stroke.dash_period * frame.scale
+    if !(period > 0.0) || !(length_of(points) / period <= MOST_DASHES) { return [points] }
+    dashes_of(points, period, period * std.f32.clamp(stroke.dash_duty, 0.0, 1.0))
+}
+
+priv fn points_of(stroke: mermaid.Stroke, frame: Frame) -> Vec<ui.canvas.Pt> {
+    match stroke.kind {
+        .Line => [frame.point(stroke.p0), frame.point(stroke.p1)]
+        .QuadBezier => {
+            let (a, b, c) = (frame.point(stroke.p0), frame.point(stroke.ctrl), frame.point(stroke.p1))
+            let bend = std.f32.hypot(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y)
+            let steps = steps_for(std.f32.sqrt(bend / (4.0 * NEAR)))
+            [curve_at(a, b, c, i.to_f32() / steps.to_f32()) for i in 0..=steps]
+        }
+        .Arc => {
+            let (middle, radius) = (frame.point(stroke.p0), stroke.p1.x * frame.scale)
+            let (from, to) = (stroke.ctrl.x, stroke.ctrl.y)
+            let steps = steps_for(std.f32.abs(to - from) * std.f32.sqrt(radius / (8.0 * NEAR)))
+            [on_circle(middle, radius, from + (to - from) * i.to_f32() / steps.to_f32()) for i in 0..=steps]
+        }
+    }
+}
+
+priv fn steps_for(wanted: f32) -> u64 { if std.f32.is_finite(wanted) { std.f32.clamp(std.f32.ceil(wanted), 1.0, MOST_STEPS).to_u64() } else { 1 } }
+
+priv fn curve_at(a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let s = 1.0 - t
+    ui.canvas.Pt { x: s * s * a.x + 2.0 * s * t * b.x + t * t * c.x, y: s * s * a.y + 2.0 * s * t * b.y + t * t * c.y }
+}
+
+priv fn on_circle(middle: ui.canvas.Pt, radius: f32, angle: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: middle.x + radius * std.f32.cos(angle), y: middle.y + radius * std.f32.sin(angle) } }
+
+priv fn between(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 { std.f32.hypot(b.x - a.x, b.y - a.y) }
+
+priv fn length_of(points: Vec<ui.canvas.Pt>) -> f32 {
+    let total: f32 = 0.0
+    for i in 1..points.len() { total += between(points[i - 1], points[i]) }
+    total
+}
+
+priv fn dashes_of(points: Vec<ui.canvas.Pt>, period: f32, drawn: f32) -> Vec<Vec<ui.canvas.Pt>> {
+    let out: Vec<Vec<ui.canvas.Pt>> = []
+    let dash: Vec<ui.canvas.Pt> = [points[0]]
+    let (left, is_drawn) = (drawn, true)
+    for i in 1..points.len() {
+        let (from, to) = (points[i - 1], points[i])
+        let (length, at): (f32, f32) = (between(from, to), 0.0)
+        while length - at > left {
+            at += left
+            let share = at / length
+            let cut = ui.canvas.Pt { x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share }
+            if is_drawn {
+                dash.push(cut)
+                out.push(std.mem.take(mut dash))
+            } else {
+                dash = [cut]
+            }
+            is_drawn = !is_drawn
+            left = std.f32.max(if is_drawn { drawn } else { period - drawn }, period / 100.0)
+        }
+        left -= length - at
+        if is_drawn { dash.push(to) }
+    }
+    if is_drawn && dash.len() > 1 { out.push(dash) }
+    out
+}
+
+priv fn add_band(mut tris: Vec<ui.engine.TriInst>, points: Vec<ui.canvas.Pt>, half: f32, ink: ui.Color) {
+    let line = [points[i] for i in 0..points.len() if i == 0 || between(points[i - 1], points[i]) > 0.001]
+    if line.len() < 2 { return }
+    let last = line.len() - 1
+    let (left, right): (ui.canvas.Pt, ui.canvas.Pt) = sides_at(line, 0, half)
+    for i in 1..=last {
+        let (next_left, next_right) = sides_at(line, i, half)
+        let (start, end) = (if i == 1 { 0u32 } else { ui.engine.TRI_SHARP_AB }, if i == last { 0u32 } else { ui.engine.TRI_SHARP_BC })
+        tris.push(ui.engine.tri_solid(left.x, left.y, right.x, right.y, next_right.x, next_right.y, ink, 1.0, ui.engine.NO_CLIP, start | ui.engine.TRI_SHARP_CA))
+        tris.push(ui.engine.tri_solid(left.x, left.y, next_right.x, next_right.y, next_left.x, next_left.y, ink, 1.0, ui.engine.NO_CLIP, end | ui.engine.TRI_SHARP_AB))
+        left = next_left
+        right = next_right
+    }
+}
+
+priv fn sides_at(line: Vec<ui.canvas.Pt>, i: u64, half: f32) -> (ui.canvas.Pt, ui.canvas.Pt) {
+    let last = line.len() - 1
+    let (x0, y0) = normal(line[if i == 0 { 0 } else { i - 1 }], line[if i == 0 { 1 } else { i }])
+    let (x1, y1) = normal(line[if i == last { last - 1 } else { i }], line[if i == last { last } else { i + 1 }])
+    let (x, y) = (x0 + x1, y0 + y1)
+    let reach = half * std.f32.min(2.0 / std.f32.max(x * x + y * y, 0.001), 1.0)
+    let p = line[i]
+    (ui.canvas.Pt { x: p.x + x * reach, y: p.y + y * reach }, ui.canvas.Pt { x: p.x - x * reach, y: p.y - y * reach })
+}
+
+priv fn normal(a: ui.canvas.Pt, b: ui.canvas.Pt) -> (f32, f32) {
+    let length = std.f32.max(between(a, b), 0.000_001)
+    ((b.y - a.y) / length, (a.x - b.x) / length)
+}

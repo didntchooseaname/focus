@@ -1,0 +1,159 @@
+namespace focus.page
+
+@derive(Eq, Show)
+pub struct Quest {
+    pub words: str
+    pub mode: focus.text.FoldMode
+}
+
+priv struct Seek {
+    priv quest: Quest
+    priv version: u64
+    priv found: Vec<focus.md.Span>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub at: u64
+    pub total: u64
+}
+
+pub fn Page.seek(mut p: Page, quest: Option<Quest>) {
+    let .Some(asked) = quest else {
+        p.seek = .None
+        return
+    }
+    if p.seek is .Some(seek) && seek.quest == asked { return }
+    let found = found_below(p, asked)
+    p.seek = .Some(Seek { quest: asked.clone(), version: p.version, found })
+}
+
+pub fn Page.seek_first(mut p: Page) { go_to_found(mut p, .Down, .Here) }
+
+pub fn Page.tally(p: Page) -> Tally {
+    let .Some(seek) = p.seek else { return Tally { at: 0, total: 0 } }
+    let start = p.draft.selection.span().start
+    Tally { at: std.slice.partition_point(seek.found.view_of()) { span => span.start <= start }, total: seek.found.len() }
+}
+
+pub fn Page.seek_beside(mut p: Page, way: Way) { go_to_found(mut p, way, .Beside) }
+
+@derive(Copy, Eq)
+priv enum From {
+    Here
+    Beside
+}
+
+priv fn go_to_found(mut p: Page, way: Way, from: From) {
+    give_up(mut p)
+    find_again(mut p)
+    let .Some(seek) = p.seek else { return }
+    let count = seek.found.len()
+    if count == 0 { return }
+    let span = p.draft.selection.span()
+    let next = std.slice.partition_point(seek.found.view_of()) { one => if from == .Here { one.start < span.start } else { one.start <= span.start } }
+    let before = std.slice.partition_point(seek.found.view_of()) { one => one.start < span.start }
+    let at = if way == .Down { next % count } else { (before + count - 1) % count }
+    select_found(mut p, seek.found[at])
+}
+
+priv fn select_found(mut p: Page, span: focus.md.Span) {
+    if p.mode != .Read { p.hand.is_there = true }
+    p.draft.select(Selection { anchor: span.start, caret: span.end })
+    p.hand.reveals = true
+}
+
+priv fn forget_found(mut p: Page) {
+    let .Some(seek) = std.mem.take(mut p.seek) else { return }
+    seek.version = std.u64.MAX
+    p.seek = .Some(seek)
+}
+
+priv fn find_again(mut p: Page) {
+    let .Some(seek) = std.mem.take(mut p.seek) else { return }
+    if seek.version != p.version {
+        seek.found = found_below(p, seek.quest)
+        seek.version = p.version
+    }
+    p.seek = .Some(seek)
+}
+
+pub fn Page.put_found(mut p: Page, text: str) {
+    give_up(mut p)
+    if p.mode == .Read { return }
+    find_again(mut p)
+    let span = p.draft.selection.span()
+    let is_one = p.seek is .Some(seek) && seek.found.any { one => one == span }
+    if !is_one { return go_to_found(mut p, .Down, .Here) }
+    put(mut p, span, text, Selection.at(span.start + text.len()), .Other, 0)
+    go_to_found(mut p, .Down, .Here)
+}
+
+pub fn Page.put_all_found(mut p: Page, text: str) -> u64 {
+    give_up(mut p)
+    if p.mode == .Read { return 0 }
+    find_again(mut p)
+    let .Some(seek) = p.seek else { return 0 }
+    let count = seek.found.len()
+    if count == 0 { return 0 }
+    let whole = focus.md.Span { start: seek.found[0].start, end: seek.found[count - 1].end }
+    let (out, at) = ("", whole.start)
+    for span in seek.found {
+        out.push(p.draft.text()[at..span.start])
+        out.push(text)
+        at = span.end
+    }
+    let caret = Selection.at(whole.start + out.len())
+    put(mut p, whole, out, caret, .Other, 0)
+    count
+}
+
+priv fn found_below(p: Page, quest: Quest) -> Vec<focus.md.Span> {
+    let start = text_start(p)
+    [span for span in found_in(p.draft.text(), quest) if span.start >= start]
+}
+
+priv fn found_in(text: str, quest: Quest) -> Vec<focus.md.Span> {
+    if quest.words == "" { return [] }
+    if quest.mode.is_identity() { return places_of(text, quest.words) }
+    let folded = focus.text.Folded.new(text, quest.mode)
+    let words = quest.mode.str(quest.words)
+    let out: Vec<focus.md.Span> = []
+    for span in places_of(folded.text, words) {
+        let found = focus.md.Span { start: folded.original(span.start), end: folded.original(span.end) }
+        if found.end > found.start { out.push(found) }
+    }
+    out
+}
+
+priv fn places_of(text: str, words: str) -> Vec<focus.md.Span> {
+    let out: Vec<focus.md.Span> = []
+    if words == "" { return out }
+    let at: u64 = 0
+    while (try text[at..].find(words)).ok() is .Some(step) {
+        out.push(focus.md.Span { start: at + step, end: at + step + words.len() })
+        at += step + words.len()
+    }
+    out
+}
+
+priv fn is_at_found(p: Page) -> bool {
+    let .Some(seek) = p.seek else { return false }
+    let own = p.draft.selection.span()
+    let at = std.slice.partition_point(seek.found.view_of()) { one => one.start < own.start }
+    seek.version == p.version && at < seek.found.len() && seek.found[at] == own
+}
+
+priv fn mark_found(p: Page, mut out: Vec<Spread>) needs { Ruler } {
+    let .Some(seek) = p.seek else { return }
+    let shown = p.rows.shown()
+    if shown.first >= shown.end || seek.version != p.version { return }
+    let (from, _) = part_span(p.note, p.draft.text(), shown.first)
+    let (_, to) = part_span(p.note, p.draft.text(), shown.end - 1)
+    let own = p.draft.selection.span()
+    let first = std.slice.partition_point(seek.found.view_of()) { one => one.end <= from }
+    for i in first..seek.found.len() {
+        if seek.found[i].start >= to { break }
+        if seek.found[i] != own { mark_selected(p, seek.found[i], mut out) }
+    }
+}

@@ -1,0 +1,98 @@
+namespace focus.page
+
+priv struct Keeper {
+    priv span: focus.md.Span
+    priv done: u64
+    priv out: str
+}
+
+priv fn Keeper.keep(mut k: Keeper, text: view str, from: u64, to: u64) {
+    let (start, end) = (std.num.max(from, k.done), std.num.min(to, k.span.end))
+    if end <= start { return }
+    k.out.push(text[start..end])
+    k.done = end
+}
+
+priv fn remains(p: Page, span: focus.md.Span) -> str {
+    let text = p.draft.text()
+    let (first, last) = (row_of(p, span.start), row_of(p, span.end))
+    if field_near(p, .Some(span.start)) is .Some((row, field)) && span.end <= part_span(p.note, text, row).0 + field.to.to_u64() { return "" }
+    let k = Keeper { span, done: span.start, out: "" }
+    for row in first..=last {
+        let (from, _) = part_span(p.note, text, row)
+        let fields = fields_in(p, row)
+        let i: u64 = 0
+        while i < fields.len() {
+            let next = i + 1
+            while next < fields.len() && is_with(fields[i], fields[next]) { next += 1 }
+            if is_block(fields[i]) { keep_block(mut k, text, from, fields[i..next]) }
+            i = next
+        }
+    }
+    k.out
+}
+
+priv fn with_marks(p: Page, span: focus.md.Span) -> focus.md.Span {
+    let out = span
+    if shown_at(p, span.start) is .Some((block, shown)) && span.start == shown.start && span.end > block.end { out.start = block.start }
+    if shown_at(p, span.end) is .Some((block, shown)) && span.end == shown.end && span.start < block.start { out.end = block.end }
+    out
+}
+
+priv fn shown_at(p: Page, at: u64) -> Option<(focus.md.Span, focus.md.Span)> {
+    let (row, field) = field_near(p, .Some(at))?
+    if !is_block(field) || field.kind == .Language { return .None }
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let shown = [one for one in fields_in(p, row) if one.kind != .Language && is_with(one, field)]
+    let last = shown[shown.len() - 1]
+    let whole = focus.md.Span { start: from + field.open.to_u64(), end: from + field.close.to_u64() }
+    .Some((whole, focus.md.Span { start: from + shown[0].from.to_u64(), end: from + last.to.to_u64() }))
+}
+
+priv fn keep_block(mut k: Keeper, text: view str, from: u64, fields: [Field]) {
+    let (open, close) = (from + fields[0].open.to_u64(), from + fields[0].close.to_u64())
+    let (start, end) = (line_start(text, open), line_end(text, close))
+    if end <= k.span.start || start >= k.span.end || has_all(k.span, from, fields) { return }
+    k.keep(text, blank_before(text, start), start)
+    let at = start
+    for field in fields {
+        let (first, last): (u64, u64) = (from + field.from.to_u64(), from + field.to.to_u64())
+        k.keep(text, at, first)
+        if field.kind == .Language && k.span.start < first && k.span.end > last { k.keep(text, first, last) }
+        at = last
+    }
+    k.keep(text, at, end)
+    k.keep(text, end, blank_after(text, end))
+}
+
+priv fn has_all(span: focus.md.Span, from: u64, fields: [Field]) -> bool {
+    let shown = if fields[0].kind == .Language && fields.len() > 1 { fields[1] } else { fields[0] }
+    if fields[0].kind == .Language && span.start > from + shown.open.to_u64() && span.start <= from + fields[0].to.to_u64() { return false }
+    let last = fields[fields.len() - 1]
+    let reaches = span.start <= from + shown.from.to_u64() && span.end >= from + last.to.to_u64()
+    reaches && (span.start < from + shown.open.to_u64() || span.end > from + shown.close.to_u64() || !has_marks(shown, .Left))
+}
+
+priv fn blank_before(text: view str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && (text.byte(start - 1) == '\n' || text.byte(start - 1) == '\r' || is_lead(text.byte(start - 1))) { start -= 1 }
+    start
+}
+
+priv fn blank_after(text: view str, at: u64) -> u64 { text.skip_bytes(at) { b => b == '\n' || b == '\r' || is_lead(b) } }
+
+priv fn cell_tail(p: Page, at: u64, words: str) -> str {
+    let text = p.draft.text()
+    if at == 0 || at >= text.len() || words.trim_view() == "" || text.byte(at - 1) != ' ' || text.byte(at) != '|' { return "" }
+    if field_near(p, .Some(at)) is .Some((_, field)) && field.kind == .Cell { " " } else { "" }
+}
+
+priv fn put_over(mut p: Page, words: str, stroke: Stroke, now_ns: u64) {
+    let span = p.draft.selection.span()
+    if longer_fences(p, span, words) is .Some(what) { return put(mut p, what.span, what.text, Selection.at(what.caret), .Other, 0) }
+    let (piped, turns) = pipe_up(mut p, span)
+    let cut = with_marks(p, piped)
+    let rest = if cut.is_empty() { cell_tail(p, cut.start, words) } else { remains(p, cut) }
+    put(mut p, cut, "$words$rest", Selection.at(cut.start + words.len()), if rest == "" { stroke } else { .Other }, now_ns)
+    for _ in 0..turns { let _ = p.draft.join_turns() }
+}

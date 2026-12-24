@@ -1,0 +1,251 @@
+namespace focus.page
+
+pub fn page<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, key: str, p: Page, send: (move ui.InputEvent) -> Msg) {
+    housing_page(mut v, t, key, p, send) { mut _v, _number => () }
+}
+
+pub fn housing_page<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, key: str, p: Page, send: (move ui.InputEvent) -> Msg, room: (mut ui.View<Msg>, u32) -> ()) {
+    page_under(mut v, t, key, p, { mut _v => }, send, room)
+}
+
+pub fn page_under<Msg>(
+    mut v: ui.View<Msg>, t: focus.kit.Tokens, key: str, p: Page, above: (mut ui.View<Msg>) -> (),
+    send: (move ui.InputEvent) -> Msg, room: (mut ui.View<Msg>, u32) -> (),
+) {
+    let left = text_left(p)
+    let shown = p.rows.shown()
+    let offset = p.rows.offset()
+    let top = ui.engine.points(top_of(p.leaves, shown.first) - offset)
+    v.stack(key, ui.Box.fill()) { mut v =>
+        v.list("rows", ui.Box.fill(), shown) { mut v =>
+            for i in shown.first..shown.end {
+                let leaf: view Leaf = p.leaves[i]
+                v.row_ix(i, ui.Box { h: .Fixed(leaf.height) }) { mut v =>
+                    if !p.marks.numbers.is_empty() { paint_numbers(mut v, t, p, i, left) }
+                    if leaf.sheet is .Some(sheet) {
+                        let window = Window { left, from: 0.0 - top, to: p.room.h - top }
+                        if is_uncut(p) { paint_uncut(mut v, t, p, i, sheet, window, room) } else { paint_row(mut v, t, p, i, sheet, window, room) }
+                    }
+                    if i == 0 { paint_above(mut v, p, above) }
+                }
+                top += leaf.height
+            }
+        }
+        if p.marks.formula is .Some(mark) { paint_result(mut v, t, p, mark) }
+    }
+    v.on_input { move event => if is_ours(p, event) { .Send(send(move event)) } else { .Pass } }
+    v.cursor(.Text)
+    if p.marks.prompt is .Some(_) { v.describe(0, p.prompt) }
+}
+
+priv fn paint_above<Msg>(mut v: ui.View<Msg>, p: Page, above: (mut ui.View<Msg>) -> ()) {
+    let height = p.lent ?? return
+    let (left, top) = (text_left(p), p.press.type.margins.top)
+    v.col("above", ui.Box { h: .Fixed(top + height), pad: ui.Insets { left, top, right: left, bottom: 0.0 } }) { mut v => above(mut v) }
+    v.cursor(.Default)
+}
+
+@derive(Copy)
+priv struct Window {
+    priv left: f32
+    priv from: f32
+    priv to: f32
+}
+
+priv fn is_ours(p: Page, event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Wheel { .. } => is_longer(p) || is_uncut(p)
+        .Down { button: .Left, .. } | .Down { button: .Right, .. } | .Up { .. } | .Cancel | .Focus | .Blur => true
+        .Move => p.lift is .Some(_) || p.hand.sizing is .Some(_) || is_other_edge(p, event.x, event.y) || p.hand.drag is .Some(_) || p.hand.pressed is .Some(_) || grip_at(p, event.x, event.y) != p.marks.grip
+        .Leave => p.marks.grip is .Some(_) || p.marks.edge is .Some(_)
+        .Text { .. } | .Composing { .. } => p.hand.is_there && p.mode != .Read
+        .FilesOver | .FilesLeft | .Files { .. } => p.mode != .Read
+        .Key { key, .. } => is_our_key(p, key, event.mods)
+        _ => false
+    }
+}
+
+priv fn is_longer(p: Page) -> bool {
+    let shown = p.rows.shown()
+    shown.first > 0 || shown.end < p.leaves.len() || p.track().total > p.room.h
+}
+
+priv fn is_other_edge(p: Page, x: f32, y: f32) -> bool {
+    match (edge_at(p, x, y), p.marks.edge) {
+        (.Some((row, one)), .Some(edge)) => row != edge.row || one.at != edge.at
+        (.None, .None) => false
+        _ => true
+    }
+}
+
+priv fn is_our_key(p: Page, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if p.lift is .Some(_) || p.hand.sizing is .Some(_) { return true }
+    if p.mode == .Read { return is_reading_key(p, key, mods) }
+    let edit = edit_asked(key, mods)
+    match key {
+        .Up | .Down | .Home | .End => !mods.opt && !mods.ctrl
+        .PageUp | .PageDown => !mods.opt && !mods.ctrl && !mods.cmd
+        .Tab if p.aids.indents == .Off || p.hand.frees_tab => false
+        .Enter | .Tab | .Escape | .Space => p.hand.is_there && !mods.cmd && !mods.opt && !mods.ctrl
+        _ => if p.hand.is_there { edit != .Pass } else { edit is .SelectAll | .Copy }
+    }
+}
+
+priv fn paint_row<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, row: u64, s: Sheet, w: Window, room: (mut ui.View<Msg>, u32) -> ()) {
+    let unit: Option<ui.Rect> = .None
+    for spread in p.marks.unit {
+        if spread.row != row { continue }
+        paint_shape(mut v, t, Shape { at: spread.at, fill: .Some(.Chip), radius: 4.0 }, w.left, 1.0)
+        if is_lifting(p) { unit = .Some(spread.at) }
+    }
+    for shape in s.shapes {
+        if shape.at.y + shape.at.h < w.from || shape.at.y > w.to { continue }
+        paint_shape(mut v, t, shape, w.left, strength_at(unit, shape.at))
+    }
+    for spread in p.marks.found { if spread.row == row { paint_shape(mut v, t, Shape { at: spread.at, border: .Some(.Faint), radius: 2.0 }, w.left, 1.0) } }
+    for spread in p.marks.current { if spread.row == row { paint_shape(mut v, t, Shape { at: spread.at, border: .Some(.Strong), fill: .Some(.Selection), radius: 2.0 }, w.left, 1.0) } }
+    for spread in p.marks.selected {
+        if spread.row == row { paint_shape(mut v, t, Shape { at: spread.at, fill: .Some(.Selection) }, w.left, 1.0) }
+    }
+    for run in s.runs {
+        if run.from == run.to || run.y + run.h < w.from || run.y > w.to { continue }
+        let at = ui.Rect { x: run.x, y: run.y, w: run.w + 1.0, h: run.h }
+        paint_words(mut v, t, s.text[run.from.to_u64()..run.to.to_u64()], run.voice, at.offset(w.left, 0.0), run.start, strength_at(unit, at))
+    }
+    if row == 0 && p.marks.prompt is .Some(at) {
+        let box = ui.Rect { x: at.x + w.left, w: at.w + 1.0, ..at }
+        paint_words(mut v, t, p.prompt, Voice { ink: .Faint, line: at.h, ..body_voice(p.press.type) }, box, side_of(p.prompt) ?? .Left, 1.0)
+    }
+    if !s.drawings.is_empty() { paint_drawings(mut v, p, s, w, unit) }
+    if !s.formulas.is_empty() { paint_formulas(mut v, t, p, s, w, unit) }
+    if s.rooms.is_empty() && !s.pictures.is_empty() { paint_pictures(mut v, t, p, row, s, w, unit) }
+    if !s.rooms.is_empty() {
+        v.stack("boxes", ui.Box.fill()) { mut v =>
+            if !s.pictures.is_empty() { paint_pictures(mut v, t, p, row, s, w, unit) }
+            paint_rooms(mut v, t, p, row, s, w, unit, room)
+        }
+    }
+    let is_open = is_open_row(p, row)
+    for spot in s.spots { if !(is_open && spot.act is .Follow { .. } | .Tag(_) | .Note(_)) { v.cursor_at(spot.at.offset(w.left, 0.0), .Pointer) } }
+    if p.marks.grip is .Some(grip) && grip.row == row {
+        paint_grip(mut v, t, grip, w.left)
+        v.cursor_at(grip.at.offset(w.left, 0.0), .Grab)
+        if grip.plus is .Some(plus) { v.cursor_at(plus.offset(w.left, 0.0), .Pointer) }
+    }
+    if p.marks.landing is .Some(landing) && landing.row == row {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: landing.at.x + w.left - 1.0, y: landing.at.y, w: 2.0, h: landing.at.h }, radius: 1.0, fill: t.ink })
+    }
+    for spread in p.marks.composed {
+        if spread.row != row { continue }
+        let line = ui.Rect { y: std.f32.round(spread.at.y + spread.at.h * UNDERLINE), h: 1.0, ..spread.at }
+        paint_shape(mut v, t, Shape { at: line, fill: .Some(.Strong) }, w.left, 1.0)
+    }
+    if p.marks.line is .Some(line) && line.row == row && p.hand.has_keys { paint_caret(mut v, t, line.at.offset(w.left, 0.0), p.scale) }
+}
+
+priv fn color_of(ink: Option<Ink>, t: focus.kit.Tokens, strength: f32) -> ui.Color {
+    let .Some(which) = ink else { return ui.Color.clear() }
+    if strength == 1.0 { which.color(t) } else { which.color(t).scale_alpha(strength) }
+}
+
+priv fn paint_shape<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, shape: Shape, left: f32, strength: f32) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: shape.at.offset(left, 0.0), radius: shape.radius
+        fill: color_of(shape.fill, t, strength)
+        border_w: if shape.border is .Some(_) { 1.0 } else { 0.0 }
+        border_color: color_of(shape.border, t, strength)
+    })
+}
+
+priv fn paint_words<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, words: str, voice: Voice, at: ui.Rect, start: Side, strength: f32) {
+    let _ = v.paint_text(words, ui.PaintText { at, color: color_of(.Some(voice.ink), t, strength), font: ui.Font.sized(voice.size, slot_of(voice)), rtl: start == .Right })
+}
+
+priv fn paint_pictures<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, row: u64, s: Sheet, w: Window, unit: Option<ui.Rect>) {
+    v.stack("pictures", ui.Box.fill()) { mut v =>
+        for i in 0..s.pictures.len() {
+            let one = s.pictures[i]
+            if one.at.y + one.at.h < w.from || one.at.y > w.to { continue }
+            let at = one.at.offset(w.left, 0.0)
+            v.col_ix(i, ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+                paint_picture(mut v, t, p.press.story.prints.all[one.print.to_u64()], at, strength_at(unit, one.at))
+            }
+        }
+        v.row("over", ui.Box.fill()) { mut v =>
+            for spread in p.marks.selected {
+                if spread.row != row { continue }
+                for one in s.pictures { if spread.at.contains(one.at.x + 1.0, one.at.y + 1.0) { paint_shape(mut v, t, Shape { at: one.at, fill: .Some(.Selection) }, w.left, VEIL) } }
+            }
+            if p.marks.taken is .Some(taken) && taken.row == row { paint_ring(mut v, t, taken.at.offset(w.left, 0.0)) }
+            if p.marks.edge is .Some(edge) && edge.row == row { paint_edge(mut v, t, edge, w.left) }
+        }
+    }
+}
+
+priv const VEIL: f32 = 0.5
+
+priv fn paint_picture<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, print: Print, at: ui.Rect, strength: f32) {
+    let lines: f32 = 0.0
+    for part in print.textures { lines += part.h.to_f32() }
+    if lines == 0.0 {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: color_of(.Some(.Chip), t, strength), radius: 4.0 })
+        return
+    }
+    let style = if strength == 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: strength }) }
+    for i in 0..print.textures.len() {
+        let part = print.textures[i]
+        let size = ui.Size { w: at.w, h: at.h * part.h.to_f32() / lines }
+        v.col_ix(i, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => v.image_styled("part", size, part.image, style) }
+    }
+}
+
+priv fn paint_ring<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, at: ui.Rect) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at.x - 2.0, y: at.y - 2.0, w: at.w + 4.0, h: at.h + 4.0 }, fill: ui.Color.clear(), radius: 4.0, border_w: 2.0, border_color: t.ink_2 })
+}
+
+priv fn paint_edge<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, edge: EdgeMark, left: f32) {
+    let at = edge.at.offset(left, 0.0)
+    let h = std.f32.min(at.h * 0.6, 40.0)
+    let x = if edge.start == .Left { at.x + at.w - 8.0 } else { at.x + 3.0 }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: at.y + (at.h - h) / 2.0, w: 5.0, h }, fill: t.ink, radius: 2.5, border_w: 1.0, border_color: t.bg })
+    if edge.state == .Held { paint_ring(mut v, t, at) }
+    v.cursor_at(if edge.state == .Held { at } else { edge_zone_in(at, edge.start) }, .ResizeEW)
+}
+
+priv const CARRIED: f32 = 0.45
+
+priv fn strength_at(unit: Option<ui.Rect>, at: ui.Rect) -> f32 {
+    let middle = at.y + at.h / 2.0
+    let is_carried = unit is .Some(own) && middle >= own.y && middle <= own.y + own.h
+    if is_carried { CARRIED } else { 1.0 }
+}
+
+priv fn paint_grip<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, grip: Grip, left: f32) {
+    let state: HandState = match grip.look { .Pointed | .Carried => .Pointed, .Beside | .Adding => .Rest }
+    paint_hand(mut v, t, .GripVertical, grip.at.offset(left, 0.0), state)
+    if grip.plus is .Some(plus) { paint_hand(mut v, t, .Plus, plus.offset(left, 0.0), if grip.look == .Adding { .Pointed } else { .Rest }) }
+}
+
+@derive(Copy, Eq)
+priv enum HandState { Rest, Pointed }
+
+priv fn paint_hand<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, icon: focus.kit.Icon, at: ui.Rect, state: HandState) {
+    if state == .Pointed { paint_shape(mut v, t, Shape { at, fill: .Some(.Chip), radius: 4.0 }, 0.0, 1.0) }
+    let voice = Voice { face: .Lucide, size: 16.0, line: at.h, ink: if state == .Rest { .Faint } else { .Body } }
+    paint_words(mut v, t, icon.glyph(), voice, ui.Rect { x: at.x + 2.0, y: at.y + 4.0, w: 17.0, h: 16.0 }, .Left, 1.0)
+}
+
+priv const UNDERLINE: f32 = 0.88
+
+priv const CARET: f32 = 1.0
+
+priv fn paint_caret<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, at: ui.Rect, scale: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: caret_box(at, scale), fill: t.ink })
+}
+
+priv fn caret_box(at: ui.Rect, scale: f32) -> ui.Rect {
+    let w = std.f32.max(std.f32.round(CARET * scale), 1.0)
+    let x = std.f32.round(at.x * scale - w / 2.0)
+    let (top, bottom) = (std.f32.round((at.y + at.h * 0.12) * scale), std.f32.round((at.y + at.h * 0.88) * scale))
+    ui.Rect { x: x / scale, y: top / scale, w: w / scale, h: (bottom - top) / scale }
+}

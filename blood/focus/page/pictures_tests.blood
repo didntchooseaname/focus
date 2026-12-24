@@ -1,0 +1,332 @@
+namespace focus.page
+
+priv fn page_with(marked: str) -> Page needs { Ruler, Clipboard } {
+    let p = page_on(marked)
+    let _ = settled(mut p)
+    p
+}
+
+priv fn seen_pictures(p: Page) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let shown = p.rows.shown()
+    for row in shown.first..shown.end {
+        if p.leaves[row].sheet is .Some(sheet) { for one in sheet.pictures { out.push(one.at.offset(text_left(p), row_top(p, row))) } }
+    }
+    out
+}
+
+priv fn press_on(mut p: Page, i: u64, mods: ui.Mods) needs { Ruler, Clipboard } {
+    let at = seen_pictures(p)[i]
+    happens(mut p, .Down { button: .Left, clicks: 1 }, mods, at.x + at.w / 2.0, at.y + at.h / 2.0)
+    happens(mut p, .Up { button: .Left }, mods, at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+priv fn pull_edge(mut p: Page, i: u64, by: f32) needs { Ruler, Clipboard } {
+    let at = seen_pictures(p)[i]
+    let is_left = p.start == .Left
+    let (x, y) = (if is_left { at.x + at.w - 3.0 } else { at.x + 3.0 }, at.y + at.h / 2.0)
+    let to = if is_left { x + by } else { x - by }
+    happens(mut p, .Move, ui.Mods {}, x, y)
+    happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, x, y)
+    for step in 1..6 { happens(mut p, .Move, ui.Mods {}, x + (to - x) * step.to_f32() / 5.0, y) }
+    happens(mut p, .Up { button: .Left }, ui.Mods {}, to, y)
+}
+
+priv fn bullet_of(text: str) -> (f32, f32) {
+    provide { Desk } {
+        let p = page_with("^a\n\n$text")
+        let row = row_of(p, 3)
+        let .Some(sheet) = p.leaves[row].sheet else { return (0.0, 0.0) }
+        for run in sheet.runs { if run.from < run.to { return (sheet.shapes[0].at.y, run.y) } }
+        (sheet.shapes[0].at.y, 0.0)
+    }
+}
+
+priv fn in_sight(p: Page) -> Vec<str> { [one.target.clone() for one in p.pictures_in_sight()] }
+
+test "a bullet is beside the words of its line, however high the picture among them is" {
+    let (plain, words) = bullet_of("- words")
+    let (low, under) = bullet_of("- words ![[p.png]]")
+    assert under - words > 250.0 && low - under == plain - words
+    assert bullet_of("- ![[p.png]]").0 == plain
+}
+
+priv fn sizes_in(text: str) -> Vec<(f32, f32)> {
+    provide { Desk } { [(at.w, at.h) for at in seen_pictures(page_with("^z\n\n$text"))] }
+}
+
+test "a picture is as large as it is, as the note says, and no wider than its column" {
+    assert sizes_in("![[p.png]]") == [(400.0, 300.0)]
+    assert sizes_in("![[p.png|200]]") == [(200.0, 150.0)]
+    assert sizes_in("![a|80x20](p.png)") == [(80.0, 20.0)]
+    assert sizes_in("![](wide.png)") == [(536.0, 536.0 / 3.0)]
+    assert sizes_in("![|2000](p.png)") == [(536.0, 402.0)]
+    assert sizes_in("words ![](p.png) words") == [(400.0, 300.0)]
+    assert sizes_in("- ![](p.png)\n  > ![](wide.png)").len() == 2
+    assert sizes_in("| a | b |\n|---|---|\n| ![[p.png\\|60]] | ![[p.png]] |") == [(60.0, 45.0), (400.0, 300.0)]
+    assert sizes_in("![](bad.png) ![](nowhere.png) ![](held.png)").is_empty()
+}
+
+test "two pictures of a paragraph stand beside each other while there is room" {
+    provide { Desk } {
+        let small = seen_pictures(page_with("^\n\n![[p.png|200]] ![[p.png|300]]"))
+        assert small[1].x > small[0].x + small[0].w && small[0].y + small[0].h == small[1].y + small[1].h
+        let large = seen_pictures(page_with("^\n\n![[p.png]] ![[p.png]]"))
+        assert large[1].x == large[0].x && large[1].y > large[0].y + large[0].h
+    }
+}
+
+test "what says why a picture does not show is in its place" {
+    provide { Desk } {
+        let p = page_with("^\n\n![](bad.png)\n\n![](nowhere.png)")
+        let words = std.text.join([sheet.text.clone() for leaf in p.leaves if leaf.sheet is .Some(sheet)], "")
+        assert words.contains("too heavy to show") && words.contains("not found")
+        p.tell_picture("", "nowhere.png", .Size { w: 10, h: 10 })
+        let _ = settled(mut p)
+        assert seen_pictures(p).len() == 1
+    }
+}
+
+test "the source of a picture shows over it while the caret is there" {
+    provide { Desk } {
+        let p = page_with("^a\n\n![[p.png]]")
+        let closed = seen_pictures(p)
+        strike(mut p, "down")
+        assert shown_note(p) == "a\n\n^![[p.png]]"
+        let open = seen_pictures(p)
+        assert open[0].y > closed[0].y && open[0].w == closed[0].w && caret_top(p) < open[0].y
+        strike(mut p, "end")
+        for key in ["left", "left", "x"] { strike(mut p, key) }
+        assert seen_pictures(p).is_empty()
+    }
+}
+
+test "a picture over the window takes its room without moving what shows" {
+    provide { Desk } {
+        let p = page_on("![[p.png]]\n\n${"words\n\n".repeat(80)}![[wide.png]]\n\n${"more\n\n".repeat(40)}")
+        let _ = settle_with(mut p)
+        p.scroll(1500.0)
+        let _ = settle_with(mut p)
+        let first = p.rows.shown().anchor
+        let was = row_top(p, first)
+        let _ = measure_with(mut p, u64.MAX)
+        p.tell_picture("", "p.png", .Size { w: 400, h: 300 })
+        p.tell_picture("", "wide.png", .Size { w: 3000, h: 1000 })
+        let _ = settle_with(mut p)
+        assert p.unmeasured() == .Left
+        let total = p.track().total
+        let _ = measure_with(mut p, u64.MAX)
+        let _ = settle_with(mut p)
+        assert p.track().total > total && std.f32.abs(row_top(p, first) - was) < 0.1
+    }
+}
+
+test "the caret stays where it is when a picture over it takes its room" {
+    provide { Desk } {
+        let p = page_on("![[p.png]]\n\nwo^rds\n\n${"more\n\n".repeat(60)}")
+        let _ = settle_with(mut p)
+        let was = caret_top(p)
+        p.tell_picture("", "p.png", .Size { w: 400, h: 300 })
+        let _ = settle_with(mut p)
+        assert caret_top(p) == was && p.rows.offset() > 0
+    }
+}
+
+test "a press takes a picture as something selected, and leaves its paragraph closed" {
+    provide { Desk } {
+        let p = page_with("^a\n\n![[p.png]]\n\nb")
+        let was = seen_pictures(p)
+        press_on(mut p, 0, ui.Mods {})
+        assert shown_note(p) == "a\n\n<![[p.png]]^\n\nb" && seen_pictures(p) == was
+        assert p.marks.taken is .Some(_) && p.marks.selected.is_empty()
+        assert p.picture_here() == .Some(PictureHere { target: "p.png", form: .Embed, width: .None, own_width: .Some(400), sizing: .Free })
+        strike(mut p, "ctrl-c")
+        strike(mut p, "right")
+        assert shown_note(p) == "a\n\n![[p.png]]^\n\nb" && seen_pictures(p)[0].y > was[0].y
+        press_on(mut p, 0, ui.Mods {})
+        strike(mut p, "x")
+        assert shown_note(p) == "a\n\nx^\n\nb"
+        strike(mut p, "ctrl-z")
+        assert p.text() == "a\n\n![[p.png]]\n\nb"
+        strike(mut p, "ctrl-end")
+        strike(mut p, "ctrl-v")
+        assert p.text() == "a\n\n![[p.png]]\n\nb![[p.png]]"
+    }
+}
+
+test "a second press or Enter opens a picture, and a press with Ctrl opens it beside" {
+    provide { Desk } {
+        let p = page_with("^a\n\nb ![[p.png]] c")
+        press_on(mut p, 0, ui.Mods {})
+        assert p.errands().is_empty()
+        press_on(mut p, 0, ui.Mods {})
+        assert p.errands() == [.Follow { form: .Embed, target: "p.png", beside: false }]
+        strike(mut p, "enter")
+        assert p.errands() == [.Follow { form: .Embed, target: "p.png", beside: false }] && p.text() == "a\n\nb ![[p.png]] c"
+        press_on(mut p, 0, ui.Mods { cmd: true })
+        assert p.errands() == [.Follow { form: .Embed, target: "p.png", beside: true }]
+        let read = page_with("^![[p.png]]")
+        read.mode = .Read
+        press_on(mut read, 0, ui.Mods {})
+        assert read.errands().len() == 1
+    }
+}
+
+priv fn last_spot(p: Page, at: u64) -> (f32, f32) {
+    let row = row_of(p, at)
+    let .Some(sheet) = p.leaves[row].sheet else { return (0.0, 0.0) }
+    let spot = sheet.spots[sheet.spots.len() - 1].at
+    (text_left(p) + spot.x + 2.0, row_top(p, row) + spot.y + 2.0)
+}
+
+test "a picture that is held is asked for by a press or by Enter, and nothing else" {
+    provide { Desk } {
+        let p = page_with("^a\n\n![](held.png)")
+        let (x, y) = last_spot(p, 4)
+        assert p.pictures_asked().is_empty()
+        happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, x, y)
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, x, y)
+        assert p.pictures_asked() == [PictureCalled { note: "", target: "held.png" }] && p.errands().is_empty() && shown_note(p) == "^a\n\n![](held.png)"
+    }
+}
+
+priv fn pulled(text: str, by: f32) -> str {
+    provide { Desk } {
+        let p = page_with("^a\n\n$text")
+        pull_edge(mut p, 0, by)
+        let now: str = p.text()[3..].clone()
+        strike(mut p, "ctrl-z")
+        if p.text() == "a\n\n$text" { now } else { "one undo gives ${p.text()}" }
+    }
+}
+
+test "the edge of a picture writes its width in the note" {
+    assert pulled("![[p.png]]", -100.0) == "![[p.png|300]]"
+    assert pulled("![[p.png|a b]]", -100.0) == "![[p.png|a b|300]]"
+    assert pulled("![a](p.png)", 60.0) == "![a|460](p.png)"
+    assert pulled("![](p.png \"t\")", -200.0) == "![|200](p.png \"t\")"
+    assert pulled("![[p.png|200]]", 50.0) == "![[p.png|250]]"
+    assert pulled("![a|200x50](p.png)", 100.0) == "![a|300x75](p.png)"
+    assert pulled("![[p.png|200]]", 197.0) == "![[p.png]]"
+    assert pulled("![[p.png|200]]", 900.0) == "![[p.png|536]]"
+    assert pulled("![[p.png|200]]", -900.0) == "![[p.png|24]]"
+    assert pulled("- b ![[p.png]] c", -100.0) == "- b ![[p.png|300]] c"
+    assert pulled("| b |\n|---|\n| ![[p.png]] |", -100.0) == "| b |\n|---|\n| ![[p.png\\|300]] |"
+    assert pulled("| b |\n|---|\n| ![[p.png\\|200]] |", 20.0) == "| b |\n|---|\n| ![[p.png\\|220]] |"
+    assert pulled("نعم\n\n![[p.png]]", -100.0) == "نعم\n\n![[p.png|300]]"
+}
+
+test "an edge that is let go where it was, or with Escape, changes nothing" {
+    provide { Desk } {
+        let p = page_with("^a\n\n![[p.png|200]]")
+        let at = seen_pictures(p)[0]
+        let (x, y) = (at.x + at.w - 3.0, at.y + 20.0)
+        happens(mut p, .Move, ui.Mods {}, x, y)
+        assert p.marks.edge is .Some(_)
+        happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, x, y)
+        happens(mut p, .Move, ui.Mods {}, x + 80.0, y)
+        assert seen_pictures(p)[0].w == 280.0 && p.text() == "a\n\n![[p.png|200]]"
+        assert p.pictures()[0].box == .Some(ui.Size { w: 200.0, h: 150.0 })
+        strike(mut p, "escape")
+        assert seen_pictures(p)[0].w == 200.0 && p.text() == "a\n\n![[p.png|200]]"
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, x + 80.0, y)
+        pull_edge(mut p, 0, 0.0)
+        assert shown_note(p) == "a\n\n<![[p.png|200]]^"
+    }
+}
+
+test "a width can be given to the picture that is taken, or that the caret is in what writes" {
+    provide { Desk } {
+        let p = page_with("a ![b](p^.png) c")
+        p.size_picture(.Some(120))
+        let _ = settled(mut p)
+        assert shown_note(p) == "a <![b|120](p.png)^ c"
+        p.size_picture(.None)
+        let _ = settled(mut p)
+        assert shown_note(p) == "a <![b](p.png)^ c"
+        let html = page_with("<img src=\"p.p^ng\">")
+        assert html.picture_here() is .Some(one) && one.sizing == .Fixed
+        html.size_picture(.Some(120))
+        assert html.text() == "<img src=\"p.png\">"
+    }
+}
+
+priv fn picture_in(text: str) -> Option<(str, focus.md.Image)> {
+    let parser = focus.md.Parser.new()
+    let note = parser.read(text, .Kept)
+    if note.len() != 1 { return .None }
+    let part = note.part(text, 0)
+    if part.all_blocks().len() != 1 { return .None }
+    let .Image { image, .. } = part.all_blocks()[0].kind else { return .None }
+    .Some((part.words(image.target).to_owned(), image))
+}
+
+test "a picture keeps its address and its words whatever width it is given" {
+    let pieces = ["a", " ", "|", "30", "x", "[b]", "\\]", "\\|", "é", "300x20", "*c*", "`d`", "|40", "!"]
+    verify.property(verify.TrialOptions { trials: 2000 }) { tape =>
+        let label = ""
+        for _ in 0..tape.pick(6) { label.push(pieces[tape.pick(pieces.len())]) }
+        let text = match tape.pick(3) { 0 => "![$label](p.png)", 1 => "![[p.png|$label]]", _ => "![[$label]]" }
+        let .Some((target, image)) = picture_in(text) else { return true }
+        let .Some(words) = label_of(text) else { return false }
+        tape.show("text", text)
+        let asked = asked_at(Asked { w: image.width, h: image.height }, .Some(77))
+        let wide = "${text[..words.start]}${label_sized(text, words, asked, "|")}${text[words.end..]}"
+        tape.show("wide", wide)
+        let .Some((same, now)) = picture_in(wide) else { return false }
+        if same != target || now.width != .Some(77) { return false }
+        let .Some(again) = label_of(wide) else { return false }
+        let bare = "${wide[..again.start]}${label_sized(wide, again, Asked { w: .None, h: .None }, "|")}${wide[again.end..]}"
+        tape.show("bare", bare)
+        picture_in(bare) is .Some((last, plain)) && last == target && plain.width is .None
+    }
+}
+
+test "the pictures near the window are asked for in the largest of their boxes, each once" {
+    provide { Desk } {
+        let p = page_on("![[p.png|100]] ![[p.png|200]]\n\n${"words\n\n".repeat(200)}![[wide.png]] ![[d.png]]")
+        let _ = settle_with(mut p)
+        assert p.pictures() == [Wanted { note: "", target: "p.png", box: .None, nearness: .Near }]
+        let _ = measure_with(mut p, u64.MAX)
+        assert [one.nearness for one in p.pictures()] == [.Near, .Far, .Far]
+        let _ = settled(mut p)
+        assert in_sight(p).contains("p.png") && !in_sight(p).contains("d.png")
+        assert p.pictures() == [Wanted { note: "", target: "p.png", box: .Some(ui.Size { w: 200.0, h: 150.0 }), nearness: .Near }]
+        p.scroll(100_000.0)
+        let _ = settled(mut p)
+        assert [one.target.clone() for one in p.pictures()] == ["wide.png", "d.png"] && !in_sight(p).contains("p.png") && in_sight(p).contains("wide.png")
+    }
+}
+
+test "a picture that comes while a block is carried has its room, and the places move with it" {
+    provide { Desk } {
+        let p = page_on("^One\n\n![[p.png]]\n\nTwo\n\nThree")
+        let _ = settle_with(mut p)
+        let from = take(mut p, "One")
+        happens(mut p, .Move, ui.Mods {}, from.x, from.y + 60.0)
+        p.tell_picture("", "p.png", .Size { w: 400, h: 300 })
+        let _ = settle_with(mut p)
+        assert seen_pictures(p).len() == 1 && p.is_carrying()
+        happens(mut p, .Move, ui.Mods {}, from.x, from.y + 420.0)
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, from.x, from.y + 420.0)
+        assert p.text().starts_with("![[p.png]]") && p.text().contains("One")
+    }
+}
+
+priv fn drawn(p: Page, mut v: ui.View<ui.InputEvent>) { page(mut v, focus.kit.Mode.Dark.tokens(), "page", p, { move event => event }) }
+
+test "the pictures that show are painted where they are, in all their parts" {
+    provide { Desk, ui.WindowHost } {
+        let p = page_with("^a\n\n![[p.png|200]]\n\n![](bad.png)")
+        p.tell_picture("", "p.png", .Textures([Texture { image: ui.ImageId { raw: 7 }, h: 200 }, Texture { image: ui.ImageId { raw: 8 }, h: 100 }]))
+        assert settle_with(mut p).picture == .Changed
+        let at = seen_pictures(p)[0]
+        let w = ui.Scene.open<ui.InputEvent>(256, 600.0, 800.0)
+        w.prefer(.Instant)
+        let (shell, text) = (ui.Window.headless(.Dark), ui.OutlineText {})
+        let _ = w.step_with(p, mut shell, text, drawn)
+        let picture = ui.key("page").child("rows").index(row_of(p, 3)).child("pictures").index(0)
+        assert w.rect_of(picture.index(0).child("part")) == .Some(ui.Rect { h: 100.0, ..at })
+        assert w.rect_of(picture.index(1).child("part")) == .Some(ui.Rect { y: at.y + 100.0, h: 50.0, ..at })
+    }
+}

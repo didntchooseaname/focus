@@ -1,0 +1,279 @@
+namespace focus.atspi
+
+priv const FAMILY: str = "org.a11y.atspi."
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+priv fn answer_call(w: World, path: str, interface: str, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    if path == CACHE { return answer_cache(member) }
+    let address = Address.at(path) ?? return .Refuse(.NoObject)
+    let thing = match thing_at(w, address) {
+        .Here(found) => found
+        .Awaited(row) => return .Awaited(row)
+        .Gone => return .Refuse(.NoObject)
+    }
+    if interface == PROPERTIES { return answer_property(w, thing, member, body) }
+    if !interface.starts_with(FAMILY) { return .Refuse(.NoMember) }
+    let family = interface[FAMILY.len()..].clone()
+    if !interfaces_of(thing).contains(family) { return .Refuse(.NoMember) }
+    match family {
+        "Accessible" => answer_accessible(w, thing, member, body)
+        "Application" => answer_application(member)
+        "Component" => answer_component(w, thing, member, body)
+        "Action" => answer_action(w, thing, member, body)
+        "Text" => answer_text(w, thing, member, body)
+        "EditableText" => answer_editable(thing, member, body)
+        "Hypertext" | "Hyperlink" => answer_link(w, thing, member, body)
+        "Selection" => answer_selection(w, thing, member, body)
+        "Table" => answer_table(w, thing, member, body)
+        "TableCell" => answer_cell(w, thing, member)
+        "Image" => answer_image(thing, member)
+        "Document" => answer_document(member)
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn say(move value: focus.dbus.Value) -> Answer { .Say([value]) }
+
+priv fn answer_cache(member: str) -> Answer {
+    if member == "GetItems" { say(.List { of: "((so)(so)(so)iiassusau)", items: [] }) } else { .Refuse(.NoMember) }
+}
+
+priv fn number(body: Vec<focus.dbus.Value>, at: u64) -> Option<i64> {
+    match body.get_view(at)? {
+        .I32(n) => .Some(n.to_i64())
+        .U32(n) => .Some(n.to_i64())
+        _ => .None
+    }
+}
+
+priv fn text_in(body: Vec<focus.dbus.Value>, at: u64) -> Option<str> {
+    let text = body.get_view(at)?.as_str()?
+    .Some(text.to_owned())
+}
+
+priv const END: u64 = 0xFFFF_FFFF
+
+priv fn place(body: Vec<focus.dbus.Value>, at: u64) -> Option<u64> {
+    let n = number(body, at)?
+    .Some(if n < 0 { END } else { n.to_u64() })
+}
+
+priv fn count(n: u64) -> focus.dbus.Value { .I32(std.num.min(n, std.i32.MAX.to_u64()).to_i32()) }
+
+priv fn pairs(all: Vec<(str, str)>) -> focus.dbus.Value {
+    .Map { key: "s", value: "s", entries: [(focus.dbus.Value.Text(one.0.clone()), focus.dbus.Value.Text(one.1.clone())) for one in all] }
+}
+
+priv fn answer_property(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    let interface = text_in(body, 0) ?? return .Refuse(.BadArguments)
+    if !interface.starts_with(FAMILY) { return .Refuse(.BadArguments) }
+    let family = interface[FAMILY.len()..].clone()
+    if !interfaces_of(t).contains(family) { return .Refuse(.BadArguments) }
+    if member == "GetAll" {
+        let all: Vec<(str, focus.dbus.Value)> = []
+        for name in names_of(family) { if property_of(w, t, family, name) is .Some(value) { all.push((name.clone(), value)) } }
+        return say(focus.dbus.Value.options(all))
+    }
+    let name = text_in(body, 1) ?? return .Refuse(.BadArguments)
+    if member == "Set" { return .Say([]) }
+    if member != "Get" { return .Refuse(.NoMember) }
+    let value = property_of(w, t, family, name) ?? return .Refuse(.BadArguments)
+    say(.Variant(value))
+}
+
+priv fn names_of(family: str) -> Vec<str> {
+    match family {
+        "Accessible" => ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText"]
+        "Application" => ["ToolkitName", "Version", "ToolkitVersion", "AtspiVersion", "InterfaceVersion", "Id"]
+        "Action" => ["NActions"]
+        "Text" => ["CharacterCount", "CaretOffset"]
+        "Selection" => ["NSelectedChildren"]
+        "Value" => ["MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text"]
+        "Hyperlink" => ["NAnchors", "StartIndex", "EndIndex"]
+        "Image" => ["ImageDescription", "ImageLocale"]
+        "Document" => ["CurrentPageNumber", "PageCount"]
+        "Table" => ["NRows", "NColumns", "Caption", "Summary", "NSelectedRows", "NSelectedColumns"]
+        "TableCell" => ["ColumnSpan", "Position", "RowSpan", "Table"]
+        _ => []
+    }
+}
+
+priv fn property_of(w: World, t: Thing, family: str, name: str) -> Option<focus.dbus.Value> {
+    match family {
+        "Accessible" => match name {
+            "Name" => .Some(.Text(t.name.clone()))
+            "Description" => .Some(.Text(t.description.clone()))
+            "Parent" => .Some(holder_of(w, t))
+            "ChildCount" => .Some(count(kid_count(w, t.address)))
+            "Locale" | "AccessibleId" | "HelpText" => .Some(.Text(""))
+            _ => .None
+        }
+        "Application" => match name {
+            "ToolkitName" => .Some(.Text("Focus"))
+            "Version" | "ToolkitVersion" => .Some(.Text("1"))
+            "AtspiVersion" | "InterfaceVersion" => .Some(.Text("2.1"))
+            "Id" => .Some(.I32(w.number))
+            _ => .None
+        }
+        "Action" => if name == "NActions" { .Some(.I32(1)) } else { .None }
+        "Text" => text_property(t, name)
+        "Selection" => if name == "NSelectedChildren" { .Some(count(chosen_in(w, t).len())) } else { .None }
+        "Value" => value_property(t, name)
+        "Hyperlink" => link_property(w, t, name)
+        "Image" => if name is "ImageDescription" { .Some(.Text(t.name.clone())) } else if name is "ImageLocale" { .Some(.Text("")) } else { .None }
+        "Document" => if name is "CurrentPageNumber" | "PageCount" { .Some(.I32(-1)) } else { .None }
+        "Table" => table_property(w, t, name)
+        "TableCell" => cell_property(w, t, name)
+        _ => .None
+    }
+}
+
+priv fn answer_accessible(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "GetChildAtIndex" => say(link_to(w, kid_at(w, t.address, place(body, 0) ?? return .Refuse(.BadArguments))))
+        "GetChildren" => say(links_to(w, kids_of(w, t.address)))
+        "GetIndexInParent" => say(if place_of(w, t) is .Some(at) { count(at) } else { .I32(-1) })
+        "GetRelationSet" => say(.List { of: "(ua(so))", items: [] })
+        "GetRole" => say(.U32(t.role.number()))
+        "GetRoleName" | "GetLocalizedRoleName" => say(.Text(t.role.name().clone()))
+        "GetState" => {
+            let (low, high) = t.states.halves()
+            say(.List { of: "u", items: [.U32(low), .U32(high)] })
+        }
+        "GetAttributes" => say(pairs(attributes_of(t)))
+        "GetApplication" => say(link_to(w, .App))
+        "GetInterfaces" => say(.List { of: "s", items: [focus.dbus.Value.Text("$FAMILY$one") for one in interfaces_of(t)] })
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn answer_application(member: str) -> Answer {
+    match member {
+        "GetLocale" | "GetApplicationBusAddress" => say(.Text(""))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn answer_document(member: str) -> Answer {
+    match member {
+        "GetLocale" | "GetAttributeValue" => say(.Text(""))
+        "GetAttributes" => say(pairs([]))
+        "GetTextSelections" => say(.List { of: "((so)i(so)ib)", items: [] })
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv const IN_HOLDER: i64 = 2
+
+priv fn place_in(w: World, t: Thing, at: ui.Rect, system: i64) -> ui.Rect {
+    if system != IN_HOLDER { return at }
+    let .Here(holder) = thing_at(w, t.inside) else { return at }
+    ui.Rect { x: at.x - holder.place.x, y: at.y - holder.place.y, w: at.w, h: at.h }
+}
+
+priv fn box(at: ui.Rect) -> Vec<focus.dbus.Value> { [focus.dbus.Value.I32(at.x.round().to_i32()), focus.dbus.Value.I32(at.y.round().to_i32()), focus.dbus.Value.I32(at.w.round().to_i32()), focus.dbus.Value.I32(at.h.round().to_i32())] }
+
+priv fn answer_component(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "GetExtents" => say(.Struct(box(place_in(w, t, t.place, number(body, 0) ?? 0))))
+        "GetPosition" => .Say(box(place_in(w, t, t.place, number(body, 0) ?? 0))[..2].to_vec())
+        "GetSize" => .Say(box(t.place)[2..].to_vec())
+        "Contains" => {
+            let (x, y) = (number(body, 0) ?? return .Refuse(.BadArguments), number(body, 1) ?? return .Refuse(.BadArguments))
+            say(.Bool(t.place.contains(x.to_f32(), y.to_f32())))
+        }
+        "GetAccessibleAtPoint" => {
+            let (x, y) = (number(body, 0) ?? return .Refuse(.BadArguments), number(body, 1) ?? return .Refuse(.BadArguments))
+            say(link_to(w, under_point(w, t, x.to_f32(), y.to_f32())))
+        }
+        "GetLayer" => say(.U32(if t.role == .Frame { 7 } else { 3 }))
+        "GetMDIZOrder" => say(.I16(0))
+        "GetAlpha" => say(.F64(1.0))
+        "GrabFocus" => match t.address {
+            .Node(id) if t.states.has(.Focusable) => .Do { deed: .Focus(id), answer: [.Bool(true)] }
+            .Piece { passage, piece } if t.text is .Some(_) => {
+                let spot = focus.heard.Spot { passage: row_of(w.pages, passage) ?? return .Refuse(.NoObject), piece, at: 0 }
+                .Do { deed: .Select { from: spot, to: spot }, answer: [.Bool(true)] }
+            }
+            _ => say(.Bool(false))
+        }
+        "ScrollTo" | "ScrollToPoint" | "SetExtents" | "SetPosition" | "SetSize" => say(.Bool(false))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn under_point(w: World, t: Thing, x: f32, y: f32) -> Address {
+    let best = if t.place.contains(x, y) || t.address == .Window { t.address } else { Address.Nothing }
+    if t.address is .Window | .Node(_) {
+        let from = w.scene.at(t.address) ?? return best
+        for i in from + 1..w.scene.things.len() {
+            if !is_inside(w.scene, i, from) { break }
+            if w.scene.things[i].place.contains(x, y) { best = w.scene.things[i].address }
+        }
+    }
+    if best is .Node(id) && w.scene.paper == .Some(id) {
+        for (number, passage) in w.pages.told {
+            for i in 0..passage.pieces.len() { if passage.pieces[i].at is .Some(at) && at.contains(x, y) { best = .Piece { passage: number, piece: i } } }
+        }
+    }
+    best
+}
+
+priv const PRESS: str = "click"
+
+priv fn answer_action(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "GetActions" => say(.List { of: "(sss)", items: [.Struct([.Text(PRESS), .Text(""), .Text("")])] })
+        "GetName" | "GetLocalizedName" => say(.Text(if number(body, 0) == .Some(0) { PRESS } else { "" }))
+        "GetDescription" | "GetKeyBinding" => say(.Text(""))
+        "DoAction" => match t.address {
+            .Node(id) if number(body, 0) == .Some(0) && t.states.has(.Enabled) => .Do { deed: .Press(id), answer: [.Bool(true)] }
+            .Piece { passage, piece } if number(body, 0) == .Some(0) => .Do { deed: .PressPiece { passage: row_of(w.pages, passage) ?? return .Refuse(.NoObject), piece }, answer: [.Bool(true)] }
+            _ => say(.Bool(false))
+        }
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn amount(t: Thing) -> f64 {
+    let end = t.description.find_byte_from(0, { b => !std.text.is_ascii_digit(b) && b != '.' && b != '-' }) ?? t.description.len()
+    std.num.parse_f64(t.description[..end]) ?? 0.0
+}
+
+priv fn value_property(t: Thing, name: str) -> Option<focus.dbus.Value> {
+    match name {
+        "MinimumValue" | "MaximumValue" | "MinimumIncrement" => .Some(.F64(0.0))
+        "CurrentValue" => .Some(.F64(amount(t)))
+        "Text" => .Some(.Text(t.description.clone()))
+        _ => .None
+    }
+}
+
+priv fn chosen_in(w: World, t: Thing) -> Vec<Address> {
+    [one.address for one in w.scene.things if one.inside == t.address && one.states.has(.Selected)]
+}
+
+priv fn answer_selection(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "GetSelectedChild" => {
+            let (chosen, at) = (chosen_in(w, t), place(body, 0) ?? return .Refuse(.BadArguments))
+            say(link_to(w, if at < chosen.len() { chosen[at] } else { .Nothing }))
+        }
+        "IsChildSelected" => say(.Bool(chosen_in(w, t).contains(kid_at(w, t.address, place(body, 0) ?? return .Refuse(.BadArguments)))))
+        "SelectChild" => {
+            let .Node(id) = kid_at(w, t.address, place(body, 0) ?? return .Refuse(.BadArguments)) else { return say(.Bool(false)) }
+            .Do { deed: .Press(id), answer: [.Bool(true)] }
+        }
+        "DeselectSelectedChild" | "DeselectChild" | "SelectAll" | "ClearSelection" => say(.Bool(false))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn answer_image(t: Thing, member: str) -> Answer {
+    match member {
+        "GetImageExtents" => say(.Struct(box(t.place)))
+        "GetImagePosition" => .Say(box(t.place)[..2].to_vec())
+        "GetImageSize" => .Say(box(t.place)[2..].to_vec())
+        _ => .Refuse(.NoMember)
+    }
+}

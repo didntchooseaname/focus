@@ -1,0 +1,101 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct LineStart {
+    priv y: f32
+    priv h: f32
+    priv line: u32
+}
+
+@derive(Copy, Eq)
+priv enum Cuts { Width, Never }
+
+@derive(Copy)
+priv struct Writing {
+    priv part: view focus.md.Part
+    priv reader: Reader
+    priv tint: CodeTint
+}
+
+priv fn written_fields(text: str, next: u64) -> Vec<Field> {
+    let is_last = next > text.len()
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    if start >= text.len() && !is_last { return [] }
+    let end = if !is_last && text.ends_with("\n") { std.num.max(before_return(text, start, text.len() - 1), start) } else { text.len() }
+    [Field { from: start.to_u32(), to: end.to_u32(), kind: .Source, open: start.to_u32(), close: end.to_u32() }]
+}
+
+priv fn lay_written(mut p: Press, part: focus.md.Part, source: Source, cuts: Cuts, at: Column) -> Sheet needs { Ruler } {
+    clear_press(mut p, at)
+    let voice = code_voice(p.type)
+    clear_story(mut p.story, .Start, voice)
+    let field = source.fields[0]
+    let w = Writing { part, reader: Reader { text: source.text, field }, tint: p.type.code }
+    let pen = add_written(mut p.story, w, field.from, part.roots(), voice)
+    let is_code = part.roots().len() == 1 && part.roots()[0].kind is .Code { .. }
+    set_written(mut p, source, pen, voice, cuts, facing(at, if is_code { .Some(.Left) } else { side_of(source.text) }))
+}
+
+priv fn lay_written_head(mut p: Press, source: Source, properties: Option<focus.md.Properties>, cuts: Cuts, at: Column) -> Sheet needs { Ruler } {
+    clear_press(mut p, at)
+    p.y = p.type.margins.top
+    if source.fields.is_empty() {
+        p.sheet.height = p.y
+        return std.mem.replace(mut p.sheet, Sheet {})
+    }
+    let voice = code_voice(p.type)
+    clear_story(mut p.story, .Start, voice)
+    let field = source.fields[0]
+    let pen = field.from
+    if properties is .Some(own) {
+        let place = focus.md.Place { start: pen, end: block_end(source.text, place_from(0, own.whole.start, own.whole.end)).to_u32() }
+        pen = add_fenced(mut p.story, Reader { text: source.text, field }, place, ANY_LEAD, p.type.code, voice)
+    }
+    set_written(mut p, source, pen, voice, cuts, at)
+}
+
+priv fn set_written(mut p: Press, source: Source, pen: u32, voice: Voice, cuts: Cuts, at: Column) -> Sheet needs { Ruler } {
+    let field = source.fields[0]
+    let _ = add_bytes(mut p.story, Reader { text: source.text, field }, pen, field.to, mark_voice(voice), .None)
+    set_open(mut p, field.from, voice, if cuts == .Never { uncut(at) } else { at })
+    p.sheet.height = p.y
+    p.sheet.starts = line_starts(p.sheet, source.text)
+    std.mem.replace(mut p.sheet, Sheet {})
+}
+
+priv fn add_written(mut s: Story, w: Writing, start: u32, blocks: [focus.md.Block], voice: Voice) -> u32 {
+    let pen = start
+    for block in blocks {
+        pen = match block.kind {
+            .Heading { words, .. } => add_open(mut s, w.part, w.reader, pen, words, bolder(voice), .None)
+            .Paragraph(words) | .Cell { words, .. } => add_open(mut s, w.part, w.reader, pen, words, voice, .None)
+            .List { items: inside, .. } | .Item { inside, .. } | .Quote(inside) | .Footnote { inside, .. } | .Table(inside) | .Row(inside) => add_written(mut s, w, pen, w.part.blocks(inside), voice)
+            .Callout { title, inside, .. } => {
+                let to = add_open(mut s, w.part, w.reader, pen, title, bolder(voice), .None)
+                add_written(mut s, w, to, w.part.blocks(inside), voice)
+            }
+            .Code { .. } | .Math(_) => {
+                let to = add_bytes(mut s, w.reader, pen, block.place.start, mark_voice(voice), .None)
+                let end = block_end(w.reader.text, block.place).to_u32()
+                add_fenced(mut s, w.reader, focus.md.Place { start: std.num.max(to, block.place.start), end }, ANY_LEAD, w.tint, voice)
+            }
+            _ => add_bytes(mut s, w.reader, pen, std.num.min(block_end(w.reader.text, block.place).to_u32(), w.reader.field.to), Voice { ink: .Quiet, ..voice }, .None)
+        }
+    }
+    pen
+}
+
+priv fn line_starts(s: Sheet, text: view str) -> Vec<LineStart> {
+    let out: Vec<LineStart> = []
+    let (seen, next, line): (u64, u64, u32) = (0, 0, 0)
+    for run in s.runs {
+        let .Some(place) = run.source else { continue }
+        let at = place.start.to_u64()
+        if at < next { continue }
+        line += std.bytes.count_byte(text[seen..at], '\n').to_u32()
+        out.push(LineStart { y: run.y, h: run.h, line })
+        seen = at
+        next = line_end(text, at) + 1
+    }
+    out
+}

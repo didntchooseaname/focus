@@ -1,0 +1,141 @@
+namespace focus.atspi
+
+@derive(Eq)
+pub struct Paper {
+    pub node: u64 = 0
+    pub note: u64 = 0
+    pub sizes: Vec<u32> = []
+    pub look: u64 = 0
+    pub version: u64 = 0
+    pub caret: Option<focus.heard.Spot> = .None
+    pub selected: Option<(focus.heard.Spot, focus.heard.Spot)> = .None
+    pub writes: Writes = .No
+}
+
+@derive(Copy, Eq, Show)
+pub enum Writes { No, Yes }
+
+priv struct Pages {
+    priv paper: Paper = Paper {}
+    priv numbers: Vec<u64> = []
+    priv next: u64 = 1
+    priv told: Vec<(u64, focus.heard.Passage)> = []
+}
+
+priv const KEPT: u64 = 64
+
+@derive(Copy, Eq, Show)
+priv struct Splice { priv at: u64, priv gone: u64, priv come: u64 }
+
+priv fn turn_pages(mut p: Pages, paper: Paper) -> Splice {
+    let (old, new) = (p.paper.sizes.len(), paper.sizes.len())
+    let same = p.paper.note == paper.note
+    let least = if same { std.num.min(old, new) } else { 0 }
+    let head = 0
+    while head < least && p.paper.sizes[head] == paper.sizes[head] { head += 1 }
+    let tail = 0
+    while tail < least - head && p.paper.sizes[old - 1 - tail] == paper.sizes[new - 1 - tail] { tail += 1 }
+    let (gone, come) = (old - head - tail, new - head - tail)
+    let kept = if same { std.num.min(gone, come) } else { 0 }
+    let numbers = p.numbers[..head + kept].to_vec()
+    for _ in kept..come {
+        numbers.push(p.next)
+        p.next += 1
+    }
+    for number in p.numbers[old - tail..] { numbers.push(number) }
+    p.numbers = numbers
+    if p.paper.look != paper.look || p.paper.version != paper.version || !same { p.told.clear() }
+    p.paper = paper.clone()
+    Splice { at: head + kept, gone: gone - kept, come: come - kept }
+}
+
+priv fn told_passage(p: Pages, number: u64) -> Option<view focus.heard.Passage> from { p } {
+    for i in 0..p.told.len() { if p.told[i].0 == number { return .Some(p.told[i].1) } }
+    .None
+}
+
+priv fn keep_passage(mut p: Pages, number: u64, move passage: focus.heard.Passage) {
+    if p.told.len() >= KEPT { let _ = (try p.told.remove(0)).ok() }
+    p.told.push((number, move passage))
+}
+
+priv fn row_of(p: Pages, number: u64) -> Option<u64> { p.numbers.find_index { n => n == number } }
+
+priv fn role_of_piece(kind: focus.heard.Kind) -> Role {
+    match kind {
+        .Section => .Section
+        .Heading => .Heading
+        .Paragraph | .Code => .Paragraph
+        .List => .List
+        .Item { .. } => .ListItem
+        .Quote => .Quote
+        .Table => .Table
+        .Row => .Row
+        .Cell { is_head, .. } => if is_head { .ColumnHeader } else { .Cell }
+        .Picture => .Image
+        .Formula => .Math
+        .Rule => .Rule
+        .Link => .Link
+    }
+}
+
+priv fn piece_thing(p: Pages, passage: focus.heard.Passage, number: u64, piece: u64, node: u64, has_keys: bool) -> Thing {
+    let one = passage.pieces[piece]
+    let states = States.of([.Enabled, .Sensitive, .Visible])
+    if one.at is .Some(_) { states.add(.Showing) }
+    let is_text = !(one.kind is .Section | .List | .Table | .Row | .Rule | .Picture)
+    if is_text {
+        states.add(.Focusable)
+        states.add(.SelectableText)
+        states.add(.MultiLine)
+        if p.paper.writes == .Yes && one.kind != .Link { states.add(.Editable) }
+    }
+    if one.kind is .Item { task } && task != .None {
+        states.add(.Checkable)
+        if task == .Done { states.add(.Checked) }
+    }
+    let address: Address = .Piece { passage: number, piece }
+    if has_keys && has_caret(p, address) { states.add(.Focused) }
+    let siblings = if one.kind is .Item { .. } { passage.inside(one.inside) } else { [] }
+    Thing {
+        address
+        inside: if piece == 0 { .Node(node) } else { .Piece { passage: number, piece: one.inside } }
+        role: role_of_piece(one.kind)
+        name: one.name.clone(), target: one.target.clone(), kind: if one.kind == .Code { "code" } else { "" }
+        states
+        level: one.level.to_u32()
+        at: (siblings.find_index { k => k == piece } ?? 0).to_u32() + (if siblings.is_empty() { 0 } else { 1 })
+        of: siblings.len().to_u32()
+        place: one.at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        text: if is_text { .Some(text_of_piece(p, passage, number, piece)) } else { .None }
+        covers: one.covers
+        press: if one.kind is .Link | .Picture || (one.kind is .Item { task } && task != .None) { .Works } else { .Nothing }
+    }
+}
+
+priv fn has_caret(p: Pages, address: Address) -> bool { caret_piece(p) == address }
+
+priv fn caret_piece(p: Pages) -> Address {
+    let .Some(spot) = p.paper.caret else { return .Nothing }
+    if spot.passage >= p.numbers.len() { return .Nothing }
+    .Piece { passage: p.numbers[spot.passage], piece: spot.piece }
+}
+
+priv fn text_of_piece(p: Pages, passage: focus.heard.Passage, number: u64, piece: u64) -> Text {
+    let words = passage.pieces[piece].words.clone()
+    let caret: Option<u64> = if p.paper.caret is .Some(spot) && has_caret(p, .Piece { passage: number, piece }) { .Some(spot.at) } else { .None }
+    let selected = selected_in(p, number, piece, words.text.len())
+    Text { words, caret, selected }
+}
+
+priv fn selected_in(p: Pages, number: u64, piece: u64, size: u64) -> Option<focus.heard.Reach> {
+    let (first, last) = p.paper.selected?
+    let row = row_of(p, number)?
+    let (here, start, end) = ((row, piece), (first.passage, first.piece), (last.passage, last.piece))
+    if is_before(here, start) || is_before(end, here) { return .None }
+    let from = if here == start { std.num.min(first.at, size) } else { 0 }
+    let to = if here == end { std.num.min(last.at, size) } else { size }
+    if from < to { .Some(focus.heard.Reach { from, to }) } else { .None }
+}
+
+priv fn is_before(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }

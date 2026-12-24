@@ -1,0 +1,167 @@
+namespace focus.page
+
+priv const FAR_AT_ONCE: u64 = 8
+
+priv const FAR_KEPT: u64 = 128
+
+priv const UNSAID_KEPT: u64 = 256
+
+pub fn Page.formulas_wait(p: Page) -> bool { !formulas_due(p).is_empty() }
+
+pub fn Page.lay_formulas(mut p: Page, face: focus.view.formula.MathFace, say: (focus.view.formula.Error, view str) -> str) {
+    let due = formulas_due(p)
+    find_labels(mut p, mut due)
+    for number in due {
+        let one: view Equation = p.press.story.equations.all[number.to_u64()]
+        let result = try focus.view.formula.lay(face, one.tex, one.setting.size, one.setting.style, p.press.story.labels)
+        let state: EquationState = match move result {
+            .Ok(formula) => .Laid(formula)
+            .Err(e) => .Wrong(say(e, one.tex))
+        }
+        know_formula(mut p, number, state)
+    }
+    give_back_formulas(mut p)
+}
+
+priv fn find_labels(mut p: Page, mut due: Vec<u32>) {
+    let all: view Vec<Equation> = p.press.story.equations.all
+    if !due.any({ number => focus.tex.refers(all[number.to_u64()].tex) || focus.tex.labels_in(all[number.to_u64()].tex) }) { return }
+    let labels = focus.tex.Labels.from_note(p.draft.text())
+    if labels == p.press.story.labels { return }
+    for i in 0..all.len() { if focus.tex.refers(all[i].tex) && !(all[i].state is .Unknown) && !due.contains(i.to_u32()) { due.push(i.to_u32()) } }
+    p.press.story.labels = move labels
+}
+
+priv fn formulas_due(p: Page) -> Vec<u32> {
+    let all: view Vec<Equation> = p.press.story.equations.all
+    if all.is_empty() { return [] }
+    let due = [number for number in formulas_near(p) if all[number.to_u64()].state is .Unknown | .Measured(_)]
+    let most = due.len() + FAR_AT_ONCE
+    for i in 0..all.len() {
+        if due.len() == most { break }
+        if all[i].state is .Unknown && !due.contains(i.to_u32()) { due.push(i.to_u32()) }
+    }
+    due
+}
+
+priv fn formulas_near(p: Page) -> Vec<u32> {
+    let near: Vec<u32> = []
+    let shown = p.rows.shown()
+    for leaf in p.leaves[shown.first..shown.end] {
+        for number in leaf.formulas { if !near.contains(number) { near.push(number) } }
+        let .Some(sheet) = leaf.sheet else { continue }
+        for one in sheet.written { if !near.contains(one.number) { near.push(one.number) } }
+    }
+    near
+}
+
+priv fn know_formula(mut p: Page, number: u32, move state: EquationState) {
+    let was: view EquationState = p.press.story.equations.all[number.to_u64()].state
+    let is_as_large = size_known(was) is .Some(size) && size_known(state) == .Some(size)
+    p.press.story.equations.all[number.to_u64()].state = move state
+    if is_as_large { p.has_new_paint = true } else { p.laid.push(number) }
+}
+
+priv fn give_back_formulas(mut p: Page) {
+    let count = p.press.story.equations.all.len()
+    let is_near: Vec<bool> = [false for _ in 0..count]
+    for number in formulas_near(p) { is_near[number.to_u64()] = true }
+    let is_said = is_near.clone()
+    for leaf in p.leaves { for number in leaf.formulas { is_said[number.to_u64()] = true } }
+    let laid = p.press.story.equations.all.count { one => one.state is .Laid(_) }
+    let unsaid = is_said.count { said => !said } - p.press.story.equations.free.len()
+    for i in 0..count {
+        if laid > FAR_KEPT && !is_near[i] && p.press.story.equations.all[i].state is .Laid(formula) {
+            let size = focus.view.formula.size_of(formula)
+            p.press.story.equations.all[i].state = .Measured(size)
+        }
+        if unsaid > UNSAID_KEPT && !is_said[i] { take_off(mut p.press.story.equations, i, Equation { tex: "", setting: p.press.story.equations.all[i].setting }) }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FormulaMark {
+    priv row: u64
+    priv at: ui.Rect
+    priv number: u32
+}
+
+priv fn formula_mark(p: Page, row: u64) -> Option<FormulaMark> {
+    if p.mode == .Read || !p.draft.selection.is_empty() { return .None }
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let caret = (p.draft.selection.caret - part_span(p.note, p.draft.text(), row).0).to_u32()
+    for one in sheet.written {
+        if caret > one.place.start && caret < one.place.end { return .Some(FormulaMark { row, at: last_line_of(sheet, one.place)?, number: one.number }) }
+    }
+    .None
+}
+
+priv fn last_line_of(s: Sheet, place: focus.md.Place) -> Option<ui.Rect> {
+    let box: Option<ui.Rect> = .None
+    let line: u32 = 0
+    for run in s.runs {
+        if !is_within(run, place) { continue }
+        let own = ui.Rect { x: run.x, y: run.y, w: run.w, h: run.h }
+        box = .Some(if box is .Some(old) && run.line == line { around(old, own) } else { own })
+        line = run.line
+    }
+    box
+}
+
+priv fn around(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+    ui.Rect { x, y, w: std.f32.max(a.x + a.w, b.x + b.w) - x, h: std.f32.max(a.y + a.h, b.y + b.h) - y }
+}
+
+priv fn paint_formulas<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, s: Sheet, w: Window, unit: Option<ui.Rect>) {
+    for one in s.formulas {
+        if one.at.y + one.at.h < w.from || one.at.y > w.to { continue }
+        let .Laid(formula) = p.press.story.equations.all[one.number.to_u64()].state else { continue }
+        focus.view.formula.paint(mut v, color_of(.Some(one.ink), t, strength_at(unit, one.at)), formula, ui.canvas.Pt { x: w.left + one.at.x, y: one.baseline }, one.scale)
+    }
+}
+
+priv const SAID_W: f32 = 420.0
+
+priv fn paint_result<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, mark: FormulaMark) {
+    let state: view EquationState = p.press.story.equations.all[mark.number.to_u64()].state
+    let box = result_size(mut v, state, std.f32.max(p.room.w - (focus.kit.FLOAT_MARGIN + focus.kit.S3) * 2.0, 1.0))
+    if box.w <= 0.0 { return }
+    let size = ui.Size { w: box.w + focus.kit.S3 * 2.0, h: box.h + focus.kit.S2 * 2.0 }
+    let anchor = mark.at.offset(text_left(p), row_top(p, mark.row))
+    let at = focus.kit.placed(anchor, size, p.room, focus.kit.side_along(.BottomStart, v.dir()), focus.kit.S1)
+    v.col("result", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), ..focus.kit.box_at(at) }) { mut v =>
+        let look = ui.Style { blocks_input: false, radius: focus.kit.RADIUS, ..focus.kit.floating(t) }
+        v.col("card", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets.xy(focus.kit.S3, focus.kit.S2), style: v.style(look) }) { mut v =>
+            v.col("body", ui.Box.fill()) { mut v => paint_result_in(mut v, t, state, box) }
+        }
+    }
+}
+
+priv fn result_size<Msg>(mut v: ui.View<Msg>, state: EquationState, most: f32) -> ui.Size {
+    match state {
+        .Laid(formula) => {
+            let size = focus.view.formula.size_of(formula)
+            let w = std.f32.min(size.w, most)
+            ui.Size { w, h: (size.ascent + size.descent) * w / std.f32.max(size.w, 1.0) }
+        }
+        .Wrong(words) => {
+            let whole = v.measure_text(words, focus.kit.Type.UiSm.font()) + 1.0
+            let w = std.f32.min(SAID_W, most)
+            ui.Size { w: std.f32.min(whole, w), h: std.f32.ceil(whole / w) * focus.kit.Type.UiSm.line() }
+        }
+        .Unknown | .Measured(_) => ui.Size { w: 0.0, h: 0.0 }
+    }
+}
+
+priv fn paint_result_in<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, state: EquationState, box: ui.Size) {
+    match state {
+        .Laid(formula) => {
+            let size = focus.view.formula.size_of(formula)
+            let scale = box.w / size.w
+            focus.view.formula.paint(mut v, t.ink, formula, ui.canvas.Pt { x: 0.0, y: size.ascent * scale }, scale)
+        }
+        .Wrong(words) => v.text_box("words", words, .Fill, .Hug, v.style(focus.kit.Type.UiSm.ink(t.ink_2)))
+        .Unknown | .Measured(_) => {}
+    }
+}

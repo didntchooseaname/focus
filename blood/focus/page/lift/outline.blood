@@ -1,0 +1,162 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+priv enum UnitKind { Block, Item, Row }
+
+@derive(Copy, Eq, Show)
+priv struct Unit {
+    priv kind: UnitKind
+    priv first: u64
+    priv last: u64
+    priv depth: u64 = 0
+    priv group: u64 = 0
+    priv sign: Option<Sign> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Sign { Bullet, Number }
+
+priv fn has_line(u: Unit, line: u64) -> bool { u.first <= line && line <= u.last }
+
+priv struct Outline {
+    priv lines: Vec<Line>
+    priv units: Vec<Unit>
+}
+
+priv fn outline_of_part(part: focus.md.Part, text: str) -> Outline {
+    let o = Outline { lines: lines_of(text), units: [] }
+    let groups: u64 = 0
+    add_part(mut o, part, 0, text.len(), mut groups)
+    o
+}
+
+priv fn outline_of(note: focus.md.Note, text: str) -> Outline {
+    let o = Outline { lines: lines_of(text), units: [] }
+    let groups: u64 = 0
+    for i in 0..note.len() {
+        let part = note.part(text, i)
+        add_part(mut o, part, part.start, if i + 1 < note.len() { note.part(text, i + 1).start } else { text.len() }, mut groups)
+    }
+    o
+}
+
+priv fn add_part(mut o: Outline, part: focus.md.Part, from: u64, to: u64, mut groups: u64) {
+    let first = line_at(o.lines, from)
+    let last = last_said(o.lines, first, to)
+    while first < last && is_blank_line(o.lines[first]) { first += 1 }
+    if is_blank_line(o.lines[first]) { return }
+    let roots = part.roots()
+    let is_list = roots.len() == 1 && roots[0].kind is .List { .. }
+    o.units.push(Unit { kind: .Block, first, last, sign: if is_list { sign_of(o.lines[first]) } else { .None } })
+    add_blocks(mut o, part, from, roots, .None, mut groups)
+}
+
+priv fn last_said(lines: [Line], first: u64, to: u64) -> u64 {
+    let last = std.num.max(line_at(lines, std.num.max(to, 1) - 1), first)
+    while last > first && is_blank_line(lines[last]) { last -= 1 }
+    last
+}
+
+priv fn sign_of(line: Line) -> Option<Sign> { .Some(if line.bullet?.number is .Some(_) { .Number } else { .Bullet }) }
+
+@derive(Copy)
+priv struct Level {
+    priv depth: u64
+    priv group: u64
+}
+
+priv fn add_blocks(mut o: Outline, part: focus.md.Part, from: u64, blocks: [focus.md.Block], level: Option<Level>, mut groups: u64) {
+    for block in blocks {
+        match block.kind {
+            .List { items: list, .. } => {
+                if level is .None { groups += 1 }
+                add_items(mut o, part, from, part.blocks(list), level ?? Level { depth: 0, group: groups }, mut groups)
+            }
+            .Quote(inside) | .Callout { inside, .. } | .Footnote { inside, .. } => add_blocks(mut o, part, from, part.blocks(inside), .None, mut groups)
+            .Table(rows) => {
+                groups += 1
+                add_rows(mut o, from, part.blocks(rows), groups)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn add_items(mut o: Outline, part: focus.md.Part, from: u64, list: [focus.md.Block], level: Level, mut groups: u64) {
+    for item in list {
+        let .Item { inside, .. } = item.kind else { continue }
+        let at = from + item.place.start.to_u64()
+        let first = line_at(o.lines, at)
+        if o.lines[first].start == at && o.lines[first].bullet is .Some(_) {
+            let last = last_said(o.lines, first, from + item.place.end.to_u64())
+            o.units.push(Unit { kind: .Item, first, last, depth: level.depth, group: level.group, sign: sign_of(o.lines[first]) })
+        }
+        add_blocks(mut o, part, from, part.blocks(inside), .Some(Level { depth: level.depth + 1, group: level.group }), mut groups)
+    }
+}
+
+priv fn add_rows(mut o: Outline, from: u64, rows: [focus.md.Block], group: u64) {
+    if rows.is_empty() { return }
+    let head = line_at(o.lines, from + rows[0].place.start.to_u64())
+    for i in 1..rows.len() {
+        let line = line_at(o.lines, from + rows[i].place.start.to_u64())
+        if line != head + i + 1 { return }
+        o.units.push(Unit { kind: .Row, first: line, last: line, group })
+    }
+}
+
+priv fn units_at(o: Outline, line: u64) -> Vec<u64> { [i for i in 0..o.units.len() if has_line(o.units[i], line)] }
+
+@derive(Copy, Eq, Show)
+priv struct Load {
+    priv kind: UnitKind
+    priv first: u64
+    priv last: u64
+    priv depth: u64
+    priv group: u64
+    priv sign: Option<Sign>
+}
+
+priv fn carries(l: Load, line: u64) -> bool { l.first <= line && line <= l.last }
+
+priv fn load_from(first: Unit, last: Unit) -> Load {
+    Load { kind: first.kind, first: first.first, last: last.last, depth: first.depth, group: first.group, sign: first.sign }
+}
+
+priv fn load_of(o: Outline, first: u64, last: u64) -> Option<Load> {
+    let (upper, lower) = (units_at(o, first), units_at(o, last))
+    let shared: u64 = 0
+    while shared < upper.len() && shared < lower.len() && upper[shared] == lower[shared] { shared += 1 }
+    if shared < upper.len() && shared < lower.len() {
+        let (one, two) = (o.units[upper[shared]], o.units[lower[shared]])
+        if one.kind == two.kind && one.group == two.group && one.depth == two.depth { return .Some(load_from(one, two)) }
+    }
+    if shared == 0 { return .None }
+    let whole = o.units[upper[shared - 1]]
+    .Some(load_from(whole, whole))
+}
+
+priv fn as_items(o: Outline, load: Load) -> Load {
+    if load.kind != .Block || load.sign is .None { return load }
+    for unit in o.units {
+        if unit.kind == .Item && unit.first == load.first && unit.depth == 0 { return Load { kind: .Item, group: unit.group, ..load } }
+    }
+    load
+}
+
+priv fn unit_before(o: Outline, load: Load) -> Option<Unit> {
+    for i in 0..o.units.len() {
+        let unit = o.units[o.units.len() - 1 - i]
+        if unit.last >= load.first || unit.kind != load.kind || unit.group != load.group || unit.depth > load.depth { continue }
+        return if unit.depth == load.depth { .Some(unit) } else { .None }
+    }
+    .None
+}
+
+priv fn unit_after(o: Outline, load: Load) -> Option<Unit> {
+    for unit in o.units {
+        if unit.first <= load.last || unit.kind != load.kind || unit.group != load.group || unit.depth > load.depth { continue }
+        return if unit.depth == load.depth { .Some(unit) } else { .None }
+    }
+    .None
+}

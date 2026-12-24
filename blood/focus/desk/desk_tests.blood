@@ -1,0 +1,611 @@
+namespace focus.desk
+
+priv linear struct Seen {
+    priv reader: Option<focus.core.Reader> = .None
+    priv told: Vec<str> = []
+    priv bookmarks: Vec<str> = []
+    priv undo: Option<focus.core.Undo> = .None
+    priv made: Vec<focus.core.Made> = []
+}
+
+priv fn Seen.release(move s: Seen) {
+    let Seen { reader, .. } = move s
+    if move reader is .Some(r) { r.release() }
+}
+
+priv fn Seen.take(mut s: Seen, move news: News) {
+    match move news {
+        .Opened(reader) => {
+            if move std.mem.replace(mut s.reader, .Some(reader)) is .Some(before) { before.release() }
+            s.told.push("opened")
+        }
+        .Obsidian(config) => s.bookmarks = config.bookmarks
+        .NotOpened { .. } => s.told.push("not opened")
+        .Changed(change) => s.told.push("changed ${change.notes.len()}")
+        .Scanned { recovered, .. } => s.told.push(if recovered.is_empty() { "scanned" } else { "recovered" })
+        .Read { text, .. } => s.told.push(match text { .Ok(words) => "read $words", .Err(_) => "not read" })
+        .Saved { outcome, .. } => s.told.push(match outcome {
+            .Ok(_) => "saved"
+            .Err(.Conflict { .. }) => "conflict"
+            .Err(_) => "not saved"
+        })
+        .Acted { outcome, .. } => {
+            if outcome is .Ok(.Rewritten(report)) { s.undo = report.undo.clone() }
+            if outcome is .Ok(.Extracted(report)) { s.undo = report.files.undo.clone() }
+            if outcome is .Ok(.Arrived(arrived)) { s.made = focus.core.made_of(arrived) }
+            if outcome is .Ok(.Made(made)) { s.made = [made.clone()] }
+            s.told.push(match outcome {
+                .Ok(.Note(_)) => "made"
+                .Ok(.Folder(path)) => "folder $path"
+                .Ok(.Rewritten(report)) => "renamed ${report.rewritten.len()}"
+                .Ok(.Merged(report)) => "merged ${report.files.rewritten.len()}"
+                .Ok(.Extracted(report)) => "extracted to ${report.path}"
+                .Ok(.Trashed(_)) => "trashed"
+                .Ok(.Toggled(done)) => if done { "done" } else { "to do" }
+                .Ok(.Arrived(arrived)) => "arrived ${std.text.join([one.path() ?? "nothing" for one in arrived], ", ")}"
+                .Ok(.TakenBack(back)) => "taken back ${back.gone.len()}"
+                .Ok(.Saved(_)) => "written"
+                .Ok(.Made(made)) => "made ${made.path}"
+                .Ok(.Forgotten) => "left so"
+                .Err(_) => "refused"
+            })
+        }
+        .Kept { outcome, .. } => s.told.push(if outcome is .Ok(.Yes) { "kept" } else { "not kept" })
+        .Going(steps) => s.told.push("going ${steps.done}")
+        .Copying(_) => s.told.push("copying")
+        .Ended => s.told.push("ended")
+        .Unfinished(works) => s.told.push("unfinished ${works.len()}")
+        .NoCache(_) => s.told.push("no cache")
+        .NoHistory(_) => s.told.push("no history")
+        .HistoryEmptied(outcome) => s.told.push(if outcome is .Ok(report) { "emptied ${report.versions}" } else { "not emptied" })
+        .HistoryTakes(bytes) => s.told.push("takes $bytes")
+        .Unwatched(_) => s.told.push("unwatched")
+    }
+}
+
+@derive(Eq, Show)
+priv enum Trouble {
+    NotTold { word: str, told: Vec<str> }
+    NoNote(str)
+    Disk(std.sys.IoError)
+}
+
+priv fn Seen.hear(mut s: Seen, desk: Desk, word: str) -> Vec<str> needs { std.os.Libc, std.sys.Clock } fails { Trouble } {
+    for _ in 0..1000 {
+        for news in move desk.news() { s.take(news) }
+        if s.told.contains(word) { return std.mem.take(mut s.told) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Trouble.NotTold { word: word[..].clone(), told: s.told.clone() }
+}
+
+priv fn Seen.note(s: Seen, path: str) -> focus.core.NoteId fails { Trouble } {
+    let .Some(reader) = s.reader else { fail Trouble.NoNote(path[..].clone()) }
+    reader.read { snapshot => snapshot.note_at(path) } ?? fail Trouble.NoNote(path[..].clone())
+}
+
+priv fn opening(root: str) -> Opening { Opening { root: root[..].clone(), options: focus.core.VaultOptions {} } }
+
+priv fn to_save(note: focus.core.NoteId, seen: str, text: str) -> Order {
+    .Save(Writing { note, change: focus.core.TextChange { seen: seen[..].clone(), text: text[..].clone() } })
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { why => fail Trouble.Disk(why) })
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { why => fail Trouble.Disk(why) }
+}
+
+test "a vault opens, reads, saves and sees what another program writes" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "one")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let (first, saved, written) = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let first = seen.hear(desk, "scanned")?
+            let a = seen.note("a.md")?
+            if seen.reader is .Some(reader) { desk.read(reader, a) }
+            let _ = seen.hear(desk, "read one")?
+            desk.ask(to_save(a, "one", "two"))
+            let _ = seen.hear(desk, "saved")?
+            let saved = text_at("$root/a.md")?
+            desk.ask(to_save(a, "one", "three"))
+            let _ = seen.hear(desk, "conflict")?
+            put("$root/b.md", "other")?
+            let _ = seen.hear(desk, "changed 1")?
+            let _ = seen.note("b.md")?
+            (first, saved, text_at("$root/a.md")?)
+        } }?
+        assert first == ["opened", "changed 0", "changed 1", "scanned"]
+        assert saved == "two" && written == "two"
+    }
+}
+
+test "what was asked before the end is done, and nothing after" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "one")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let finished = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let a = seen.note("a.md")?
+            for (before, after) in [("one", "two"), ("two", "three"), ("three", "four")] { desk.ask(to_save(a, before, after)) }
+            let finished = desk.finish(std.time.seconds(10))
+            desk.ask(to_save(a, "four", "five"))
+            finished
+        } }?
+        assert finished && text_at("$root/a.md")? == "four"
+    }
+}
+
+test "another vault takes the place of the first, and a folder that is not there is told" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        for name in ["one", "two"] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            put("$root/$name/$name.md", name)?
+        }
+        let desk = Desk.new()?
+        defer desk.release()
+        let last = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening("$root/one")))
+            let _ = seen.hear(desk, "scanned")?
+            desk.ask(.Open(opening("$root/two")))
+            let _ = seen.hear(desk, "scanned")?
+            let _ = seen.note("two.md")?
+            put("$root/one/late.md", "late")?
+            desk.ask(.Open(opening("$root/three")))
+            seen.hear(desk, "not opened")?
+        } }?
+        assert last == ["not opened"]
+    }
+}
+
+test "a number goes before the extension" {
+    assert numbered("a/b.c/Untitled.md", 1) == "a/b.c/Untitled.md"
+    assert numbered("a/b.c/Untitled.md", 2) == "a/b.c/Untitled 2.md"
+    assert numbered("New folder", 3) == "New folder 3"
+    assert numbered(".hidden", 2) == ".hidden 2"
+}
+
+test "files are made, renamed with their links, and put in the trash" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "[[b]] and - [ ]\n- [ ] task\n")?
+        put("$root/b.md", "b")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let _ = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            for path in ["n/New.md", "n/New.md"] {
+                desk.ask(.Act(.Create { path: path.clone(), text: "", clash: .Number }))
+                let _ = seen.hear(desk, "made")?
+            }
+            desk.ask(.Act(.Create { path: "b.md", text: "", clash: .Refuse }))
+            let _ = seen.hear(desk, "refused")?
+            desk.ask(.Act(.CreateFolder { path: "n", clash: .Number }))
+            let _ = seen.hear(desk, "folder n 2")?
+            desk.ask(.Act(.Rename { from: "b.md", to: "c.md", links: .Follow }))
+            let _ = seen.hear(desk, "renamed 1")?
+            desk.ask(.Act(.Rename { from: "c.md", to: "why?.md", links: .Follow }))
+            let _ = seen.hear(desk, "refused")?
+            desk.ask(.Act(.ToggleTask { note: seen.note("a.md")?, task: focus.core.TaskLine { line: 1, text: "task", done: false } }))
+            let _ = seen.hear(desk, "done")?
+            desk.ask(.Act(.Trash("n/New 2.md")))
+            let _ = seen.hear(desk, "trashed")?
+            seen.note("n/New.md")?
+        } }?
+        assert text_at("$root/a.md")? == "[[c]] and - [ ]\n- [x] task\n"
+        assert !std.sys.Fs.exists("$root/n/New 2.md")?
+    }
+}
+
+test "words become links or other words, broken links are pointed to a note, and an undo takes each back" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "Target and [[Targte]]")?
+        put("$root/Target.md", "t")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let texts = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let word = focus.core.Words { note: seen.note("a.md")?, at: focus.core.Span { from: 0, to: 6 }, text: "Target" }
+            let acts: Vec<Act> = [
+                .LinkWords { to: seen.note("Target.md")?, words: [word], style: focus.core.LinkStyle { markup: .Wiki, path: .Shortest } }
+                .PointLinks { key: "targte", to: "Target.md" }
+                .Replace { words: "and", with: "or", edits: [focus.core.NoteEdits {
+                    note: seen.note("a.md")?, path: "a.md", seen: focus.core.text_hash("Target and [[Targte]]"), edits: [focus.core.Edit { at: focus.core.Span { from: 7, to: 10 }, text: "or" }]
+                }] }
+            ]
+            let texts: Vec<str> = []
+            for act in move acts {
+                desk.ask(.Act(act))
+                let _ = seen.hear(desk, "renamed 1")?
+                texts.push(text_at("$root/a.md")?)
+                desk.ask(.Act(.Undo(seen.undo.clone() ?? fail Trouble.NoNote("undo"))))
+                let _ = seen.hear(desk, "renamed 1")?
+                texts.push(text_at("$root/a.md")?)
+            }
+            texts
+        } }?
+        assert texts == ["[[Target]] and [[Targte]]", "Target and [[Targte]]", "Target and [[Target]]", "Target and [[Targte]]", "Target or [[Targte]]", "Target and [[Targte]]"]
+    }
+}
+
+test "a part of a note goes to a new one, and an undo takes back both" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "one\n\n# Part\n\ntwo\n")?
+        put("$root/b.md", "[[a#Part]]")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let texts = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let from = seen.note("a.md")?
+            let style = focus.core.ExtractStyle { links: focus.core.LinkStyle { markup: .Wiki, path: .Shortest } }
+            let habits = focus.core.ExtractHabits { folder: "", unnamed: "Untitled", style }
+            let caret = focus.core.Span { from: 16, to: 16 }
+            let .Some(reader) = seen.reader else { fail Trouble.NoNote("a.md") }
+            let asked = reader.read { s => s.to_extract(from, "one\n\n# Part\n\ntwo\n", caret, habits) } ?? fail Trouble.NoNote("part")
+            desk.ask(.Act(.Extract { from, what: asked.what }))
+            let _ = seen.hear(desk, "extracted to Part.md")?
+            let texts: Vec<str> = [text_at("$root/a.md")?, text_at("$root/b.md")?, text_at("$root/Part.md")?]
+            desk.ask(.Act(.Undo(seen.undo.clone() ?? fail Trouble.NoNote("undo"))))
+            let _ = seen.hear(desk, "renamed 2")?
+            texts.append_move([text_at("$root/a.md")?, text_at("$root/b.md")?])
+            texts
+        } }?
+        assert texts == ["one\n\n[[Part]]\n", "[[Part#Part]]", "# Part\n\ntwo\n", "one\n\n# Part\n\ntwo\n", "[[a#Part]]"]
+        assert !std.sys.Fs.exists("$root/Part.md")?
+    }
+}
+
+test "a note goes into another one, and the links to it with it" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "See [[b]].")?
+        put("$root/b.md", "from b\n")?
+        put("$root/c.md", "from c\n")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let _ = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            desk.ask(.Act(.Merge { source: seen.note("b.md")?, into: seen.note("c.md")?, placement: .End }))
+            let _ = seen.hear(desk, "merged 2")?
+        } }?
+        assert text_at("$root/a.md")? == "See [[c]]."
+        let merged = text_at("$root/c.md")?
+        assert merged.starts_with("from c\n") && merged.contains("from b")
+        assert !std.sys.Fs.exists("$root/b.md")?
+    }
+}
+
+priv fn settings(patterns: [str], history: Option<Versions>) -> Order {
+    .Follow { options: focus.core.VaultOptions { exclude: [pattern.clone() for pattern in patterns] }, history: history.clone() }
+}
+
+test "other settings reach the vault that is open, and its notes stay the ones they were" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        std.sys.Fs.make_dir_all("$root/private")?
+        put("$root/a.md", "one")?
+        put("$root/private/b.md", "two")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let ids = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let (a, b) = (seen.note("a.md")?, seen.note("private/b.md")?)
+            desk.ask(settings(["private"], .None))
+            desk.ask(to_save(b, "two", "three"))
+            let told = seen.hear(desk, "scanned")?
+            let gone = try seen.note("private/b.md")
+            desk.ask(settings([], .None))
+            let _ = seen.hear(desk, "scanned")?
+            put("$root/private/late.md", "late")?
+            let _ = seen.hear(desk, "changed 1")?
+            let _ = seen.note("private/late.md")?
+            (a, b, told.contains("saved"), gone is .Err(_), seen.note("a.md")?, seen.note("private/b.md")?)
+        } }?
+        assert ids.0 == ids.4 && ids.1 == ids.5 && ids.2 && ids.3
+        assert text_at("$root/private/b.md")? == "three"
+    }
+}
+
+test "settings that are as they were do nothing, and those of the history take hold at once" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        std.sys.Fs.make_dir_all(root)?
+        put("$root/a.md", "one")?
+        let kept = Versions { folder: "${folder.path()}/history", config: focus.history.Config {} }
+        let paused = Versions { folder: kept.folder.clone(), config: focus.history.Config { enabled: false } }
+        let desk = Desk.new()?
+        defer desk.release()
+        let told = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let a = seen.note("a.md")?
+            desk.ask(settings([], .None))
+            desk.ask(to_save(a, "one", "two"))
+            let same = seen.hear(desk, "saved")?
+            desk.ask(settings([], .Some(kept.clone())))
+            desk.ask(to_save(a, "two", "three!"))
+            desk.ask(.WeighHistory)
+            let _ = seen.hear(desk, "takes 3")?
+            desk.ask(settings([], .Some(paused.clone())))
+            desk.ask(.EmptyHistory)
+            let emptied = seen.hear(desk, "takes 0")?
+            (same, emptied)
+        } }?
+        assert told.0.contains("saved") && !told.0.contains("scanned")
+        assert told.1.contains("emptied 1")
+    }
+}
+
+test "a line goes at the end of a note, which is made when it is not there" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "one")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let _ = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            for path in ["a.md", "days/today.md", "days/today.md"] {
+                desk.ask(.Act(.Append { path: path.clone(), line: "- two", begins: "# Today\n" }))
+                let _ = seen.hear(desk, "made")?
+            }
+        } }?
+        assert text_at("$root/a.md")? == "one\n- two\n"
+        assert text_at("$root/days/today.md")? == "# Today\n- two\n- two\n"
+    }
+}
+
+test "the bookmarks of Obsidian are told when a vault opens" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        std.sys.Fs.create_dir_mode("$root/.obsidian", 0o755)?
+        put("$root/a.md", "one")?
+        put("$root/.obsidian/bookmarks.json", r#"{"items":[{"type":"file","path":"a.md"}]}"#)?
+        let desk = Desk.new()?
+        defer desk.release()
+        let bookmarks = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            seen.bookmarks.clone()
+        } }?
+        assert bookmarks == ["a.md"]
+    }
+}
+
+priv fn work_beside(desk: Desk) -> Result<focus.core.Saved, focus.core.VaultError> fails { focus.core.VaultError } {
+    let .Note(b) = desk.act(.Create { path: "b.md", text: "one", clash: .Refuse })? else { fail .UnknownNote(focus.core.NoteId { raw: 0 }) }
+    let _ = desk.save(Writing { note: b, change: focus.core.TextChange { seen: "one", text: "two" } })?
+    let late = try desk.save(Writing { note: b, change: focus.core.TextChange { seen: "one", text: "three" } })
+    let _ = desk.act(.Rename { from: "b.md", to: "c.md", links: .Follow })?
+    let _ = desk.save(Writing { note: b, change: focus.core.TextChange { seen: "two", text: "four" } })?
+    late
+}
+
+test "another task has a note made, written and moved, and the window hears of it" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "See [[b]].")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let (told, late) = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let late = try work_beside(desk)
+            (seen.hear(desk, "ended")?, late)
+        } }?
+        assert late is .Ok(.Err(.Conflict { .. }))
+        assert text_at("$root/a.md")? == "See [[c]]."
+        assert text_at("$root/c.md")? == "four"
+        assert told.contains("changed 1") && !told.contains("saved")
+    }
+}
+
+test "a note that something else writes keeps its version" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        std.sys.Fs.create_dir(root)?
+        put("$root/a.md", "one")?
+        put("${folder.path()}/out.md", "one")?
+        let desk = Desk.new()?
+        defer desk.release()
+        desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(Opening { history: .Some(Versions { folder: "${folder.path()}/history", config: focus.history.Config {} }), ..opening(root) }))
+            let _ = seen.hear(desk, "scanned")?
+            for path in ["$root/a.md", "${folder.path()}/out.md"] { desk.keep_version(path) catch { why => fail Trouble.Disk(why) } }
+        } }?
+        let store = focus.history.History.open("${folder.path()}/history", focus.history.Config {})?
+        assert store.list("a.md")?.len() == 1
+    }
+}
+
+test "who waits hears that no vault is open" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let desk = Desk.new()?
+        defer desk.release()
+        let outcome = desk.work { => try desk.act(.CreateFolder { path: "x", clash: .Refuse }) }
+        assert outcome is .Err(.Io(_))
+        assert (try desk.keep_version("/a.md")) is .Err(_)
+    }
+}
+
+priv fn bring(desk: Desk, reader: focus.core.Reader, from: str, into: str) -> focus.core.ImportReport needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError } {
+    let import = reader.start_import([from.clone()], into, .Copy)?
+    import.run { _ => true }
+    desk.take_in(import)?
+}
+
+test "what another task has copied into the vault is in it once the desk took it in" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        for path in ["$root/a.md", "${folder.path()}/in/b.md", "${folder.path()}/in/c.png"] {
+            std.sys.Fs.make_dir_all(focus.core.parent_dir(path).to_owned())?
+            put(path, "x")?
+        }
+        let desk = Desk.new()?
+        defer desk.release()
+        let report = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let .Some(reader) = seen.reader else { fail Trouble.NoNote("a.md") }
+            let report = try bring(desk, reader, "${folder.path()}/in", "")
+            let _ = seen.hear(desk, "ended")?
+            let _ = seen.note("in/b.md")?
+            report
+        } }?
+        assert report is .Ok(one) && one.files == 2 && one.brought.len() == 1 && one.brought[0].path == "in"
+    }
+}
+
+test "the attachments go where the plan says, with their links" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = folder.path()
+        put("$root/a.md", "![](p.png)")?
+        put("$root/p.png", "1")?
+        let desk = Desk.new()?
+        defer desk.release()
+        desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let .Some(reader) = seen.reader else { fail Trouble.NoNote("a.md") }
+            desk.ask(.Act(.Tidy(reader.plan_tidy(.Vault))))
+            let _ = seen.hear(desk, "renamed 1")?
+        } }?
+        assert text_at("$root/a.md")? == "![](assets/a/a-01.png)" && text_at("$root/assets/a/a-01.png")? == "1"
+    }
+}
+
+test "what is given to the vault is in it when the answer comes, and can be taken back" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        std.sys.Fs.make_dir_all("$root/In")?
+        put("$root/a.md", "a")?
+        put("${folder.path()}/plan.md", "plan")?
+        let desk = Desk.new()?
+        defer desk.release()
+        let (link, outcome) = desk.work { => try {
+            let seen = Seen {}
+            defer seen.release()
+            desk.ask(.Open(opening(root)))
+            let _ = seen.hear(desk, "scanned")?
+            let note = seen.note("a.md")?
+            let file = "${folder.path()}/plan.md"
+            desk.ask(.Act(.Attach { note, what: [.Bytes { bytes: std.bytes.of_str("picture"), extension: "png" }, .File(file.clone()), .File("$root/a.md"), .File(root.clone())] }))
+            let _ = seen.hear(desk, "arrived assets/a/a-01.png, assets/a/plan.md, a.md, nothing")?
+            let .Some(reader) = seen.reader else { fail Trouble.NoNote("a.md") }
+            let link = reader.read { s => s.link_to(note, "assets/a/a-01.png", "", focus.core.LinkStyle { markup: .Wiki, path: .Shortest }) }
+            desk.ask(.Act(.TakeBack(seen.made.clone())))
+            let _ = seen.hear(desk, "taken back 2")?
+            desk.ask(.Act(.BringIn { folder: "Gone", files: [file.clone()] }))
+            let _ = seen.hear(desk, "refused")?
+            desk.ask(.Act(.CreateBase { path: "a", text: "views: []\n", clash: .Refuse }))
+            let _ = seen.hear(desk, "made a.base")?
+            desk.ask(.Act(.CreateBase { path: "a.base", text: "views: []\n", clash: .Refuse }))
+            let _ = seen.hear(desk, "refused")?
+            desk.ask(.Act(.CreateBase { path: "a.base", text: "views: []\n", clash: .Number }))
+            let _ = seen.hear(desk, "made a 2.base")?
+            desk.ask(.Act(.TakeBack(seen.made.clone())))
+            let _ = seen.hear(desk, "taken back 1")?
+            (link, try desk.act(.BringIn { folder: "In", files: [file] }))
+        } }?
+        assert link == "[[a-01.png]]"
+        assert outcome is .Ok(.Arrived(came)) && came.len() == 1 && came[0].path() == .Some("In/plan.md")
+        assert !(std.sys.Fs.exists("$root/assets")?) && text_at("$root/In/plan.md")? == "plan"
+        assert text_at("$root/a.base")? == "views: []\n" && !(std.sys.Fs.exists("$root/a 2.base")?)
+    }
+}
+
+test "what was given just before the end still comes in" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("focus-desk")?
+        defer { let _ = try folder.close() }
+        let root = "${folder.path()}/vault"
+        std.sys.Fs.make_dir_all(root)?
+        put("${folder.path()}/plan.md", "plan")?
+        let desk = Desk.new()?
+        defer desk.release()
+        desk.work { =>
+            desk.ask(.Open(opening(root)))
+            desk.ask(.Act(.BringIn { folder: "", files: ["${folder.path()}/plan.md"] }))
+            desk.close()
+        }
+        assert text_at("$root/plan.md")? == "plan" && !(std.sys.Fs.list("$root/.trash")?.any { entry => entry.kind is .Dir })
+    }
+}

@@ -1,0 +1,214 @@
+namespace focus.page
+
+pub service Ruler {
+    fn width(text: str, slot: u8, size: f32) -> f32 from {}
+    fn reach(text: str, at: u64, slot: u8, size: f32) -> f32 from {}
+    fn metrics(slot: u8, size: f32) -> ui.FontMetrics
+}
+
+pub layer Ruler.Window(handle: u64): Ruler needs { ui.WindowHost } {
+    fn width(text: str, slot: u8, size: f32) -> f32 {
+        let bytes: [u8] = text
+        ui.WindowHost.measure_text(handle, bytes, size, slot.to_u64(), bytes[0..0])
+    }
+    fn reach(text: str, at: u64, slot: u8, size: f32) -> f32 {
+        let bytes: [u8] = text
+        let places: Vec<f32> = []
+        let count = ui.host_field_offsets(handle, std.bytes.of_str(text), size, slot.to_u64(), [0, at, text.len()], mut places)
+        if count == 3 { std.f32.abs(places[1] - places[0]) } else { ui.WindowHost.measure_text(handle, bytes[0..at], size, slot.to_u64(), bytes[0..0]) }
+    }
+    fn metrics(slot: u8, size: f32) -> ui.FontMetrics {
+        let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if ui.WindowHost.font_metrics(handle, size, slot.to_u64(), mut out) < 4 { return ui.FontMetrics.fallback(size / 13.0) }
+        ui.FontMetrics { ascent: out[0], descent: out[1], leading: out[2], cap_height: out[3] }
+    }
+}
+
+pub struct Measures {
+    priv widths: Map<u64, i64> = Map.new()
+    priv metrics: Map<u64, ui.tokens.RichFontMetrics> = Map.new()
+    priv enough: i64 = 0
+}
+
+priv const MOST: u64 = 65_536
+priv const LONGEST_WORD: u64 = 4_096
+
+pub fn Measures.clear(mut m: Measures) {
+    m.widths.clear()
+    m.metrics.clear()
+}
+
+priv fn font_key(slot: u8, size: i64) -> u64 { size.to_u64() << 8 | slot.to_u64() }
+
+priv fn word_key(word: str, font: u64) -> u64 { std.hash.mix64(std.hash.fnv1a(word) ^ std.hash.mix64(font)) }
+
+@derive(Copy, Eq, Show)
+priv enum Learned {
+    Words
+    Pieces
+}
+
+priv fn is_cut_finer(text: str) -> bool {
+    let at: u64 = 0
+    loop {
+        at = text.skip_bytes(at) { c => c < 0xD6 }
+        if at >= text.len() { return false }
+        let letter = text.decode_char(at)
+        let c: u32 = letter.c
+        if (c >= 0x590 && c < 0x900) || c >= 0x2E80 { return true }
+        at += letter.len
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PieceKind { Left, Right, Number, Mark, Alone }
+
+priv fn piece_kind(c: u32) -> PieceKind {
+    if ui.tokens.is_unspaced(c) { return .Alone }
+    let class = ui.tokens.bidi_class(c)
+    if class == ui.tokens.BIDI_L { return .Left }
+    if class == ui.tokens.BIDI_R || class == ui.tokens.BIDI_AL { return .Right }
+    if class == ui.tokens.BIDI_EN || class == ui.tokens.BIDI_AN { return .Number }
+    if class == ui.tokens.BIDI_NSM || class == ui.tokens.BIDI_BN { .Mark } else { .Alone }
+}
+
+priv fn piece_end(word: str, at: u64) -> u64 {
+    let plain = word.skip_bytes(at) { c => (c | 0x20) >= 'a' && (c | 0x20) <= 'z' }
+    if plain == word.len() { return plain }
+    let first = word.decode_char(at)
+    let kind = piece_kind(first.c)
+    let end = std.num.max(plain, at + first.len)
+    while end < word.len() {
+        let next = word.decode_char(end)
+        let own = piece_kind(next.c)
+        if own != .Mark && (own != kind || kind == .Alone) { break }
+        end += next.len
+    }
+    end
+}
+
+priv fn learn(mut m: Measures, text: str, voice: Voice, room: f32, what: Learned) needs { Ruler } {
+    if m.widths.len() > MOST { m.clear() }
+    let font = font_key(slot_of(voice), ui.engine.units(voice.size))
+    let _ = metrics_in(mut m, voice)
+    learn_word(mut m, " ", voice, font)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.skip_bytes(at) { c => c != ' ' && c != '\n' && c != '\t' }
+        if end > at {
+            let word: view str = text[at..end]
+            if what == .Pieces { learn_pieces(mut m, word, voice, font, room) }
+            if what == .Words || next_cut(word, 0) == word.len() { learn_piece(mut m, word, voice, font, room) }
+        }
+        at = end + 1
+    }
+}
+
+priv fn learn_pieces(mut m: Measures, word: str, voice: Voice, font: u64, room: f32) needs { Ruler } {
+    let at: u64 = 0
+    while at < word.len() {
+        let next = piece_end(word, at)
+        learn_piece(mut m, word[at..next], voice, font, room)
+        at = next
+    }
+}
+
+priv fn learn_piece(mut m: Measures, word: str, voice: Voice, font: u64, room: f32) needs { Ruler } {
+    if word.len() > LONGEST_WORD { return learn_letters(mut m, word, voice, font) }
+    learn_word(mut m, word, voice, font)
+    let width = m.widths.get_cloned(word_key(word, font)) ?? 0
+    if width > ui.engine.units(room) { learn_letters(mut m, word, voice, font) }
+}
+
+priv fn learn_letters(mut m: Measures, word: str, voice: Voice, font: u64) needs { Ruler } {
+    let at: u64 = 0
+    while at < word.len() {
+        let next = at + word.decode_char(at).len
+        learn_word(mut m, word[at..next], voice, font)
+        at = next
+    }
+}
+
+priv fn learn_word(mut m: Measures, word: str, voice: Voice, font: u64) needs { Ruler } {
+    let key = word_key(word, font)
+    if m.widths.contains(key) { return }
+    m.widths.insert(key, ui.engine.units(Ruler.width(word, slot_of(voice), voice.size)))
+}
+
+priv fn metrics_in(mut m: Measures, voice: Voice) -> ui.tokens.RichFontMetrics needs { Ruler } {
+    let font = font_key(slot_of(voice), ui.engine.units(voice.size))
+    if m.metrics.get_cloned(font) is .Some(known) { return known }
+    let new = metrics_of(voice)
+    m.metrics.insert(font, new)
+    new
+}
+
+@derive(Copy)
+priv struct LineRoom { priv over: f32, priv under: f32 }
+
+priv fn room_of_line(mut m: Measures, voice: Voice) -> LineRoom needs { Ruler } {
+    let own = metrics_in(mut m, voice)
+    let (over, under) = (ui.engine.points(own.ascent), ui.engine.points(own.descent))
+    let spare = (voice.line - over - under) / 2.0
+    LineRoom { over: over + spare, under: under + spare }
+}
+
+priv fn metrics_of(voice: Voice) -> ui.tokens.RichFontMetrics needs { Ruler } {
+    let f = Ruler.metrics(slot_of(voice), voice.size)
+    ui.tokens.RichFontMetrics {
+        ascent: ui.engine.units(f.ascent), descent: ui.engine.units(f.descent), leading: 0
+        cap_height: ui.engine.units(f.cap_height), x_height: 0
+    }
+}
+
+priv fn width_of(m: Measures, text: str, font: u64) -> i64 { width_up_to(m, text, font, std.i64.MAX) }
+
+priv fn width_up_to(m: Measures, text: str, font: u64, enough: i64) -> i64 {
+    let space = m.widths.get_cloned(word_key(" ", font)) ?? 0
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < text.len() && total <= enough {
+        let near: view str = text[..text.floor_char_boundary(at + LONGEST_WORD)]
+        let end = near.skip_bytes(at) { c => c != ' ' && c != '\n' && c != '\t' }
+        if end > at { total += m.widths.get_cloned(word_key(text[at..end], font)) ?? pieces_width(m, text[at..end], font) }
+        let next = text.skip_bytes(end) { c => c == ' ' || c == '\n' || c == '\t' }
+        total += space * ((next - end) + 3 * std.bytes.count_byte(text[end..next], '\t')).to_i64()
+        at = next
+    }
+    total
+}
+
+priv fn pieces_width(m: Measures, word: str, font: u64) -> i64 {
+    if piece_end(word, 0) == word.len() { return letters_width(m, word, font) }
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < word.len() {
+        let next = piece_end(word, at)
+        total += m.widths.get_cloned(word_key(word[at..next], font)) ?? letters_width(m, word[at..next], font)
+        at = next
+    }
+    total
+}
+
+priv fn letters_width(m: Measures, word: str, font: u64) -> i64 {
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < word.len() {
+        let next = at + word.decode_char(at).len
+        total += m.widths.get_cloned(word_key(word[at..next], font)) ?? 0
+        at = next
+    }
+    total
+}
+
+impl ui.tokens.RichMeasurer for Measures {
+    fn measure_text(m: Measures, text: view str, style: ui.tokens.TextStyle) -> i64 { width_up_to(m, text, font_of(style), m.enough) }
+    fn metrics(m: Measures, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
+        m.metrics.get_cloned(font_of(style)) ?? ui.tokens.RichFontMetrics {}
+    }
+}
+
+priv fn font_of(style: ui.tokens.TextStyle) -> u64 {
+    let .App(slot) = style.font else { return 0 }
+    font_key(slot, style.size.raw)
+}

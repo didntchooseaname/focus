@@ -1,0 +1,345 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+priv enum Goal {
+    Over(u64)
+    End
+    Before(u64)
+    After(u64)
+    In(u64)
+}
+
+priv struct NewLine {
+    priv was: Option<u64>
+    priv text: Option<str> = .None
+}
+
+priv struct Rearranged {
+    priv text: str
+    priv lines: Vec<Line>
+    priv now: Vec<Option<u64>>
+}
+
+priv fn rearranged(text: str, o: Outline, load: Load, to: Goal) -> Option<Rearranged> {
+    let lines = match load.kind {
+        .Block => with_blocks(text, o, load, to)?
+        .Item => with_items(text, o, load, to)?
+        .Row => with_rows(o, load, to)?
+    }
+    let new = arranged(joined(text, o, lines), o, lines)
+    if load.kind == .Item {
+        number_lists(mut new.text, new.lines, o, load, to, new.now)
+        new.lines = lines_of(new.text)
+    }
+    if new.text == text { .None } else { .Some(new) }
+}
+
+priv fn without(text: str, o: Outline, load: Load) -> Rearranged {
+    let lines: Vec<NewLine> = []
+    let (above, below) = if load.kind == .Row { (load.first, load.last + 1) } else { gap_around(o, load) }
+    keep_lines(mut lines, 0, above)
+    if load.kind != .Row { close_gap(mut lines, o, load, above, below) }
+    keep_lines(mut lines, below, o.lines.len())
+    arranged(joined(text, o, lines), o, lines)
+}
+
+priv fn gap_around(o: Outline, load: Load) -> (u64, u64) {
+    let (above, below) = (load.first, load.last + 1)
+    while above > 0 && is_blank_line(o.lines[above - 1]) { above -= 1 }
+    while below < o.lines.len() && is_blank_line(o.lines[below]) { below += 1 }
+    (above, below)
+}
+
+priv fn arranged(text: str, o: Outline, lines: [NewLine]) -> Rearranged {
+    let now: Vec<Option<u64>> = [.None for _ in o.lines]
+    for i in 0..lines.len() { if lines[i].was is .Some(old) { now[old] = .Some(i) } }
+    Rearranged { lines: lines_of(text), text: text.clone(), now }
+}
+
+priv fn joined(text: str, o: Outline, lines: [NewLine]) -> str {
+    let line_break = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push(line_break) }
+        match lines[i].text {
+            .Some(words) => out.push(words)
+            .None => if lines[i].was is .Some(old) { out.push(text[o.lines[old].from..o.lines[old].to]) }
+        }
+    }
+    out
+}
+
+priv fn keep_lines(mut out: Vec<NewLine>, from: u64, to: u64) { for i in from..to { out.push(NewLine { was: .Some(i) }) } }
+
+priv fn add_blank(mut out: Vec<NewLine>, words: str) { out.push(NewLine { was: .None, text: .Some(words.clone()) }) }
+
+@derive(Copy)
+priv struct Swap {
+    priv first: u64
+    priv second: u64
+    priv end: u64
+}
+
+priv fn swap_to(first: u64, after: u64, at: u64) -> Option<Swap> {
+    if at < first { return .Some(Swap { first: at, second: first, end: after }) }
+    if at > after { .Some(Swap { first, second: after, end: at }) } else { .None }
+}
+
+priv fn order_after(s: Swap, count: u64) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..s.first]
+    for i in s.second..s.end { order.push(i) }
+    for i in s.first..s.second { order.push(i) }
+    for i in s.end..count { order.push(i) }
+    order
+}
+
+priv fn with_rows(o: Outline, load: Load, to: Goal) -> Option<Vec<NewLine>> {
+    let at = match to { .Before(line) => line, .After(line) => line + 1, _ => return .None }
+    let swap = swap_to(load.first, load.last + 1, at)?
+    .Some([NewLine { was: .Some(i) } for i in order_after(swap, o.lines.len())])
+}
+
+priv fn with_blocks(text: str, o: Outline, load: Load, to: Goal) -> Option<Vec<NewLine>> {
+    let blocks: Vec<Unit> = [unit for unit in o.units if unit.kind == .Block]
+    let (first, last) = (block_on(blocks, load.first)?, block_on(blocks, load.last)?)
+    let at = match to {
+        .Over(line) => block_on(blocks, line)?
+        .End => blocks.len()
+        _ => return .None
+    }
+    let swap = swap_to(first, last + 1, at)?
+    let cuts: Vec<u64> = [i for i in [swap.first, swap.second, swap.end] if i > 0 && i < blocks.len()]
+    let order = order_after(swap, blocks.len())
+    let out: Vec<NewLine> = []
+    keep_lines(mut out, 0, blocks[0].first)
+    if out.is_empty() && text[o.lines[blocks[order[0]].first].from..].starts_with("---") && order[0] > 0 { add_blank(mut out, "") }
+    let met: u64 = 0
+    for i in 0..order.len() {
+        let block = blocks[order[i]]
+        keep_lines(mut out, block.first, block.last + 1)
+        if i + 1 == order.len() { break }
+        let next = blocks[order[i + 1]]
+        if order[i + 1] == order[i] + 1 {
+            keep_lines(mut out, block.last + 1, next.first)
+            continue
+        }
+        if block.sign is .Some(_) && o.lines[next.first].column > 1 { return .None }
+        if closing_of(text, o, block) is .Some(fence) { add_blank(mut out, fence) }
+        let cut = cuts[met]
+        met += 1
+        keep_lines(mut out, blocks[cut - 1].last + 1, blocks[cut].first)
+        if blocks[cut - 1].last + 1 == blocks[cut].first { add_blank(mut out, "") }
+    }
+    keep_lines(mut out, blocks[blocks.len() - 1].last + 1, o.lines.len())
+    .Some(out)
+}
+
+priv fn block_on(blocks: [Unit], line: u64) -> Option<u64> {
+    for i in 0..blocks.len() { if has_line(blocks[i], line) { return .Some(i) } }
+    .None
+}
+
+priv fn says_nothing(o: Outline, line: NewLine) -> bool {
+    match line.text {
+        .Some(words) => words.trim_view() == ""
+        .None => if line.was is .Some(old) { is_blank_line(o.lines[old]) } else { true }
+    }
+}
+
+priv fn closing_of(text: str, o: Outline, block: Unit) -> Option<str> {
+    let part: str = text[o.lines[block.first].from..o.lines[block.last].to].clone()
+    if !is_open(part) { return .None }
+    let sign = part.byte(0)
+    .Some(part[..part.skip_bytes(0) { c => c == sign }].clone())
+}
+
+priv fn with_items(text: str, o: Outline, load: Load, to: Goal) -> Option<Vec<NewLine>> {
+    let look = look_at(text, o, load, to)
+    let at = line_for(o, load, to)
+    let (above, below) = gap_around(o, load)
+    let is_home = at >= above && at <= below
+    let is_between = to is .Over(_) | .End
+    if is_home && is_between && is_whole_list(o, load) { return .None }
+    let out: Vec<NewLine> = []
+    for i in 0..=o.lines.len() {
+        if i == at && !is_home {
+            if (is_between || look.is_loose) && out.len() > 0 && !says_nothing(o, out[out.len() - 1]) { add_blank(mut out, look.blank) }
+            add_load(mut out, text, o, load, look)
+            if (is_between || (look.is_loose && !(to is .After(_) | .In(_)))) && i < o.lines.len() && !is_blank_line(o.lines[i]) { add_blank(mut out, look.blank) }
+        }
+        if i == o.lines.len() { break }
+        if i == load.first {
+            if is_home { add_load(mut out, text, o, load, look) } else { close_gap(mut out, o, load, above, below) }
+        }
+        if i >= above && i < below && !is_home { continue }
+        if carries(load, i) { continue }
+        out.push(NewLine { was: .Some(i) })
+    }
+    .Some(out)
+}
+
+priv fn is_whole_list(o: Outline, load: Load) -> bool { load.depth == 0 && unit_before(o, load) is .None && unit_after(o, load) is .None }
+
+priv fn close_gap(mut out: Vec<NewLine>, o: Outline, load: Load, above: u64, below: u64) {
+    let (over, under) = ((above, load.first), (load.last + 1, below))
+    if below == o.lines.len() { return keep_lines(mut out, under.0, under.1) }
+    if above == 0 { return keep_lines(mut out, over.0, over.1) }
+    let gap = if over.1 - over.0 >= under.1 - under.0 { over } else { under }
+    keep_lines(mut out, gap.0, gap.1)
+    let is_in_list = o.units.any { unit => unit.kind == .Item && has_line(unit, above - 1) }
+    if gap.0 == gap.1 && o.lines[below].bullet is .None && !is_in_list { add_blank(mut out, "") }
+}
+
+priv fn line_for(o: Outline, load: Load, to: Goal) -> u64 {
+    match to {
+        .Before(line) | .Over(line) => line
+        .After(item) | .In(item) => {
+            let last = last_unit_line(o, item)
+            if carries(load, last) { last = std.num.max(load.first, 1) - 1 }
+            last + 1
+        }
+        .End => {
+            let last = o.lines.len()
+            while last > 0 && is_blank_line(o.lines[last - 1]) { last -= 1 }
+            last
+        }
+    }
+}
+
+priv fn last_unit_line(o: Outline, first: u64) -> u64 {
+    for unit in o.units { if unit.kind == .Item && unit.first == first { return unit.last } }
+    first
+}
+
+priv struct Look {
+    priv quote: str
+    priv column: u64
+    priv sign: Option<Sign>
+    priv mark: str
+    priv number: u64
+    priv is_loose: bool
+    priv blank: str
+}
+
+priv fn look_at(text: str, o: Outline, load: Load, to: Goal) -> Look {
+    let (item, is_inside) = match to {
+        .Before(line) | .After(line) => (line, false)
+        .In(line) => (line, true)
+        .Over(_) | .End => {
+            let number = if is_whole_list(o, load) { number_of(o.lines, load.first) ?? 1 } else { 1 }
+            return Look { quote: "", column: 0, sign: .None, mark: "", number, is_loose: false, blank: "" }
+        }
+    }
+    let line = o.lines[item]
+    let quote: str = text[line.from..line.quote].clone()
+    let blank: str = quote.trim_end()
+    let .Some(bullet) = line.bullet else { return Look { quote, column: 0, sign: .None, mark: "", number: 1, is_loose: false, blank } }
+    if is_inside { return Look { quote, column: bullet.column, sign: .None, mark: "", number: 1, is_loose: false, blank } }
+    let number = if bullet.number is .Some(n) { if to is .After(_) { n + 1 } else { n } } else { 1 }
+    Look { quote, column: line.column, sign: sign_of(line), mark: text[bullet.sign - 1..bullet.sign].clone(), number, is_loose: is_loose(o, load, item), blank }
+}
+
+priv fn is_loose(o: Outline, load: Load, item: u64) -> bool {
+    let is_with_load = false
+    for unit in o.units {
+        if unit.kind != .Item || unit.first != item { continue }
+        let one = load_from(unit, unit)
+        if unit_before(o, one) is .Some(above) {
+            if !carries(load, above.first) { return is_blank_line(o.lines[item - 1]) }
+            is_with_load = is_blank_line(o.lines[item - 1])
+        }
+        if unit_after(o, one) is .Some(under) {
+            if !carries(load, under.first) { return is_blank_line(o.lines[under.first - 1]) }
+            is_with_load = is_with_load || is_blank_line(o.lines[under.first - 1])
+        }
+    }
+    is_with_load
+}
+
+priv fn add_load(mut out: Vec<NewLine>, text: str, o: Outline, load: Load, look: Look) {
+    let number = look.number
+    let (from, to): (u64, u64) = (0, 0)
+    for i in load.first..=load.last {
+        let line = o.lines[i]
+        if is_blank_line(line) {
+            out.push(NewLine { was: .Some(i), text: .Some(look.blank.clone()) })
+            continue
+        }
+        if line.bullet is .Some(bullet) && is_top(o, load, i) {
+            let sign = sign_for(text, line, bullet, look, number)
+            number += 1
+            let spaces = std.num.max(bullet.spaces - bullet.sign, 1)
+            from = bullet.column
+            to = look.column + sign.len() + (bullet.column - line.column - (bullet.sign - line.start))
+            let words: view str = text[std.num.min(bullet.sign + spaces, line.to)..line.to]
+            let gap = if bullet.sign == line.to { "" } else { text[bullet.sign..bullet.sign + spaces].clone() }
+            out.push(NewLine { was: .Some(i), text: .Some("${look.quote}${" ".repeat(look.column)}$sign$gap$words") })
+            continue
+        }
+        let column = line.column + to - std.num.min(from, line.column + to)
+        out.push(NewLine { was: .Some(i), text: .Some("${look.quote}${" ".repeat(column)}${text[line.start..line.to]}") })
+    }
+}
+
+priv fn is_top(o: Outline, load: Load, line: u64) -> bool {
+    o.units.any { unit => unit.kind == .Item && unit.first == line && unit.group == load.group && unit.depth == load.depth }
+}
+
+priv fn sign_for(text: str, line: Line, bullet: Bullet, look: Look, number: u64) -> str {
+    match look.sign {
+        .Some(.Number) => "$number${look.mark}"
+        .Some(.Bullet) => look.mark.clone()
+        .None => if bullet.number is .Some(_) { "$number${text[bullet.sign - 1..bullet.sign]}" } else { text[line.start..bullet.sign].clone() }
+    }
+}
+
+priv fn number_lists(mut text: str, lines: [Line], o: Outline, load: Load, to: Goal, now: [Option<u64>]) {
+    let numbers: Vec<Numbered> = []
+    let left: Option<Unit> = if unit_before(o, load) is .Some(above) { .Some(above) } else { unit_after(o, load) }
+    if left is .Some(unit) { number_all(lines, now, unit.first, first_number(o, unit.first), mut numbers) }
+    let start: Option<u64> = match to {
+        .Before(line) | .After(line) => first_number(o, line)
+        .In(_) => .Some(1)
+        .Over(_) | .End => number_of(lines, now[load.first] ?? 0)
+    }
+    number_all(lines, now, load.first, start, mut numbers)
+    numbers.sort_by { a, b => b.item.cmp(a.item) }
+    let (caret, last): (u64, Option<u64>) = (0, .None)
+    for one in numbers {
+        if last == .Some(one.item) { continue }
+        last = .Some(one.item)
+        set_number(mut text, mut caret, lines, one)
+    }
+}
+
+priv fn first_number(o: Outline, item: u64) -> Option<u64> {
+    let top = item
+    for unit in o.units {
+        if unit.kind != .Item || unit.first != item { continue }
+        let at = unit
+        while unit_before(o, load_from(at, at)) is .Some(above) { at = above }
+        top = at.first
+        if unit_after(o, load_from(at, at)) is .Some(second) && number_of(o.lines, second.first) == number_of(o.lines, top) { return .None }
+    }
+    number_of(o.lines, top)
+}
+
+priv fn number_all(lines: [Line], now: [Option<u64>], item: u64, start: Option<u64>, mut out: Vec<Numbered>) {
+    let (.Some(at), .Some(number)) = (now[item], start) else { return }
+    while sibling_of(lines, at) is .Some(above) && number_of(lines, above) is .Some(_) { at = above }
+    loop {
+        let .Some(has) = number_of(lines, at) else { return }
+        if has != number { out.push(Numbered { item: at, number }) }
+        at = sibling_after(lines, at) ?? return
+        number += 1
+    }
+}
+
+priv fn followed(r: Rearranged, o: Outline, at: u64) -> u64 {
+    let old = o.lines[line_at(o.lines, at)]
+    let .Some(i) = r.now[line_at(o.lines, at)] else { return std.num.min(at, r.text.len()) }
+    let new = r.lines[i]
+    new.to - std.num.min(old.to - std.num.min(at, old.to), new.to - new.from)
+}
+
+priv fn followed_all(r: Rearranged, o: Outline, s: Selection) -> Selection { Selection { anchor: followed(r, o, s.anchor), caret: followed(r, o, s.caret) } }

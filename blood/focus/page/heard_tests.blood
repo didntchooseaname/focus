@@ -1,0 +1,133 @@
+namespace focus.page
+
+priv fn told_all(mut p: Page) -> str needs { Ruler } {
+    let out = ""
+    for row in row_of_passage(p, 0)..=p.note.len() {
+        let told = heard_row(mut p, row) ?? continue
+        for i in 0..told.passage.pieces.len() {
+            let one = told.passage.pieces[i]
+            let (deep, at): (u64, u64) = (0, i)
+            while at != 0 { at = told.passage.pieces[at].inside; deep += 1 }
+            out.push("${"  ".repeat(deep)}${"${one.kind}".replace("Kind.", "").replace("Task.", "")}")
+            if one.level > 0 { out.push(" ${one.level}") }
+            if one.name != "" { out.push(" [${one.name}]") }
+            if one.target != "" { out.push(" -> ${one.target}") }
+            if one.words.text != "" { out.push(" ${one.words.text.replace("\n", "/")}") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv const EVERY_BLOCK: str = "---\ntitle: a\n---\n\n# Head\n\nSee [[Note|this]] and **bold** *it*.\n\n- [ ] a\n- [x] b\n  - deep\n\n| a | b |\n|---|---|\n| c | d |\n\n> [!note] Take\n> care\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\n![alt](x.png)\n\n---\n\n1. one\n2. كلمة هنا\n\n\n\nend^"
+
+priv const TOLD: str = """
+    Paragraph title a
+    Heading 1 Head
+    Paragraph See this and bold it.
+      Link [this] -> Note this
+    List
+      Item { task: Open } 1 a
+      Item { task: Done } 1 b
+        List
+          Item { task: None } 2 deep
+    Table
+      Row
+        Cell { column: 0, is_head: true } a
+        Cell { column: 1, is_head: true } b
+      Row
+        Cell { column: 0, is_head: false } c
+        Cell { column: 1, is_head: false } d
+    Quote [note] Take
+      Paragraph care
+    Code [rust] let a = 1;/let b = 2;
+    Paragraph alt
+      Picture [alt] alt
+    Rule
+    Section
+      List
+        Item { task: None } 1 one
+        Item { task: None } 1 كلمة هنا
+      Paragraph
+      Paragraph
+    Paragraph end
+    """
+
+test "a page tells its blocks as what they are" {
+    provide { Desk } {
+        let p = page_on(EVERY_BLOCK)
+        let _ = settle_with(mut p)
+        assert told_all(mut p) == "$TOLD\n"
+    }
+}
+
+test "the caret is heard where it is, and comes back there" {
+    provide { Desk } {
+        for mode in [Mode.Write, Mode.Read] {
+            let p = page_on(EVERY_BLOCK)
+            p.set_mode(mode)
+            let size = p.text().len()
+            for at in 0..=size {
+                if !p.text().is_char_boundary(at) { continue }
+                p.select(Selection { anchor: at, caret: at })
+                let _ = settle_with(mut p)
+                let caret = p.selection().caret
+                let spot = spot_of(mut p, caret)
+                assert spot is .Some(_)
+                let back: Option<u64> = if spot is .Some(there) { byte_of(mut p, there) } else { .None }
+                let again: Option<focus.heard.Spot> = if back is .Some(byte) { spot_of(mut p, byte) } else { .None }
+                assert again == spot
+                if mode == .Write { assert back == .Some(caret) }
+            }
+        }
+    }
+}
+
+test "the open paragraph is heard with its marks, the others without" {
+    provide { Desk } {
+        let p = page_on("a **b** c\n\nd **e^** f")
+        let _ = settle_with(mut p)
+        assert told_all(mut p) == "Paragraph a b c\nParagraph d **e** f\n"
+        assert spot_of(mut p, p.selection().caret) == .Some(focus.heard.Spot { passage: 1, piece: 0, at: 5 })
+    }
+}
+
+test "a press on an item ticks its box and no other" {
+    provide { Desk } {
+        let p = page_on("- [ ] a\n- [ ] b\n  - [ ] deep\n\nend^")
+        let _ = settle_with(mut p)
+        press_piece(mut p, focus.heard.Spot { passage: 0, piece: 2, at: 0 })
+        assert p.text() == "- [ ] a\n- [x] b\n  - [ ] deep\n\nend"
+        press_piece(mut p, focus.heard.Spot { passage: 0, piece: 4, at: 0 })
+        assert p.text() == "- [ ] a\n- [x] b\n  - [x] deep\n\nend"
+    }
+}
+
+test "a drawing is heard as a picture that says its words, and its links open" {
+    provide { Desk } {
+        let p = page_on("a\n\n```mermaid\nsequenceDiagram\ntitle: A talk\nA->>B: see [[Plan]]\n```\n\nend^")
+        let _ = settle_with(mut p)
+        assert told_all(mut p).contains("Code [mermaid]") 
+        assert draw_unknown(mut p)
+        let _ = settle_with(mut p)
+        let told = told_all(mut p)
+        assert told.contains("Picture [A talk, see Plan, A, B] \u{fffc}\n  Link [Plan] -> Plan\n") && !told.contains("Code")
+        for passage in 0..4u64 {
+            let row = heard_row(mut p, row_of_passage(p, passage)) ?? continue
+            let link = row.passage.pieces.find_index { one => one.kind == .Link } ?? continue
+            press_piece(mut p, focus.heard.Spot { passage, piece: link, at: 0 })
+        }
+        assert p.errands.any { one => one is .Follow { form: .Wiki, target: "Plan", .. } }
+    }
+}
+
+test "a mistake in a drawing is heard after its code" {
+    provide { Desk } {
+        let p = page_on("- a\n\n  ```mermaid\n  pie\n    \"a\" : 2\n  ```\n\n  ```mermaid\n  pie\n    \"a\" : no\n  ```\n\n  b\n\nend^")
+        let _ = settle_with(mut p)
+        assert draw_unknown(mut p)
+        let _ = settle_with(mut p)
+        let told = told_all(mut p)
+        assert told == "List\n  Item { task: None } 1 a\n    Picture [100%, a] \u{fffc}\n    Code [mermaid] pie/  \"a\" : no\n    Paragraph it cannot be drawn\n    Paragraph b\nParagraph end\n"
+    }
+}

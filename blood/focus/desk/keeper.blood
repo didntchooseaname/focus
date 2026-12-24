@@ -1,0 +1,256 @@
+namespace focus.desk
+
+priv linear struct Kept {
+    priv term: u64
+    priv vault: focus.core.Vault
+    priv changes: std.sync.Channel<focus.core.Change>
+    priv cache: Cache
+    priv start: Start = .Early
+    priv history: Option<Versions>
+    priv store: Option<focus.history.History>
+    priv shortened: u64 = 0
+}
+
+priv const SHORTENS: std.time.Duration = std.time.seconds(3600)
+
+@derive(Copy, Eq)
+priv enum Cache { Fresh, Stale }
+
+@derive(Copy, Eq)
+priv enum Start { Early, Done }
+
+priv fn keep(desk: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let kept: Option<Kept> = .None
+    loop {
+        let job = desk.jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        kept = next(desk, kept, job)
+    }
+    desk.loads.close()
+    loop {
+        let load = desk.carried.recv() catch { std.sync.ChannelClosed { .. } => break }
+        kept = unload(desk, kept, load)
+    }
+    if move kept is .Some(last) { last.leave(desk) }
+    let _ = desk.term.fetch_add(1, .AcqRel)
+    desk.errands.close()
+    desk.readings.close()
+    desk.watches.close()
+    desk.done.notify_all()
+}
+
+priv fn next(desk: Desk, move kept: Option<Kept>, move job: Job) -> Option<Kept>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if job is .Carried {
+        drop_job(job)
+        while desk.carried.try_recv() is .Ok(load) { kept = unload(desk, kept, load) }
+        return kept
+    }
+    let .Some(k) = move kept else {
+        return match move job {
+            .Ask(order) => if move order is .Open(opening) { open(desk, opening) } else { .None }
+            other => { drop_job(other); .None }
+        }
+    }
+    match move job {
+        .Ask(order) => return obey(desk, k, order)
+        .Plea(plea) => k.answer(desk, plea)
+        .Touched { term, touched } => if k.term == term { k.follow(desk, touched) }
+        .Looked { term, extent, scan } => if k.term == term { k.take_in(desk, extent, scan) } else { scan.release() }
+        .Carried => ()
+    }
+    .Some(k)
+}
+
+priv fn obey(desk: Desk, move k: Kept, move order: Order) -> Option<Kept>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    match move order {
+        .Open(opening) => { k.leave(desk); return open(desk, opening) }
+        .Save(writing) => k.save(desk, writing)
+        .Keep { note, text } => {
+            let outcome = try k.vault.keep_unsaved(note, text)
+            tell(desk, .Kept { note, text, outcome })
+        }
+        .Act(act) => if goal_of(act) is .Some(goal) { k.load(desk, act, goal, .None) } else { k.act(desk, act) }
+        .Scan => look(desk, k.term, .Whole, k.vault.start_scan())
+        .Follow { options, history } => k.follow_settings(desk, options, history)
+        .EmptyHistory => if k.store is .Some(store) { tend(desk, k.term, store, .Empty) } else { tell(desk, .HistoryEmptied(.Ok(focus.history.PruneReport {}))) }
+        .WeighHistory => if k.store is .Some(store) { tend(desk, k.term, store, .Weigh) } else { tell(desk, .HistoryTakes(0)) }
+    }
+    .Some(k)
+}
+
+priv fn open(desk: Desk, move opening: Opening) -> Option<Kept> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let term = desk.term.fetch_add(1, .AcqRel) + 1
+    let Opening { root, options, history } = move opening
+    let vault = focus.core.Vault.open(root, options) catch {
+        why => { tell(desk, .NotOpened { root, why }); return .None }
+    }
+    let store = store_of(desk, history)
+    vault.keep_history(store.clone())
+    start_watch(desk, term, vault)
+    let kept = Kept { term, changes: vault.changes(), vault, cache: .Fresh, history, store }
+    let reader = kept.vault.reader()
+    tell(desk, .Opened(reader.share()))
+    tell(desk, .Obsidian(reader.obsidian()))
+    reader.release()
+    kept.vault.restore()
+    kept.tell_changes(desk)
+    look(desk, term, .Whole, kept.vault.start_scan())
+    .Some(kept)
+}
+
+priv fn store_of(desk: Desk, history: Option<Versions>) -> Option<focus.history.History> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(versions) = history else { return .None }
+    match (try focus.history.History.open(versions.folder.clone(), versions.config)) {
+        .Ok(store) => .Some(store)
+        .Err(why) => { tell(desk, .NoHistory(why)); .None }
+    }
+}
+
+priv fn start_watch(desk: Desk, term: u64, vault: focus.core.Vault) needs { std.os.Libc, std.sys.Fs } {
+    match move (try vault.watcher()) {
+        .Ok(watcher) => watch(desk, term, watcher)
+        .Err(why) => tell(desk, .Unwatched(why))
+    }
+}
+
+priv fn Kept.follow_settings(mut k: Kept, desk: Desk, options: focus.core.VaultOptions, move history: Option<Versions>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if history != k.history {
+        k.store = store_of(desk, history)
+        k.history = move history
+        k.vault.keep_history(k.store.clone())
+        k.shorten(desk)
+    }
+    if k.vault.follow(options) != .ToScan { return }
+    let _ = desk.turn.fetch_add(1, .AcqRel)
+    start_watch(desk, k.term, k.vault)
+    look(desk, k.term, .Whole, k.vault.start_scan())
+    k.tell_changes(desk)
+}
+
+priv fn Kept.shorten(mut k: Kept, desk: Desk) needs { std.sys.Clock } {
+    let .Some(store) = k.store else { return }
+    k.shortened = std.sys.Clock.now()
+    tend(desk, k.term, store, .Shorten)
+}
+
+priv fn Kept.leave(move k: Kept, desk: Desk) {
+    let Kept { vault, changes, cache, .. } = move k
+    if cache == .Stale { keep_cache(desk, vault.reader()) }
+    changes.release()
+    vault.release()
+}
+
+priv fn Kept.tell_changes(mut k: Kept, desk: Desk) needs { std.os.Libc } {
+    while k.changes.try_recv() is .Ok(change) {
+        if !change.notes.is_empty() || change.tree == .Changed { k.cache = .Stale }
+        tell(desk, .Changed(move change))
+    }
+}
+
+priv fn Kept.save(mut k: Kept, desk: Desk, move writing: Writing) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let outcome = try k.vault.write(writing.note, writing.change, writing.kind)
+    tell(desk, .Saved { writing, outcome })
+    k.tell_changes(desk)
+    if k.start == .Done && std.sys.Clock.now() - k.shortened > SHORTENS.ns.to_u64() { k.shorten(desk) }
+}
+
+priv fn Kept.act(mut k: Kept, desk: Desk, move act: Act) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let outcome = k.perform(desk, act)
+    let has_left = is_cut(outcome)
+    tell(desk, .Acted { act, outcome })
+    if has_left { k.tell_unfinished(desk) }
+}
+
+priv fn Kept.perform(mut k: Kept, desk: Desk, act: Act) -> Result<Acted, focus.core.VaultError>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    desk.halted.store(false, .Release)
+    let outcome = try perform(desk, mut k.vault, act)
+    k.tell_changes(desk)
+    outcome
+}
+
+priv fn Kept.load(k: Kept, desk: Desk, move act: Act, goal: focus.core.Goal, move to: Option<std.sync.Sink<Result<Acted, focus.core.VaultError>>>)
+    needs { std.os.Libc, std.sys.Fs } {
+    let reader = k.vault.reader()
+    defer reader.release()
+    match move (try reader.start_delivery(goal)) {
+        .Ok(delivery) => hand(desk.loads, Load { term: k.term, act, delivery, to }, { move load => drop_load(load) })
+        .Err(why) => answer_load(desk, act, .Err(why), to)
+    }
+}
+
+priv fn unload(desk: Desk, move kept: Option<Kept>, move load: Load) -> Option<Kept> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(k) = move kept else {
+        drop_load(load)
+        return .None
+    }
+    if k.term != load.term {
+        drop_load(load)
+        return .Some(k)
+    }
+    let Load { act, delivery, to, .. } = move load
+    let arrived = k.vault.finish_delivery(delivery)
+    k.tell_changes(desk)
+    answer_load(desk, act, .Ok(.Arrived(arrived)), to)
+    .Some(k)
+}
+
+priv fn is_cut(outcome: Result<Acted, focus.core.VaultError>) -> bool { outcome is .Ok(.Rewritten(report)) && !report.left.is_empty() }
+
+priv fn Kept.answer(mut k: Kept, desk: Desk, move plea: Plea) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    match move plea {
+        .Act { act, to } => {
+            if goal_of(act) is .Some(goal) { return k.load(desk, act, goal, .Some(to)) }
+            let outcome = k.perform(desk, act)
+            tell(desk, .Ended)
+            if is_cut(outcome) { k.tell_unfinished(desk) }
+            reply(to, outcome)
+        }
+        .Save { writing, to } => {
+            let outcome = try k.vault.write(writing.note, writing.change, writing.kind)
+            k.tell_changes(desk)
+            reply(to, outcome)
+        }
+        .Import { import, to } => {
+            desk.halted.store(false, .Release)
+            let report = k.vault.finish_import(import) { steps => goes_on(desk, steps) }
+            k.tell_changes(desk)
+            tell(desk, .Ended)
+            reply(to, .Ok(report))
+        }
+        .Version { path, to } => reply(to, try keep_version(k, path))
+    }
+}
+
+priv fn Kept.tell_unfinished(k: Kept, desk: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let left = k.vault.unfinished()
+    if !left.is_empty() { tell(desk, .Unfinished(left)) }
+}
+
+priv fn Kept.follow(mut k: Kept, desk: Desk, touched: focus.core.Touched) needs { std.os.Libc } {
+    let extent: Extent = if touched is .Everything { .Whole } else { .Part }
+    if move k.vault.start_look(touched) is .Some(scan) { look(desk, k.term, extent, scan) }
+    k.tell_changes(desk)
+}
+
+priv fn Kept.take_in(mut k: Kept, desk: Desk, extent: Extent, move scan: focus.core.Scan)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !k.vault.awaits(scan) { return scan.release() }
+    let report = k.vault.finish_scan(scan)
+    let recovered = k.vault.recover(report.leftovers)
+    k.tell_changes(desk)
+    if extent == .Part && recovered.is_empty() && report.unreadable.is_empty() { return }
+    tell(desk, .Scanned { unreadable: report.unreadable, recovered })
+    if k.start == .Early {
+        k.start = .Done
+        k.vault.clear_cut_copies()
+        k.tell_unfinished(desk)
+        k.shorten(desk)
+    }
+    if k.cache == .Stale {
+        keep_cache(desk, k.vault.reader())
+        k.cache = .Fresh
+    }
+}

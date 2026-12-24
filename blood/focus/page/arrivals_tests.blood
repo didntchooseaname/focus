@@ -1,0 +1,168 @@
+namespace focus.page
+
+priv fn asked_by(marked: str, text: str) -> (str, Vec<Errand>) needs { Ruler, Clipboard } {
+    let p = page_on(marked)
+    Clipboard.write(text.clone())
+    p.clip(.Paste)
+    let _ = settled(mut p)
+    (p.text().to_owned(), p.errands())
+}
+
+test "what is pasted is asked for where a page, a picture or files can go" {
+    provide { Desk } {
+        let span = focus.md.Span { start: 1, end: 1 }
+        for text in ["b c", "see /etc/hosts", "/home/a b.png", "/home/a.png\n/home/b.png\n", "file:///home/a.png\r\nfile:///home/b.png"] {
+            assert asked_by("a^", text) == ("a", [.Paste { text: .Some(text.clone()), span }])
+        }
+        assert asked_by("a^", "") == ("a", [.Paste { text: .None, span }])
+    }
+}
+
+test "words are pasted at once where marks mean nothing, and files are asked for in a cell" {
+    provide { Desk } {
+        for (marked, whole) in [
+            ("```\na^\n```", "```\nab c\n```"), ("a `b^c` d", "a `bb cc` d"), ("$$$$\nx^\n$$$$", "$$$$\nxb c\n$$$$"), ("a $$x^y$$ b", "a $$xb cy$$ b")
+            ("| a^ | b |\n|---|---|\n", "| ab c | b |\n|---|---|\n"), ("---\na: x^\n---\n", "---\na: xb c\n---\n"), ("[a](x^y)", "[a](xb cy)")
+        ] {
+            assert asked_by(marked, "b c") == (whole.clone(), [])
+            assert asked_by(marked, "/home/a.png").1.len() == if marked.starts_with("|") { 1 } else { 0 }
+            assert asked_by(marked, "").1.len() == 1
+        }
+        for marked in ["a ^b", "- ^", "a `b`^ c", "> ^", "# a^", "---\na: x\n---\n^", "[a^b](c)"] { assert asked_by(marked, "b c").1.len() == 1 }
+    }
+}
+
+test "what lands is as if it had been there at once" {
+    provide { Desk } {
+        for (marked, text, whole) in [
+            ("see one^", "https://a.example/", "see [one](https://a.example/)^"), ("see one^", "two *three*", "see two *three*^")
+            ("- a^", "- b\n- c", "- a\n- b\n- c^"), ("> a^", "b\nc", "> ab\n> c^")
+        ] {
+            let p = page_on(marked)
+            if marked.ends_with("one^") { p.select(Selection { anchor: 4, caret: 7 }) }
+            Clipboard.write(text.clone())
+            strike(mut p, "ctrl-v")
+            assert shown_note(p) == whole
+            strike(mut p, "ctrl-z")
+            assert p.text() == marked.replace("^", "")
+        }
+    }
+}
+
+test "letters that are typed before it lands stay after what was pasted" {
+    provide { Desk } {
+        for (marked, whole) in [("a ^b", "a PASTEDxy^b"), ("^", "PASTEDxy^"), ("- ^", "- PASTEDxy^")] {
+            let p = page_on(marked)
+            p.hold(1, p.selection().span())
+            for key in ["x", "y"] { strike(mut p, key) }
+            assert p.land(1, "PASTED") && shown_note(p) == whole
+        }
+        let p = page_on("one two^")
+        p.select(Selection { anchor: 4, caret: 7 })
+        p.hold(1, p.selection().span())
+        for key in ["x", "y"] { strike(mut p, key) }
+        assert p.land(1, "PASTED") && shown_note(p) == "one PASTEDxy^"
+    }
+}
+
+test "what comes later goes where it was asked for" {
+    provide { Desk } {
+        let p = page_on("one^ two")
+        p.hold(7, focus.md.Span { start: 3, end: 3 })
+        for at in [0u64, p.text().len() + 3] {
+            p.select(Selection.at(at))
+            p.insert("new")
+            let _ = settled(mut p)
+        }
+        assert p.text() == "newone twonew"
+        assert p.land(7, "![[p.png]]") && p.text() == "newone![[p.png]] twonew"
+        assert p.selection() == Selection.at(p.text().len())
+        assert !p.land(7, "again")
+        p.take(stroke_named("ctrl-z"))
+        let _ = settled(mut p)
+        assert p.text() == "newone twonew"
+    }
+}
+
+test "the caret goes after what comes when it did not move, and what was selected makes room" {
+    provide { Desk } {
+        let p = page_on("one two^")
+        p.select(Selection { anchor: 4, caret: 7 })
+        p.hold(1, p.selection().span())
+        assert p.land(1, "![[p.png]]") && p.text() == "one ![[p.png]]"
+        assert p.selection() == Selection.at(14)
+        p.hold(2, p.selection().span())
+        p.let_go(2)
+        assert !p.land(2, "x")
+        p.hold(3, p.selection().span())
+        p.set_mode(.Read)
+        assert !p.land(3, "x") && p.text() == "one ![[p.png]]"
+    }
+}
+
+test "files that the pointer brings show where they go, and are asked for there" {
+    provide { Desk } {
+        let p = page_on("^first\n\nsecond")
+        let _ = settled(mut p)
+        let far = p.room.w - 10.0
+        let .Some(caret) = p.marks.caret else { return assert false }
+        happens(mut p, .FilesOver, ui.Mods {}, far, caret.y + 4.0)
+        let .Some(landing) = p.marks.landing else { return assert false }
+        assert landing.row == row_of(p, 0)
+        happens(mut p, .FilesLeft, ui.Mods {}, 0.0, 0.0)
+        assert p.marks.landing is .None && p.errands().is_empty()
+        happens(mut p, .Files { paths: ["/home/a.png", "/home/b.pdf"] }, ui.Mods {}, far, 700.0)
+        assert p.errands() == [.Drop { paths: ["/home/a.png", "/home/b.pdf"], span: focus.md.Span { start: 13, end: 13 } }]
+        assert p.selection() == Selection.at(13) && p.marks.landing is .None
+    }
+}
+
+test "what is dropped on the mark of a line goes before its words" {
+    provide { Desk } {
+        for (text, words) in [("^# One", 2u64), ("^- one", 2), ("^1. one", 3), ("^- [ ] one", 6), ("^> one", 2), ("^one", 0)] {
+            let p = page_on(text)
+            let _ = settled(mut p)
+            let .Some(caret) = p.marks.caret else { return assert false }
+            happens(mut p, .Files { paths: ["/home/a.png"] }, ui.Mods {}, text_left(p) + 1.0, caret.y + caret.h / 2.0)
+            assert p.errands() == [.Drop { paths: ["/home/a.png"], span: focus.md.Span { start: words, end: words } }]
+        }
+    }
+}
+
+test "a note that is only read takes neither" {
+    provide { Desk } {
+        let p = page_on("a^")
+        p.set_mode(.Read)
+        Clipboard.write("/home/a.png")
+        p.clip(.Paste)
+        let _ = settled(mut p)
+        assert p.errands().is_empty()
+        for kind in [ui.InputKind.FilesOver, .Files { paths: ["/home/a.png"] }] { assert !is_ours(p, event_of(kind.clone(), ui.Mods {}, 40.0, 10.0)) }
+    }
+}
+
+test "the text comes to files that are held at an edge" {
+    provide { Desk } {
+        let p = page_on("^${"One\n\n".repeat(200)}")
+        let _ = settled(mut p)
+        happens(mut p, .FilesOver, ui.Mods {}, 100.0, 300.0)
+        assert !p.is_pulling()
+        happens(mut p, .FilesOver, ui.Mods {}, 100.0, 790.0)
+        assert p.is_pulling()
+        let (.Some(was), top) = (p.marks.landing, p.track().top) else { return assert false }
+        for _ in 0..30 {
+            p.pull()
+            let _ = settled(mut p)
+        }
+        assert p.track().top > top + 100.0
+        assert p.marks.landing is .Some(now) && now.row > was.row
+        happens(mut p, .FilesLeft, ui.Mods {}, 100.0, 790.0)
+        assert !p.is_pulling()
+        for _ in 0..3 {
+            p.scroll(100_000.0)
+            let _ = settled(mut p)
+        }
+        happens(mut p, .FilesOver, ui.Mods {}, 100.0, 790.0)
+        assert !p.is_pulling()
+    }
+}

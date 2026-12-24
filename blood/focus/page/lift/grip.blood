@@ -1,0 +1,136 @@
+namespace focus.page
+
+priv const GRIP_OUT: f32 = 26.0
+priv const GRIP_W: f32 = 20.0
+priv const GRIP_H: f32 = 24.0
+
+pub const HANDS_ROOM: f32 = 52.0
+
+@derive(Copy, Eq, Show)
+priv enum GripLook {
+    Beside
+    Pointed
+    Adding
+    Carried
+}
+
+@derive(Copy, Eq)
+priv struct Grip {
+    priv look: GripLook
+    priv row: u64
+    priv at: ui.Rect
+    priv plus: Option<ui.Rect> = .None
+    priv start: Side
+    priv unit: focus.md.Span
+}
+
+@derive(Copy)
+priv struct Band {
+    priv top: f32
+    priv first: f32
+    priv bottom: f32
+    priv start: Side = .Left
+}
+
+priv fn band_of(s: Sheet, from: u32, to: u32) -> Option<Band> {
+    let band: Option<Band> = .None
+    for run in s.runs {
+        let .Some(source) = run.source else { continue }
+        if source.start < from || source.start > to { continue }
+        let end = run.y + run.h
+        band = .Some(match band {
+            .None => Band { top: run.y, first: run.h, bottom: end, start: run.base }
+            .Some(b) if run.y < b.top => Band { top: run.y, first: run.h, bottom: std.f32.max(b.bottom, end), start: run.base }
+            .Some(b) => Band { bottom: std.f32.max(b.bottom, end), ..b }
+        })
+    }
+    band
+}
+
+priv fn whole_band(s: Sheet, line: f32) -> Band {
+    let (top, bottom): (f32, f32) = (std.f32.MAX, 0.0)
+    for run in s.runs {
+        top = std.f32.min(top, run.y)
+        bottom = std.f32.max(bottom, run.y + run.h)
+    }
+    for shape in s.shapes {
+        top = std.f32.min(top, shape.at.y)
+        bottom = std.f32.max(bottom, shape.at.y + shape.at.h)
+    }
+    if top > bottom { return Band { top: 0.0, first: line, bottom: s.height } }
+    let words = band_of(s, 0, std.u32.MAX)
+    let (from, first, start) = if words is .Some(b) { (b.top, b.first, b.start) } else { (top, std.f32.min(bottom - top, line), Side.Left) }
+    Band { top, first: (from - top) * 2.0 + first, bottom, start }
+}
+
+priv fn byte_beside(s: Sheet, y: f32) -> u32 {
+    let (best, off): (u32, f32) = (0, std.f32.MAX)
+    for run in s.runs {
+        let .Some(source) = run.source else { continue }
+        let away = outside(y, run.y, run.h)
+        if away < off {
+            best = source.start
+            off = away
+        }
+    }
+    best
+}
+
+priv fn grip_at(p: Page, x: f32, y: f32) -> Option<Grip> {
+    if p.mode != .Write || p.aids.handles == .Off || p.hand.drag is .Some(_) || p.hand.pressed is .Some(_) { return .None }
+    if x < 0.0 || y < 0.0 || x > p.room.w || y > p.room.h { return .None }
+    let at = point_at(p, x, y)
+    if at.row == 0 || at.row > p.note.len() { return .None }
+    let .Some(sheet) = p.leaves[at.row].sheet else { return .None }
+    let (from, to) = part_span(p.note, p.draft.text(), at.row)
+    let o = outline_of_part(p.note.part(p.draft.text(), at.row - 1), p.draft.text()[from..to])
+    let inside = units_at(o, line_at(o.lines, byte_beside(sheet, at.y).to_u64()))
+    if inside.is_empty() { return .None }
+    let unit = o.units[inside[inside.len() - 1]]
+    let (start, end) = (o.lines[unit.first].from, o.lines[unit.last].to)
+    let line = body_voice(p.press.type).line
+    let band = if unit.kind == .Block { whole_band(sheet, line) } else { band_of(sheet, start.to_u32(), end.to_u32()) ?? whole_band(sheet, line) }
+    let place = grip_place(p, band, 0.0 - row_top(p, at.row))
+    let plus = plus_rect(p, band.start, place)
+    let look: GripLook = if place.contains(at.x, at.y) { .Pointed } else if plus is .Some(own) && own.contains(at.x, at.y) { .Adding } else { .Beside }
+    .Some(Grip { look, row: at.row, at: place, plus, start: band.start, unit: focus.md.Span { start: from + start, end: from + end } })
+}
+
+priv fn grip_place(p: Page, band: Band, edge: f32) -> ui.Rect {
+    let own = band.top + (band.first - GRIP_H) / 2.0
+    let y = std.f32.max(own, std.f32.min(edge, std.f32.max(band.bottom - GRIP_H, own)))
+    grip_rect(p, band.start, y)
+}
+
+priv fn grip_rect(p: Page, start: Side, y: f32) -> ui.Rect {
+    ui.Rect { x: if start == .Left { 0.0 - GRIP_OUT } else { text_width(p) + GRIP_OUT - GRIP_W }, y, w: GRIP_W, h: GRIP_H }
+}
+
+priv fn plus_rect(p: Page, start: Side, grip: ui.Rect) -> Option<ui.Rect> {
+    if text_left(p) < GRIP_OUT + GRIP_W { return .None }
+    .Some(grip.offset(if start == .Left { 0.0 - GRIP_W } else { GRIP_W }, 0.0))
+}
+
+priv fn add_under(mut p: Page, unit: focus.md.Span) {
+    p.hand.is_there = true
+    p.draft.select(Selection.at(come_to_rest(p, unit.start, .Right) ?? unit.start))
+    p.open_below("/")
+}
+
+priv fn row_top(p: Page, row: u64) -> f32 { ui.engine.points(top_of(p.leaves, row) - p.rows.offset()) }
+
+priv fn bands_of(p: Page, span: focus.md.Span) -> Vec<Spread> {
+    let shown = p.rows.shown()
+    let out: Vec<Spread> = []
+    for row in shown.first..shown.end {
+        let .Some(sheet) = p.leaves[row].sheet else { continue }
+        let (from, to) = part_span(p.note, p.draft.text(), row)
+        if span.start >= to || span.end < from || row == 0 || row > p.note.len() { continue }
+        let line = body_voice(p.press.type).line
+        let (start, end) = (std.num.max(span.start, from) - from, std.num.min(span.end, to) - from)
+        let is_whole = start == 0 && p.draft.text()[from + end..to].trim_view() == ""
+        let band = if is_whole { whole_band(sheet, line) } else { band_of(sheet, start.to_u32(), end.to_u32()) ?? continue }
+        out.push(Spread { row, at: ui.Rect { x: -4.0, y: band.top - 1.0, w: text_width(p) + 8.0, h: band.bottom - band.top + 2.0 } })
+    }
+    out
+}

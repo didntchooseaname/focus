@@ -1,0 +1,163 @@
+namespace focus.view.drawing
+
+priv fn drawn(source: str, width: f32) -> focus.md.Drawing fails { mermaid.Error } {
+    let widths = Widths {}
+    focus.md.draw(source, style_of(focus.kit.Mode.Dark.tokens(), width), WordRuler { widths })?
+}
+
+priv fn area(tris: Vec<ui.engine.TriInst>) -> f32 {
+    let total: f32 = 0.0
+    for tri in tris {
+        let (a, b, c) = (std.simd.f32x2.to_array(tri.a), std.simd.f32x2.to_array(tri.b), std.simd.f32x2.to_array(tri.c))
+        total += std.f32.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.0
+    }
+    total
+}
+
+priv fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+priv const INK: color.Rgba = color.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+test "a drawing stays in its column, and its links with it" {
+    let d = drawn("flowchart LR\nA[One] --> B[Two] --> C[Three] --> D[\"[[Four]]\"]\n", 700.0)?
+    let size = size_in(d, 200.0)
+    assert close(size.w, 200.0, 0.01) && close(size.h, d.scene.height * 200.0 / d.scene.width, 0.01)
+    assert size_in(d, 9_000.0) == ui.Size { w: d.scene.width, h: d.scene.height }
+    let at = ui.Rect { x: 50.0, y: 10.0, w: 200.0, h: size.h }
+    let place = place_in(d.links[0].rect, d, at)
+    assert place.x > 50.0 && place.right() <= 250.01 && place.y >= 10.0 && place.bottom() <= 10.01 + size.h
+    let wide = place_in(mermaid.Rect { x: 0.0, y: 0.0, w: d.scene.width, h: 1.0 }, d, ui.Rect { x: 0.0, y: 0.0, w: d.scene.width + 100.0, h: 900.0 })
+    assert close(wide.x, 50.0, 0.01) && close(wide.w, d.scene.width, 0.01)
+    assert size_in(d, 0.0).w == 0.0 && size_in(d, -5.0).w == 0.0
+}
+
+test "a line is measured word by word" {
+    let widths = Widths {}
+    for (word, face, width) in [(" ", focus.kit.Face.Sans, 0.25f32), ("one", .Sans, 1.5), ("two", .Sans, 2.0), ("two", .SansSemibold, 3.0)] { widths.known.insert(word_key(word, face), width) }
+    let ruler = WordRuler { widths }
+    let font = mermaid.FontSpec { size_pt: 10.0 }
+    assert ruler.measure_line("one two", font).w == 37.5
+    assert ruler.measure_line("two", mermaid.FontSpec { weight: 600, ..font }).w == 30.0
+    assert ruler.measure_line("", font).w == 0.0
+    assert close(ruler.measure_line("abcd", font).w, 22.0, 0.01)
+    let wrapped = ruler.measure_wrap("one two one", font, 40.0)
+    assert wrapped.wrapped && wrapped.w == 37.5 && close(wrapped.h, 27.0, 0.01)
+}
+
+test "a stroke is a band as long and as wide as it says" {
+    let frame = Frame { x: 5.0, y: 7.0, scale: 2.0 }
+    let tris: Vec<ui.engine.TriInst> = []
+    add_stroke(mut tris, mermaid.Stroke { p0: mermaid.Pt { x: 0.0, y: 0.0 }, p1: mermaid.Pt { x: 30.0, y: 40.0 }, color: INK, width: 1.5, kind: .Line }, frame)
+    assert tris.len() == 2 && close(area(tris), 100.0 * 3.0, 0.1)
+    let arc: Vec<ui.engine.TriInst> = []
+    add_stroke(mut arc, mermaid.Stroke { p0: mermaid.Pt { x: 0.0, y: 0.0 }, ctrl: mermaid.Pt { x: 0.0, y: std.f32.PI }, p1: mermaid.Pt { x: 10.0, y: 0.0 }, color: INK, width: 1.0, kind: .Arc }, frame)
+    assert close(area(arc), std.f32.PI * 20.0 * 2.0, 1.0)
+    let dashed: Vec<ui.engine.TriInst> = []
+    add_stroke(mut dashed, mermaid.Stroke { p0: mermaid.Pt { x: 0.0, y: 0.0 }, p1: mermaid.Pt { x: 50.0, y: 0.0 }, color: INK, width: 1.0, dash_period: 20.0, dash_duty: 0.5, kind: .Line }, frame)
+    assert dashed.len() == 6 && close(area(dashed), 60.0 * 2.0, 0.1)
+}
+
+test "the pieces of a band share their edges" {
+    let tris: Vec<ui.engine.TriInst> = []
+    let corner: Vec<ui.canvas.Pt> = [ui.canvas.Pt { x: 0.0, y: 0.0 }, ui.canvas.Pt { x: 10.0, y: 0.0 }, ui.canvas.Pt { x: 10.0, y: 0.0 }, ui.canvas.Pt { x: 10.0, y: 10.0 }]
+    add_band(mut tris, corner, 1.0, ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    assert tris.len() == 4 && close(area(tris), 40.0, 0.01)
+    let flags = [std.simd.u32x4.to_array(tri.meta)[1] for tri in tris]
+    assert flags == [ui.engine.TRI_SHARP_CA, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA, ui.engine.TRI_SHARP_AB]
+}
+
+test "no line that a note writes takes the window down" {
+    let strange: [f32; 7] = [0.0, -1.0, 0.001, 1_000_000.0, std.f32.INFINITY, std.f32.NAN, 3.5]
+    for a in strange { for b in strange { for kind in [mermaid.StrokeKind.Line, .QuadBezier, .Arc] {
+        let tris: Vec<ui.engine.TriInst> = []
+        add_stroke(mut tris, mermaid.Stroke { p0: mermaid.Pt { x: a, y: 1.0 }, ctrl: mermaid.Pt { x: b, y: a }, p1: mermaid.Pt { x: b, y: a }, color: INK, width: b, dash_period: a, dash_duty: b, kind }, Frame { x: 0.0, y: 0.0, scale: 0.5 })
+        assert tris.len() < 10_000
+    } } }
+}
+
+priv fn painted(source: str) -> (u64, u64) fails { mermaid.Error } {
+    let v = ui.View.new<u8>(16, 800.0, 600.0)
+    let d = drawn(source, 700.0)?
+    v.col("root", ui.Box {}) { mut v => paint(mut v, d, ui.Rect { x: 0.0, y: 0.0, w: 700.0, h: 400.0 }) }
+    (v.decl.paints.len(), v.decl.tris.len())
+}
+
+test "a straight line is a rect, and a band of triangles over a shape made of them" {
+    let (plain_rects, plain_tris) = painted("flowchart LR\nA[One] --- B[Two]\n")?
+    let (cut_rects, cut_tris) = painted("flowchart LR\nA{{One}} --- B{{Two}}\n")?
+    assert plain_rects > 2 && plain_tris == 0
+    assert cut_tris > 12 && cut_rects < plain_rects
+}
+
+test "words that are too small to be read are bars" {
+    let d = drawn("flowchart LR\nA[One] --- B[Two]\n", 700.0)?
+    for (width, words) in [(d.scene.width, 2u64), (d.scene.width / 2.0, 2), (d.scene.width / 4.0, 0)] {
+        let v = ui.View.new<u8>(16, 800.0, 600.0)
+        v.col("root", ui.Box {}) { mut v => paint(mut v, d, ui.Rect { x: 0.0, y: 0.0, w: width, h: 400.0 }) }
+        assert v.decl.paint_texts.len() == words
+    }
+}
+
+priv fn light_in(c: color.Rgba) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn over(c: color.Rgba, ground: color.Rgba) -> color.Rgba { color.Rgba.new(c.r * c.a + ground.r * (1.0 - c.a), c.g * c.a + ground.g * (1.0 - c.a), c.b * c.a + ground.b * (1.0 - c.a), 1.0) }
+
+priv fn side_of_line(a: mermaid.Pt, b: mermaid.Pt, x: f32, y: f32) -> f32 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+priv fn is_in_corner(tri: mermaid.SceneTri, x: f32, y: f32) -> bool {
+    let (a, b, c) = (side_of_line(tri.a, tri.b, x, y), side_of_line(tri.b, tri.c, x, y), side_of_line(tri.c, tri.a, x, y))
+    a >= 0.0 && b >= 0.0 && c >= 0.0 || a <= 0.0 && b <= 0.0 && c <= 0.0
+}
+
+priv fn ground_at(scene: mermaid.Scene, surface: color.Rgba, x: f32, y: f32) -> color.Rgba {
+    let ground = surface
+    for wanted in [0u8, 1, 2, 3] {
+        for fill in scene.fills {
+            match fill {
+                .Rect { x: left, y: top, w, h, color, layer, .. } => {
+                    let is_under = layer == wanted && x >= left && x <= left + w && y >= top && y <= top + h
+                    if is_under { ground = over(color, ground) }
+                }
+                .Tris { from, len, color, layer } => {
+                    if layer != wanted { continue }
+                    let is_under = scene.tris[from.to_u64()..(from + len).to_u64()].any { tri => is_in_corner(tri, x, y) }
+                    if is_under { ground = over(color, ground) }
+                }
+            }
+        }
+    }
+    ground
+}
+
+priv fn least_contrast(d: focus.md.Drawing, surface: color.Rgba) -> (f32, str) {
+    let least: (f32, str) = (21.0, "")
+    for label in d.scene.labels {
+        let (a, b) = (light_in(label.color), light_in(ground_at(d.scene, surface, label.x + label.w / 2.0, label.y + label.h / 2.0)))
+        let here = (std.f32.max(a, b) + 0.05) / (std.f32.min(a, b) + 0.05)
+        if here < least.0 { least = (here, label.text.clone()) }
+    }
+    least
+}
+
+test "every word of a drawing can be read, in the light and in the dark" {
+    let kinds: [str; 10] = [
+        "flowchart LR\nA[One] -->|two| B{Three}\nsubgraph g [Group]\nB --> C\nend\nstyle A fill:#ffd\nstyle C fill:#777"
+        "pie showData title Week\n\"a\" : 30\n\"b\" : 20\n\"c\" : 15\n\"d\" : 12\n\"e\" : 11\n\"f\" : 10"
+        "gantt\ntitle Plan\nsection One\nDone and long :done, a, 2024-01-01, 60d\nNow and long :active, b, after a, 60d\nVital and long :crit, c, after b, 60d\nLater and long :d, after c, 60d\nShip :milestone, after d, 0d"
+        "mindmap\n  root((Root))\n    a\n      [b]\n    (c)\n      {{d}}\n    )e("
+        "timeline\ntitle T\nsection One\n1 : a : b\nsection Two\n2 : c"
+        "classDiagram\nclass A { \n<<abstract>>\n+int x\n+f() }\nnamespace N {\nclass B:::own\n}\nA \"1\" --> \"2\" B : t\nnote for A \"n\"\nclassDef own fill:#888"
+        "erDiagram\nA ||--o{ B : has\nA {\nint a PK \"why\"\n}\nstyle B fill:#0000ff"
+        "sequenceDiagram\ntitle T\nautonumber\nbox Purple Team\nparticipant A\nactor B\nend\nA->>+B: x\nrect rgb(90, 90, 90)\nalt c\nB->>A: y\nelse d\nA->>B: z\nend\nend\nNote over A,B: n\nloop l\nA->>A: s\nend"
+        "sequenceDiagram\nrect yellow\nopt o\nA->>B: x\nend\nend\nrect rgba(0, 0, 255, .1)\nA->>B: y\nend"
+        "stateDiagram-v2\n[*] --> A\nstate A {\nB --> C : t\n}\nnote right of A : n\nclassDef hot fill:#f00\nclass B hot"
+    ]
+    for mode in [focus.kit.Mode.Dark, .Light] {
+        let style = style_of(mode.tokens(), 680.0)
+        for source in kinds {
+            let d = focus.md.draw(source, style, WordRuler { widths: Widths {} })?
+            let (contrast, words) = least_contrast(d, style.surface)
+            assert if contrast >= 4.5 { "" } else { "$words has $contrast in $source" } == ""
+        }
+    }
+}

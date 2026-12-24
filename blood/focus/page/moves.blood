@@ -1,0 +1,219 @@
+namespace focus.page
+
+priv fn come_to_rest(p: Page, at: u64, side: Side) -> Option<u64> {
+    let row = row_of(p, at)
+    loop {
+        let text = p.draft.text()
+        let (from, to) = part_span(p.note, text, row)
+        let fields = fields_in(p, row)
+        let into = std.num.min(std.num.max(at, from), to) - from
+        if rest(fields.view_of(), text[from..to], into.to_u32(), side) is .Some(byte) { return .Some(from + byte.to_u64()) }
+        match side {
+            .Right => if row < p.note.len() { row += 1 } else { return .None }
+            .Left => if row > 0 { row -= 1 } else { return .None }
+        }
+    }
+}
+
+priv fn step_from(p: Page, at: u64, side: Side, unit: ui.CaretUnit) -> u64 {
+    let text = p.draft.text()
+    let start = line_start(text, at)
+    let end = before_return(text, start, line_end(text, at))
+    let next = match side {
+        .Right => if at >= end { std.num.min(line_end(text, at) + 1, text.len()) } else { start + ui.edit_step(text, start, end - start, at - start, true, unit) }
+        .Left => if at <= start { before_return(text, 0, start - std.num.min(start, 1)) } else { start + ui.edit_step(text, start, end - start, at - start, false, unit) }
+    }
+    come_to_rest(p, next, side) ?? at
+}
+
+@derive(Copy, Eq)
+priv enum Reach {
+    Moves
+    Extends
+}
+
+priv fn reach_of(mods: ui.Mods) -> Reach { if mods.shift { .Extends } else { .Moves } }
+
+priv fn go_to(mut p: Page, to: u64, reach: Reach) {
+    p.draft.select(Selection { anchor: if reach == .Extends { p.draft.selection.anchor } else { to }, caret: to })
+    p.hand.reveals = true
+    p.hand.side = .Right
+}
+
+priv fn move_caret(mut p: Page, unit: ui.CaretUnit, side: Side, reach: Reach) needs { Ruler } {
+    p.hand.goal = .None
+    let s = p.draft.selection
+    if unit == .Line { return go_along(mut p, side, reach) }
+    let seen = seen_from(mut p, unit, side)
+    let on = seen.on
+    if !s.is_empty() && reach == .Moves { return go_to(mut p, if on == .Right { s.span().end } else { s.span().start }, .Moves) }
+    if seen.next is .Some((byte, own)) {
+        go_to(mut p, byte, reach)
+        p.hand.side = own
+        return
+    }
+    let to = step_from(p, seen.from, on, unit)
+    if to == s.caret && on == .Right && reach == .Moves && line_below(p) is .Some(below) { return go_to(mut p, below, .Moves) }
+    go_to(mut p, to, reach)
+}
+
+@derive(Copy)
+priv struct Seen {
+    priv on: Side
+    priv next: Option<(u64, Side)> = .None
+    priv from: u64
+}
+
+priv fn seen_from(mut p: Page, unit: ui.CaretUnit, side: Side) -> Seen needs { Ruler } {
+    open_block(mut p)
+    let (row, at) = caret_row(mut p)
+    let plain = Seen { on: side, from: p.draft.selection.caret }
+    let .Some(sheet) = p.leaves[row].sheet else { return plain }
+    if !sheet.is_mixed { return plain }
+    let .Some(seat) = seat_of(sheet, at, p.hand.side) else { return plain }
+    let on: Side = if sheet.runs[seat.run].base == .Left { side } else { other(side) }
+    let start = plain.from - at.to_u64()
+    if (if unit == .Word { step_past_word(sheet, seat, side) } else { step_beside(sheet, seat, side) }) is .Some(step) {
+        let to = landing_of(sheet, step.to)
+        return Seen { on, next: .Some((start + to.byte.to_u64(), to.side)), ..plain }
+    }
+    let (first, last) = line_span(sheet, seat.run)
+    Seen { on, from: start + (if on == .Right { last } else { first }).to_u64(), ..plain }
+}
+
+priv fn line_below(p: Page) -> Option<u64> {
+    if p.mode == .Read { return .None }
+    let fields = fields_in(p, p.note.len())
+    let is_there = field_near(p, .Some(p.draft.selection.caret)) is .Some((_, field)) && is_block(field)
+    if is_there && !fields.is_empty() && fields[fields.len() - 1].kind is .Blank { .. } && lines_missing(fields.view_of()) == 0 { .Some(p.draft.text().len()) } else { .None }
+}
+
+priv fn caret_row(mut p: Page) -> (u64, u32) needs { Ruler } {
+    let row = row_of(p, p.draft.selection.caret)
+    if p.leaves[row].sheet is .None { lay_leaf(mut p, row) }
+    (row, (p.draft.selection.caret - part_span(p.note, p.draft.text(), row).0).to_u32())
+}
+
+priv fn caret_at(mut p: Page) -> Option<(u64, ui.Rect)> needs { Ruler } {
+    let (row, byte) = caret_row(mut p)
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    .Some((row, caret_in(sheet, byte, p.hand.side)?))
+}
+
+priv fn caret_line(mut p: Page) -> u32 needs { Ruler } {
+    let (row, byte) = caret_row(mut p)
+    let .Some(sheet) = p.leaves[row].sheet else { return 0 }
+    if run_at(sheet, byte, p.hand.side) is .Some(run) { sheet.runs[run].line } else { 0 }
+}
+
+priv fn go_along(mut p: Page, side: Side, reach: Reach) needs { Ruler } {
+    open_block(mut p)
+    let (row, at) = caret_row(mut p)
+    let .Some((_, field)) = field_near(p, .Some(p.draft.selection.caret)) else { return }
+    let .Some(sheet) = p.leaves[row].sheet else { return }
+    let .Some(run) = run_at(sheet, at, p.hand.side) else { return }
+    let from = p.draft.selection.caret - at.to_u64()
+    let (first, last) = line_span(sheet, run)
+    let byte = if side == .Right { last } else { first }
+    go_to(mut p, from + std.num.min(std.num.max(byte, field.from), field.to).to_u64(), reach)
+    if side == .Right { p.hand.side = .Left }
+}
+
+priv fn go_across(mut p: Page, side: Side, reach: Reach) needs { Ruler } {
+    open_block(mut p)
+    let .Some((row, at)) = caret_at(mut p) else { return }
+    let x = p.hand.goal ?? at.x
+    let from = LineAt { y: at.y + at.h / 2.0, line: caret_line(mut p) }
+    let to: Option<(u64, Side)> = match way_out(p, row, from, side) {
+        .In(line) => place_in_field(p, row, x, line)
+        .From(edge) => line_from(mut p, row, edge, x, side)
+    }
+    match to {
+        .Some((byte, own)) => {
+            go_to(mut p, byte, reach)
+            p.hand.side = own
+        }
+        .None => match side {
+            .Left if text_start(p) > 0 && reach == .Moves && p.mode != .Read => p.above = .Some(text_start(p))
+            .Left => go_to(mut p, come_to_rest(p, 0, .Right) ?? 0, reach)
+            .Right => {
+                go_to(mut p, come_to_rest(p, p.draft.text().len(), .Left) ?? 0, reach)
+                if reach == .Moves { leave_block(mut p) }
+            }
+        }
+    }
+    p.hand.goal = .Some(x)
+}
+
+@derive(Copy)
+priv enum WayOut {
+    In(f32)
+    From(LineAt)
+}
+
+priv fn way_out(p: Page, row: u64, from: LineAt, side: Side) -> WayOut {
+    let caret = p.draft.selection.caret
+    let .Some((_, field)) = field_near(p, .Some(caret)) else { return .From(from) }
+    let .Some(sheet) = p.leaves[row].sheet else { return .From(from) }
+    if field.kind != .Cell { return .From(from) }
+    if line_beyond(sheet, from, side, place_of(field)) is .Some(line) { return .In(line) }
+    let start = part_span(p.note, p.draft.text(), row).0
+    let line = place_from(0, line_start(p.draft.text(), caret) - start, line_end(p.draft.text(), caret) - start)
+    let edge = from.y
+    for run in sheet.runs {
+        if !is_within(run, line) { continue }
+        edge = if side == .Right { std.f32.max(edge, run.y + run.h) } else { std.f32.min(edge, run.y) }
+    }
+    .From(LineAt { y: edge, line: from.line })
+}
+
+priv fn place_in_field(p: Page, row: u64, x: f32, line: f32) -> Option<(u64, Side)> needs { Ruler } {
+    let (_, field) = field_near(p, .Some(p.draft.selection.caret))?
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let to = place_at(sheet, x, line, place_of(field))?
+    .Some((part_span(p.note, p.draft.text(), row).0 + to.byte.to_u64(), to.side))
+}
+
+priv fn leave_block(mut p: Page) {
+    if field_near(p, .Some(p.draft.selection.caret)) is .Some((_, field)) && is_block(field) { go_below(mut p) }
+}
+
+priv fn line_from(mut p: Page, start: u64, from: LineAt, x: f32, side: Side) -> Option<(u64, Side)> needs { Ruler } {
+    let (row, last) = (start, from)
+    loop {
+        if p.leaves[row].sheet is .None { lay_leaf(mut p, row) }
+        if p.leaves[row].sheet is .Some(sheet) && line_beyond(sheet, last, side, ALL) is .Some(line) {
+            let to = place_at(sheet, x, line, ALL)?
+            return .Some((part_span(p.note, p.draft.text(), row).0 + to.byte.to_u64(), to.side))
+        }
+        if row == (if side == .Right { p.note.len() } else { 0 }) { return .None }
+        match side {
+            .Right => row += 1
+            .Left => row -= 1
+        }
+        last = LineAt { y: if side == .Right { -1.0 } else { std.f32.MAX }, line: 0 }
+    }
+}
+
+priv fn go_page(mut p: Page, side: Side, reach: Reach) needs { Ruler } {
+    let by = std.f32.max(p.room.h - body_voice(p.press.type).line * 2.0, 40.0)
+    let .Some((row, at)) = caret_at(mut p) else { return }
+    let x = p.hand.goal ?? at.x
+    let top = ui.engine.points(top_of(p.leaves, row) - p.rows.offset())
+    p.scroll(if side == .Right { by } else { 0.0 - by })
+    let _ = lay_shown(mut p)
+    let to = point_at(p, x + words_left(p), std.f32.min(std.f32.max(top + at.y + at.h / 2.0, 0.0), p.room.h))
+    if byte_near(mut p, Point { row: std.num.min(to.row, p.note.len()), ..to }) is .Some((byte, own)) {
+        go_to(mut p, byte, reach)
+        p.hand.side = own
+    }
+    p.hand.goal = .Some(x)
+}
+
+priv fn reveal(mut p: Page) needs { Ruler } {
+    let .Some((row, at)) = caret_at(mut p) else { return }
+    let top = ui.engine.points(top_of(p.leaves, row) - p.rows.offset()) + at.y
+    let room = std.f32.min(at.h, p.room.h / 4.0)
+    if top < room { p.scroll(top - room) } else if top + at.h > p.room.h - room { p.scroll(top + at.h + room - p.room.h) }
+    reveal_aside(mut p, at)
+}

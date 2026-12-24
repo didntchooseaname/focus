@@ -1,0 +1,148 @@
+namespace focus.page
+
+priv fn values_in(text: str) -> Vec<CodeValue> {
+    let out: Vec<CodeValue> = []
+    let at = text.find_byte_in(0, text.len(), '$')
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at + 1) { b => b >= 'A' && b <= 'Z' }
+        let (shown, copied, look): (str, str, ValueLook) = match text[at + 1..end] {
+            "HOST" => ("10.10.10.5", "10.10.10.5", .Known)
+            "PASS" => ("••••••••", "hunter2", .Secret)
+            "E" => ("é", "e", .Known)
+            _ => ("", "", .Missing)
+        }
+        if end > at + 1 { out.push(CodeValue { at: focus.md.Span { start: at, end }, shown, copied, look }) }
+        at = text.find_byte_in(end, text.len(), '$')
+    }
+    out
+}
+
+priv fn tell_found(mut p: Page) -> bool {
+    let found = values_in(p.text())
+    let held: [CodeValue] = if p.composed is .Some(c) {
+        c.values.view_of()
+    } else if p.lift is .Some(lift) {
+        lift.values.view_of()
+    } else {
+        p.values.view_of()
+    }
+    if found.len() == held.len() && [i for i in 0..found.len() if !looks_like(found[i], held[i])].is_empty() { return false }
+    p.tell_values(p.version(), move found)
+    true
+}
+
+priv fn line_seen(p: Page, at: u64) -> str { std.text.join(words_seen(p, at), "") }
+
+priv fn copied_at(mut p: Page, at: u64) -> str needs { Clipboard } {
+    let row = row_of(p, at)
+    let acts = if p.leaves[row].sheet is .Some(sheet) { [spot.act for spot in sheet.spots if spot.act is .Copy { .. }] } else { [] }
+    if acts.is_empty() { return "" }
+    Clipboard.write("")
+    do_act(mut p, row, acts[0], .Here)
+    for errand in p.errands() { if errand is .Secret(text) { return if Clipboard.read() == .Some("") { text.clone() } else { "a secret on the clipboard" } } }
+    Clipboard.read() ?? ""
+}
+
+test "code shows the values until the caret is in it, and its button copies them" {
+    provide { Desk } {
+        let p = page_with("^a $$HOST `$$HOST`\n\n```sh\nnxc ldap $$HOST -p $$PASS $$NO\n\nls $$E\n```\n\nb")
+        assert line_seen(p, 0).contains("$$HOST") && !line_seen(p, 0).contains("10.")
+        assert line_seen(p, 30).starts_with("nxc ldap 10.10.10.5 -p •••••••• $$NOls é")
+        assert copied_at(mut p, 30).starts_with("nxc ldap 10.10.10.5 -p hunter2 $$NO\n\nls e")
+        strike(mut p, "ctrl-a")
+        strike(mut p, "ctrl-c")
+        assert Clipboard.read() == .Some(p.text().to_owned())
+        for _ in 0..2 { strike(mut p, "down") }
+        strike(mut p, "up")
+        p.select(Selection.at(40))
+        let _ = settled(mut p)
+        assert line_seen(p, 40).starts_with("nxc ldap $$HOST -p $$PASS $$NOls $$E")
+        assert copied_at(mut p, 40).contains("hunter2")
+    }
+}
+
+test "the owner copies a code that has a secret, and the page any other one" {
+    provide { Desk } {
+        let p = page_with("^a\n\n```sh\nx $$HOST\n```\n\n```sh\ny $$PASS\n```")
+        for (at, is_secret) in [(10u64, false), (28, true)] {
+            let row = row_of(p, at)
+            let acts = if p.leaves[row].sheet is .Some(sheet) { [spot.act for spot in sheet.spots if spot.act is .Copy { .. }] } else { [] }
+            assert acts.len() == 1
+            do_act(mut p, row, acts[0], .Here)
+            assert p.errands().any({ errand => errand is .Secret(_) }) == is_secret
+            assert (Clipboard.read() ?? "").starts_with("x 10.")
+        }
+    }
+}
+
+test "code in a quote, in a list and in a block that folds has the values too" {
+    for text in [
+        "a\n\n> ```sh\n> x $$HOST\n> y $$PASS\n> ```", "a\n\n- b\n- ```sh\n  x $$HOST\n  y $$PASS\n  ```", "a\n\n> - ~~~\n>   x $$HOST\n>   y $$PASS"
+        "a\n\n<details open>\n<summary>s</summary>\n\n```sh\nx $$HOST\ny $$PASS\n```\n\n</details>"
+    ] {
+        for own in [text.clone(), text.replace("\n", "\r\n")] {
+            provide { Desk } {
+                let p = page_at(own, 0)
+                let (seen, copied) = (line_seen(p, 8), copied_at(mut p, 8).replace("\r", ""))
+                assert (if seen.contains("x 10.10.10.5y ••••••••") && copied.starts_with("x 10.10.10.5\ny hunter2") { "" } else { "$own\n$seen\n$copied" }) == ""
+            }
+        }
+    }
+}
+
+priv fn bad_value(start: u64, end: u64) -> CodeValue { CodeValue { at: focus.md.Span { start, end }, shown: "<bad>", copied: "<bad>", look: .Known } }
+
+test "values that are wrong, late or elsewhere leave the code as it is written" {
+    provide { Desk } {
+        let p = page_on("^a\n\n```sh\nxé $$NO\ny\n```\n")
+        let _ = settle_with(mut p)
+        for (start, end) in [(11u64, 13u64), (9, 11), (13, 18), (9, 9), (12, 9), (9, 900), (900, 901)] {
+            p.tell_values(p.version(), [bad_value(start, end)])
+            let _ = settle_with(mut p)
+            assert line_seen(p, 9) == "xé $$NOyBash"
+        }
+        p.tell_values(p.version(), [bad_value(9, 12), bad_value(10, 13)])
+        let _ = settle_with(mut p)
+        assert line_seen(p, 9) == "<bad> $$NOyBash"
+        p.tell_values(p.version() + 1, [])
+        let _ = settle_with(mut p)
+        assert line_seen(p, 9) == "<bad> $$NOyBash"
+        p.tell_values(p.version(), [CodeValue { shown: "a\nb\t${"c".repeat(3000)}", ..bad_value(9, 10) }])
+        let _ = settle_with(mut p)
+        assert line_seen(p, 9).starts_with("a b") && line_seen(p, 9).len() < 2_100
+    }
+}
+
+test "only the parts with other values are laid out again, and an edit keeps the others" {
+    let code = "```sh\nx $$HOST\n```\n\n"
+    provide { Desk } {
+        let p = page_at("a\n\n$code$code$code", 0)
+        let rows = p.note.len()
+        let found = values_in(p.text())
+        found[1].shown = "new"
+        p.tell_values(p.version(), move found)
+        assert [row for row in 1..rows + 1 if p.leaves[row].sheet is .None] == [3]
+        let _ = settle_with(mut p)
+        assert line_seen(p, p.note.part(p.text(), 2).start + 8).starts_with("x new")
+        p.take(stroke_named("z"))
+        let _ = settle_with(mut p)
+        let seen = [line_seen(p, p.note.part(p.text(), i).start + 8) for i in 1..4]
+        assert p.text().starts_with("za") && seen[0].starts_with("x 10.10.10.5") && seen[1].starts_with("x new") && seen[2].starts_with("x 10.10.10.5")
+    }
+}
+
+test "code keeps its values while it is carried" {
+    provide { Desk } {
+        let p = page_at("One\n\n```sh\nnxc $$HOST\n```\n\nTwo\n\n- a\n- ```sh\n  ls $$PASS\n  ```\n", 0)
+        let from = take(mut p, "nxc")
+        for y in [10.0f32, 200.0, 90.0, 300.0, 0.0] {
+            happens(mut p, .Move, ui.Mods {}, from.x + 30.0, y)
+            let all = std.text.join([line_seen(p, p.note.part(p.draft.text(), i).start) for i in 0..p.note.len()], "|")
+            assert (if p.is_carrying() && all.contains("nxc 10.10.10.5") && all.contains("ls ••••••••") { "" } else { "$y $all" }) == ""
+        }
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, from.x, 0.0)
+        assert p.text().starts_with("```sh\nnxc $$HOST\n```\n\nOne") && line_seen(p, 8).starts_with("nxc $$HOST")
+        strike(mut p, "down")
+        assert line_seen(p, 8).starts_with("nxc 10.10.10.5")
+    }
+}

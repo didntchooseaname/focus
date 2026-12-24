@@ -1,0 +1,578 @@
+namespace focus.page
+
+priv const BETWEEN: f32 = 0.4
+
+priv fn space_of(kind: focus.md.Block.Kind) -> (f32, f32) {
+    match kind {
+        .Heading { level, .. } => if level <= 2 { (1.5, 0.5) } else { (1.2, 0.35) }
+        .Rule => (1.2, 1.2)
+        .Directive { .. } | .Footnote { .. } => (0.2, 0.2)
+        .Code { .. } | .Callout { .. } | .Table(_) | .Image { .. } | .Embed { .. } | .Tabs { .. } => (0.6, 0.6)
+        _ => (BETWEEN, BETWEEN)
+    }
+}
+
+priv const DEEPEST: u64 = 24
+
+priv fn lay_part(mut p: Press, part: focus.md.Part, source: Source, next: u64, folds: Folds, at: Column) -> Sheet needs { Ruler } {
+    clear_press(mut p, at)
+    lay_blocks(mut p, Inside { part, source, folds, voice: body_voice(p.type), depth: 0 }, part.roots(), at)
+    lay_tail(mut p, source, at, next)
+    p.sheet.height = p.y
+    p.sheet.written = std.mem.take(mut p.story.written)
+    std.mem.replace(mut p.sheet, Sheet {})
+}
+
+priv fn lay_bare(mut p: Press, source: Source, next: u64, at: Column) -> Sheet needs { Ruler } {
+    clear_press(mut p, at)
+    p.y += 0.6 * p.type.size
+    p.next = 1
+    lay_source(mut p, source, source.fields[0], at, if is_fence(source.text) { .Left } else { side_of(source.text) ?? at.start })
+    lay_tail(mut p, source, at, next)
+    p.sheet.height = p.y
+    std.mem.replace(mut p.sheet, Sheet {})
+}
+
+priv struct Inside {
+    priv part: view focus.md.Part
+    priv source: Source
+    priv folds: view Folds
+    priv voice: Voice
+    priv depth: u64
+}
+
+priv fn lay_blocks(mut p: Press, ctx: Inside, blocks: [focus.md.Block], at: Column) needs { Ruler } {
+    for block in blocks {
+        let (above, below) = space_of(block.kind)
+        p.y += above * p.type.size
+        lay_block(mut p, ctx, block, at)
+        p.y += below * p.type.size
+    }
+}
+
+priv fn lay_gaps(mut p: Press, from: Source, to: u32, at: Column) needs { Ruler } {
+    let line = body_voice(p.type).line
+    while p.next < from.fields.len() && from.fields[p.next].from < to {
+        let field = from.fields[p.next]
+        p.next += 1
+        match field.kind {
+            .Blank { rank: 1 } => if has_caret(p, field) { lay_parting(mut p, field) }
+            .Blank { .. } => {
+                set_stop(mut p, .Some(field.from), facing(at, .Some(p.column.start)), p.y, line)
+                p.y += line
+            }
+            .Silent => if has_caret(p, field) {
+                let own = facing(at, side_of(from.text[field.from.to_u64()..field.to.to_u64()]))
+                lay_raw(mut p, from, field, Voice { ink: .Off, ..code_voice(p.type) }, own)
+            }
+            .Words | .Raw | .Language | .Cell | .Source => {}
+        }
+    }
+}
+
+priv fn lay_parting(mut p: Press, field: Field) {
+    let line = body_voice(p.type).line
+    set_stop(mut p, .Some(field.from), p.column, p.bottom, line)
+    p.bottom += line
+    p.y += line
+}
+
+priv fn lay_tail(mut p: Press, from: Source, at: Column, next: u64) needs { Ruler } {
+    let room = BETWEEN * p.type.size
+    p.y += room
+    lay_gaps(mut p, from, std.u32.MAX, at)
+    if next <= from.text.len() { p.y -= room }
+}
+
+priv fn has_caret(p: Press, field: Field) -> bool { p.caret is .Some(at) && is_near(field, at) }
+
+priv fn is_gap(f: Field) -> bool { f.kind is .Blank { .. } | .Silent }
+
+priv fn take_field(mut p: Press, from: Source, at: Column) -> Option<Field> needs { Ruler } {
+    let field = next_field(mut p, from, at)?
+    if has_caret(p, field) { .Some(field) } else { .None }
+}
+
+priv fn next_field(mut p: Press, from: Source, at: Column) -> Option<Field> needs { Ruler } {
+    let i = p.next
+    while i < from.fields.len() && is_gap(from.fields[i]) { i += 1 }
+    if i >= from.fields.len() { return .None }
+    lay_gaps(mut p, from, from.fields[i].from, at)
+    p.next = i + 1
+    .Some(from.fields[i])
+}
+
+priv fn pass_fields(mut p: Press, from: Source, to: u32) {
+    while p.next < from.fields.len() && from.fields[p.next].from <= to { p.next += 1 }
+}
+
+priv fn lay_field(mut p: Press, from: Source, field: Field, reader: Option<focus.md.CodeReader>, voice: Voice, at: Column) needs { Ruler } {
+    clear_story(mut p.story, .Start, voice)
+    read_as_code(mut p.story)
+    let c = coloring(reader, p.type.code)
+    let _ = add_open_code(mut p.story, mut c, Reader { text: from.text, field }, place_of(field), voice, from.filling)
+    set_open(mut p, field.from, voice, at)
+}
+
+priv fn lay_raw(mut p: Press, from: Source, field: Field, voice: Voice, at: Column) needs { Ruler } {
+    clear_story(mut p.story, .Start, voice)
+    if at.start == .Left { read_as_code(mut p.story) }
+    let _ = add_fenced(mut p.story, Reader { text: from.text, field }, place_of(field), field.lead, p.type.code, voice)
+    set_open(mut p, field.from, voice, at)
+}
+
+priv fn add_fenced(mut s: Story, r: Reader, place: focus.md.Place, lead: u32, tint: CodeTint, voice: Voice) -> u32 {
+    if place.start >= place.end { return place.start }
+    let head = std.num.min(line_end(r.text, place.start.to_u64()).to_u32(), place.end)
+    let pen = place.start
+    let fence: view str = r.text[pen.to_u64()..head.to_u64()]
+    if is_fence(fence) {
+        pen = add_bytes(mut s, r, pen, head, mark_voice(voice), .None)
+        let foot = line_start(r.text, place.end.to_u64()).to_u32()
+        let is_closed = foot > head && is_fence(r.text[std.num.min(after_lead(r.text, foot.to_u64(), lead), place.end.to_u64())..place.end.to_u64()])
+        if pen < place.end {
+            pen = add_bytes(mut s, r, pen, pen + 1, voice, .None)
+            let end = if is_closed { std.num.max(foot, pen) } else { place.end }
+            let c = coloring(reader_after(fence, r.text[pen.to_u64()..end.to_u64()]), tint)
+            pen = add_open_code(mut s, mut c, r, focus.md.Place { start: pen, end }, voice, .None)
+        }
+        if is_closed { pen = add_bytes(mut s, r, pen, place.end, mark_voice(voice), .None) }
+    }
+    add_bytes(mut s, r, pen, place.end, voice, .None)
+}
+
+priv fn is_fence(line: str) -> bool {
+    line.starts_with("```") || line.starts_with("~~~") || line.starts_with("$$$$") || line.starts_with("---")
+}
+
+priv fn set_open(mut p: Press, from: u32, voice: Voice, at: Column) needs { Ruler } {
+    if !p.story.doc.items.is_empty() { return set_story(mut p, at) }
+    set_stop(mut p, .Some(from), at, p.y, voice.line)
+    p.y += voice.line
+    end_text(mut p, at)
+}
+
+priv fn deeper(ctx: Inside) -> Inside { Inside { depth: ctx.depth + 1, ..ctx } }
+
+priv fn column_in(ctx: Inside, at: Column, by: f32) -> Column { if ctx.depth < DEEPEST { inset(at, by) } else { at } }
+
+priv fn lay_block(mut p: Press, ctx: Inside, block: focus.md.Block, around: Column) needs { Ruler } {
+    lay_gaps(mut p, ctx.source, block.place.start, around)
+    let at = facing(around, side_of_block(ctx.part, block))
+    match block.kind {
+        .Heading { level, words, .. } => lay_words(mut p, ctx, words, heading_voice(p.type, level), at)
+        .Paragraph(words) => lay_words(mut p, ctx, words, ctx.voice, at)
+        .Image { image, .. } if is_written(ctx.source.text, block.place) => lay_picture(mut p, ctx, image, block.place, at)
+        .List { first, tight, items } => lay_list(mut p, ctx, first, items, if tight { 2.0 } else { 8.0 }, at)
+        .Item { inside, .. } => lay_inside(mut p, ctx, inside, at)
+        .Quote(inside) => lay_quote(mut p, ctx, block.place, inside, at)
+        .Callout { .. } => lay_callout(mut p, ctx, block, at)
+        .Table(rows) => lay_table(mut p, ctx, block.place, rows, at)
+        .Code { language, code, inside } => lay_code(mut p, ctx, language, code, inside, at)
+        .Row(cells) => lay_blocks(mut p, ctx, ctx.part.blocks(cells), at)
+        .Cell { words, .. } => lay_words(mut p, ctx, words, ctx.voice, at)
+        .Footnote { number, inside, .. } if !inside.is_empty() => {
+            let voice = small_voice(p.type)
+            let above = space_of(ctx.part.blocks(inside)[0].kind).0 * p.type.size
+            let w = set_label(mut p, number_label(number.to_u64(), at.start), at, 0.0, p.y + above, voice)
+            p.sheet.spots.push(Spot { at: ui.Rect { x: left_of(at, 0.0, w), y: p.y + above, w, h: voice.line }, act: .Back(number) })
+            lay_blocks(mut p, Inside { voice, ..deeper(ctx) }, ctx.part.blocks(inside), column_in(ctx, at, p.type.size * 2.0))
+        }
+        _ => lay_figure(mut p, ctx, block, at)
+    }
+}
+
+priv fn lay_figure(mut p: Press, ctx: Inside, block: focus.md.Block, at: Column) needs { Ruler } {
+    let field = take_field(mut p, ctx.source, at)
+    if field is .Some(open) {
+        lay_source(mut p, ctx.source, open, at, .Left)
+        if !(block.kind is .Image { .. } | .Embed { .. } | .Math(_)) { return }
+        p.y += p.type.size * 0.5
+    }
+    let closed = Inside { source: Source { fields: ctx.source.fields[0..0], ..ctx.source }, ..ctx }
+    let top = p.y
+    let runs = p.sheet.runs.len()
+    match block.kind {
+        .Math(tex) => {
+            let middle = facing(at, .Some(.Left))
+            if field is .Some(_) { lay_math_under(mut p, closed, tex, middle) } else { lay_math(mut p, closed, tex, block.place, middle) }
+        }
+        .Embed { target } => if ending_of(p.rooms, ctx.part.words(target)) is .Some(name) {
+            let number = room_at(mut p.rooms, ctx.part.span(block.place).start, name, ctx.part.words(target), at.w)
+            let _ = set_room(mut p, number, at)
+        } else { lay_guest(mut p, closed, target, block.place.start, at) }
+        .Image { image, caption } => {
+            clear_story(mut p.story, .Start, ctx.voice)
+            add_picture(mut p.story, ctx.part, image, block.place, Piece { source: .Some(block.place) }, ctx.voice)
+            set_story(mut p, at)
+            if !caption.is_empty() { lay_words(mut p, closed, caption, small_voice(p.type), at) }
+        }
+        .Rule => {
+            p.sheet.shapes.push(Shape { at: ui.Rect { x: at.x, y: p.y, w: at.w, h: 1.0 }, fill: .Some(.Line) })
+            p.y += 1.0
+        }
+        .Details { open, summary, inside } => lay_details(mut p, closed, block.place, if open { .Open } else { .Closed }, summary, inside, at)
+        .Tabs { tabs, .. } => lay_tabs(mut p, closed, block.place, tabs, at)
+        .Html(words) | .Directive { text: words, .. } => {
+            lay_plain(mut p, closed, words, block.place, Voice { ink: .Off, ..code_voice(p.type) }, .Start, facing(at, .Some(.Left)))
+        }
+        _ => {}
+    }
+    if field is .Some(_) {
+        for i in runs..p.sheet.runs.len() { p.sheet.runs[i].source = .None }
+    } else if !has_words(p.sheet, runs) { set_block(mut p, block.place, ui.Rect { x: at.x, y: top, w: at.w, h: std.f32.max(p.y - top, 1.0) }, at.start) }
+    end_text(mut p, at)
+}
+
+priv fn has_words(s: Sheet, from: u64) -> bool {
+    for i in from..s.runs.len() { if s.runs[i].source is .Some(_) { return true } }
+    false
+}
+
+priv fn lay_source(mut p: Press, from: Source, field: Field, at: Column, start: Side) needs { Ruler } {
+    let back = open_card(mut p, at)
+    p.y += CARD_Y
+    lay_raw(mut p, from, field, code_voice(p.type), facing(on_card(at), .Some(start)))
+    p.y += CARD_Y
+    close_card(mut p, back)
+    end_text(mut p, at)
+}
+
+priv const CARD_X: f32 = 14.0
+priv const CARD_Y: f32 = 12.0
+
+priv fn on_card(at: Column) -> Column { Column { x: at.x + CARD_X, w: std.f32.max(at.w - CARD_X * 2.0, 1.0) } }
+
+priv fn open_card(mut p: Press, at: Column) -> u64 {
+    p.sheet.shapes.push(Shape { at: ui.Rect { x: at.x, y: p.y, w: at.w, h: 0.0 }, fill: .Some(.Card), border: .Some(.Line), radius: 8.0 })
+    p.sheet.shapes.len() - 1
+}
+
+priv fn close_card(mut p: Press, card: u64) { p.sheet.shapes[card].at.h = p.y - p.sheet.shapes[card].at.y }
+
+priv fn lay_words(mut p: Press, ctx: Inside, words: focus.md.Inlines, voice: Voice, at: Column) needs { Ruler } {
+    if take_field(mut p, ctx.source, at) is .Some(field) {
+        clear_story(mut p.story, .Start, voice)
+        add_source(mut p.story, ctx.part, Reader { text: ctx.source.text, field }, words, voice)
+        set_open(mut p, field.from, voice, at)
+        return lay_under(mut p, ctx, words, voice, at)
+    }
+    clear_story(mut p.story, .Start, voice)
+    add_inlines(mut p.story, ctx.part, words, voice, .None)
+    set_story(mut p, at)
+}
+
+priv fn lay_plain(mut p: Press, ctx: Inside, words: focus.md.Words, place: focus.md.Place, voice: Voice, align: ui.tokens.TextAlign, at: Column) needs { Ruler } {
+    clear_story(mut p.story, align, voice)
+    add_words(mut p.story, ctx.part, words, voice, Piece { source: .Some(place) })
+    set_story(mut p, at)
+}
+
+priv fn lay_inside(mut p: Press, ctx: Inside, inside: focus.md.Blocks, at: Column) needs { Ruler } {
+    if !inside.is_empty() { return lay_blocks(mut p, ctx, ctx.part.blocks(inside), at) }
+    let place = if p.next < ctx.source.fields.len() { ctx.source.fields[p.next].from } else { return }
+    if take_field(mut p, ctx.source, at) is .Some(field) { return lay_raw(mut p, ctx.source, field, ctx.voice, at) }
+    set_stop(mut p, .Some(place), at, p.y, ctx.voice.line)
+    p.y += ctx.voice.line
+    end_text(mut p, at)
+}
+
+priv fn lay_list(mut p: Press, ctx: Inside, first: Option<u32>, items: focus.md.Blocks, gap: f32, at: Column) needs { Ruler } {
+    let number = (first ?? 0).to_u64()
+    let indent = p.type.size * (if first is .Some(_) { 1.9 } else { 1.6 })
+    let list = ctx.part.blocks(items)
+    for i in 0..list.len() {
+        let .Item { task, inside, .. } = list[i].kind else { continue }
+        if i > 0 { p.y += gap }
+        lay_gaps(mut p, ctx.source, list[i].place.start, at)
+        let top = p.y
+        let own = facing(at, side_of_block(ctx.part, list[i]))
+        let from = Ends { shapes: p.sheet.shapes.len(), runs: p.sheet.runs.len(), spots: p.sheet.spots.len(), high: p.sheet.pictures.len() + p.sheet.formulas.len() }
+        lay_marker(mut p, ctx, if first is .Some(_) { .Some(number + i) } else { .None }, task, own, indent)
+        let to = Ends { shapes: p.sheet.shapes.len(), runs: p.sheet.runs.len(), spots: p.sheet.spots.len(), high: 0 }
+        lay_item(mut p, deeper(ctx), inside, gap, column_in(ctx, own, indent))
+        if p.sheet.pictures.len() + p.sheet.formulas.len() > from.high { lower_marker(mut p.sheet, from, to, top) }
+        p.y = std.f32.max(p.y, top + ctx.voice.line)
+    }
+}
+
+@derive(Copy)
+priv struct Ends {
+    priv shapes: u64
+    priv runs: u64
+    priv spots: u64
+    priv high: u64
+}
+
+priv fn lower_marker(mut s: Sheet, from: Ends, to: Ends, top: f32) {
+    if to.runs >= s.runs.len() { return }
+    let line = s.runs[to.runs].line
+    let by: f32 = 0.0
+    for run in s.runs[to.runs..] {
+        if run.line != line { break }
+        if run.from == run.to || run.voice.face == .Lucide { continue }
+        by = run.y - top
+        break
+    }
+    for i in from.shapes..to.shapes { s.shapes[i].at.y += by }
+    for i in from.runs..to.runs { s.runs[i].y += by }
+    for i in from.spots..to.spots { s.spots[i].at.y += by }
+}
+
+priv fn lay_item(mut p: Press, ctx: Inside, inside: focus.md.Blocks, gap: f32, at: Column) needs { Ruler } {
+    if inside.is_empty() { return lay_inside(mut p, ctx, inside, at) }
+    let blocks = ctx.part.blocks(inside)
+    for i in 0..blocks.len() {
+        if i > 0 { p.y += gap }
+        lay_block(mut p, ctx, blocks[i], at)
+    }
+}
+
+priv fn lay_marker(mut p: Press, ctx: Inside, number: Option<u64>, task: Option<focus.md.Place>, at: Column, indent: f32) needs { Ruler } {
+    let line = ctx.voice.line
+    if task is .Some(place) {
+        let side: f32 = 15.0
+        let box = ui.Rect { x: left_of(at, indent - side - 8.0, side), y: p.y + (line - side) / 2.0, w: side, h: side }
+        let is_open = ctx.part.words(.Source(place)) == " "
+        p.sheet.shapes.push(Shape { at: box, fill: if is_open { .None } else { .Some(.Strong) }, border: .Some(.Line), radius: 4.0 })
+        if !is_open { set_icon(mut p, .Check, Column { x: box.x, w: side }, 1.5, box.y, Voice { face: .Lucide, size: 12.0, line: side, ink: .OnMarker }) }
+        p.sheet.spots.push(Spot { at: box, act: .Tick(place) })
+        return
+    }
+    if number is .Some(n) {
+        let voice = Voice { ink: .Quiet, ..ctx.voice }
+        let label = number_label(n, at.start)
+        let by = indent - label_width(mut p, label, voice) - 7.0
+        let _ = set_label(mut p, label, at, by, p.y, voice)
+        return
+    }
+    p.sheet.shapes.push(Shape { at: ui.Rect { x: left_of(at, indent - 15.0, 5.0), y: p.y + line / 2.0 - 2.5, w: 5.0, h: 5.0 }, fill: .Some(.Faint), radius: 2.5 })
+}
+
+priv fn number_label(number: u64, start: Side) -> str { if start == .Left { "$number." } else { ".$number" } }
+
+priv fn lay_quote(mut p: Press, ctx: Inside, place: focus.md.Place, inside: focus.md.Blocks, at: Column) needs { Ruler } {
+    let top = p.y
+    let column = column_in(ctx, at, 16.0)
+    lay_inside(mut p, Inside { voice: Voice { ink: .Quiet, ..ctx.voice }, ..deeper(ctx) }, inside, column)
+    lay_gaps(mut p, ctx.source, place.end + 1, column)
+    p.sheet.shapes.push(Shape { at: ui.Rect { x: left_of(at, 0.0, 2.0), y: top, w: 2.0, h: p.y - top }, fill: .Some(.Line), radius: 1.0 })
+}
+
+priv fn callout_look(family: str) -> (Ink, focus.kit.Icon) {
+    match family {
+        "abstract" => (.Quiet, .ClipboardList)
+        "info" => (.Quiet, .Info)
+        "todo" => (.Quiet, .CheckCircle)
+        "tip" => (.Ok, .Flame)
+        "success" => (.Ok, .Check)
+        "question" => (.Quiet, .Help)
+        "warning" => (.Warn, .Alert)
+        "failure" => (.Danger, .Close)
+        "danger" => (.Danger, .Zap)
+        "bug" => (.Danger, .Bug)
+        "example" => (.Quiet, .List)
+        "quote" => (.Quiet, .Quote)
+        _ => (.Quiet, .Pencil)
+    }
+}
+
+priv fn lay_callout(mut p: Press, ctx: Inside, block: focus.md.Block, at: Column) needs { Ruler } {
+    let .Callout { family, fold, title, inside, .. } = block.kind else { return }
+    let top = p.y
+    let card = open_card(mut p, at)
+    let kind = focus.md.callout_kind(ctx.part.words(family))
+    let (ink, icon) = callout_look(kind.family)
+    let body = column_in(ctx, at, CARD_X)
+    let inner = narrowed(body, CARD_X, other(at.start))
+    p.y += 10.0
+    lay_title(mut p, ctx, icon, Voice { ink, ..bolder(ctx.voice) }, title, kind.label, inner)
+    let has_it = p.caret is .Some(caret) && caret >= block.place.start && caret <= block.place.end
+    let is_shut = is_folded(ctx, block.place, fold) && !has_it
+    if !(fold is .Fixed) {
+        lay_chevron(mut p, if is_shut { .Closed } else { .Open }, at, at.w - 28.0, top + 10.0, ctx.voice.line)
+        p.sheet.spots.push(Spot { at: ui.Rect { x: left_of(at, at.w - 36.0, 36.0), y: top, w: 36.0, h: p.y - top }, act: .Fold(block.place.start) })
+    }
+    if is_shut {
+        pass_fields(mut p, ctx.source, block.place.end)
+    } else {
+        lay_blocks(mut p, deeper(ctx), ctx.part.blocks(inside), inner)
+        lay_gaps(mut p, ctx.source, block.place.end + 1, inner)
+    }
+    p.y += 10.0
+    close_card(mut p, card)
+}
+
+priv fn lay_title(mut p: Press, ctx: Inside, icon: focus.kit.Icon, voice: Voice, title: focus.md.Inlines, label: str, at: Column) needs { Ruler } {
+    let top = p.y
+    let from: Option<Field> = if p.next < ctx.source.fields.len() { .Some(ctx.source.fields[p.next]) } else { .None }
+    let column = inset(at, 24.0)
+    if take_field(mut p, ctx.source, at) is .Some(field) {
+        clear_story(mut p.story, .Start, voice)
+        add_source(mut p.story, ctx.part, Reader { text: ctx.source.text, field }, title, voice)
+        set_open(mut p, field.from, voice, column)
+        lay_under(mut p, ctx, title, voice, column)
+    } else if title.is_empty() {
+        let w = set_label(mut p, label, column, 0.0, p.y, voice)
+        if from is .Some(field) {
+            set_block(mut p, place_of(field), ui.Rect { x: left_of(column, 0.0, w), y: p.y, w, h: voice.line }, column.start)
+        }
+        p.y += voice.line
+    } else {
+        clear_story(mut p.story, .Start, voice)
+        add_inlines(mut p.story, ctx.part, title, voice, .None)
+        set_story(mut p, column)
+    }
+    set_icon(mut p, icon, at, 0.0, top, Voice { face: .Lucide, size: 15.0, line: voice.line, ink: voice.ink })
+}
+
+priv fn is_folded(ctx: Inside, place: focus.md.Place, first: focus.md.Fold) -> bool {
+    let was_turned = ctx.folds.turned.contains(ctx.part.span(place).start)
+    was_turned != (first == .Closed)
+}
+
+priv fn lay_chevron(mut p: Press, fold: focus.md.Fold, at: Column, by: f32, y: f32, line: f32) needs { Ruler } {
+    let shut: focus.kit.Icon = if at.start == .Left { .ChevronRight } else { .ChevronLeft }
+    set_icon(mut p, if fold == .Closed { shut } else { .ChevronDown }, at, by, y, Voice { face: .Lucide, size: 14.0, line, ink: .Faint })
+}
+
+priv fn set_icon(mut p: Press, icon: focus.kit.Icon, at: Column, by: f32, y: f32, voice: Voice) needs { Ruler } {
+    let _ = set_label(mut p, icon.glyph(), at, by, y, voice)
+}
+
+priv fn lay_code(mut p: Press, ctx: Inside, language: focus.md.Words, code: focus.md.Words, inside: focus.md.Place, at: Column) needs { Ruler } {
+    let field = next_field(mut p, ctx.source, at)
+    let drawing: Option<u32> = if ctx.part.words(language) == DRAWN { .Some(chart_of(mut p.charts, ctx.part.words(code), at.w)) } else { .None }
+    let is_open = field is .Some(first) && p.caret is .Some(caret) && caret >= first.open && caret <= first.close
+    let room: Option<u32> = if field is .Some(first) && p.rooms.names.any({ one => one == ctx.part.words(language) }) {
+        .Some(room_at(mut p.rooms, ctx.part.start + first.open.to_u64(), ctx.part.words(language), ctx.part.words(code), at.w))
+    } else { .None }
+    if room is .Some(number) && !is_open {
+        let box = set_room(mut p, number, at)
+        return stand_for(mut p, ctx, field, inside, box, at)
+    }
+    if drawing is .Some(number) && !is_open && lay_drawing(mut p, ctx, number, field, inside, at) == .Laid { return }
+    let top = p.y
+    let card = open_card(mut p, at)
+    let voice = code_voice(p.type)
+    let column = on_card(at)
+    let words: view str = ctx.part.words(code).trim_end_view()
+    let name = ctx.part.words(language)
+    let known = language_of(name, words)
+    let reader = reader_of(known, name)
+    let place: Option<focus.md.Place> = if field is .None { place_of_code(ctx.source.text, words, code, inside) } else { .None }
+    p.y += CARD_Y
+    match (field, place) {
+        (.None, .Some(own)) => lay_field(mut p, ctx.source, lines_at(own), reader, voice, column)
+        (.None, .None) => {
+            clear_story(mut p.story, .Start, voice)
+            read_as_code(mut p.story)
+            let c = coloring(reader, p.type.code)
+            add_code(mut p.story, mut c, words, voice) { mut s, from, to, own => add_text(mut s, words[from..to], own, Piece { source: .Some(inside) }) }
+            set_story(mut p, column)
+        }
+        (.Some(first), _) => {
+            let shows_name = first.kind == .Language && has_caret(p, first)
+            if shows_name { lay_name(mut p, ctx.source, first, voice, column) }
+            if lines_after(mut p, ctx.source, first, at) is .Some(own) {
+                place = .Some(place_of(own))
+                lay_field(mut p, if is_open { Source { filling: .None, ..ctx.source } } else { ctx.source }, own, reader, voice, column)
+            } else if !shows_name {
+                set_block(mut p, place_of(first), ui.Rect { x: column.x, y: p.y, w: column.w, h: voice.line }, column.start)
+            }
+        }
+    }
+    p.y = std.f32.max(p.y, top + CARD_Y + voice.line) + CARD_Y
+    close_card(mut p, card)
+    end_text(mut p, at)
+    lay_code_label(mut p, if known is .Some(one) { one.label() } else { name.to_owned() }, .Copy { code, place }, at, top)
+    if room is .Some(number) {
+        p.y += p.type.size * 0.5
+        let _ = set_room(mut p, number, at)
+        end_text(mut p, at)
+    }
+    let .Some(number) = drawing else { return }
+    if is_open { lay_drawing_under(mut p, number, at) } else { lay_drawing_fault(mut p, number, at) }
+}
+
+priv fn lines_after(mut p: Press, from: Source, first: Field, at: Column) -> Option<Field> needs { Ruler } {
+    if first.kind != .Language { return .Some(first) }
+    if p.next < from.fields.len() && is_with(from.fields[p.next], first) { next_field(mut p, from, at) } else { .None }
+}
+
+priv fn lay_drawing(mut p: Press, ctx: Inside, number: u32, first: Option<Field>, inside: focus.md.Place, at: Column) -> Added needs { Ruler } {
+    let .Some(box) = set_drawing(mut p, number, at) else { return .Missing }
+    stand_for(mut p, ctx, first, inside, box, at)
+    .Laid
+}
+
+priv fn stand_for(mut p: Press, ctx: Inside, first: Option<Field>, inside: focus.md.Place, box: ui.Rect, at: Column) needs { Ruler } {
+    let place = match first {
+        .Some(field) => {
+            let lines = lines_after(mut p, ctx.source, field, at) ?? field
+            place_of(lines)
+        }
+        .None => inside
+    }
+    set_block(mut p, place, box, .Left)
+    end_text(mut p, at)
+}
+
+priv fn is_with(a: Field, b: Field) -> bool { a.open == b.open && a.close == b.close && is_block(a) && is_block(b) }
+
+priv fn lay_name(mut p: Press, from: Source, field: Field, voice: Voice, at: Column) needs { Ruler } {
+    clear_story(mut p.story, .Start, voice)
+    read_as_code(mut p.story)
+    let faint = mark_voice(voice)
+    add_text(mut p.story, from.text[field.open.to_u64()..field.from.to_u64()], faint, Piece {})
+    if field.from == field.to {
+        let w = label_width(mut p, from.text[field.open.to_u64()..field.from.to_u64()], faint)
+        let y = p.y
+        set_story(mut p, at)
+        return set_stop(mut p, .Some(field.from), inset(at, w), y, voice.line)
+    }
+    let _ = add_bytes(mut p.story, Reader { text: from.text, field }, field.from, field.to, voice, .None)
+    set_story(mut p, at)
+}
+
+priv fn lay_code_label(mut p: Press, name: str, act: Act, card: Column, top: f32) needs { Ruler } {
+    let at = facing(card, .Some(.Left))
+    let voice = Voice { size: 11.5, line: 16.0, ink: .Off, ..code_voice(p.type) }
+    let w = label_width(mut p, name, voice)
+    if !name.is_empty() { let _ = set_label(mut p, name, at, at.w - w - 12.0, top + 6.0, voice) }
+    p.sheet.spots.push(Spot { at: ui.Rect { x: at.x + at.w - w - 16.0, y: top + 2.0, w: w + 12.0, h: 24.0 }, act })
+}
+
+priv fn lay_details(mut p: Press, ctx: Inside, place: focus.md.Place, first: focus.md.Fold, summary: focus.md.Inlines, inside: focus.md.Blocks, at: Column) needs { Ruler } {
+    let top = p.y
+    let is_shut = is_folded(ctx, place, first)
+    let body = column_in(ctx, at, 20.0)
+    lay_chevron(mut p, if is_shut { .Closed } else { .Open }, at, 0.0, p.y, ctx.voice.line)
+    lay_words(mut p, ctx, summary, bolder(ctx.voice), body)
+    p.y = std.f32.max(p.y, top + ctx.voice.line)
+    p.sheet.spots.push(Spot { at: ui.Rect { x: at.x, y: top, w: at.w, h: p.y - top }, act: .Fold(place.start) })
+    if !is_shut { lay_blocks(mut p, deeper(ctx), ctx.part.blocks(inside), body) }
+}
+
+priv fn lay_tabs(mut p: Press, ctx: Inside, place: focus.md.Place, tabs: focus.md.Blocks, at: Column) needs { Ruler } {
+    let list = ctx.part.blocks(tabs)
+    let chosen = (ctx.folds.turned.get_cloned(ctx.part.span(place).start) ?? 0).to_u64()
+    let pen: f32 = 0.0
+    let top = p.y
+    for i in 0..list.len() {
+        let .Tab { title, inside } = list[i].kind else { continue }
+        let is_shown = i == chosen
+        let voice = Voice { ink: if is_shown { .Strong } else { .Faint }, ..bolder(small_voice(p.type)) }
+        let w = set_label(mut p, ctx.part.words(title), at, pen, top + 4.0, voice)
+        let x = left_of(at, pen, w)
+        p.sheet.spots.push(Spot { at: ui.Rect { x: x - 8.0, y: top, w: w + 16.0, h: 30.0 }, act: .Turn { tabs: place.start, to: i.to_u32() } })
+        if is_shown {
+            p.sheet.shapes.push(Shape { at: ui.Rect { x, y: top + 29.0, w, h: 1.0 }, fill: .Some(.Strong) })
+            p.y = top + 36.0
+            lay_blocks(mut p, deeper(ctx), ctx.part.blocks(inside), at)
+        }
+        pen += w + 20.0
+    }
+    p.sheet.shapes.push(Shape { at: ui.Rect { x: at.x, y: top + 30.0, w: at.w, h: 1.0 }, fill: .Some(.Line) })
+    p.y = std.f32.max(p.y, top + 36.0)
+}

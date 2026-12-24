@@ -1,0 +1,208 @@
+namespace focus.page
+
+pub enum PictureFact {
+    Awaited
+    Size { w: u32, h: u32 }
+    Held(str)
+    Missing(str)
+    Refused(str)
+    Textures(Vec<Texture>)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Texture { pub image: ui.ImageId, pub h: u32 }
+
+priv struct Print {
+    priv note: str
+    priv target: str
+    priv state: PrintState = .Unknown
+    priv textures: Vec<Texture> = []
+}
+
+@derive(Eq)
+priv enum PrintState { Unknown, Sized(ui.Size), Told { look: NoticeLook, words: str } }
+
+@derive(Copy, Eq)
+priv enum NoticeLook { Awaited, Held, Missing, Refused }
+
+priv struct Prints {
+    priv all: Vec<Print> = []
+    priv numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+}
+
+priv fn print_of(mut s: Prints, note: str, target: view str) -> u32 {
+    let name = name_in(note, target)
+    if s.numbers.get_cloned(name) is .Some(number) { return number }
+    let number = s.all.len().to_u32()
+    s.all.push(Print { note: note.clone(), target: target.to_owned() })
+    s.numbers.insert(name, number)
+    number
+}
+
+priv fn name_in(note: str, target: view str) -> str { if note.is_empty() { target.to_owned() } else { "$note\n$target" } }
+
+priv struct Atom {
+    priv what: AtomKind
+    priv piece: Piece
+    priv at: u32
+    priv size: ui.Size
+}
+
+@derive(Copy)
+priv enum AtomKind {
+    Picture { print: u32, place: focus.md.Place, width: WidthFrom }
+    Formula(u32)
+}
+
+@derive(Copy, Eq)
+priv enum WidthFrom { Itself, Note }
+
+@derive(Copy, Eq, Show)
+priv struct Asked { priv w: Option<u16>, priv h: Option<u16> }
+
+priv fn asked_at(asked: Asked, to: Option<u16>) -> Asked {
+    let (.Some(w), .Some(old), .Some(h)) = (to, asked.w, asked.h) else { return Asked { w: to, h: .None } }
+    Asked { w: to, h: .Some(std.f32.clamp(std.f32.round(h.to_f32() * w.to_f32() / std.f32.max(old.to_f32(), 1.0)), 1.0, 65_535.0).to_u16()) }
+}
+
+priv const HIGHEST: f32 = 30_000.0
+
+priv fn size_asked(own: ui.Size, asked: Asked) -> ui.Size {
+    let w = if asked.w is .Some(w) { std.f32.max(w.to_f32(), 1.0) } else { own.w }
+    let h = if asked.w is .Some(_) && asked.h is .Some(h) { std.f32.max(h.to_f32(), 1.0) } else { std.f32.max(w * own.h / own.w, 1.0) }
+    if h > HIGHEST { ui.Size { w: std.f32.max(w * HIGHEST / h, 1.0), h: HIGHEST } } else { ui.Size { w, h } }
+}
+
+priv const UNDER: f32 = 6.0
+
+priv fn atom_sized(id: u32, size: ui.Size, style_ix: u16) -> ui.tokens.InlineAtom {
+    ui.tokens.InlineAtom { id, width: ui.engine.units(size.w), height: ui.engine.units(size.h + UNDER), baseline: ui.engine.units(size.h), style_ix }
+}
+
+priv fn add_picture(mut s: Story, part: focus.md.Part, image: focus.md.Image, place: focus.md.Place, piece: Piece, voice: Voice) {
+    let print = print_of(mut s.prints, s.note, part.words(image.target))
+    s.seen.push(print)
+    let act: Act = piece.act ?? .Picture { print, place }
+    let own = Piece { act: .Some(act), ..piece }
+    let notice: (NoticeLook, str) = match s.prints.all[print.to_u64()].state {
+        .Sized(size) => {
+            let asked = Asked { w: image.width, h: image.height }
+            let now = if s.sizing is .Some(sizing) && sizing.at == place.start { asked_at(asked, sizing.width) } else { asked }
+            let atom = Atom { what: .Picture { print, place, width: if now.w is .Some(_) { .Note } else { .Itself } }, piece: own, at: s.doc.text.len().to_u32(), size: size_asked(size, now) }
+            let style = style_of(mut s, voice)
+            let _ = s.doc.push_atom(atom_sized(s.atoms.len().to_u32(), atom.size, style))
+            s.atoms.push(atom)
+            return
+        }
+        .Told { look, words } => (look, words.clone())
+        .Unknown => (.Awaited, part.words(if part.words(image.alt).is_empty() { image.target } else { image.alt }).to_owned())
+    }
+    add_notice(mut s, notice, voice, own)
+}
+
+priv fn add_notice(mut s: Story, notice: (NoticeLook, str), voice: Voice, piece: Piece) {
+    let (look, words) = notice
+    let (icon, ink): (focus.kit.Icon, Ink) = match look {
+        .Awaited | .Held => (.Image, .Faint)
+        .Missing => (.Unlink, .Faint)
+        .Refused => (.Alert, .Danger)
+    }
+    let quiet = Voice { face: .Sans, ink: if look == .Awaited { .Faint } else { .Quiet }, trim: .None, size: voice.size * 0.92, ..voice }
+    add_text(mut s, icon.glyph(), Voice { face: .Lucide, ink, trim: .None, ..voice }, Piece { act: piece.act })
+    add_text(mut s, "\u{a0}", quiet, Piece { act: piece.act })
+    add_text(mut s, words, if look == .Held { linked(quiet) } else { quiet }, piece)
+}
+
+priv fn add_shown(mut s: Story, part: focus.md.Part, list: focus.md.Inlines, voice: Voice) {
+    for inline in part.inlines(list) {
+        match inline.kind {
+            .Image(image) => {
+                if !s.doc.items.is_empty() { add_text(mut s, " ", voice, Piece {}) }
+                add_picture(mut s, part, image, inline.place, Piece {}, voice)
+            }
+            .Strong(inside) | .Emphasis(inside) | .Strike(inside) | .Highlight(inside) | .Link { inside, .. } => add_shown(mut s, part, inside, voice)
+            _ => {}
+        }
+    }
+}
+
+priv fn fit_atoms(mut s: Story, mut m: Measures, room: f32) needs { Ruler } {
+    if s.atoms.is_empty() { return }
+    for item in mut s.doc.items {
+        let .Atom { atom } = item else { continue }
+        let one: view Atom = s.atoms[atom.id.to_u64()]
+        let fit = match one.what {
+            .Picture { .. } => {
+                let w = std.f32.min(one.size.w, room)
+                atom_sized(atom.id, ui.Size { w, h: one.size.h * w / one.size.w }, atom.style_ix)
+            }
+            .Formula(number) => {
+                let size = size_known(s.equations.all[number.to_u64()].state) ?? focus.view.formula.Size { w: one.size.w, ascent: one.size.h, descent: 0.0 }
+                formula_atom(atom, size, room_of_line(mut m, s.voices[atom.style_ix.to_u64()]), room)
+            }
+        }
+        item = .Atom { atom: fit }
+    }
+}
+
+priv const LEAST_PICTURE: f32 = 96.0
+
+priv fn least_width(s: Story, atom: ui.tokens.InlineAtom) -> i64 {
+    let least = std.num.min(atom.width, ui.engine.units(LEAST_PICTURE))
+    match s.atoms[atom.id.to_u64()].what {
+        .Picture { width: .Note, .. } => atom.width
+        .Picture { .. } => least
+        .Formula(_) => std.num.max(atom.width * 3 / 4, least)
+    }
+}
+
+priv fn set_atom(mut p: Press, run: ui.tokens.PositionedRun, baseline: f32, at: Column) {
+    let i = run.atom_id.to_u64()
+    let (size, piece) = (p.story.atoms[i].size, p.story.atoms[i].piece)
+    let (print, place) = match p.story.atoms[i].what {
+        .Picture { print, place, .. } => (print, place)
+        .Formula(number) => { return set_formula(mut p, number, run, baseline, at) }
+    }
+    let w = ui.engine.points(run.width)
+    let box = ui.Rect { x: at.x + ui.engine.points(run.x), y: p.y + ui.engine.points(run.y), w, h: size.h * w / size.w }
+    push_atom_run(mut p, run, box, piece.source, at)
+    p.sheet.pictures.push(Picture { at: box, print, place: .Some(place), room: at.w + p.spare, start: at.start })
+    if piece.act is .Some(act) { p.sheet.spots.push(Spot { at: box, act }) }
+}
+
+priv fn push_atom_run(mut p: Press, run: ui.tokens.PositionedRun, box: ui.Rect, source: Option<focus.md.Place>, at: Column) {
+    let from = p.sheet.text.len().to_u32()
+    p.sheet.runs.push(Run {
+        from, to: from, x: box.x, y: box.y, w: box.w, h: box.h, voice: p.story.voices[run.style_ix.to_u64()], source
+        start: if run.is_rtl() { .Right } else { .Left }, level: run.level, line: p.line, base: at.start
+    })
+    if run.is_rtl() || at.start == .Right { p.sheet.is_mixed = true }
+}
+
+priv fn is_written(text: str, place: focus.md.Place) -> bool { text[place.start.to_u64()..].starts_with("!") }
+
+priv fn lay_picture(mut p: Press, ctx: Inside, image: focus.md.Image, place: focus.md.Place, at: Column) needs { Ruler } {
+    if take_field(mut p, ctx.source, at) is .Some(field) {
+        clear_story(mut p.story, .Start, ctx.voice)
+        let _ = add_bytes(mut p.story, Reader { text: ctx.source.text, field }, field.from, field.to, Voice { ink: .Quiet, ..ctx.voice }, .None)
+        set_open(mut p, field.from, ctx.voice, at)
+        clear_story(mut p.story, .Start, ctx.voice)
+        add_picture(mut p.story, ctx.part, image, place, Piece {}, ctx.voice)
+        return set_under(mut p, at)
+    }
+    clear_story(mut p.story, .Start, ctx.voice)
+    add_picture(mut p.story, ctx.part, image, place, Piece { source: .Some(place) }, ctx.voice)
+    set_story(mut p, at)
+}
+
+priv fn lay_under(mut p: Press, ctx: Inside, words: focus.md.Inlines, voice: Voice, at: Column) needs { Ruler } {
+    clear_story(mut p.story, .Start, voice)
+    add_shown(mut p.story, ctx.part, words, voice)
+    set_under(mut p, at)
+}
+
+priv fn set_under(mut p: Press, at: Column) needs { Ruler } {
+    if p.story.doc.items.is_empty() { return }
+    p.y += p.type.size * 0.4
+    set_story(mut p, at)
+}

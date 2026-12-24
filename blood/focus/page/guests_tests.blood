@@ -1,0 +1,149 @@
+namespace focus.page
+
+priv fn guest_words() -> GuestWords { GuestWords { in_itself: "in itself", too_deep: "too deep", no_part: "no such part", too_much: "too much" } }
+
+priv fn text_in_vault(name: str) -> Option<str> {
+    match name {
+        "One" => .Some("One **starts**.\n\n# First\n\nsee [[Two|the other]] and #tag\n\n```sh\nls -l\n```\n\n# Last\n\n- [ ] a task\n\n<details>\n<summary>more</summary>\n\nhidden\n\n</details>\n\nnamed ^spot\n")
+        "Loop" => .Some("round ![[Here]]\n\n![[Here]]\n\n![[Loop]]")
+        "A" => .Some("a\n\n![[B]]")
+        "B" => .Some("b\n\n![[C]]")
+        "C" => .Some("c\n\n![[D]]")
+        "D" => .Some("deepest")
+        "Right" => .Some("كلمة هنا.")
+        "Here" => .Some("![[Loop]]")
+        _ => .None
+    }
+}
+
+priv fn tell_all(mut p: Page) needs { Ruler, Clipboard } {
+    for _ in 0..6 {
+        let wanted = p.guests_wanted("Here.md")
+        if wanted.is_empty() { return }
+        for one in wanted {
+            let name = (try std.text.split_once(one.target, "#")).ok()
+            let file = if name is .Some(parts) { parts.before.clone() } else { one.target.clone() }
+            let told: GuestTold = if text_in_vault(file) is .Some(text) { .Here { path: "$file.md", text, words: guest_words() } } else { .Away("not in the vault") }
+            p.tell_guest(one, move told)
+        }
+        let _ = settled(mut p)
+    }
+}
+
+priv fn hosting(marked: str) -> Page needs { Ruler, Clipboard } {
+    let p = page_with(marked)
+    tell_all(mut p)
+    p
+}
+
+priv fn press_words(mut p: Page, words: str) needs { Ruler, Clipboard } {
+    let at: Option<(f32, f32)> = .None
+    for row in 0..p.leaves.len() {
+        let .Some(sheet) = p.leaves[row].sheet else { continue }
+        for run in sheet.runs {
+            if at is .None && sheet.text[run.from.to_u64()..run.to.to_u64()].contains(words) { at = .Some((text_left(p) + run.x + 2.0, row_top(p, row) + run.y + run.h / 2.0)) }
+        }
+    }
+    let .Some((x, y)) = at else { return }
+    happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, x, y)
+    happens(mut p, .Up { button: .Left }, ui.Mods {}, x, y)
+}
+
+test "a note shows inside another, and the caret goes around it" {
+    provide { Desk } {
+        let p = page_with("^a\n\n![[One]]\n\nb")
+        assert p.guests_wanted("Here.md") == [GuestCalled { note: "", target: "One" }]
+        let was = p.track().total
+        tell_all(mut p)
+        assert p.guests_wanted("Here.md").is_empty() && p.track().total > was + 200.0
+        let seen = line_seen(p, 4)
+        for words in ["One", "starts", "First", "the other", "ls -l", "a task", "more"] { assert seen.contains(words) }
+        assert !seen.contains("[[") && !seen.contains("hidden")
+        let version = p.version()
+        strike(mut p, "down")
+        assert p.selection().caret >= 3 && p.selection().caret <= 11 && line_seen(p, 4).contains("![[One]]")
+        strike(mut p, "down")
+        assert p.selection().caret == 13
+        for key in ["ctrl-a", "ctrl-c"] { strike(mut p, key) }
+        assert Clipboard.read() == .Some("a\n\n![[One]]\n\nb") && p.version() == version
+    }
+}
+
+test "only the part that is called shows" {
+    provide { Desk } {
+        let first = line_seen(hosting("^a\n\n![[One#First]]"), 4)
+        assert first.contains("the other") && !first.contains("starts") && !first.contains("a task")
+        let named = line_seen(hosting("^a\n\n![[One#^spot]]"), 4)
+        assert named.contains("named") && !named.contains("the other")
+        assert line_seen(hosting("^a\n\n![[One#Nothing]]"), 4).contains("no\u{a0}such") || line_seen(hosting("^a\n\n![[One#Nothing]]"), 4).contains("no such part")
+        assert line_seen(hosting("^a\n\n![[Gone]]"), 4).contains("not in the vault")
+    }
+}
+
+test "notes that show each other stop" {
+    provide { Desk } {
+        let round = line_seen(hosting("^a\n\n![[Loop]]"), 4)
+        assert round.contains("round") && round.split("in itself").len() == 3
+        let deep = line_seen(hosting("^a\n\n![[A]]"), 4)
+        assert deep.contains("too deep") && !deep.contains("deepest")
+    }
+}
+
+test "what is pressed in a guest is done, and changes nothing in the note" {
+    provide { Desk } {
+        let p = hosting("^a\n\n![[One]]\n\nb")
+        let (version, was) = (p.version(), p.track().total)
+        press_words(mut p, "the other")
+        assert p.errands() == [.FollowIn { note: "One.md", form: .Wiki, target: "Two", beside: false }]
+        press_words(mut p, "tag")
+        assert p.errands() == [.Tag("tag")]
+        press_words(mut p, "more")
+        assert line_seen(p, 4).contains("hidden") && p.track().total > was
+        press_words(mut p, "more")
+        assert !line_seen(p, 4).contains("hidden")
+        press_words(mut p, "a task")
+        assert p.version() == version && p.errands().is_empty()
+    }
+}
+
+test "a note that changed shows as it is, and one that is not called any more is forgotten" {
+    provide { Desk } {
+        let p = hosting("^a\n\n![[One]]\n\nb")
+        p.tell_guest(GuestCalled { note: "One.md", target: "One" }, .Away("nobody asked"))
+        p.tell_guest(GuestCalled { note: "", target: "One" }, .Here { path: "One.md", text: "other words", words: guest_words() })
+        let _ = settled(mut p)
+        assert line_seen(p, 4).contains("other words")
+        for i in 0..60 {
+            p.replace("a\n\n![[Gone $i]]\n\nb")
+            let _ = settled(mut p)
+            tell_all(mut p)
+        }
+        assert p.press.guests.shelf.all.len() < 30 && p.press.guests.held == 0
+    }
+}
+
+test "a screen reader hears what a guest says" {
+    provide { Desk } {
+        let p = heard_page_on("a^\n\n![[One#First]]\n\nb")
+        tell_all(mut p)
+        let .Some(row) = heard_row(mut p, 2) else { return assert false }
+        let heard = [piece.words.text.clone() for piece in row.passage.pieces]
+        assert heard.any { words => words.contains("see the other and") && words.contains("\n") }
+    }
+}
+
+priv fn guest_bars(p: Page) -> Vec<f32> {
+    let bars: Vec<f32> = []
+    for leaf in p.leaves { if leaf.sheet is .Some(sheet) { for shape in sheet.shapes { if shape.at.w == 2.0 { bars.push(shape.at.x) } } } }
+    bars
+}
+
+test "a guest starts from the side of its own words, whatever the note around it does" {
+    provide { Desk } {
+        let end = text_width(hosting("a")) - 2.0
+        assert guest_bars(hosting("^a\n\n![[Right]]")) == [end]
+        assert guest_bars(hosting("^كلمة\n\n![[D]]")) == [0.0]
+        assert guest_bars(hosting("^كلمة\n\n![[Right]]\n\n![[D]]")) == [end, 0.0]
+        assert guest_bars(hosting("^كلمة\n\n![[Missing]]")) == [0.0]
+    }
+}

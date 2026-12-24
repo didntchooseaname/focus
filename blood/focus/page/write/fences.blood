@@ -1,0 +1,118 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Fenced {
+    priv block: focus.md.Span
+    priv inside: Option<focus.md.Span>
+    priv language: Option<focus.md.Span>
+}
+
+priv fn fenced(p: Page, row: u64, field: Field) -> Option<Fenced> {
+    if !(field.kind is .Raw | .Language) || !(has_marks(field, .Left) || has_marks(field, .Right)) { return .None }
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let out = Fenced { block: focus.md.Span { start: from + field.open.to_u64(), end: from + field.close.to_u64() }, inside: .None, language: .None }
+    for one in fields_meant(p, row) {
+        if !is_with(one, field) { continue }
+        let span = focus.md.Span { start: from + one.from.to_u64(), end: from + one.to.to_u64() }
+        if one.kind == .Language { out.language = .Some(span) } else { out.inside = .Some(span) }
+    }
+    .Some(out)
+}
+
+priv fn fenced_here(p: Page) -> Option<Fenced> {
+    let at = p.draft.selection.span().start
+    fenced(p, row_of(p, at), field_meant(p, at)?)
+}
+
+priv fn erase_fence(mut p: Page, f: Fenced, side: Side, to: u64) {
+    let caret = p.draft.selection.caret
+    let first = if f.language is .Some(name) { name.start } else if f.inside is .Some(own) { own.start } else { caret }
+    let is_empty = f.inside is .None || (f.inside is .Some(own) && own.is_empty())
+    if side == .Right || (caret > first && !is_empty) { return go_to(mut p, to, .Moves) }
+    let words = if f.inside is .Some(own) { p.draft.text()[own.start..own.end].clone() } else { "" }
+    put(mut p, f.block, words, Selection.at(f.block.start), .Other, 0)
+}
+
+priv fn enter_fence(mut p: Page, f: Fenced) {
+    if f.inside is .Some(own) { return go_to(mut p, own.start, .Moves) }
+    let .Some(name) = f.language else { return }
+    let (line, caret) = first_line(p.draft.text(), f, name)
+    put(mut p, focus.md.Span { start: name.end, end: name.end }, line, Selection.at(name.end + caret), .Other, 0)
+}
+
+pub fn Page.set_language(mut p: Page, name: str) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let .Some(f) = fenced_here(p) else { return }
+    let .Some(old) = f.language else { return }
+    if p.draft.selection.caret > old.end { return replace_near(mut p, old, name) }
+    let end = old.start + name.len()
+    if f.inside is .Some(own) { return put(mut p, old, name, Selection.at(own.start + end - old.end), .Other, 0) }
+    let (line, caret) = first_line(p.draft.text(), f, old)
+    put(mut p, old, "$name$line", Selection.at(end + caret), .Other, 0)
+}
+
+priv fn first_line(text: view str, f: Fenced, name: focus.md.Span) -> (str, u64) {
+    let lead = lead_under(text, f.block.start)
+    let foot = if f.block.end > name.end { "" } else { "\n$lead${text[f.block.start..name.start]}" }
+    ("\n$lead$foot", 1 + lead.len())
+}
+
+priv fn longer_fences(p: Page, span: focus.md.Span, words: str) -> Option<Put> {
+    let text = p.draft.text()
+    if p.mode == .Source || text[span.start..span.end].contains("\n") || !(words.contains("`") || words.contains("~")) { return .None }
+    let f = fenced_here(p)?
+    let (name, own) = (f.language?, f.inside?)
+    if span.start < own.start || span.end > own.end || f.block.end == own.end { return .None }
+    let sign = text.byte(f.block.start)
+    let code = "${text[own.start..span.start]}$words${text[span.end..own.end]}"
+    let longest: u64 = 0
+    let at: u64 = 0
+    while at < code.len() {
+        let start = if at == 0 { 0 } else { std.num.min(after_lead(code, at, ANY_LEAD), code.len()) }
+        longest = std.num.max(longest, code.skip_bytes(start) { b => b == sign } - start)
+        at = line_end(code, at) + 1
+    }
+    if longest < name.start - f.block.start { return .None }
+    let mark = if sign == '~' { "~" } else { "`" }
+    let marks = mark.repeat(longest + 1)
+    let before = "$marks${text[name.start..own.start]}"
+    let between: view str = text[own.end..line_start(text, f.block.end)]
+    let out = "$before$code$between${lead_under(text, f.block.start)}$marks"
+    .Some(Put { span: f.block, text: out, caret: f.block.start + before.len() + span.start - own.start + words.len() })
+}
+
+priv fn close_again(mut p: Page, typed: str) -> bool {
+    let .Some(f) = fenced_here(p) else { return false }
+    let (.Some(name), .Some(own)) = (f.language, f.inside) else { return false }
+    let caret = p.draft.selection.caret
+    if caret != own.end { return false }
+    let text = p.draft.text()
+    let start = std.num.max(std.num.min(after_lead(text, line_start(text, caret), ANY_LEAD), caret), own.start)
+    if "${text[start..caret]}$typed" != text[f.block.start..name.start] || start == own.start { return false }
+    if f.block.end == own.end {
+        let is_last = caret == text.len()
+        let foot = if is_last { "$typed\n" } else { typed.clone() }
+        put(mut p, focus.md.Span { start: caret, end: caret }, foot, Selection.at(caret + foot.len()), .Other, 0)
+        if !is_last { move_beyond(mut p, caret) }
+        return true
+    }
+    let end = before_return(text, own.start, line_start(text, caret) - 1)
+    put(mut p, focus.md.Span { start: end, end: caret }, "", Selection.at(end), .Other, 0)
+    if step_from(p, end, .Right, .Grapheme) != end { move_beyond(mut p, end) } else { go_below(mut p) }
+    true
+}
+
+priv fn move_beyond(mut p: Page, from: u64) { go_to(mut p, step_from(p, from, .Right, .Grapheme), .Moves) }
+
+priv fn missing_lead(p: Page, at: u64) -> str {
+    let .Some((row, field)) = field_near(p, .Some(at)) else { return "" }
+    let text = p.draft.text()
+    if field.kind != .Raw || field.lead == 0 { return "" }
+    let (from, _) = part_span(p.note, text, row)
+    let start = line_start(text, at)
+    if start <= from + field.open.to_u64() { return "" }
+    let lead = lead_under(text, from + field.open.to_u64())
+    let has: view str = text[start..at]
+    if has.len() < lead.len() && lead.starts_with(has) { lead[has.len()..].clone() } else { "" }
+}

@@ -1,0 +1,143 @@
+namespace focus.page
+
+priv const CELL_X: f32 = 12.0
+priv const CELL_Y: f32 = 7.0
+
+@derive(Copy)
+priv struct Want {
+    priv least: f32 = 0.0
+    priv most: f32 = 0.0
+}
+
+priv fn share_width(wants: [Want], room: f32) -> Vec<f32> {
+    let (least, most): (f32, f32) = (0.0, 0.0)
+    for want in wants {
+        least += want.least
+        most += want.most
+    }
+    if most <= room { return [want.most for want in wants] }
+    if least >= room {
+        let most_each = widest_share(wants, room)
+        return [std.f32.max(std.f32.min(want.least, most_each), 1.0) for want in wants]
+    }
+    let part = (room - least) / (most - least)
+    [want.least + (want.most - want.least) * part for want in wants]
+}
+
+priv fn widest_share(wants: [Want], room: f32) -> f32 {
+    let widths = [want.least for want in wants]
+    widths.sort_by_key { w => w }
+    let (left, count) = (room, widths.len())
+    for w in widths {
+        if w * count.to_f32() > left { return left / count.to_f32() }
+        left -= w
+        count -= 1
+    }
+    room
+}
+
+@derive(Copy)
+priv struct Stripe {
+    priv w: f32
+    priv spare: f32
+}
+
+priv fn lay_table(mut p: Press, ctx: Inside, place: focus.md.Place, rows: focus.md.Blocks, at: Column) needs { Ruler } {
+    let wants = wants_of(mut p, ctx, rows, at)
+    let widths = share_width(wants.view_of(), at.w)
+    let list = ctx.part.blocks(rows)
+    let (total, least): (f32, f32) = (0.0, 0.0)
+    for i in 0..widths.len() {
+        total += widths[i]
+        least += wants[i].least
+    }
+    let stripes = [Stripe { w: widths[i], spare: std.f32.max(at.w - least + wants[i].least - widths[i], 0.0) } for i in 0..widths.len()]
+    let top = p.y
+    let back = p.sheet.shapes.len()
+    let x = left_of(at, 0.0, total)
+    p.sheet.shapes.push(Shape { at: ui.Rect { x, y: top, w: total, h: 0.0 }, border: .Some(.Line), radius: 8.0 })
+    for i in 0..list.len() {
+        let .Row(cells) = list[i].kind else { continue }
+        if i > 0 { p.sheet.shapes.push(Shape { at: ui.Rect { x, y: p.y, w: total, h: 1.0 }, fill: .Some(.Line) }) }
+        lay_row(mut p, ctx, ctx.part.blocks(cells), stripes.view_of(), cell_voice(p.type, i), at)
+    }
+    p.spare = 0.0
+    p.sheet.shapes[back].at.h = p.y - top
+    pass_fields(mut p, ctx.source, place.end)
+    end_text(mut p, at)
+}
+
+priv fn wants_of(mut p: Press, ctx: Inside, rows: focus.md.Blocks, at: Column) -> Vec<Want> needs { Ruler } {
+    let list = ctx.part.blocks(rows)
+    let wants: Vec<Want> = []
+    let next = p.next
+    for i in 0..list.len() {
+        let .Row(cells) = list[i].kind else { continue }
+        let row = ctx.part.blocks(cells)
+        for c in 0..row.len() {
+            let .Cell { words, .. } = row[c].kind else { continue }
+            let voice = cell_voice(p.type, i)
+            if c == wants.len() { wants.push(Want {}) }
+            tell_cell(mut p, ctx, next, words, voice, .Start)
+            widen(mut p, mut wants[c], at.w)
+            if is_open_cell(p, ctx, next) {
+                clear_story(mut p.story, .Start, voice)
+                add_shown(mut p.story, ctx.part, words, voice)
+                widen(mut p, mut wants[c], at.w)
+            }
+            next += 1
+        }
+    }
+    wants
+}
+
+priv fn widen(mut p: Press, mut want: Want, room: f32) needs { Ruler } {
+    fit_atoms(mut p.story, mut p.measures, room)
+    learn_story(mut p.measures, p.story, room)
+    want.least = std.f32.max(want.least, widest_word(p.story, p.measures) + CELL_X * 2.0 + 1.0)
+    want.most = std.f32.max(want.most, natural_width(p.story, p.measures) + CELL_X * 2.0 + 1.0)
+}
+
+priv fn is_open_cell(p: Press, ctx: Inside, next: u64) -> bool { next < ctx.source.fields.len() && has_caret(p, ctx.source.fields[next]) }
+
+priv fn cell_voice(type: Typesetting, row: u64) -> Voice {
+    let voice = Voice { ink: .Body, ..small_voice(type) }
+    if row == 0 { bolder(voice) } else { voice }
+}
+
+priv fn tell_cell(mut p: Press, ctx: Inside, next: u64, words: focus.md.Inlines, voice: Voice, align: ui.tokens.TextAlign) {
+    clear_story(mut p.story, align, voice)
+    if is_open_cell(p, ctx, next) && p.caret is .Some(caret) {
+        let field = Field { to: caret, ..ctx.source.fields[next] }
+        add_source(mut p.story, ctx.part, Reader { text: ctx.source.text, field }, words, voice)
+    } else {
+        add_inlines(mut p.story, ctx.part, words, voice, .None)
+    }
+}
+
+priv fn lay_row(mut p: Press, ctx: Inside, cells: [focus.md.Block], stripes: [Stripe], voice: Voice, at: Column) needs { Ruler } {
+    let top = p.y
+    let bottom = top + voice.line + CELL_Y * 2.0
+    let pen: f32 = 0.0
+    for c in 0..std.num.min(cells.len(), stripes.len()) {
+        let .Cell { align, words } = cells[c].kind else { continue }
+        let room = Column { x: left_of(at, pen, stripes[c].w) + CELL_X, w: std.f32.max(stripes[c].w - CELL_X * 2.0, 1.0), ..at }
+        let own = facing(room, side_of_words(ctx.part, words))
+        let side: ui.tokens.TextAlign = match align {
+            .Center => .Center
+            .None => at_side(at.start, own)
+            .Left => at_side(.Left, own)
+            .Right => at_side(.Right, own)
+        }
+        tell_cell(mut p, ctx, p.next, words, voice, side)
+        let is_open = is_open_cell(p, ctx, p.next)
+        p.next += 1
+        p.y = top + CELL_Y
+        p.spare = stripes[c].spare
+        set_open(mut p, cells[c].place.start, voice, own)
+        if is_open { lay_under(mut p, ctx, words, voice, own) }
+        bottom = std.f32.max(bottom, p.y + CELL_Y)
+        pen += stripes[c].w
+    }
+    p.y = bottom
+}

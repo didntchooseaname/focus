@@ -1,0 +1,139 @@
+namespace focus.page
+
+priv fn seen_drawings(p: Page) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let shown = p.rows.shown()
+    for row in shown.first..shown.end {
+        if p.leaves[row].sheet is .Some(sheet) { for one in sheet.drawings { out.push(one.at.offset(text_left(p), row_top(p, row))) } }
+    }
+    out
+}
+
+priv fn draw_unknown(mut p: Page) -> bool {
+    let unknown: Vec<u32> = []
+    for i in 0..p.press.charts.shelf.all.len() { if p.press.charts.shelf.all[i].state is .Unknown && !p.press.charts.shelf.keys[i].is_empty() { unknown.push(i.to_u32()) } }
+    for number in unknown {
+        let one: view Chart = p.press.charts.shelf.all[number.to_u64()]
+        let drawn = try focus.md.draw(one.source, mermaid.Style { max_width: one.width, ..mermaid.Style.dark() }, mermaid.HeadlessMeasure {})
+        let state: ChartState = match move drawn { .Ok(drawing) => .Laid { drawing, look: 0 }, .Err(_) => .Wrong("it cannot be drawn") }
+        know_drawing(mut p, number, state)
+    }
+    !unknown.is_empty()
+}
+
+priv fn forget_last(mut p: Page) needs { Ruler, Clipboard } {
+    p.press.charts.last = .None
+    if p.opened is .Some(row) { forget(mut p, row) }
+    let _ = settled(mut p)
+}
+
+priv const TWO: str = "```mermaid\ngraph TD\nA --> B\n```"
+
+test "a drawing stands in the place of its code, and over it once the caret is there" {
+    provide { Desk } {
+        let p = page_with("^a\n\n$TWO\n\nb")
+        let at = seen_drawings(p)[0]
+        assert at.h > 100.0 && at.w == 536.0 && !words_seen(p, 5).contains("A --> B")
+        happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, 100.0, at.y + 20.0)
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, 100.0, at.y + 20.0)
+        assert shown_note(p) == "a\n\n```mermaid\n^graph TD\nA --> B\n```\n\nb"
+        let .Some(caret) = p.marks.caret else { return assert false }
+        assert words_seen(p, 5).contains("A --> B") && seen_drawings(p)[0].y > caret.y + 40.0
+        strike(mut p, "up")
+        assert shown_note(p).starts_with("a^") && !words_seen(p, 5).contains("A --> B")
+        strike(mut p, "down")
+        assert shown_note(p).contains("```mermaid\n^graph TD")
+    }
+}
+
+test "a drawing stays as it was while what is typed is wrong, and the page says why" {
+    provide { Desk } {
+        let p = page_with("```mermaid\ngraph TD\nA --> B^\n```\n\nb")
+        let high = seen_drawings(p)[0].h
+        for letter in ["enter", "B", " ", "-", "-", ">", " "] { strike(mut p, letter) }
+        assert words_seen(p, 12).contains("it cannot be drawn") && seen_drawings(p).len() == 1 && seen_drawings(p)[0].h == high
+        strike(mut p, "C")
+        assert !words_seen(p, 12).contains("it cannot be drawn") && seen_drawings(p)[0].h > high
+        p.replace("```mermaid\nnothing of that kind\n```\n\nb")
+        p.select(Selection.at(15))
+        let _ = settled(mut p)
+        assert seen_drawings(p).is_empty() && words_seen(p, 12).contains("it cannot be drawn")
+        p.select(Selection.at(p.text().len()))
+        let _ = settled(mut p)
+        assert words_seen(p, 12).contains("it cannot be drawn") && words_seen(p, 12).contains("nothing of that kind")
+    }
+}
+
+test "a note that is only read shows its drawings, and a press on a shape follows its link" {
+    provide { Desk } {
+        let p = page_with("a\n\n```mermaid\ngraph TD\nA[\"[[One|1]]\"] --> B\n```")
+        p.set_mode(.Read)
+        let _ = settled(mut p)
+        let .Some(sheet) = p.leaves[row_of(p, 5)].sheet else { return assert false }
+        let spot = sheet.spots[0].at.offset(text_left(p), row_top(p, row_of(p, 5)))
+        let (x, y) = (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0)
+        for mods in [ui.Mods {}, ui.Mods { cmd: true }] {
+            happens(mut p, .Down { button: .Left, clicks: 1 }, mods, x, y)
+            happens(mut p, .Up { button: .Left }, mods, x, y)
+            assert p.errands() == [.Follow { form: .Wiki, target: "One", beside: mods.cmd }]
+        }
+    }
+}
+
+test "a drawing is copied as code, and goes with what is carried" {
+    provide { Desk } {
+        let p = page_with("^a\n\n$TWO\n\nb")
+        strike(mut p, "ctrl-a")
+        assert p.marks.selected.any({ one => one.at.h > 100.0 })
+        strike(mut p, "ctrl-c")
+        assert Clipboard.read() == .Some("a\n\n$TWO\n\nb")
+    }
+}
+
+test "another theme draws again what shows, and moves nothing" {
+    provide { Desk, ui.WindowHost } {
+        let p = page_on("^a\n\n$TWO\n\nb\n\n```mermaid\npie\n```")
+        let (dark, light) = (focus.view.drawing.look_of(focus.kit.Mode.Dark.tokens()), focus.view.drawing.look_of(focus.kit.Mode.Light.tokens()))
+        let _ = settle_with(mut p)
+        assert p.drawings_wait(dark)
+        p.lay_drawings(0, dark) { _, _ => "no" }
+        assert !p.drawings_wait(dark) && settle_with(mut p).picture == .Changed
+        let at = seen_drawings(p)
+        assert at.len() == 1 && words_seen(p, p.text().len()).contains("no")
+        assert p.drawings_wait(light)
+        p.lay_drawings(0, light) { _, _ => "no" }
+        assert !p.drawings_wait(light) && p.drawn.is_empty() && settle_with(mut p).picture == .Changed && seen_drawings(p) == at
+    }
+}
+
+test "what was typed in a drawing is not kept for ever" {
+    provide { Desk } {
+        let p = page_with("```mermaid\ngraph TD\nA --> B^\n```\n\nb")
+        for i in 0..200 {
+            p.take(event_of(.Text { text: "${i % 10}" }, ui.Mods {}, 0.0, 0.0))
+            let _ = settled(mut p)
+            give_back_drawings(mut p)
+            assert p.press.charts.shelf.all.len() < UNDRAWN_KEPT + 8
+        }
+        assert seen_drawings(p).len() == 1
+    }
+}
+
+priv const TEN: [str; 10] = [
+    "graph TD\nA --> B", "sequenceDiagram\nA->>B: x", "stateDiagram-v2\nA --> B", "classDiagram\nA <|-- B", "erDiagram\nA ||--o{ B : x", "gantt\nA : 2024-01-01, 3d", "pie\n\"a\" : 1", "mindmap\n  a\n    b", "timeline\n1 : a", "graph LR\nC --> D",
+]
+
+priv fn drawn_by_a_letter(marked: str) -> u64 needs { Ruler, Clipboard } {
+    let p = page_with(marked)
+    p.take(stroke_named("x"))
+    let _ = settle_with(mut p)
+    p.press.charts.shelf.all.count { one => one.state is .Unknown && !one.source.is_empty() }
+}
+
+test "a letter draws again the drawing where it is typed, and no other" {
+    provide { Desk } {
+        let all = std.text.join(["```mermaid\n$source\n```" for source in TEN], "\n\n")
+        assert drawn_by_a_letter("words^\n\n$all\n\nend") == 0
+        for source in TEN { assert drawn_by_a_letter("words\n\n${all.replace("$source\n", "$source^\n")}\n\nend") == 1 }
+    }
+}

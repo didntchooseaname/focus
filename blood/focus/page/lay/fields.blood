@@ -1,0 +1,258 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+priv struct Field {
+    priv from: u32
+    priv to: u32
+    priv lead: u32 = 0
+    priv kind: FieldKind
+    priv open: u32
+    priv close: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum FieldKind {
+    Words
+    Raw
+    Language
+    Cell
+    Blank { rank: u32 }
+    Silent
+    Source
+}
+
+@derive(Copy, Eq, Show)
+priv enum Side { Left, Right }
+
+priv fn other(side: Side) -> Side { if side == .Left { .Right } else { .Left } }
+
+priv const ANY_LEAD: u32 = std.u32.MAX
+
+priv fn place_of(f: Field) -> focus.md.Place { focus.md.Place { start: f.from, end: f.to } }
+
+priv fn is_near(f: Field, at: u32) -> bool { at >= f.from && at <= f.to }
+
+priv struct FieldWalk { priv fields: Vec<Field> }
+
+priv fn fields_of(part: focus.md.Part, text: str, next: u64) -> Vec<Field> {
+    let w = FieldWalk { fields: [] }
+    walk_blocks(mut w, part, text, part.roots())
+    walk_lines(mut w, text, next)
+    w.fields
+}
+
+priv fn head_fields(text: str, properties: Option<focus.md.Properties>, next: u64) -> Vec<Field> {
+    let w = FieldWalk { fields: [] }
+    if properties is .Some(p) {
+        let end = std.num.min(p.whole.end, text.len())
+        let to = if end > 0 && text.byte(end - 1) == '\n' { before_return(text, 0, end - 1) } else { end }
+        let from = p.whole.start
+        let (first, last) = between_lines(text, from, to, 0) ?? (std.num.min(from + 3, to), std.num.min(from + 3, to))
+        w.fields.push(Field { from: first.to_u32(), to: last.to_u32(), kind: .Raw, open: from.to_u32(), close: to.to_u32() })
+    }
+    let rank: u32 = if next > text.len() { 1 } else { 0 }
+    let count = w.fields.len()
+    walk_lines_from(mut w, text, next, rank)
+    if w.fields.len() == count && rank == 1 { w.fields.push(gap_at(text.len(), text.len(), 2)) }
+    w.fields
+}
+
+priv fn bare_fields(text: str, next: u64) -> Vec<Field> {
+    let end = text.trim_end_view().len().to_u32()
+    let w = FieldWalk { fields: [Field { from: 0, to: end, kind: .Raw, open: 0, close: end }] }
+    walk_lines(mut w, text, next)
+    w.fields
+}
+
+priv fn next_line(w: FieldWalk, text: str) -> u64 {
+    let count = w.fields.len()
+    if count > 0 { return line_end(text, w.fields[count - 1].close.to_u64()) + 1 }
+    if text.starts_with("\u{feff}") { 3 } else { 0 }
+}
+
+priv fn line_end(text: str, at: u64) -> u64 { text.find_byte_in(at, text.len(), '\n') }
+
+priv fn line_start(text: str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    start
+}
+
+priv fn before_return(text: str, start: u64, end: u64) -> u64 {
+    if end > start && text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn after_lead(text: str, at: u64, lead: u32) -> u64 {
+    let end = std.num.min(text.len() - at, lead.to_u64()) + at
+    let start = at
+    while start < end && is_lead(text.byte(start)) { start += 1 }
+    start
+}
+
+priv fn is_lead(c: u8) -> bool { c == ' ' || c == '\t' || c == '>' }
+
+priv fn walk_lines(mut w: FieldWalk, text: str, to: u64) { walk_lines_from(mut w, text, to, 0) }
+
+priv fn walk_lines_from(mut w: FieldWalk, text: str, to: u64, count: u32) {
+    let start = next_line(w, text)
+    let rank = count
+    while start < to && start <= text.len() {
+        let end = line_end(text, start)
+        if end >= to { return }
+        let last = before_return(text, start, end)
+        let from = std.num.min(after_lead(text, start, ANY_LEAD), last)
+        rank = if from == last { rank + 1 } else { 0 }
+        w.fields.push(gap_at(from, last, rank))
+        start = end + 1
+    }
+}
+
+priv fn gap_at(from: u64, to: u64, rank: u32) -> Field {
+    Field { from: from.to_u32(), to: to.to_u32(), kind: if rank > 0 { .Blank { rank } } else { .Silent }, open: from.to_u32(), close: to.to_u32() }
+}
+
+priv fn add_field(mut w: FieldWalk, text: str, from: u64, to: u64, lead: u32, kind: FieldKind) {
+    walk_lines(mut w, text, from)
+    let end = std.num.max(from, to).to_u32()
+    w.fields.push(Field { from: from.to_u32(), to: end, lead, kind, open: from.to_u32(), close: end })
+}
+
+priv fn block_end(text: str, place: focus.md.Place) -> u64 {
+    let end = place.end.to_u64()
+    if end > place.start.to_u64() && text.byte(end - 1) == '\n' { return before_return(text, 0, end - 1) }
+    before_return(text, end, line_end(text, end))
+}
+
+priv fn walk_blocks(mut w: FieldWalk, part: focus.md.Part, text: str, blocks: [focus.md.Block]) {
+    for block in blocks { walk_block(mut w, part, text, block) }
+}
+
+priv fn walk_block(mut w: FieldWalk, part: focus.md.Part, text: str, block: focus.md.Block) {
+    let from = block.place.start.to_u64()
+    match block.kind {
+        .Heading { .. } | .Paragraph(_) => add_field(mut w, text, from, block_end(text, block.place), ANY_LEAD, .Words)
+        .Image { .. } if is_written(text, block.place) => add_field(mut w, text, from, block_end(text, block.place), ANY_LEAD, .Words)
+        .List { items: inside, .. } => walk_blocks(mut w, part, text, part.blocks(inside))
+        .Item { marker, inside, .. } if inside.is_empty() => add_line(mut w, text, marker.end.to_u64())
+        .Quote(inside) if inside.is_empty() => add_line(mut w, text, after_lead(text, from, ANY_LEAD))
+        .Callout { marker, inside, .. } => {
+            add_line(mut w, text, marker.start.to_u64())
+            walk_blocks(mut w, part, text, part.blocks(inside))
+        }
+        .Item { inside, .. } | .Quote(inside) => walk_blocks(mut w, part, text, part.blocks(inside))
+        .Footnote { inside, .. } if !inside.is_empty() => walk_blocks(mut w, part, text, part.blocks(inside))
+        .Table(rows) => {
+            walk_lines(mut w, text, from)
+            let whole = focus.md.Place { start: block.place.start, end: block_end(text, block.place).to_u32() }
+            for row in part.blocks(rows) { if row.kind is .Row(cells) { walk_cells(mut w, part, text, cells, whole) } }
+        }
+        _ => {
+            let lead = (from - line_start(text, from)).to_u32()
+            let end = block_end(text, block.place)
+            if block.kind is .Code { .. } && is_fence(text[from..end]) { return add_code_fields(mut w, text, from, end, lead) }
+            if block.kind is .Math(_) && text[from..end].starts_with("$$$$") { return add_formula(mut w, text, from, end, lead) }
+            add_field(mut w, text, from, end, lead, .Raw)
+        }
+    }
+}
+
+priv fn add_code_fields(mut w: FieldWalk, text: str, from: u64, end: u64, lead: u32) {
+    walk_lines(mut w, text, from)
+    let (open, close): (u32, u32) = (from.to_u32(), end.to_u32())
+    let name = fence_marks(text, from)
+    let first = std.num.min(line_end(text, from), end)
+    w.fields.push(Field { from: name.to_u32(), to: before_return(text, name, first).to_u32(), kind: .Language, open, close })
+    let inside = between_lines(text, from, end, lead)
+    if inside is .Some((start, to)) { w.fields.push(Field { from: start.to_u32(), to: to.to_u32(), lead, kind: .Raw, open, close }) }
+}
+
+priv fn add_formula(mut w: FieldWalk, text: str, from: u64, end: u64, lead: u32) {
+    walk_lines(mut w, text, from)
+    let to = if end >= from + 4 && text[..end].ends_with("$$$$") { end - 2 } else { end }
+    let is_apart = text[from + 2..std.num.min(line_end(text, from), to)].trim_view() == ""
+    let lines: Option<(u64, u64)> = if is_apart { between_lines(text, from, end, lead) } else { .None }
+    let (start, last) = lines ?? (from + 2, to)
+    w.fields.push(Field { from: start.to_u32(), to: std.num.max(start, last).to_u32(), lead, kind: .Raw, open: from.to_u32(), close: end.to_u32() })
+}
+
+priv fn between_lines(text: str, from: u64, end: u64, lead: u32) -> Option<(u64, u64)> {
+    let next = line_end(text, from) + 1
+    if next > end { return .None }
+    let foot = line_start(text, end)
+    let last = if closes(text, from, std.num.min(after_lead(text, foot, lead), end), end) { foot } else { end + 1 }
+    if last <= next { return .None }
+    let to = before_return(text, next, last - 1)
+    .Some((std.num.min(after_lead(text, next, lead), to), to))
+}
+
+priv fn fence_marks(text: str, from: u64) -> u64 {
+    let sign = text.byte(from)
+    text.skip_bytes(from) { b => b == sign }
+}
+
+priv fn closes(text: str, from: u64, at: u64, end: u64) -> bool {
+    if at >= end || text.byte(at) != text.byte(from) { return text[at..end] == "..." && text.byte(from) == '-' }
+    let marks = fence_marks(text, at)
+    marks - at >= fence_marks(text, from) - from && text[marks..end].trim_view() == ""
+}
+
+priv fn add_line(mut w: FieldWalk, text: str, from: u64) {
+    let end = line_end(text, from)
+    add_field(mut w, text, from, before_return(text, from, end), ANY_LEAD, .Words)
+}
+
+priv fn walk_cells(mut w: FieldWalk, part: focus.md.Part, text: str, cells: focus.md.Blocks, table: focus.md.Place) {
+    for cell in part.blocks(cells) {
+        let end = cell.place.end.to_u64()
+        let pipe = text.skip_bytes(end) { c => c == ' ' }
+        let to = if pipe > end { pipe - 1 } else { end }
+        w.fields.push(Field { from: cell.place.start, to: to.to_u32(), kind: .Cell, open: table.start, close: table.end })
+    }
+}
+
+priv fn field_at(fields: [Field], at: u32) -> Option<u64> {
+    let after = std.slice.partition_point(fields) { f => f.from <= at }
+    if after > 0 && is_near(fields[after - 1], at) { .Some(after - 1) } else { .None }
+}
+
+priv fn rest(fields: [Field], text: str, at: u32, side: Side) -> Option<u32> {
+    if field_at(fields, at) is .Some(i) && !is_parting(fields[i]) { return .Some(rest_in(fields[i], text, at, side)) }
+    let after = std.slice.partition_point(fields) { f => f.from <= at }
+    match side {
+        .Right => {
+            for i in after..fields.len() { if !is_parting(fields[i]) { return .Some(fields[i].from) } }
+        }
+        .Left => {
+            for i in 0..after {
+                let field = fields[after - 1 - i]
+                if !is_parting(field) { return .Some(field.to) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_marks(f: Field, side: Side) -> bool { if side == .Left { f.open < f.from } else { f.close > f.to } }
+
+priv fn is_block(f: Field) -> bool { f.kind is .Raw | .Language | .Cell }
+
+priv fn is_parting(f: Field) -> bool { f.kind is .Blank { rank: 1 } }
+
+priv fn rest_in(f: Field, text: str, at: u32, side: Side) -> u32 {
+    if f.kind == .Cell && is_in_pipe(text, at.to_u64()) { return if side == .Right { at + 1 } else { at - 1 } }
+    let start = line_start(text, at.to_u64())
+    if start <= f.from.to_u64() { return at }
+    let from = std.num.min(after_lead(text, start, f.lead), line_end(text, start)).to_u32()
+    if at >= from { return at }
+    match side {
+        .Right => from
+        .Left => before_return(text, f.from.to_u64(), start - 1).to_u32()
+    }
+}
+
+priv fn is_in_pipe(text: str, at: u64) -> bool {
+    if at == 0 || at >= text.len() || text.byte(at) != '|' || text.byte(at - 1) != '\\' { return false }
+    let from = at - 1
+    while from > 0 && text.byte(from - 1) == '\\' { from -= 1 }
+    (at - from) % 2 == 1
+}

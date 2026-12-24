@@ -1,0 +1,176 @@
+namespace focus.page
+
+priv fn seen_formulas(p: Page) -> Vec<(ui.Rect, f32)> {
+    let out: Vec<(ui.Rect, f32)> = []
+    let shown = p.rows.shown()
+    for row in shown.first..shown.end {
+        if p.leaves[row].sheet is .Some(sheet) { for one in sheet.formulas { out.push((one.at.offset(text_left(p), row_top(p, row)), one.scale)) } }
+    }
+    out
+}
+
+priv fn words_seen(p: Page, at: u64) -> Vec<str> {
+    let .Some(sheet) = p.leaves[row_of(p, at)].sheet else { return [] }
+    [sheet.text[run.from.to_u64()..run.to.to_u64()].clone() for run in sheet.runs if run.from < run.to]
+}
+
+test "a formula stands on the line of the words around it" {
+    provide { Desk } {
+        let p = page_with("^z\n\nab $$x$$ cd $$\\frac{a}{b}$$ ef")
+        let .Some(sheet) = p.leaves[row_of(p, 4)].sheet else { return assert false }
+        assert sheet.formulas.len() == 2 && sheet.formulas[0].baseline == sheet.formulas[1].baseline
+        let plain = page_with("^z\n\nab x cd ef")
+        let .Some(low) = plain.leaves[row_of(plain, 4)].sheet else { return assert false }
+        let one = page_with("^z\n\nab $$x$$ cd ef")
+        let .Some(same) = one.leaves[row_of(one, 4)].sheet else { return assert false }
+        assert std.f32.abs(same.height - low.height) < 0.1
+        assert sheet.height > low.height + 10.0 && sheet.runs[0].y > low.runs[0].y + 5.0
+        assert words_seen(p, 4) == ["ab ", " cd ", " ef"]
+    }
+}
+
+test "a formula on its own lines is in the middle, and one that is too wide is smaller" {
+    let long = std.text.repeat("x", 100)
+    for (text, w, scale) in [("$$$$\nabcd\n$$$$", 32.0f32, 1.0f32), ("$$$$\n$long\n$$$$", 536.0, 0.67), ("$long $$x$$ $long", 8.0, 1.0)] {
+        provide { Desk } {
+            let seen = seen_formulas(page_with("^z\n\n$text\n"))
+            assert seen.len() == 1 && std.f32.abs(seen[0].0.w - w) < 1.0 && std.f32.abs(seen[0].1 - scale) < 0.01
+            if !text.starts_with("$long") { assert std.f32.abs(seen[0].0.x + seen[0].0.w / 2.0 - 300.0) < 1.0 }
+        }
+    }
+}
+
+test "a formula that is written shows as it is written, with what it gives under it" {
+    provide { Desk } {
+        let p = page_with("a $$x^^2$$ b $$y$$ c\n\nd")
+        assert seen_formulas(p).is_empty()
+        let .Some(mark) = p.marks.formula else { return assert false }
+        assert p.press.story.equations.all[mark.number.to_u64()].tex == "x^2"
+        let .Some(caret) = p.marks.line else { return }
+        assert mark.at.x < caret.at.x && std.f32.abs(mark.at.y - caret.at.y) < 1.0
+        strike(mut p, "3")
+        let .Some(now) = p.marks.formula else { return }
+        assert p.press.story.equations.all[now.number.to_u64()].tex == "x3^2"
+        for _ in 0..3 { strike(mut p, "right") }
+        assert p.marks.formula is .None && p.text() == "a $$x3^2$$ b $$y$$ c\n\nd"
+        strike(mut p, "ctrl-end")
+        assert seen_formulas(p).len() == 2 && p.marks.formula is .None
+    }
+}
+
+test "nothing shows under a formula in a note that is only read" {
+    provide { Desk } {
+        let p = page_with("a $$x^$$ b")
+        p.set_mode(.Read)
+        let _ = settled(mut p)
+        assert p.marks.formula is .None && seen_formulas(p).len() == 1
+    }
+}
+
+test "a formula with its own lines stays under what writes it" {
+    provide { Desk } {
+        let p = page_with("$$$$\nx^\n$$$$\n\na")
+        let seen = seen_formulas(p)
+        let .Some(caret) = p.marks.caret else { return assert false }
+        assert seen.len() == 1 && seen[0].0.y > caret.y + caret.h && p.marks.formula is .None
+        strike(mut p, "?")
+        assert seen_formulas(p).is_empty() && words_seen(p, 3).contains("a ? cannot be there")
+        strike(mut p, "back")
+        assert seen_formulas(p).len() == 1 && !words_seen(p, 3).contains("a ? cannot be there")
+    }
+}
+
+test "a formula that is wrong shows what writes it, and says so" {
+    provide { Desk } {
+        let p = page_with("^z\n\na $$b?$$ c\n\n$$$$\nd?\n$$$$")
+        assert seen_formulas(p).is_empty()
+        assert words_seen(p, 4) == ["a ", focus.kit.Icon.Alert.glyph().clone(), "\u{a0}", "b?", " c"]
+        assert words_seen(p, 14).contains("d?") && words_seen(p, 14).contains("a ? cannot be there")
+        p.select(Selection.at(6))
+        let _ = settled(mut p)
+        assert p.marks.formula is .Some(_)
+    }
+}
+
+test "a formula is selected and copied with its marks" {
+    provide { Desk } {
+        let p = page_with("^a $$x$$ b\n\n$$$$\ny\n$$$$\n\nc")
+        strike(mut p, "ctrl-a")
+        assert p.marks.selected.len() >= 4
+        strike(mut p, "ctrl-c")
+        assert Clipboard.read() == .Some("a $$x$$ b\n\n$$$$\ny\n$$$$\n\nc")
+    }
+}
+
+test "a press on a formula goes to what writes it" {
+    provide { Desk } {
+        let p = page_with("^z\n\na $$abcd$$ b")
+        let at = seen_formulas(p)[0].0
+        happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, at.x + at.w * 0.8, at.y + at.h / 2.0)
+        happens(mut p, .Up { button: .Left }, ui.Mods {}, at.x + at.w * 0.8, at.y + at.h / 2.0)
+        assert shown_note(p) == "z\n\na $$abcd^$$ b" && p.marks.formula is .Some(_)
+    }
+}
+
+test "what was typed in a formula is not kept for ever" {
+    provide { Desk } {
+        let p = page_with("a $$^$$ b\n\n$$c$$\n\n$$d$$\n\ne")
+        for i in 0..1_000 {
+            p.take(event_of(.Text { text: "${i % 10}" }, ui.Mods {}, 0.0, 0.0))
+            let _ = settled(mut p)
+            if i % 40 == 39 { for _ in 0..40 { strike(mut p, "back") } }
+            give_back_formulas(mut p)
+            assert p.press.story.equations.all.len() < UNSAID_KEPT + 8
+        }
+        strike(mut p, "ctrl-end")
+        assert seen_formulas(p).len() == 2
+    }
+}
+
+priv fn laid_count(p: Page) -> u64 { p.press.story.equations.all.count { one => one.state is .Laid(_) } }
+
+test "the letters of formulas that are far are given back, and come again" {
+    provide { Desk, std.sys.Host } {
+        let face = focus.view.formula.MathFace.read(std.sys.Fs.read("../assets/fonts/STIXTwoMath-Regular.ttf")?)?
+        let text = "^a\n\n"
+        for i in 0..400 { text = "$text$$x_{$i}$$ and more\n\n" }
+        let p = page_on(text)
+        let _ = settle_with(mut p)
+        let rounds: u64 = 0
+        while p.formulas_wait() {
+            p.lay_formulas(face) { _, _ => "wrong" }
+            let _ = settle_with(mut p)
+            let _ = measure_with(mut p, 50)
+            rounds += 1
+            assert rounds < 200
+        }
+        assert p.press.story.equations.all.count({ one => one.state is .Unknown }) == 0 && laid_count(p) <= FAR_KEPT + 60
+        for _ in 0..20 {
+            p.scroll(700.0)
+            let _ = settle_with(mut p)
+            if p.formulas_wait() { p.lay_formulas(face) { _, _ => "wrong" } }
+            assert settle_with(mut p).text == .Same && laid_count(p) <= FAR_KEPT + 60
+            for number in formulas_near(p) { assert p.press.story.equations.all[number.to_u64()].state is .Laid(_) }
+        }
+    }
+}
+
+test "a formula that names another by its label follows its number" {
+    provide { Desk, std.sys.Host } {
+        let face = focus.view.formula.MathFace.read(std.sys.Fs.read("../assets/fonts/STIXTwoMath-Regular.ttf")?)?
+        let p = page_on("^z\n\n$$$$a \\tag{1} \\label{one}$$$$\n\nas $$\\eqref{one}$$ says\n")
+        let widths: Vec<f32> = []
+        for _ in 0..2 {
+            for _ in 0..8 {
+                let _ = settle_with(mut p)
+                if p.formulas_wait() { p.lay_formulas(face) { _, _ => "wrong" } }
+            }
+            for one in p.press.story.equations.all { if focus.tex.refers(one.tex) && one.state is .Laid(formula) { widths.push(focus.view.formula.size_of(formula).w) } }
+            let at = p.text().find("\\tag{1")? + 6
+            p.select(Selection.at(at))
+            strike(mut p, "2345")
+            p.select(Selection.at(0))
+        }
+        assert widths.len() == 2 && widths[1] > widths[0] + 15.0
+    }
+}

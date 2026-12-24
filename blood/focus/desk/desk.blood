@@ -1,0 +1,233 @@
+namespace focus.desk
+
+pub struct Opening {
+    pub root: str
+    pub options: focus.core.VaultOptions
+    pub history: Option<Versions> = .None
+}
+
+@derive(Eq, Show)
+pub struct Versions {
+    pub folder: str
+    pub config: focus.history.Config
+}
+
+pub enum Order {
+    Open(Opening)
+    Save(Writing)
+    Keep { note: focus.core.NoteId, text: str }
+    Act(Act)
+    Scan
+    Follow { options: focus.core.VaultOptions, history: Option<Versions> }
+    EmptyHistory
+    WeighHistory
+}
+
+@derive(Eq, Show)
+pub struct Writing {
+    pub note: focus.core.NoteId
+    pub change: focus.core.TextChange
+    pub kind: focus.history.Kind = .Edit
+}
+
+pub enum News {
+    Opened(focus.core.Reader)
+    Obsidian(focus.core.ObsidianConfig)
+    NotOpened { root: str, why: focus.core.VaultError }
+    Changed(focus.core.Change)
+    Scanned { unreadable: Vec<str>, recovered: Vec<focus.core.Recovered> }
+    Read { note: focus.core.NoteId, text: Result<str, focus.core.VaultError> }
+    Saved { writing: Writing, outcome: Result<focus.core.Saved, focus.core.VaultError> }
+    Kept { note: focus.core.NoteId, text: str, outcome: Result<focus.core.InVersions, focus.core.VaultError> }
+    Going(focus.core.Steps)
+    Copying(focus.core.ImportProgress)
+    Ended
+    Unfinished(Vec<focus.core.Unfinished>)
+    Acted { act: Act, outcome: Result<Acted, focus.core.VaultError> }
+    NoHistory(std.sys.IoError)
+    HistoryEmptied(Result<focus.history.PruneReport, std.sys.IoError>)
+    HistoryTakes(u64)
+    NoCache(focus.core.VaultError)
+    Unwatched(focus.core.VaultError)
+}
+
+priv linear enum Job {
+    Ask(Order)
+    Plea(Plea)
+    Touched { term: u64, touched: focus.core.Touched }
+    Looked { term: u64, extent: Extent, scan: focus.core.Scan }
+    Carried
+}
+
+@derive(Copy, Eq)
+priv enum Extent { Whole, Part }
+
+priv linear enum Errand {
+    Look { term: u64, turn: u64, extent: Extent, scan: focus.core.Scan }
+    Cache(focus.core.Reader)
+    Tend { term: u64, history: focus.history.History, care: Care }
+}
+
+@derive(Copy, Eq)
+priv enum Care {
+    Empty
+    Weigh
+    Shorten
+}
+
+priv struct Reading {
+    priv term: u64
+    priv reader: focus.core.Reader
+    priv note: focus.core.NoteId
+}
+
+priv linear struct Watch {
+    priv term: u64
+    priv turn: u64
+    priv watcher: focus.core.Watcher
+}
+
+pub struct Desk {
+    priv jobs: std.sync.Channel<Job>
+    priv errands: std.sync.Channel<Errand>
+    priv readings: std.sync.Channel<Reading>
+    priv watches: std.sync.Channel<Watch>
+    priv loads: std.sync.Channel<Load>
+    priv carried: std.sync.Channel<Load>
+    priv news: std.sync.Channel<News>
+    priv bell: focus.wire.Bell
+    priv term: std.sync.Atomic<u64>
+    priv turn: std.sync.Atomic<u64>
+    priv halted: std.sync.Atomic<bool>
+    priv unloaded: std.sync.Atomic<bool>
+    priv done: std.sync.WaitFlag
+}
+
+pub fn Desk.new() -> Desk needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Desk {
+        bell: focus.wire.Bell.new()?
+        jobs: std.sync.Channel.new(0)
+        errands: std.sync.Channel.new(0)
+        readings: std.sync.Channel.new(0)
+        watches: std.sync.Channel.new(0)
+        loads: std.sync.Channel.new(0)
+        carried: std.sync.Channel.new(0)
+        news: std.sync.Channel.new(0)
+        term: std.sync.Atomic.new(0u64)
+        turn: std.sync.Atomic.new(0u64)
+        halted: std.sync.Atomic.new(false)
+        unloaded: std.sync.Atomic.new(false)
+        done: std.sync.WaitFlag.new()
+    }
+}
+
+pub fn Desk.release(move d: Desk) needs { std.os.Libc, std.sys.Fs } {
+    let Desk { jobs, errands, readings, watches, loads, carried, news, bell, done, .. } = move d
+    jobs.close_drain { move job => drop_job(job) }
+    errands.close_drain { move errand => drop_errand(errand) }
+    readings.close_drain { move reading => drop_reading(reading) }
+    for watch in move watches.into_vec() { drop_watch(watch) }
+    loads.close_drain { move load => drop_load(load) }
+    carried.close_drain { move load => drop_load(load) }
+    news.close_drain { move told => told.release() }
+    bell.close()
+    done.close()
+}
+
+pub fn Desk.work<R: ?Discard>(d: Desk, body: () -> R from { body } fails E) -> R
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails E {
+    scope {
+        let hands = fork { d.serve() }
+        defer {
+            d.close()
+            hands.join_ok()
+        }
+        body()?
+    }
+}
+
+pub fn Desk.serve(d: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let scout = fork { scout(d) }
+        let clerk = fork { read_notes(d) }
+        let sentry = fork { watch_disk(d) }
+        let carrier = fork { carry(d) }
+        defer {
+            scout.join_ok()
+            clerk.join_ok()
+            sentry.join_ok()
+            carrier.join_ok()
+        }
+        keep(d)
+    }
+}
+
+pub fn Desk.close(d: Desk) { d.jobs.close() }
+
+pub fn Desk.descriptor(d: Desk) -> i32 { d.bell.descriptor() }
+
+pub fn Desk.ask(d: Desk, move order: Order) { hand(d.jobs, .Ask(move order), { move job => drop_job(job) }) }
+
+pub fn Desk.halt(d: Desk) {
+    d.halted.store(true, .Release)
+    d.unloaded.store(true, .Release)
+}
+
+pub fn Desk.read(d: Desk, reader: focus.core.Reader, note: focus.core.NoteId) {
+    hand(d.readings, Reading { term: d.term.load(.Acquire), reader: reader.share(), note }, { move reading => drop_reading(reading) })
+}
+
+pub fn Desk.news(d: Desk) -> Vec<News> needs { std.os.Libc } {
+    d.bell.answer()
+    let out: Vec<News> = []
+    while d.news.try_recv() is .Ok(told) { out.push(move told) }
+    out
+}
+
+pub fn Desk.finish(d: Desk, wait: std.time.Duration) -> bool {
+    d.jobs.close()
+    d.done.wait_timeout(std.num.max(wait.ns, 0).to_u64())
+}
+
+priv fn tell(desk: Desk, move told: News) needs { std.os.Libc } {
+    hand(desk.news, told, { move news => news.release() })
+    desk.bell.ring()
+}
+
+priv fn is_term(desk: Desk, term: u64) -> bool { desk.term.load(.Acquire) == term }
+priv fn is_turn(desk: Desk, turn: u64) -> bool { desk.turn.load(.Acquire) == turn }
+
+priv fn hand<T: ?Discard + std.Portable>(to: std.sync.Channel<T>, move item: T, drop: (move T) -> () from {}) {
+    match move to.try_send(item) {
+        .Ok(_) => ()
+        .Err(.Full { item: back } | .Closed { item: back }) => drop(back)
+    }
+}
+
+priv fn drop_job(move job: Job) {
+    match move job {
+        .Looked { scan, .. } => scan.release()
+        .Plea(plea) => refuse(plea)
+        .Ask(_) | .Touched { .. } | .Carried => ()
+    }
+}
+
+priv fn drop_errand(move errand: Errand) {
+    match move errand {
+        .Look { scan, .. } => scan.release()
+        .Cache(reader) => reader.release()
+        .Tend { .. } => ()
+    }
+}
+
+priv fn drop_watch(move watch: Watch) needs { std.sys.Fs } {
+    let Watch { watcher, .. } = move watch
+    watcher.close()
+}
+
+priv fn drop_reading(move reading: Reading) {
+    let Reading { reader, .. } = move reading
+    reader.release()
+}
+
+pub fn News.release(move news: News) { if move news is .Opened(reader) { reader.release() } }

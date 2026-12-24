@@ -1,0 +1,144 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+pub enum LineShape {
+    Heading
+    Bullets
+    Numbers
+    Tasks
+    Quote
+}
+
+@derive(Eq, Show)
+priv struct Remake {
+    priv span: focus.md.Span
+    priv text: str
+    priv after: Selection
+}
+
+pub fn Page.shape(mut p: Page, shape: LineShape) {
+    give_up(mut p)
+    if !p.can_shape() { return }
+    let what = reshaped(p.draft.text(), p.draft.selection, shape)
+    put(mut p, what.span, what.text, what.after, .Other, 0)
+}
+
+pub fn Page.can_shape(p: Page) -> bool {
+    if p.mode == .Read || !p.hand.is_there { return false }
+    if field_meant(p, p.draft.selection.span().start) is .Some(field) { !is_block(field) } else { true }
+}
+
+priv fn reshaped(text: str, selection: Selection, shape: LineShape) -> Remake {
+    let span = selection.span()
+    let last = if !selection.is_empty() && text.byte(span.end - 1) == '\n' { span.end - 1 } else { span.end }
+    let (from, to) = (line_start(text, span.start), line_end(text, last))
+    let part: str = text[from..to].clone()
+    let lines = lines_of(part)
+    let (out, after) = ("", selection)
+    let count: u64 = 0
+    let mark = mark_for(part, lines, shape)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if i > 0 { out.push(part[lines[i - 1].to..line.from]) }
+        if is_blank_line(line) && lines.len() > 1 {
+            out.push(part[line.from..line.to])
+            continue
+        }
+        count += 1
+        let words = words_of(part, line, shape)
+        let start = from + out.len()
+        out.push(lead_of(part, line, shape, mark, count))
+        let moved = Moved { from: from + line.from, words: from + words, to: from + line.to, start: from + out.len() }
+        if moved.holds(selection.anchor) { after.anchor = std.num.max(moved.place(selection.anchor), start) }
+        if moved.holds(selection.caret) { after.caret = std.num.max(moved.place(selection.caret), start) }
+        out.push(part[words..line.to])
+    }
+    let end = from + out.len()
+    after = Selection { anchor: std.num.min(after.anchor, end), caret: std.num.min(after.caret, end) }
+    Remake { span: focus.md.Span { start: from, end: to }, text: out, after }
+}
+
+@derive(Copy)
+priv struct Moved {
+    priv from: u64
+    priv words: u64
+    priv to: u64
+    priv start: u64
+}
+
+priv fn Moved.holds(m: Moved, at: u64) -> bool { at >= m.from && at <= m.to }
+
+priv fn Moved.place(m: Moved, at: u64) -> u64 { m.start + at - std.num.min(m.words, at) }
+
+@derive(Copy, Eq)
+priv enum Given {
+    Nothing
+    Shape
+    Level(u64)
+}
+
+priv fn mark_for(text: str, lines: [Line], shape: LineShape) -> Given {
+    let all = true
+    for line in lines {
+        if is_blank_line(line) && lines.len() > 1 { continue }
+        if shape == .Heading {
+            let level = level_of(text, line)
+            return if level >= 6 { .Nothing } else { .Level(level + 1) }
+        }
+        if !has_shape(line, shape) { all = false }
+    }
+    if all { .Nothing } else { .Shape }
+}
+
+priv fn has_shape(line: Line, shape: LineShape) -> bool {
+    if shape == .Quote { return line.depth > 0 }
+    let .Some(bullet) = line.bullet else { return false }
+    match shape {
+        .Tasks => bullet.task is .Some(_)
+        .Numbers => bullet.task is .None && bullet.number is .Some(_)
+        _ => bullet.task is .None && bullet.number is .None
+    }
+}
+
+priv fn level_of(text: str, line: Line) -> u64 {
+    let end = std.num.min(text.skip_bytes(line.start) { c => c == '#' }, line.to)
+    let level = end - line.start
+    if level > 6 || (end < line.to && text.byte(end) != ' ') { 0 } else { level }
+}
+
+priv fn words_of(text: str, line: Line, shape: LineShape) -> u64 {
+    if shape == .Quote { return if line.depth > 0 { outer_quote_end(text, line) } else { line.from } }
+    if line.bullet is .Some(b) { return b.words }
+    let level = level_of(text, line)
+    if level == 0 { line.start } else { std.num.min(text.skip_bytes(line.start + level) { c => c == ' ' }, line.to) }
+}
+
+priv fn outer_quote_end(text: str, line: Line) -> u64 {
+    let end = text.find_byte_in(line.from, line.quote, '>') + 1
+    if end < line.quote && text.byte(end) == ' ' { end + 1 } else { end }
+}
+
+priv fn lead_of(text: str, line: Line, shape: LineShape, given: Given, count: u64) -> str {
+    if shape == .Quote {
+        return if given == .Nothing { "" } else if line.depth > 0 { "> ${text[line.from..outer_quote_end(text, line)]}" } else { "> " }
+    }
+    let quote: view str = text[line.from..line.quote]
+    if given is .Level(level) { return "$quote${"#".repeat(level)} " }
+    let indent: view str = text[line.from..line.start]
+    if given == .Nothing { return if shape == .Heading { quote.to_owned() } else { indent.to_owned() } }
+    match shape {
+        .Tasks => "$indent- [ ] "
+        .Numbers => "$indent$count. "
+        _ => "$indent- "
+    }
+}
+
+pub fn Page.link(mut p: Page) {
+    give_up(mut p)
+    if !p.can_shape() { return }
+    let span = p.draft.selection.span()
+    let words = p.draft.text()[span.start..span.end].clone()
+    if words.contains("\n") { return }
+    let (text, caret): (str, u64) = if is_address(words) { ("[]($words)", 1) } else if words == "" { ("[]()", 1) } else { ("[$words]()", words.len() + 3) }
+    put(mut p, span, text, Selection.at(span.start + caret), .Other, 0)
+}

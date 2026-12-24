@@ -1,0 +1,196 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+pub struct Selection { pub anchor: u64, pub caret: u64 }
+
+pub fn Selection.at(caret: u64) -> Selection { Selection { anchor: caret, caret } }
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.caret }
+pub fn Selection.span(s: Selection) -> focus.md.Span {
+    focus.md.Span { start: std.num.min(s.anchor, s.caret), end: std.num.max(s.anchor, s.caret) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stroke { Type, Erase, Other }
+
+priv struct Turn {
+    priv at: u64
+    priv removed: str
+    priv added: str
+    priv before: Selection
+    priv after: Selection
+}
+
+priv const PAUSE: std.time.Duration = std.time.seconds(1)
+priv const MOST_TURNS: u64 = 10_000
+priv const MOST_BYTES: u64 = 16_777_216
+
+@derive(Copy)
+pub struct Pace {
+    priv stroke: Stroke
+    priv last_ns: u64
+}
+
+pub struct Draft {
+    priv text: str
+    priv spare: str = ""
+    priv selection: Selection = Selection.at(0)
+    priv past: std.VecDeque<Turn> = std.VecDeque.new()
+    priv future: Vec<Turn> = []
+    priv held: u64 = 0
+    priv stroke: Stroke = .Other
+    priv last_ns: u64 = 0
+}
+
+pub fn Draft.new(move text: str) -> Draft { Draft { text: move text } }
+
+pub fn Draft.text(d: Draft) -> view str from { d } { d.text }
+
+pub fn Draft.select(mut d: Draft, to: Selection) {
+    d.selection = Selection { anchor: edge_near(d.text, to.anchor), caret: edge_near(d.text, to.caret) }
+    d.stroke = .Other
+}
+
+priv fn edge_near(text: str, at: u64) -> u64 { ui.edit_snap(text, 0, text.len(), at) }
+
+pub fn Draft.put_with(mut d: Draft, span: focus.md.Span, text: str, after: Selection, stroke: Stroke, now_ns: u64) -> focus.md.Edit {
+    let turn = Turn { at: span.start, removed: d.text[span.start..span.end].clone(), added: text.clone(), before: d.selection, after }
+    let goes_on = stroke == d.stroke && now_ns - std.num.min(d.last_ns, now_ns) < PAUSE.ns.to_u64()
+    d.splice(span, text)
+    d.selection = after
+    d.stroke = stroke
+    d.last_ns = now_ns
+    d.keep(move turn, if goes_on { stroke } else { .Other })
+    focus.md.Edit { at: span.start, removed: span.len(), added: text.len() }
+}
+
+pub fn Draft.show(mut d: Draft, span: focus.md.Span, text: str, selection: Selection) -> focus.md.Edit {
+    d.splice(span, text)
+    d.selection = selection
+    d.stroke = .Other
+    focus.md.Edit { at: span.start, removed: span.len(), added: text.len() }
+}
+
+pub fn Draft.pace(d: Draft) -> Pace { Pace { stroke: d.stroke, last_ns: d.last_ns } }
+
+pub fn Draft.go_on(mut d: Draft, pace: Pace) {
+    d.stroke = pace.stroke
+    d.last_ns = pace.last_ns
+}
+
+pub fn Draft.keep_since(mut d: Draft, old: str, before: Selection) {
+    let what = put_between(old, d.text, 0)
+    let turn = Turn { at: what.span.start, removed: old[what.span.start..what.span.end].clone(), added: what.text.clone(), before, after: d.selection }
+    d.stroke = .Other
+    d.keep(move turn, .Other)
+}
+
+pub fn Draft.settle_at(mut d: Draft, to: Selection) {
+    d.select(to)
+    let .Some(last) = d.past.pop_back() else { return }
+    let last = move last
+    last.after = d.selection
+    d.past.push_back(move last)
+}
+
+pub fn Draft.forget_past(mut d: Draft) {
+    d.past.clear()
+    d.future.clear()
+    d.held = 0
+    d.stroke = .Other
+}
+
+pub fn Draft.take_past(mut d: Draft, mut from: Draft) {
+    d.past = std.mem.replace(mut from.past, std.VecDeque.new())
+    d.future = std.mem.take(mut from.future)
+    d.held = from.held
+    d.stroke = from.stroke
+    d.last_ns = from.last_ns
+    from.forget_past()
+}
+
+priv fn Draft.keep(mut d: Draft, move turn: Turn, stroke: Stroke) {
+    d.future.clear()
+    d.held += turn.removed.len() + turn.added.len()
+    d.add_turn(move turn, stroke)
+    while d.past.len() > MOST_TURNS || (d.held > MOST_BYTES && d.past.len() > 1) {
+        let .Some(oldest) = d.past.pop_front() else { break }
+        d.held -= oldest.removed.len() + oldest.added.len()
+    }
+}
+
+priv fn Draft.add_turn(mut d: Draft, move turn: Turn, stroke: Stroke) {
+    if d.past.pop_back() is .Some(last) {
+        let last = move last
+        let is_joined = last.join(turn, stroke)
+        d.past.push_back(move last)
+        if is_joined { return }
+    }
+    d.past.push_back(move turn)
+}
+
+priv fn Turn.join(mut last: Turn, turn: Turn, stroke: Stroke) -> bool {
+    if turn.before != last.after { return false }
+    match stroke {
+        .Type if turn.removed.is_empty() && !turn.added.contains("\n") => last.added.push(turn.added)
+        .Erase if turn.added.is_empty() && last.added.is_empty() && !turn.removed.contains("\n") => {
+            if turn.at == last.at {
+                last.removed.push(turn.removed)
+            } else if turn.at + turn.removed.len() == last.at {
+                last.removed = "${turn.removed}${last.removed}"
+                last.at = turn.at
+            } else {
+                return false
+            }
+        }
+        _ => return false
+    }
+    last.after = turn.after
+    true
+}
+
+pub fn Draft.join_turns(mut d: Draft) -> bool {
+    let (.Some(second), .Some(first)) = (d.past.pop_back(), d.past.pop_back()) else { return false }
+    let from = std.num.min(first.at, second.at)
+    let to = std.num.max(first.at + first.added.len(), second.at + second.removed.len())
+    let end = to + second.added.len() - second.removed.len()
+    let middle = "${d.text[from..second.at]}${second.removed}${d.text[second.at + second.added.len()..end]}"
+    let removed = "${middle[..first.at - from]}${first.removed}${middle[first.at + first.added.len() - from..]}"
+    d.held = d.held + removed.len() + end - from - first.removed.len() - first.added.len() - second.removed.len() - second.added.len()
+    if removed == d.text[from..end] {
+        d.held -= removed.len() * 2
+        return false
+    }
+    d.past.push_back(Turn { at: from, removed, added: d.text[from..end].clone(), before: first.before, after: second.after })
+    true
+}
+
+priv fn Draft.splice(mut d: Draft, span: focus.md.Span, text: str) {
+    d.spare.clear()
+    d.spare.push(d.text[..span.start])
+    d.spare.push(text)
+    d.spare.push(d.text[span.end..])
+    let old = std.mem.replace(mut d.text, std.mem.take(mut d.spare))
+    d.spare = move old
+}
+
+pub fn Draft.undo(mut d: Draft) -> Option<focus.md.Edit> {
+    let turn = d.past.pop_back()?
+    d.held -= turn.removed.len() + turn.added.len()
+    d.splice(focus.md.Span { start: turn.at, end: turn.at + turn.added.len() }, turn.removed)
+    d.selection = turn.before
+    d.stroke = .Other
+    let edit = focus.md.Edit { at: turn.at, removed: turn.added.len(), added: turn.removed.len() }
+    d.future.push(move turn)
+    .Some(edit)
+}
+
+pub fn Draft.redo(mut d: Draft) -> Option<focus.md.Edit> {
+    let turn = d.future.pop() ?? return .None
+    d.splice(focus.md.Span { start: turn.at, end: turn.at + turn.removed.len() }, turn.added)
+    d.selection = turn.after
+    d.stroke = .Other
+    d.held += turn.removed.len() + turn.added.len()
+    let edit = focus.md.Edit { at: turn.at, removed: turn.removed.len(), added: turn.added.len() }
+    d.past.push_back(move turn)
+    .Some(edit)
+}

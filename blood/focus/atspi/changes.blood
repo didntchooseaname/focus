@@ -1,0 +1,169 @@
+namespace focus.atspi
+
+priv struct Event {
+    priv from: Address
+    priv family: str = "Object"
+    priv member: str
+    priv detail: str = ""
+    priv first: i32 = 0
+    priv second: i32 = 0
+    priv what: focus.dbus.Value = .I32(0)
+}
+
+priv const TOLD_PASSAGES: u64 = 32
+
+priv fn small(n: u64) -> i32 { std.num.min(n, std.i32.MAX.to_u64()).to_i32() }
+
+priv fn state_event(from: Address, state: State, is_on: bool) -> Event {
+    Event { from, member: "StateChanged", detail: state.name().clone(), first: if is_on { 1 } else { 0 } }
+}
+
+priv fn property_event(from: Address, name: str, value: str) -> Event {
+    Event { from, member: "PropertyChange", detail: name.clone(), what: .Text(value.clone()) }
+}
+
+priv fn window_changes(w: World, old: Scene) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for i in 0..old.things.len() {
+        let one = old.things[i]
+        if w.scene.at(one.address) is .Some(_) || w.scene.at(one.inside) is .None { continue }
+        events.push(Event { from: one.inside, member: "ChildrenChanged", detail: "remove", first: small(old.place_among(i)), what: link_to(w, one.address) })
+    }
+    let chosen: Vec<Address> = []
+    for i in 0..w.scene.things.len() {
+        let one = w.scene.things[i]
+        let .Some(at) = old.at(one.address) else {
+            if old.at(one.inside) is .Some(_) {
+                events.push(Event { from: one.inside, member: "ChildrenChanged", detail: "add", first: small(w.scene.place_among(i)), what: link_to(w, one.address) })
+            }
+            if one.states.has(.Selected) { chosen.push(one.inside) }
+            continue
+        }
+        let was = old.things[at]
+        if was.role != one.role { events.push(Event { from: one.address, member: "PropertyChange", detail: "accessible-role", what: .U32(one.role.number()) }) }
+        if was.name != one.name { events.push(property_event(one.address, "accessible-name", one.name)) }
+        if was.description != one.description {
+            events.push(property_event(one.address, if one.role is .Slider | .Progress { "accessible-value" } else { "accessible-description" }, one.description))
+        }
+        for state in TOLD {
+            if was.states.has(state) != one.states.has(state) { events.push(state_event(one.address, state, one.states.has(state))) }
+        }
+        if was.states.has(.Selected) != one.states.has(.Selected) { chosen.push(one.inside) }
+    }
+    let told: Vec<Address> = []
+    for holder in chosen {
+        let at = w.scene.at(holder) ?? continue
+        if told.contains(holder) || !is_choice(w.scene.things[at].role) { continue }
+        told.push(holder)
+        events.push(Event { from: holder, member: "SelectionChanged" })
+    }
+    events
+}
+
+priv fn Scene.place_among(s: Scene, i: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..i { if s.things[k].inside == s.things[i].inside { n += 1 } }
+    n
+}
+
+priv fn messages_since(w: World, old: Scene) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for one in w.scene.things {
+        if one.live == .Silent || one.name == "" { continue }
+        if old.at(one.address) is .Some(at) && old.things[at].name == one.name { continue }
+        events.push(Event { from: one.address, member: "Announcement", first: if one.live == .Now { 2 } else { 1 }, what: .Text(one.name.clone()) })
+    }
+    events
+}
+
+priv fn passage_changes(w: World, splice: Splice, gone: [u64]) -> Vec<Event> {
+    let .Some(id) = w.scene.paper else { return [] }
+    let events: Vec<Event> = []
+    let from: Address = .Node(id)
+    if splice.gone > TOLD_PASSAGES || splice.come > TOLD_PASSAGES { return events }
+    for number in gone {
+        events.push(Event { from, member: "ChildrenChanged", detail: "remove", first: small(splice.at), what: link_to(w, .Piece { passage: number, piece: 0 }) })
+    }
+    for i in 0..splice.come {
+        events.push(Event { from, member: "ChildrenChanged", detail: "add", first: small(splice.at + i), what: link_to(w, kid_at(w, from, splice.at + i)) })
+    }
+    events
+}
+
+priv fn focus_of(w: World) -> Address {
+    if w.scene.focus is .Node(id) && w.scene.paper == .Some(id) && caret_piece(w.pages) != .Nothing { return caret_piece(w.pages) }
+    w.scene.focus
+}
+
+priv struct Attention {
+    priv focus: Address = .Nothing
+    priv text: Option<Text> = .None
+    priv current: Address = .Nothing
+    priv called: str = ""
+    priv version: u64 = 0
+}
+
+priv fn attention_of(w: World) -> Attention {
+    let focus = focus_of(w)
+    let now = Attention { focus, text: if thing_at(w, focus) is .Here(thing) { thing.text } else { .None }, version: w.pages.paper.version }
+    if w.scene.at(w.scene.current) is .Some(at) {
+        now.current = w.scene.current
+        now.called = w.scene.things[at].name.clone()
+    }
+    now
+}
+
+priv fn attention_changes(w: World, old: Attention, new: Attention) -> Vec<Event> {
+    let events: Vec<Event> = []
+    if old.focus != new.focus {
+        if old.focus != .Nothing && !(thing_at(w, old.focus) is .Gone) { events.push(state_event(old.focus, .Focused, false)) }
+        if new.focus != .Nothing { events.push(state_event(new.focus, .Focused, true)) }
+        if new.text is .Some(text) && text.caret is .Some(at) { events.push(caret_event(new.focus, text.words.letter_at(at))) }
+        let left: Option<focus.heard.Reach> = if thing_at(w, old.focus) is .Here(thing) { selection_of(thing.text) } else { .None }
+        if left != selection_of(old.text) { events.push(Event { from: old.focus, member: "TextSelectionChanged" }) }
+        if selection_of(new.text) is .Some(_) { events.push(Event { from: new.focus, member: "TextSelectionChanged" }) }
+    } else if old.text is .Some(was) && new.text is .Some(is) {
+        let writes = new.focus is .Node(_) || old.version != new.version
+        for event in move text_changes(new.focus, was, is, writes) { events.push(move event) }
+    }
+    let is_new = new.current != old.current || new.called != old.called || new.focus != old.focus
+    if is_new && new.current != .Nothing && new.focus != .Nothing && new.current != new.focus {
+        let at = if thing_at(w, new.current) is .Here(thing) { place_of(w, thing) ?? 0 } else { 0 }
+        events.push(Event { from: new.focus, member: "ActiveDescendantChanged", first: small(at), what: link_to(w, new.current) })
+    }
+    events
+}
+
+priv fn selection_of(text: Option<Text>) -> Option<focus.heard.Reach> {
+    let .Some(it) = text else { return .None }
+    it.selected
+}
+
+priv fn caret_event(from: Address, letter: u64) -> Event { Event { from, member: "TextCaretMoved", first: small(letter) } }
+
+priv fn text_changes(from: Address, was: Text, is: Text, writes: bool) -> Vec<Event> {
+    let events: Vec<Event> = []
+    if writes && was.words.text != is.words.text {
+        let (start, gone, come) = difference(was.words.text, is.words.text)
+        let letter = small(is.words.letter_at(start))
+        for (detail, words) in [("delete", gone), ("insert", come)] {
+            if words == "" { continue }
+            let size = small(focus.heard.Words { text: words.clone() }.len())
+            events.push(Event { from, member: "TextChanged", detail: detail.clone(), first: letter, second: size, what: .Text(words.clone()) })
+        }
+    }
+    if is.caret is .Some(at) && (was.caret != is.caret || !events.is_empty()) { events.push(caret_event(from, is.words.letter_at(at))) }
+    if was.selected != is.selected { events.push(Event { from, member: "TextSelectionChanged" }) }
+    events
+}
+
+priv fn difference(was: str, is: str) -> (u64, str, str) {
+    let least = std.num.min(was.len(), is.len())
+    let head = 0
+    while head < least && was.byte(head) == is.byte(head) { head += 1 }
+    while !was.is_char_boundary(head) || !is.is_char_boundary(head) { head -= 1 }
+    let tail = 0
+    while tail < least - head && was.byte(was.len() - 1 - tail) == is.byte(is.len() - 1 - tail) { tail += 1 }
+    while !was.is_char_boundary(was.len() - tail) || !is.is_char_boundary(is.len() - tail) { tail -= 1 }
+    (head, was[head..was.len() - tail].clone(), is[head..is.len() - tail].clone())
+}

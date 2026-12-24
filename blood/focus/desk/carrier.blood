@@ -1,0 +1,61 @@
+namespace focus.desk
+
+priv linear struct Load {
+    priv term: u64
+    priv act: Act
+    priv delivery: focus.core.Delivery
+    priv to: Option<std.sync.Sink<Result<Acted, focus.core.VaultError>>>
+}
+
+priv const TELLS: std.time.Duration = std.time.millis(100)
+
+priv fn goal_of(act: Act) -> Option<focus.core.Goal> {
+    match act {
+        .Attach { note, heading, folder, prefix, .. } => .Some(.Beside(focus.core.Spot { note, heading: heading.clone(), folder: folder.clone(), prefix: prefix.clone() }))
+        .BringIn { folder, .. } => .Some(.Folder(folder.clone()))
+        _ => .None
+    }
+}
+
+priv fn carry(desk: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    defer desk.carried.close()
+    loop {
+        let load = desk.loads.recv() catch { std.sync.ChannelClosed { .. } => return }
+        desk.unloaded.store(false, .Release)
+        let (term, told) = (load.term, std.sys.Clock.now())
+        let what: Vec<focus.core.Handed> = match load.act {
+            .Attach { what, .. } => what.clone()
+            .BringIn { files, .. } => [.File(path.clone()) for path in files]
+            _ => []
+        }
+        load.delivery.run(what) { sum => goes_on_copying(desk, term, sum, mut told) }
+        hand(desk.carried, load, { move load => drop_load(load) })
+        hand(desk.jobs, .Carried, { move job => drop_job(job) })
+    }
+}
+
+priv fn goes_on_copying(desk: Desk, term: u64, sum: focus.core.ImportProgress, mut told: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - told > TELLS.ns.to_u64() {
+        told = now
+        tell(desk, .Copying(sum))
+    }
+    !desk.unloaded.load(.Acquire) && is_term(desk, term)
+}
+
+priv fn answer_load(desk: Desk, move act: Act, move outcome: Result<Acted, focus.core.VaultError>, move to: Option<std.sync.Sink<Result<Acted, focus.core.VaultError>>>)
+    needs { std.os.Libc } {
+    match move to {
+        .Some(sink) => {
+            tell(desk, .Ended)
+            reply(sink, outcome)
+        }
+        .None => tell(desk, .Acted { act, outcome })
+    }
+}
+
+priv fn drop_load(move load: Load) needs { std.sys.Fs } {
+    let Load { act, delivery, to, .. } = move load
+    delivery.release()
+    if move to is .Some(sink) { refuse(.Act { act, to: sink }) }
+}

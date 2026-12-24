@@ -1,0 +1,113 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Gap {
+    priv y: f32
+    priv place: Place
+}
+
+@derive(Copy)
+priv enum Place {
+    At(Goal)
+    Between { above: Option<u64>, under: Option<u64> }
+}
+
+priv fn band_in_note(p: Page, now: Rearranged, first: u64, last: u64) -> Option<Band> {
+    let (.Some(from), .Some(to)) = (now.now[first], now.now[last]) else { return .None }
+    let row = row_of(p, now.lines[from].from)
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let (start, _) = part_span(p.note, p.draft.text(), row)
+    let band = band_of(sheet, (now.lines[from].from - start).to_u32(), (now.lines[to].to - start).to_u32())?
+    let top = ui.engine.points(top_of(p.leaves, row))
+    .Some(Band { top: top + band.top, first: band.first, bottom: top + band.bottom })
+}
+
+priv fn rows_in_note(p: Page, now: Rearranged, first: u64, last: u64) -> Option<Band> {
+    let (.Some(from), .Some(to)) = (now.now[first], now.now[last]) else { return .None }
+    let (upper, lower) = (row_of(p, now.lines[from].from), row_of(p, now.lines[to].from))
+    let shown = p.rows.shown()
+    if lower < shown.first || upper >= shown.end { return .None }
+    .Some(Band { top: ui.engine.points(top_of(p.leaves, upper)), first: 0.0, bottom: ui.engine.points(top_of(p.leaves, lower + 1)) })
+}
+
+priv fn gaps_of(p: Page, o: Outline, load: Load, now: Rearranged) -> Vec<Gap> {
+    let gaps: Vec<Gap> = []
+    match load.kind {
+        .Block => add_block_gaps(p, o, load, now, mut gaps)
+        .Row => add_row_gaps(p, o, load, now, mut gaps)
+        .Item => {
+            add_item_gaps(p, o, load, now, mut gaps)
+            add_block_gaps(p, o, load, now, mut gaps)
+        }
+    }
+    gaps
+}
+
+priv fn add_block_gaps(p: Page, o: Outline, load: Load, now: Rearranged, mut out: Vec<Gap>) {
+    let is_item = load.kind == .Item
+    let above: Option<Unit> = .None
+    for unit in o.units {
+        if unit.kind != .Block || (carries(load, unit.first) && carries(load, unit.last)) { continue }
+        let is_beside_list = is_item && (unit.sign is .Some(_) || (above is .Some(a) && a.sign is .Some(_)))
+        above = .Some(unit)
+        if is_beside_list { continue }
+        if rows_in_note(p, now, first_left(load, unit), unit.last) is .Some(band) { out.push(Gap { y: band.top, place: .At(.Over(unit.first)) }) }
+    }
+    let .Some(end) = above else { return }
+    if is_item && end.sign is .Some(_) { return }
+    if rows_in_note(p, now, end.first, end.last) is .Some(band) { out.push(Gap { y: band.bottom, place: .At(.End) }) }
+}
+
+priv fn first_left(load: Load, unit: Unit) -> u64 { if carries(load, unit.first) { load.last + 1 } else { unit.first } }
+
+priv fn add_row_gaps(p: Page, o: Outline, load: Load, now: Rearranged, mut out: Vec<Gap>) {
+    let last: Option<(u64, f32)> = .None
+    for unit in o.units {
+        if unit.kind != .Row || unit.group != load.group || carries(load, unit.first) { continue }
+        let .Some(band) = band_in_note(p, now, unit.first, unit.last) else { continue }
+        out.push(Gap { y: band.top, place: .At(.Before(unit.first)) })
+        last = .Some((unit.first, band.bottom))
+    }
+    if last is .Some((line, bottom)) { out.push(Gap { y: bottom, place: .At(.After(line)) }) }
+}
+
+priv fn add_item_gaps(p: Page, o: Outline, load: Load, now: Rearranged, mut out: Vec<Gap>) {
+    let above: Option<u64> = .None
+    for i in 0..o.units.len() {
+        let unit = o.units[i]
+        if unit.kind != .Item || carries(load, unit.first) { continue }
+        if above is .Some(last) && o.units[last].group != unit.group {
+            add_last_gap(p, o, load, now, last, mut out)
+            above = .None
+        }
+        if band_in_note(p, now, unit.first, unit.first) is .Some(band) { out.push(Gap { y: band.top, place: .Between { above, under: .Some(i) } }) }
+        above = .Some(i)
+    }
+    if above is .Some(last) { add_last_gap(p, o, load, now, last, mut out) }
+}
+
+priv fn add_last_gap(p: Page, o: Outline, load: Load, now: Rearranged, last: u64, mut out: Vec<Gap>) {
+    let (first, end) = (o.units[last].first, o.units[last].last)
+    if carries(load, end) { end = std.num.max(load.first, first + 1) - 1 }
+    while end > first && is_blank_line(o.lines[end]) { end -= 1 }
+    if band_in_note(p, now, first, end) is .Some(band) { out.push(Gap { y: band.bottom, place: .Between { above: .Some(last), under: .None } }) }
+}
+
+priv fn goal_of(o: Outline, place: Place, depth: u64) -> Goal {
+    match place {
+        .At(goal) => goal
+        .Between { above, under } => goal_between(o, above, under, depth)
+    }
+}
+
+priv fn goal_between(o: Outline, above: Option<u64>, under: Option<u64>, depth: u64) -> Goal {
+    let next: Option<Unit> = if under is .Some(i) { .Some(o.units[i]) } else { .None }
+    let .Some(i) = above else { return .Before(if next is .Some(unit) { unit.first } else { 0 }) }
+    let last = o.units[i]
+    let least: u64 = if next is .Some(unit) { unit.depth } else { 0 }
+    let own = std.num.max(std.num.min(depth, last.depth + 1), least)
+    if own > last.depth { return if next is .Some(unit) && unit.depth == own { .Before(unit.first) } else { .In(last.first) } }
+    let holder = last
+    for unit in o.units { if unit.kind == .Item && unit.group == last.group && unit.depth == own && has_line(unit, last.first) { holder = unit } }
+    .After(holder.first)
+}

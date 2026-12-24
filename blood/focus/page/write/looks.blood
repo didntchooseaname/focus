@@ -1,0 +1,245 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+pub enum BlockShape {
+    Paragraph
+    Heading(u8)
+    Bullets
+    Numbers
+    Tasks
+    Quote
+    Callout
+    Code
+}
+
+@derive(Eq, Show)
+pub struct Looks {
+    pub shape: Option<BlockShape> = .None
+    pub marks: Option<Vec<Mark>> = .None
+}
+
+priv const MOST_LOOKED_AT: u64 = 65_536
+
+@derive(Copy)
+priv struct Chunk {
+    priv from: u64
+    priv to: u64
+    priv words: u64
+    priv shape: Option<BlockShape>
+}
+
+pub fn Page.looks(p: Page) -> Looks {
+    let span = p.draft.selection.span()
+    if span.is_empty() || p.mode == .Read || !p.hand.is_there { return Looks {} }
+    let chunks = chunks_over(p, focus.md.Span { end: std.num.min(span.end, span.start + MOST_LOOKED_AT), ..span })
+    Looks { shape: if chunks.is_empty() { .None } else { chunks[0].shape }, marks: marks_over(p, span) }
+}
+
+priv fn marks_over(p: Page, span: focus.md.Span) -> Option<Vec<Mark>> {
+    if span.len() > MOST_LOOKED_AT { return .Some([]) }
+    let stretches = marked_stretches(p, span)
+    if stretches.is_empty() { return .None }
+    let text = p.draft.text()
+    let all: [Mark] = [.Strong, .Emphasis, .Strike, .Highlight, .Code]
+    .Some([mark for mark in all if stretches.all({ one => marked_words(text, one, mark) is .Some(_) })])
+}
+
+priv fn chunks_over(p: Page, span: focus.md.Span) -> Vec<Chunk> {
+    let text = p.draft.text()
+    let last = if !span.is_empty() && text.byte(span.end - 1) == '\n' { span.end - 1 } else { span.end }
+    let (from, to) = (line_start(text, span.start), line_end(text, last))
+    let out: Vec<Chunk> = []
+    for row in std.num.max(row_of(p, from), 1)..=row_of(p, last) {
+        let (start, end) = part_span(p.note, text, row)
+        let part = p.note.part(text, row - 1)
+        cut_blocks(mut out, part, text[start..end], part.roots())
+    }
+    out.retain { one => one.from <= to && one.to >= from }
+    out
+}
+
+priv fn cut_blocks(mut out: Vec<Chunk>, part: focus.md.Part, text: view str, blocks: [focus.md.Block]) {
+    for block in blocks { cut_block(mut out, part, text, block) }
+}
+
+priv fn cut_block(mut out: Vec<Chunk>, part: focus.md.Part, text: view str, block: focus.md.Block) {
+    let at = block.place.start.to_u64()
+    let from = line_start(text, at)
+    let whole = Chunk { from: part.start + from, to: part.start + block_end(text, block.place), words: part.start + from, shape: .None }
+    match block.kind {
+        .Paragraph(_) | .Image { .. } | .Embed { .. } => out.push(Chunk { shape: .Some(.Paragraph), ..whole })
+        .Quote(_) => out.push(Chunk { shape: .Some(.Quote), ..whole })
+        .Callout { .. } => out.push(Chunk { shape: .Some(.Callout), ..whole })
+        .Code { .. } if is_fence(text[at..]) => out.push(Chunk { shape: .Some(.Code), ..whole })
+        .Heading { level, marker, .. } => {
+            let words = if marker.start.to_u64() == at { marker.end.to_u64() } else { from }
+            out.push(Chunk { words: part.start + words, shape: .Some(.Heading(level)), ..whole })
+        }
+        .List { items: inside, .. } => cut_blocks(mut out, part, text, part.blocks(inside))
+        .Item { marker, task, inside } => {
+            let shape: BlockShape = if task is .Some(_) { .Tasks } else if text.byte(at) >= '0' && text.byte(at) <= '9' { .Numbers } else { .Bullets }
+            let item = Chunk { words: part.start + marker.end.to_u64(), shape: .Some(shape), ..whole }
+            let lists = [one for one in part.blocks(inside) if one.kind is .List { .. } && line_start(text, one.place.start.to_u64()) > from]
+            if !lists.is_empty() { item.to = part.start + before_return(text, from, line_start(text, lists[0].place.start.to_u64()) - 1) }
+            out.push(item)
+            cut_blocks(mut out, part, text, lists)
+        }
+        _ => out.push(whole)
+    }
+}
+
+pub fn Page.turn_into(mut p: Page, to: BlockShape) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let chunks = chunks_over(p, p.draft.selection.span())
+    if chunks.all({ one => one.shape is .None || one.shape == .Some(to) }) { return }
+    let text = p.draft.text()
+    let span = focus.md.Span { start: chunks[0].from, end: chunks[chunks.len() - 1].to }
+    let lines = if to is .Quote | .Callout | .Code { wrapped(text, chunks, to) } else { rewritten(text, chunks, to) }
+    if lines.is_empty() { lines.push("") }
+    let ending = line_break_of(text[span.start..span.end])
+    let (head, foot): (u64, u64) = match to { .Callout => (1, 0), .Code => (1, 1), _ => (0, 0) }
+    let start = span.start
+    for line in lines[..head] { start += line.len() + ending.len() }
+    let words = if to == .Code { 0 } else { words_of(lines[head], read_line(lines[head], 0, lines[head].len()), .Bullets) }
+    let out = std.text.join(lines, ending)
+    let end = span.start + out.len() - (if foot == 0 { 0 } else { lines[lines.len() - 1].len() + ending.len() })
+    put(mut p, span, out, Selection { anchor: std.num.min(start + words, end), caret: end }, .Other, 0)
+}
+
+priv fn split_lines(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= text.len() {
+        let end = line_end(text, from)
+        out.push(text[from..before_return(text, from, end)].clone())
+        from = end + 1
+    }
+    out
+}
+
+priv fn own_lines(text: view str, one: Chunk) -> Vec<str> { split_lines(text[one.from..one.to]) }
+
+priv fn lines_before(text: view str, at: u64, one: Chunk) -> Vec<str> { if one.from > at { split_lines(text[at..one.from - 1]) } else { [] } }
+
+priv fn line_under(text: view str, at: u64) -> u64 { std.num.min(line_end(text, at) + 1, text.len()) }
+
+priv fn rewritten(text: view str, chunks: [Chunk], to: BlockShape) -> Vec<str> {
+    let out: Vec<str> = []
+    let (at, count): (u64, u64) = (chunks[0].from, 0)
+    for one in chunks {
+        out.append_move(lines_before(text, at, one))
+        at = line_under(text, one.to)
+        if one.shape is .None || one.shape == .Some(to) {
+            out.append_move(own_lines(text, one))
+            count += 1
+            continue
+        }
+        let lines = bare_lines(text, one)
+        if to == .Paragraph {
+            out.append_move(lines)
+            continue
+        }
+        let is_item = one.shape is .Some(.Bullets | .Numbers | .Tasks)
+        if is_item && to is .Bullets | .Numbers | .Tasks { lines = own_lines(text, one) }
+        for i in 0..lines.len() {
+            if lines[i].trim_view() == "" || (is_item && i > 0) {
+                out.push(lines[i].clone())
+                continue
+            }
+            count += 1
+            let line = read_line(lines[i], 0, lines[i].len())
+            let words = if one.shape is .Some(.Code | .Paragraph) { line.start } else { words_of(lines[i], line, .Bullets) }
+            out.push("${if is_item { lines[i][..line.start] } else { "" }}${lead_sign(to, count)}${lines[i][words..]}")
+        }
+    }
+    out
+}
+
+priv fn lead_sign(shape: BlockShape, count: u64) -> str {
+    match shape {
+        .Heading(level) => "${"#".repeat(std.num.clamp(level, 1, 6).to_u64())} "
+        .Numbers => "$count. "
+        .Tasks => "- [ ] "
+        .Bullets => "- "
+        .Quote | .Callout => "> "
+        .Paragraph | .Code => ""
+    }
+}
+
+priv fn wrapped(text: view str, chunks: [Chunk], to: BlockShape) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at = chunks[0].from
+    for one in chunks {
+        lines.append_move(lines_before(text, at, one))
+        at = line_under(text, one.to)
+        lines.append_move(if to == .Code || one.shape is .Some(.Quote | .Callout) { bare_lines(text, one) } else { own_lines(text, one) })
+    }
+    let edge = lines.fold(std.u64.MAX, { least, line => if line.trim_view() == "" { least } else { std.num.min(least, line.skip_bytes(0) { b => b == ' ' }) } })
+    let level = [if line.trim_view() == "" { "" } else { line[edge..].clone() } for line in lines]
+    if to == .Code {
+        let fence = fence_around(level)
+        let out: Vec<str> = [fence.clone()]
+        out.append_move(level)
+        out.push(fence)
+        return out
+    }
+    let out: Vec<str> = if to == .Callout { ["> [!note]"] } else { [] }
+    for line in level { out.push(if line == "" { ">" } else { "> $line" }) }
+    out
+}
+
+priv fn fence_around(lines: [str]) -> str {
+    let most: u64 = 2
+    for line in lines {
+        let at: u64 = 0
+        while at < line.len() {
+            let from = line.skip_bytes(at) { b => b != '`' }
+            at = line.skip_bytes(from) { b => b == '`' }
+            most = std.num.max(most, at - from)
+        }
+    }
+    "`".repeat(most + 1)
+}
+
+priv fn bare_lines(text: view str, one: Chunk) -> Vec<str> {
+    let lines = own_lines(text, one)
+    match one.shape {
+        .None | .Some(.Paragraph) => lines
+        .Some(.Code) => {
+            let first = std.num.min(lines[0].skip_bytes(0) { b => b == ' ' }, lines[0].len())
+            let foot = lines[lines.len() - 1]
+            let from = std.num.min(foot.skip_bytes(0) { b => b == ' ' }, foot.len())
+            let is_closed = lines.len() > 1 && closes("${lines[0][first..]}\n${foot[from..]}", 0, lines[0].len() - first + 1, lines[0].len() - first + 1 + foot.len() - from)
+            lines[1..if is_closed { lines.len() - 1 } else { lines.len() }].to_vec()
+        }
+        .Some(.Quote) => [unquoted(line) for line in lines]
+        .Some(.Callout) => {
+            let out = [unquoted(line) for line in lines]
+            let title = callout_title(out[0])
+            if title == "" { return out[1..].to_vec() }
+            out[0] = title
+            out
+        }
+        .Some(.Heading(_)) if one.words == one.from && lines.len() > 1 => lines[..lines.len() - 1].to_vec()
+        .Some(.Heading(_) | .Bullets | .Numbers | .Tasks) => {
+            let out: Vec<str> = [lines[0][std.num.min(one.words - one.from, lines[0].len())..].clone()]
+            for line in lines[1..] { out.push(line.trim_start_view().to_owned()) }
+            out
+        }
+    }
+}
+
+priv fn unquoted(line: str) -> str {
+    let at = line.skip_bytes(0) { b => b == ' ' }
+    if at >= line.len() || line.byte(at) != '>' { return line.clone() }
+    let from = at + 1
+    line[if from < line.len() && line.byte(from) == ' ' { from + 1 } else { from }..].clone()
+}
+
+priv fn callout_title(head: str) -> str {
+    let close = head.find_byte_in(0, head.len(), ']')
+    if close == head.len() { return head.trim() }
+    let from = head.skip_bytes(close + 1) { b => b == '+' || b == '-' }
+    head[from..].trim()
+}

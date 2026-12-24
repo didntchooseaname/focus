@@ -1,0 +1,199 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Piece {
+    priv source: Option<focus.md.Place> = .None
+    priv act: Option<Act> = .None
+}
+
+priv struct Story {
+    priv doc: ui.tokens.RichDoc
+    priv voices: Vec<Voice>
+    priv pieces: Vec<Piece>
+    priv atoms: Vec<Atom> = []
+    priv prints: Prints = Prints {}
+    priv note: str = ""
+    priv seen: Vec<u32> = []
+    priv equations: Shelf<Equation> = Shelf {}
+    priv labels: focus.tex.Labels = focus.tex.Labels.new()
+    priv said: Vec<u32> = []
+    priv written: Vec<WrittenFormula> = []
+    priv sizing: Option<OtherWidth> = .None
+}
+
+@derive(Copy)
+priv struct OtherWidth {
+    priv at: u32
+    priv width: Option<u16>
+}
+
+priv fn new_story() -> Story { Story { doc: ui.tokens.RichDoc.new(), voices: [], pieces: [] } }
+
+priv fn clear_story(mut s: Story, align: ui.tokens.TextAlign, voice: Voice) {
+    s.doc.clear()
+    s.voices.clear()
+    s.pieces.clear()
+    s.atoms.clear()
+    let _ = style_of(mut s, voice)
+    s.doc.styles[0].align = align
+    s.doc.styles[0].direction = .Auto
+}
+
+priv fn read_as_code(mut s: Story) { s.doc.styles[0].direction = .LtrSpans }
+
+priv fn style_of(mut s: Story, voice: Voice) -> u16 {
+    for i in 0..s.voices.len() { if s.voices[i] == voice { return i.to_u16() } }
+    s.voices.push(voice)
+    s.doc.styles.push(ui.tokens.TextStyle {
+        size: ui.tokens.Pt64 { raw: ui.engine.units(voice.size) }
+        line_height: ui.tokens.Pt64 { raw: ui.engine.units(voice.line) }
+        font: .App(slot_of(voice))
+    })
+    (s.voices.len() - 1).to_u16()
+}
+
+priv fn add_text(mut s: Story, text: str, voice: Voice, piece: Piece) {
+    if text.is_empty() { return }
+    let style = style_of(mut s, voice)
+    let tag = s.pieces.len().to_u32()
+    s.pieces.push(piece)
+    let _ = s.doc.push_text_tagged(text, style, tag)
+}
+
+priv fn add_inlines(mut s: Story, part: focus.md.Part, list: focus.md.Inlines, voice: Voice, act: Option<Act>) {
+    for inline in part.inlines(list) { add_inline(mut s, part, inline, voice, act) }
+}
+
+priv fn add_inline(mut s: Story, part: focus.md.Part, inline: focus.md.Inline, voice: Voice, act: Option<Act>) {
+    let whole = Piece { source: .Some(inline.place), act }
+    match inline.kind {
+        .Text(words) => add_words(mut s, part, words, voice, whole)
+        .Code(words) => add_chip(mut s, part, words, code_chip(voice), whole)
+        .Strong(inside) => add_inlines(mut s, part, inside, bolder(voice), act)
+        .Emphasis(inside) => add_inlines(mut s, part, inside, slanted(voice), act)
+        .Strike(inside) => add_inlines(mut s, part, inside, struck(voice), act)
+        .Highlight(inside) => {
+            add_room(mut s, highlit(voice))
+            add_inlines(mut s, part, inside, highlit(voice), act)
+            add_room(mut s, highlit(voice))
+        }
+        .Link { form, target, inside } => {
+            add_inlines(mut s, part, inside, linked(voice), .Some(.Follow { form, target }))
+        }
+        .Image(image) => add_picture(mut s, part, image, inline.place, whole, voice)
+        .Tag(word) => {
+            let chip = tag_chip(voice)
+            let piece = Piece { act: .Some(.Tag(word)), ..whole }
+            add_room(mut s, chip)
+            add_text(mut s, "#${part.words(word)}", chip, piece)
+            add_room(mut s, chip)
+        }
+        .Math { tex, display } => add_math(mut s, part, tex, style_of_math(display), whole, voice)
+        .FootnoteRef { number, .. } => {
+            add_text(mut s, "[$number]", Voice { size: voice.size * 0.8, ink: .Quiet, ..voice }, Piece { act: .Some(.Note(number)), ..whole })
+        }
+        .BlockId(_) => {}
+        .SoftBreak => add_text(mut s, " ", voice, whole)
+        .HardBreak => add_text(mut s, "\n", voice, whole)
+        .Html(words) => add_words(mut s, part, words, Voice { ink: .Off, ..in_mono(voice) }, whole)
+    }
+}
+
+priv fn add_words(mut s: Story, part: focus.md.Part, words: focus.md.Words, voice: Voice, whole: Piece) {
+    match words {
+        .Source(place) => add_place(mut s, part.words(words), place.start, voice, whole.act)
+        .Made(_) | .Defined(_) => add_text(mut s, part.words(words), voice, whole)
+    }
+}
+
+priv const TAB: str = "    "
+
+priv fn add_place(mut s: Story, text: str, from: u32, voice: Voice, act: Option<Act>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at) { c => c != '\t' && c != '\r' }
+        add_text(mut s, text[at..end], voice, Piece { source: .Some(place_from(from, at, end)), act })
+        if end == text.len() { return }
+        if text.byte(end) == '\t' { add_text(mut s, TAB, voice, Piece { source: .Some(place_from(from, end, end + 1)), act }) }
+        at = end + 1
+    }
+}
+
+priv fn place_from(from: u32, start: u64, end: u64) -> focus.md.Place {
+    focus.md.Place { start: from + start.to_u32(), end: from + end.to_u32() }
+}
+
+priv fn add_chip(mut s: Story, part: focus.md.Part, words: focus.md.Words, voice: Voice, whole: Piece) {
+    add_room(mut s, voice)
+    add_words(mut s, part, words, voice, whole)
+    add_room(mut s, voice)
+}
+
+priv fn add_room(mut s: Story, voice: Voice) { add_text(mut s, "\u{a0}", Voice { size: voice.size * 0.4, line: voice.line * 0.4, ..voice }, Piece {}) }
+
+priv fn source_at(s: Story, at: u64) -> Option<u32> {
+    let after = std.slice.partition_point(s.doc.items.view_of()) { item => start_of_item(s, item) <= at }
+    if after == 0 { return .None }
+    let .Text { span } = s.doc.items[after - 1] else { return .None }
+    let place = s.pieces[span.tag.to_u64()].source?
+    let into = std.num.min(at.to_u32() - span.start, place.end - place.start)
+    .Some(place.start + into)
+}
+
+priv fn start_of_item(s: Story, item: ui.tokens.RichItem) -> u64 {
+    match item { .Text { span } => span.start.to_u64(), .Atom { atom } => s.atoms[atom.id.to_u64()].at.to_u64() }
+}
+
+priv fn natural_width(s: Story, m: Measures) -> f32 {
+    let total: i64 = 0
+    for item in s.doc.items {
+        total += match item {
+            .Text { span } => width_of(m, text_of(s, span), font_of(s.doc.styles[span.style_ix.to_u64()]))
+            .Atom { atom } => atom.width
+        }
+    }
+    ui.engine.points(total)
+}
+
+priv fn text_of(s: Story, span: ui.tokens.TextSpan) -> view str from { s } {
+    s.doc.text[span.start.to_u64()..(span.start + span.len).to_u64()]
+}
+
+priv fn widest_word(s: Story, m: Measures) -> f32 {
+    let widest: i64 = 0
+    let begun: i64 = 0
+    for item in s.doc.items {
+        let span = match item {
+            .Text { span } => span
+            .Atom { atom } => {
+                widest = std.num.max(widest, least_width(s, atom))
+                begun = 0
+                continue
+            }
+        }
+        let font = font_of(s.doc.styles[span.style_ix.to_u64()])
+        let text = text_of(s, span)
+        let is_cut = text.is_empty() || text.byte(0) <= ' '
+        for word in text.words_views() {
+            let from: u64 = 0
+            while from < word.len() {
+                let to = next_cut(word, from)
+                begun = width_of(m, word[from..to], font) + (if is_cut { 0 } else { begun })
+                widest = std.num.max(widest, begun)
+                is_cut = true
+                from = to
+            }
+        }
+        if text.is_empty() || text.byte(text.len() - 1) <= ' ' { begun = 0 }
+    }
+    ui.engine.points(widest)
+}
+
+priv fn next_cut(word: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        at = word.skip_bytes(at + 1) { c => c < 128 }
+        while at < word.len() && !word.is_char_boundary(at) { at += 1 }
+        if at >= word.len() || ui.tokens.cuts_at(word, at, word.len()) { return std.num.min(at, word.len()) }
+    }
+}

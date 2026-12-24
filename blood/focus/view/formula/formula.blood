@@ -1,0 +1,133 @@
+namespace focus.view.formula
+
+priv const MOST_FACETS: u64 = 200_000
+
+priv const SOFT: f32 = 0.05
+
+@derive(Copy, Eq)
+pub enum Style { Inline, Display }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: f32, pub ascent: f32, pub descent: f32 }
+
+pub struct Formula {
+    priv size: Size
+    priv facets: Vec<Inked> = []
+    priv bars: Vec<Bar> = []
+}
+
+@derive(Copy)
+priv struct Inked { priv facet: Facet, priv color: Option<math.tex.Color> }
+
+@derive(Copy)
+priv struct Bar { priv at: ui.Rect, priv color: Option<math.tex.Color> }
+
+@derive(Copy, Eq, Show)
+pub struct Error { pub at: u64, pub why: Fault }
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Source(math.tex.ParseErrorKind)
+    TooLarge
+    Letter
+}
+
+pub fn lay(face: MathFace, tex: view str, size: f32, style: Style, labels: focus.tex.Labels) -> Formula fails { Error } {
+    let options = match style { .Inline => math.tex.LayoutOptions.inline(size), .Display => math.tex.LayoutOptions.display(size) }
+    for (at, c) in tex.char_indices() { if c > '\u{7F}' && face.metrics.lookup_glyph(c) == 0 { fail Error { at, why: .Letter } } }
+    let doc = focus.tex.read(tex, labels) catch { focus.tex.Error { at, why } => fail Error { at, why: .Source(why) } }
+    let stretches = with_stretches(mut doc)
+    let set = math.tex.layout(doc, options, Letters { face }) catch { math.tex.LayoutError { .. } => fail Error { at: 0, why: .TooLarge } }
+    let f = Formula { size: Size { w: set.width, ascent: set.height, descent: set.depth } }
+    let known: Map<u64, Vec<Facet>> = Map.new()
+    for i in 0..set.items.len() {
+        let color = match inking_of(set.item_color(i), stretches.len()) {
+            .Own(own) => own
+            .OfStretch(number) => {
+                if reach_of(face, set.items[i]) is .Some(reach) { cover(mut stretches[number], reach) }
+                continue
+            }
+        }
+        match set.items[i] {
+            .Rule { x, y, width, height } => f.bars.push(Bar { at: ui.Rect { x, y: -(y + height), w: width, h: height }, color })
+            .Line { x0, y0, x1, y1, thickness } => {
+                let band = band_of(Spot { x: x0, y: y0 }, Spot { x: x1, y: y1 }, thickness)
+                add_facets(mut f, facets_of([band]), ui.canvas.Pt { x: 0.0, y: 0.0 }, 1.0, color)?
+            }
+            .Glyph { x, y, size: letters, glyph_id, .. } => f.add_letter(face, mut known, glyph_id, ui.canvas.Pt { x, y: -y }, letters, color)?
+            .Text { x, y, size: letters, byte_off, byte_len } => {
+                let pen = x
+                for c in (set.text_at(byte_off, byte_len) ?? "").chars() {
+                    let glyph = face.metrics.lookup_glyph(c)
+                    f.add_letter(face, mut known, glyph, ui.canvas.Pt { x: pen, y: -y }, letters, color)?
+                    pen += advance_of(face, glyph) * letters
+                }
+            }
+        }
+    }
+    for stretch in stretches { add_stretch(mut f, face, stretch)? }
+    f
+}
+
+priv fn reach_of(face: MathFace, item: math.tex.PlacedItem) -> Option<Reach> {
+    match item {
+        .Rule { x, y, width, height } => {
+            let share = std.f32.max(face.metrics.constants().overbar_rule_thickness, 0.01)
+            .Some(Reach { left: x, right: x + width, low: y, high: y + height, size: height / share })
+        }
+        .Glyph { x, y, size, glyph_id, .. } => .Some(Reach { left: x, right: x + advance_of(face, glyph_id) * size, low: y, high: y, size })
+        .Line { .. } | .Text { .. } => .None
+    }
+}
+
+priv fn band_of(a: Spot, b: Spot, thick: f32) -> Vec<Spot> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let length = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.01)
+    let (nx, ny) = (-dy / length * thick / 2.0, dx / length * thick / 2.0)
+    [Spot { x: a.x - nx, y: a.y - ny }, Spot { x: b.x - nx, y: b.y - ny }, Spot { x: b.x + nx, y: b.y + ny }, Spot { x: a.x + nx, y: a.y + ny }]
+}
+
+priv fn Formula.add_letter(mut f: Formula, face: MathFace, mut known: Map<u64, Vec<Facet>>, glyph: u16, at: ui.canvas.Pt, letters: f32, color: Option<math.tex.Color>) fails { Error } {
+    let key = glyph.to_u64()
+    if !known.contains(key) {
+        let lines = outlines_of(face, key) ?? fail Error { at: 0, why: .Letter }
+        let corners: u64 = 0
+        for line in lines { corners += line.len() }
+        if corners > MOST_CORNERS { fail Error { at: 0, why: .Letter } }
+        known.insert(key, facets_of(lines))
+    }
+    if known.get_view(key) is .Some(facets) { add_facets(mut f, facets, at, letters / 1_000.0, color)? }
+}
+
+priv fn add_facets(mut f: Formula, facets: Vec<Facet>, at: ui.canvas.Pt, scale: f32, color: Option<math.tex.Color>) fails { Error } {
+    if f.facets.len() + facets.len() > MOST_FACETS { fail Error { at: 0, why: .TooLarge } }
+    for facet in facets {
+        let there = Facet { a: moved(facet.a, at, scale), b: moved(facet.b, at, scale), c: moved(facet.c, at, scale), sharp: facet.sharp }
+        f.facets.push(Inked { facet: there, color })
+    }
+}
+
+priv fn moved(p: Spot, at: ui.canvas.Pt, scale: f32) -> Spot { Spot { x: at.x + p.x * scale, y: at.y - p.y * scale } }
+
+pub fn size_of(f: Formula) -> Size { f.size }
+
+pub fn paint<Msg>(mut v: ui.View<Msg>, ink: ui.Color, f: Formula, at: ui.canvas.Pt, scale: f32 = 1.0) {
+    for Bar { at: bar, color } in f.bars {
+        let thick = std.f32.max(bar.h * scale, 0.75)
+        let place = ui.Rect { x: at.x + bar.x * scale, y: at.y + bar.y * scale, w: bar.w * scale, h: thick }
+        let _ = v.paint_rect(ui.PaintRect { at: place, fill: color_on(ink, color), radius: SOFT })
+    }
+    let tris = [
+        ui.engine.tri_solid(
+            at.x + t.a.x * scale, at.y + t.a.y * scale, at.x + t.b.x * scale, at.y + t.b.y * scale, at.x + t.c.x * scale, at.y + t.c.y * scale
+            color_on(ink, color), 1.0, ui.engine.NO_CLIP, t.sharp
+        )
+        for Inked { facet: t, color } in f.facets
+    ]
+    v.tris(tris)
+}
+
+priv fn color_on(ink: ui.Color, own: Option<math.tex.Color>) -> ui.Color {
+    let .Some(c) = own else { return ink }
+    ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0 * ink.a)
+}

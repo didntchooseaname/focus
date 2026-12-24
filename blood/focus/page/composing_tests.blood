@@ -1,0 +1,191 @@
+namespace focus.page
+
+priv fn compose_in(mut p: Page, text: str) needs { Ruler, Clipboard } {
+    happens(mut p, .Composing { text: text.clone(), caret: text.len() }, ui.Mods {}, 0.0, 0.0)
+}
+
+priv fn choose_in(mut p: Page, text: str) needs { Ruler, Clipboard } {
+    happens(mut p, .Text { text: text.clone() }, ui.Mods {}, 0.0, 0.0)
+}
+
+priv fn heard_page_on(marked: str) -> Page needs { Ruler, Clipboard } {
+    let p = page_on(marked)
+    let _ = settled(mut p)
+    p
+}
+
+priv fn seen_at_caret(p: Page) -> str { line_seen(p, p.draft.selection.caret) }
+
+test "what is composed is in its line, and not in the note" {
+    provide { Desk } {
+        let p = heard_page_on("One t^wo")
+        let (version, before) = (p.version(), p.draft.pace().stroke)
+        compose_in(mut p, "ni")
+        assert seen_at_caret(p) == "One tniwo"
+        assert shown_note(p) == "One t^wo" && p.version() == version
+        compose_in(mut p, "nih")
+        assert seen_at_caret(p) == "One tnihwo"
+        assert p.marks.composed.len() == 1 && p.marks.composed[0].at.w == 7.5 * 3.0
+        choose_in(mut p, "你好")
+        assert shown_note(p) == "One t你好^wo" && p.marks.composed.is_empty()
+        strike(mut p, "ctrl-z")
+        assert shown_note(p) == "One t^wo"
+        strike(mut p, "ctrl-shift-z")
+        assert shown_note(p) == "One t你好^wo" && before == .Other
+    }
+}
+
+test "words chosen one after the other are undone as one" {
+    provide { Desk } {
+        let p = heard_page_on("a^")
+        for word in ["日", "本"] {
+            compose_in(mut p, "x")
+            choose_in(mut p, word)
+        }
+        assert shown_note(p) == "a日本^"
+        strike(mut p, "ctrl-z")
+        assert shown_note(p) == "a^"
+    }
+}
+
+test "what is composed has the letters of its line, and the caret where the method says" {
+    provide { Desk } {
+        let p = heard_page_on("# Head^\n\nOne")
+        compose_in(mut p, "abcd")
+        let .Some(sheet) = p.leaves[1].sheet else { return assert false }
+        assert sheet.runs.all { run => run.voice.size == sheet.runs[0].voice.size }
+        let .Some(end) = p.marks.line else { return assert false }
+        happens(mut p, .Composing { text: "abcd", caret: 0 }, ui.Mods {}, 0.0, 0.0)
+        let .Some(start) = p.marks.line else { return assert false }
+        assert p.marks.composed[0].at.x == start.at.x
+        assert p.marks.composed[0].at.x + p.marks.composed[0].at.w == end.at.x
+    }
+}
+
+test "in Arabic it goes on to the left, and never out of the column" {
+    provide { Desk } {
+        let p = heard_page_on("مرحبا^")
+        let before = caret_column(p)
+        compose_in(mut p, "كلمة")
+        assert caret_column(p) == before - 4.0
+        let q = heard_page_on("^\n\nمرحبا")
+        compose_in(mut q, "كلمة")
+        for spread in q.marks.composed { assert spread.at.x >= 0.0 && spread.at.x + spread.at.w <= 536.0 }
+        assert !q.marks.composed.is_empty()
+    }
+}
+
+test "a press, a key and an empty composition give it up" {
+    provide { Desk } {
+        for note in NOTES {
+            let p = heard_page_on(note)
+            let (was, version) = (shown_note(p), p.version())
+            compose_in(mut p, "ni")
+            assert p.composed is .Some(_)
+            compose_in(mut p, "")
+            assert shown_note(p) == was && p.draft.text() == p.text() && p.version() == version
+            compose_in(mut p, "ni")
+            strike(mut p, "left")
+            assert p.composed is .None && p.draft.text() == was.replace("^", "") && p.version() == version
+            compose_in(mut p, "ni")
+            happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, 60.0, 60.0)
+            assert p.composed is .None && p.draft.text() == was.replace("^", "")
+            happens(mut p, .Up { button: .Left }, ui.Mods {}, 60.0, 60.0)
+        }
+    }
+}
+
+test "it takes the place of what is selected, which comes back" {
+    provide { Desk } {
+        for (marked, over) in [("One <two^ three", "One ab three"), ("One <two\n\nTh^ree", "One abree"), ("- a<b\n- c^d", "aabd")] {
+            let note = "^${marked.replace("<", "").replace("^", "")}"
+            let (p, q) = (heard_page_on(note), heard_page_on(note))
+            let (from, to) = (marked.find("<") ?? 0, (marked.find("^") ?? 1) - 1)
+            p.select(Selection { anchor: from, caret: to })
+            let _ = settled(mut p)
+            compose_in(mut p, "ab")
+            assert seen_at_caret(p) == over
+            compose_in(mut p, "")
+            assert p.selection() == Selection { anchor: from, caret: to }
+            compose_in(mut p, "ab")
+            choose_in(mut p, "z")
+            q.select(Selection { anchor: from, caret: to })
+            q.insert("z")
+            assert p.text() == q.text()
+        }
+    }
+}
+
+priv fn is_for_note(marked: str, act: (mut Page) -> ()) -> bool needs { Ruler, Clipboard } {
+    let (p, q) = (heard_page_on(marked), heard_page_on(marked))
+    compose_in(mut p, "ni")
+    act(mut p)
+    act(mut q)
+    let _ = settled(mut p)
+    let _ = settled(mut q)
+    p.text() == q.text() && p.selection() == q.selection()
+}
+
+test "a command works on the note and not on what is composed" {
+    provide { Desk } {
+        for note in NOTES {
+            assert is_for_note(note, { mut p => p.select(Selection.at(0)) })
+            assert is_for_note(note, { mut p => p.replace("Another\n\n- [ ] note") })
+            assert is_for_note(note, { mut p => p.follow("Another") })
+            assert is_for_note(note, { mut p => p.go_to(1) })
+            assert is_for_note(note, { mut p => p.go_to_line(2) })
+            assert is_for_note(note, { mut p => p.set_mode(.Read) })
+            assert is_for_note(note, { mut p => p.leave() })
+            assert is_for_note(note, { mut p => p.stand(Standing { top: 0, caret: 1 }) })
+            assert is_for_note(note, { mut p => p.carry(.Up) })
+            assert is_for_note(note, { mut p => p.carry(.Down) })
+            assert is_for_note(note, { mut p => p.open_below("new") })
+            assert is_for_note(note, { mut p => p.insert("words\n\nmore") })
+            assert is_for_note(note, { mut p => p.fill(focus.md.Span { start: 0, end: p.text().len() }, "z", 1) })
+            assert is_for_note(note, { mut p => p.change_table(.RowBelow) })
+            assert is_for_note(note, { mut p => p.set_callout("tip") })
+            assert is_for_note(note, { mut p => p.turn_source() })
+            assert is_for_note(note, { mut p => p.set_language("c") })
+            assert is_for_note(note, { mut p => p.shape(.Bullets) })
+            assert is_for_note(note, { mut p => p.link() })
+            assert is_for_note(note, { mut p => p.toggle(.Strong) })
+            assert is_for_note(note, { mut p => p.clip(.Cut) })
+            assert is_for_note(note, { mut p => p.clip(.SelectAll) })
+            assert is_for_note(note, { mut p => p.seek(.Some(Quest { words: "a", mode: focus.text.FoldMode {} })) })
+        }
+    }
+}
+
+test "what is looked for is found again after it" {
+    provide { Desk } {
+        let p = heard_page_on("one two one^")
+        p.seek(.Some(Quest { words: "one", mode: focus.text.FoldMode {} }))
+        let _ = settled(mut p)
+        compose_in(mut p, "one")
+        choose_in(mut p, " none")
+        assert p.tally().total == 3
+    }
+}
+
+test "a cell stays one with a pipe in what is composed, and code keeps its values" {
+    provide { Desk } {
+        let p = heard_page_on("| a^ | b |\n|---|---|\n| c | d |")
+        compose_in(mut p, "x|y")
+        assert p.note.len() == 1 && p.draft.text().starts_with("| ax\\|y | b |")
+        let q = heard_page_on("a^\n\n```sh\nls $$HOST\n```\n")
+        compose_in(mut q, "bc")
+        assert line_seen(q, 12).starts_with("ls 10.10.10.5")
+        compose_in(mut q, "")
+        assert line_seen(q, 12).starts_with("ls 10.10.10.5") && looks_like(q.values[0], values_in(q.text())[0])
+    }
+}
+
+test "nothing is composed in a note that is only read" {
+    provide { Desk } {
+        let p = heard_page_on("One^")
+        p.set_mode(.Read)
+        p.select(Selection.at(3))
+        compose_in(mut p, "ni")
+        assert p.composed is .None && seen_at_caret(p) == "One"
+    }
+}

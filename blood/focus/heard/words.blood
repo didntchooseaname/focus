@@ -1,0 +1,168 @@
+namespace focus.heard
+
+@derive(Copy, Eq, Show)
+pub struct Reach { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Letter, Word, Sentence, Line, Paragraph }
+
+pub struct Words {
+    pub text: str = ""
+    pub lines: Vec<u64> = []
+    pub marks: Vec<Mark> = []
+    pub strips: Vec<Strip> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mark { pub from: u64, pub to: u64, pub is: Trait }
+
+@derive(Copy, Eq, Show)
+pub enum Trait { Bold, Italic, Struck, Lit, Code }
+
+@derive(Copy, Eq)
+pub struct Strip {
+    pub from: u64
+    pub to: u64
+    pub at: ui.Rect
+    pub is_from_right: bool = false
+}
+
+pub fn Words.len(w: Words) -> u64 { letters_in(w.text, 0, w.text.len()) }
+
+pub fn Words.letter_at(w: Words, at: u64) -> u64 { letters_in(w.text, 0, std.num.min(at, w.text.len())) }
+
+pub fn Words.byte_at(w: Words, letter: u64) -> u64 {
+    let (at, left): (u64, u64) = (0, letter)
+    while left > 0 && at < w.text.len() {
+        at = after(w.text, at)
+        left -= 1
+    }
+    at
+}
+
+priv fn letters_in(text: [u8], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..to { if text[i] & 0xC0 != 0x80 { count += 1 } }
+    count
+}
+
+priv fn after(text: [u8], at: u64) -> u64 {
+    let next = at + 1
+    while next < text.len() && text[next] & 0xC0 == 0x80 { next += 1 }
+    next
+}
+
+pub fn Words.said(w: Words, reach: Reach) -> str {
+    let from = w.byte_at(reach.from)
+    let to = w.byte_at(std.num.max(reach.from, reach.to))
+    w.text[from..to].clone()
+}
+
+pub fn Words.around(w: Words, letter: u64, unit: Unit) -> Reach {
+    let at = w.byte_at(letter)
+    let (from, to) = match unit {
+        .Letter => cluster_at(w.text, at)
+        .Word => word_at(w.text, at)
+        .Sentence => sentence_at(w.text, at)
+        .Line => w.line_at(at)
+        .Paragraph => paragraph_at(w.text, at)
+    }
+    Reach { from: w.letter_at(from), to: w.letter_at(to) }
+}
+
+priv fn cluster_at(text: str, at: u64) -> (u64, u64) {
+    if at >= text.len() { return (text.len(), text.len()) }
+    let from = ui.edit_snap(text, 0, text.len(), at)
+    (from, ui.edit_step(text, 0, text.len(), from, true, .Grapheme))
+}
+
+priv fn is_word(text: str, at: u64) -> bool { ui.edit_is_word(text, 0, text.len(), at) }
+
+priv fn word_at(text: str, at: u64) -> (u64, u64) {
+    let (first, last) = paragraph_at(text, at)
+    if first == last { return (first, last) }
+    let from = std.num.min(ui.edit_snap(text, 0, text.len(), at), last)
+    if from == last || !is_word(text, from) {
+        while from > first && !is_word(text, before(text, from)) { from = before(text, from) }
+    }
+    while from > first && is_word(text, before(text, from)) { from = before(text, from) }
+    let to = from
+    while to < last && is_word(text, to) { to = next(text, to) }
+    while to < last && !is_word(text, to) { to = next(text, to) }
+    (from, to)
+}
+
+priv fn before(text: str, at: u64) -> u64 { ui.edit_step(text, 0, text.len(), at, false, .Grapheme) }
+
+priv fn next(text: str, at: u64) -> u64 { ui.edit_step(text, 0, text.len(), at, true, .Grapheme) }
+
+priv fn is_end(letter: std.text.Char) -> bool {
+    let sign: u32 = letter
+    sign is '.' | '!' | '?' | '…' | '؟' | '۔' | '。' | '！' | '？' | '।'
+}
+
+priv fn sentence_at(text: str, at: u64) -> (u64, u64) {
+    let (first, last) = paragraph_at(text, at)
+    let from = first
+    let (ended, parted) = (false, false)
+    for (offset, letter) in text[first..last].char_indices() {
+        let here = first + offset
+        if std.text.is_whitespace(letter) { parted = ended; continue }
+        if parted {
+            if here > at { return (from, here) }
+            from = here
+        }
+        ended = is_end(letter)
+        parted = false
+    }
+    (from, last)
+}
+
+priv fn paragraph_at(text: str, at: u64) -> (u64, u64) {
+    let from = std.num.min(at, text.len())
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let end = text.find_byte_in(from, text.len(), '\n')
+    (from, std.num.min(end + 1, text.len()))
+}
+
+priv fn Words.line_at(w: Words, at: u64) -> (u64, u64) {
+    if w.lines.is_empty() { return paragraph_at(w.text, at) }
+    let after = std.slice.partition_point(w.lines.view_of()) { start => start <= at }
+    (if after == 0 { 0 } else { w.lines[after - 1] }, if after < w.lines.len() { w.lines[after] } else { w.text.len() })
+}
+
+pub fn Words.box(w: Words, reach: Reach) -> Option<ui.Rect> {
+    let from = w.byte_at(reach.from)
+    let to = w.byte_at(std.num.max(reach.to, reach.from + 1))
+    let found: Option<ui.Rect> = .None
+    for strip in w.strips {
+        let is_caret = from == to && (strip.from == from || strip.to == from)
+        if !is_caret && (strip.to <= from || strip.from >= to) { continue }
+        let part = strip.part(std.num.max(from, strip.from), std.num.min(to, strip.to))
+        found = .Some(if found is .Some(whole) { joined(whole, part) } else { part })
+    }
+    found
+}
+
+priv fn Strip.part(s: Strip, from: u64, to: u64) -> ui.Rect {
+    let whole = std.f32.max((s.to - s.from).to_f32(), 1.0)
+    let (start, end) = ((from - s.from).to_f32() / whole, (std.num.max(from, to) - s.from).to_f32() / whole)
+    let left = if s.is_from_right { 1.0 - end } else { start }
+    ui.Rect { x: s.at.x + left * s.at.w, y: s.at.y, w: std.f32.max((end - start) * s.at.w, 1.0), h: s.at.h }
+}
+
+priv fn joined(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+    ui.Rect { x, y, w: std.f32.max(a.x + a.w, b.x + b.w) - x, h: std.f32.max(a.y + a.h, b.y + b.h) - y }
+}
+
+pub fn Words.letter_near(w: Words, x: f32, y: f32) -> Option<u64> {
+    for strip in w.strips {
+        if !strip.at.contains(x, y) { continue }
+        let into = (x - strip.at.x) / std.f32.max(strip.at.w, 1.0)
+        let share = if strip.is_from_right { 1.0 - into } else { into }
+        let at = strip.from + (share * (strip.to - strip.from).to_f32()).to_u64()
+        return .Some(w.letter_at(ui.edit_snap(w.text, 0, w.text.len(), at)))
+    }
+    .None
+}

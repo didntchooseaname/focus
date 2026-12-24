@@ -1,0 +1,130 @@
+namespace focus.page
+
+pub struct CodeValue {
+    pub at: focus.md.Span
+    pub shown: str
+    pub copied: str
+    pub look: ValueLook
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueLook {
+    Known
+    Secret
+    Missing
+}
+
+priv const MOST_SHOWN: u64 = 2_000
+
+pub fn Page.tell_values(mut p: Page, version: u64, move values: Vec<CodeValue>) {
+    if version != p.version() { return }
+    let sound = sound_values(p.text(), move values)
+    if std.mem.take(mut p.composed) is .Some(held) {
+        let c = held
+        c.values = move sound
+        let shown = values_beside(p, c)
+        p.composed = .Some(c)
+        return put_values(mut p, move shown)
+    }
+    let .Some(held) = std.mem.take(mut p.lift) else { return put_values(mut p, move sound) }
+    let lift = held
+    lift.values = move sound
+    let now = values_after(lift, lift.now)
+    p.lift = .Some(lift)
+    put_values(mut p, move now)
+}
+
+priv fn sound_values(text: str, move values: Vec<CodeValue>) -> Vec<CodeValue> {
+    let out = Vec.with_capacity<CodeValue>(values.len())
+    let from: u64 = 0
+    for value in move values {
+        let at = value.at
+        let is_whole = at.start >= from && at.start < at.end && at.end <= text.len() && text.is_char_boundary(at.start) && text.is_char_boundary(at.end)
+        if !is_whole || text.find_byte_in(at.start, at.end, '\n') < at.end || (value.shown.is_empty() && value.look != .Missing) { continue }
+        let own = value
+        own.shown = one_line(own.shown)
+        from = at.end
+        out.push(own)
+    }
+    out
+}
+
+priv fn one_line(words: str) -> str {
+    let end = words.floor_char_boundary(MOST_SHOWN)
+    let line = ""
+    for c in words[..end].chars() { if c == '\n' || c == '\r' || c == '\t' { line.push(" ") } else { line.push_char(c) } }
+    if end < words.len() { "$line…" } else { line }
+}
+
+priv fn put_values(mut p: Page, move values: Vec<CodeValue>) {
+    let old = std.mem.replace(mut p.values, move values)
+    let (i, j) = (0u64, 0u64)
+    while i < old.len() || j < p.values.len() {
+        let is_both = i < old.len() && j < p.values.len()
+        if is_both && looks_like(old[i], p.values[j]) {
+            i += 1
+            j += 1
+            continue
+        }
+        let is_gone = j == p.values.len() || (is_both && old[i].at.start <= p.values[j].at.start)
+        let at = if is_gone { old[i].at.start } else { p.values[j].at.start }
+        if is_gone { i += 1 } else { j += 1 }
+        forget(mut p, row_of(p, at))
+    }
+}
+
+priv fn looks_like(a: CodeValue, b: CodeValue) -> bool { a.at == b.at && a.look == b.look && a.shown == b.shown }
+
+priv fn move_values(mut values: Vec<CodeValue>, edit: focus.md.Edit) {
+    if values.is_empty() { return }
+    let old = std.mem.take(mut values)
+    for value in move old {
+        let own = value
+        if own.at.end >= edit.at && own.at.start <= edit.at + edit.removed { continue }
+        if own.at.start > edit.at { own.at = focus.md.Span { start: edit.moved(own.at.start), end: edit.moved(own.at.end) } }
+        values.push(own)
+    }
+}
+
+priv fn says_same(text: str, start: u64, old: str, at: focus.md.Span) -> bool {
+    for i in 0..at.len() { if text.byte(start + i) != old.byte(at.start + i) { return false } }
+    true
+}
+
+priv fn values_after(l: Lift, now: Rearranged) -> Vec<CodeValue> {
+    let out: Vec<CodeValue> = []
+    for value in l.values {
+        let start = followed(now, l.outline, value.at.start)
+        let end = start + value.at.len()
+        if end > now.text.len() || !says_same(now.text, start, l.text, value.at) { continue }
+        out.push(CodeValue { at: focus.md.Span { start, end }, shown: value.shown.clone(), copied: value.copied.clone(), look: value.look })
+    }
+    out.sort_by_key { value => value.at.start }
+    out
+}
+
+priv fn filling_of(values: [CodeValue], row: u64, from: u64, to: u64) -> Option<Filling> from { values } {
+    if row == 0 { return .None }
+    let all = values_over(values, from, to)
+    if all.is_empty() { .None } else { .Some(Filling { all, from }) }
+}
+
+priv enum Copied { Words(str), Secret(str) }
+
+priv fn code_copied(p: Page, row: u64, code: focus.md.Words, place: Option<focus.md.Place>) -> Copied {
+    let part = p.note.part(p.draft.text(), row - 1)
+    let words = part.words(code)
+    let (first, last) = part_span(p.note, p.draft.text(), row)
+    let .Some(filling) = filling_of(p.values.view_of(), row, first, last) else { return .Words(words.to_owned()) }
+    let .Some(own) = place else { return .Words(words.to_owned()) }
+    let field = field_at_place(fields_in(p, row).view_of(), own) ?? lines_at(own)
+    let out = lines_filled(Reader { text: p.draft.text()[first..last], field }, filling)
+    if words.ends_with("\n") && !out.ends_with("\n") { out.push("\n") }
+    let said = values_over(filling.all, first + own.start.to_u64(), first + own.end.to_u64())
+    if said.any({ value => value.look == .Secret }) { .Secret(out) } else { .Words(out) }
+}
+
+priv fn field_at_place(fields: [Field], place: focus.md.Place) -> Option<Field> {
+    for field in fields { if place_of(field) == place { return .Some(field) } }
+    .None
+}

@@ -1,0 +1,111 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+pub enum Mark { Strong, Emphasis, Strike, Highlight, Code }
+
+priv fn Mark.sign(m: Mark) -> view str {
+    match m { .Strong => "**", .Emphasis => "*", .Strike => "~~", .Highlight => "==", .Code => "`" }
+}
+
+pub fn Page.toggle(mut p: Page, mark: Mark) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let s = p.draft.selection
+    let stretches = marked_stretches(p, if s.is_empty() { grain_at(p, s.caret, .Word) } else { s.span() })
+    if stretches.is_empty() {
+        if s.is_empty() { mark_nothing(mut p, mark) }
+        return
+    }
+    let text = p.draft.text()
+    let n = mark.sign().len()
+    let cores: Vec<Option<focus.md.Span>> = [marked_words(text, one, mark) for one in stretches]
+    let has_all = cores.all { core => core is .Some(_) }
+    let act: SignAct = if has_all { .Remove } else { .Add }
+    let (out, from, at): (str, u64, u64) = ("", 0, 0)
+    let (first, last): (u64, u64) = (0, 0)
+    for i in 0..stretches.len() {
+        let one = if cores[i] is .Some(core) { focus.md.Span { start: core.start - n, end: core.end + n } } else { stretches[i] }
+        if i == 0 { from = one.start } else { out.push(text[at..one.start]) }
+        let words = if cores[i] is .Some(core) { text[core.start..core.end].clone() } else { without_signs(text[one.start..one.end], mark) }
+        if act == .Add { out.push(mark.sign()) }
+        if i == 0 { first = from + out.len() }
+        out.push(words)
+        last = from + out.len()
+        if act == .Add { out.push(mark.sign()) }
+        at = one.end
+    }
+    put(mut p, focus.md.Span { start: from, end: at }, out, Selection { anchor: first, caret: last }, .Other, 0)
+}
+
+@derive(Copy, Eq)
+priv enum SignAct { Add, Remove }
+
+priv fn marked_words(text: view str, one: focus.md.Span, mark: Mark) -> Option<focus.md.Span> {
+    let sign = mark.sign().byte(0)
+    let from = text.skip_bytes(one.start) { b => b == sign }
+    let to = text.rskip_bytes(one.end) { b => b == sign }
+    if from >= to { return .None }
+    let before = from - text.rskip_bytes(one.start) { b => b == sign }
+    let after = text.skip_bytes(one.end) { b => b == sign } - to
+    let core = focus.md.Span { start: from, end: to }
+    if has_mark(std.num.min(before, after), mark) && without_signs(text[from..to], mark).len() == core.len() { .Some(core) } else { .None }
+}
+
+priv fn without_signs(words: view str, mark: Mark) -> str {
+    let sign = mark.sign().byte(0)
+    if mark != .Code && words.contains("`") { return words.to_owned() }
+    let (out, at): (str, u64) = ("", 0)
+    while at < words.len() {
+        let next = words.skip_bytes(at) { b => b != sign }
+        let end = words.skip_bytes(next) { b => b == sign }
+        let gone = if has_mark(end - next, mark) { mark.sign().len() } else { 0 }
+        out.push(words[at..end - gone])
+        at = end
+    }
+    out
+}
+
+priv fn has_mark(count: u64, mark: Mark) -> bool {
+    match mark { .Strong | .Strike | .Highlight => count >= 2, .Emphasis => count % 2 == 1, .Code => count == 1 }
+}
+
+priv fn marked_stretches(p: Page, span: focus.md.Span) -> Vec<focus.md.Span> {
+    let text = p.draft.text()
+    let out: Vec<focus.md.Span> = []
+    for row in row_of(p, span.start)..=row_of(p, span.end) {
+        let (from, _) = part_span(p.note, text, row)
+        for field in fields_meant(p, row) {
+            if !(field.kind is .Words | .Cell) { continue }
+            let start = std.num.max(after_signs(text, from + field.from.to_u64()), span.start)
+            let end = std.num.min(from + field.to.to_u64(), span.end)
+            if start >= end { continue }
+            let words: view str = text[start..end]
+            let from_words = start + words.len() - words.trim_start_view().len()
+            let to_words = start + words.trim_end_view().len()
+            if from_words < to_words { out.push(focus.md.Span { start: from_words, end: to_words }) }
+        }
+    }
+    out
+}
+
+priv fn after_signs(text: view str, at: u64) -> u64 {
+    let end = line_end(text, at)
+    let level = text.skip_bytes(at) { b => b == '#' } - at
+    if level > 0 && level <= 6 && at + level < end && text.byte(at + level) == ' ' { return at + level + 1 }
+    if !text[at..end].starts_with("[!") { return at }
+    let close = text.find_byte_in(at, end, ']')
+    if close == end { return at }
+    std.num.min(text.skip_bytes(close + 1) { b => b == '+' || b == '-' || b == ' ' }, end)
+}
+
+priv fn mark_nothing(mut p: Page, mark: Mark) {
+    let caret = p.draft.selection.caret
+    if field_meant(p, caret) is .Some(field) && field.kind is .Raw | .Language | .Silent { return }
+    let text = p.draft.text()
+    let sign = mark.sign()
+    let n = sign.len()
+    if text[..caret].ends_with(sign) && text[caret..].starts_with(sign) {
+        return put(mut p, focus.md.Span { start: caret - n, end: caret + n }, "", Selection.at(caret - n), .Other, 0)
+    }
+    put(mut p, focus.md.Span { start: caret, end: caret }, "$sign$sign", Selection.at(caret + n), .Other, 0)
+}

@@ -1,0 +1,188 @@
+namespace focus.atspi
+
+priv fn text_property(t: Thing, name: str) -> Option<focus.dbus.Value> {
+    let .Some(text) = t.text else { return .None }
+    match name {
+        "CharacterCount" => .Some(count(text.words.len()))
+        "CaretOffset" => .Some(if text.caret is .Some(at) { count(text.words.letter_at(at)) } else { .I32(-1) })
+        _ => .None
+    }
+}
+
+priv fn slice(words: focus.heard.Words, reach: focus.heard.Reach) -> Vec<focus.dbus.Value> { [focus.dbus.Value.Text(words.said(reach)), count(reach.from), count(reach.to)] }
+
+priv fn unit_of(n: i64) -> Option<focus.heard.Unit> {
+    match n {
+        0 => .Some(.Letter)
+        1 => .Some(.Word)
+        2 => .Some(.Sentence)
+        3 => .Some(.Line)
+        4 => .Some(.Paragraph)
+        _ => .None
+    }
+}
+
+priv fn older_unit(n: i64) -> Option<focus.heard.Unit> {
+    match n {
+        0 => .Some(.Letter)
+        1 | 2 => .Some(.Word)
+        3 | 4 => .Some(.Sentence)
+        5 | 6 => .Some(.Line)
+        _ => .None
+    }
+}
+
+priv fn answer_text(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    let .Some(text) = t.text else { return .Refuse(.NoMember) }
+    let words = text.words
+    match member {
+        "GetText" => say(.Text(words.said(focus.heard.Reach { from: place(body, 0) ?? 0, to: place(body, 1) ?? return .Refuse(.BadArguments) })))
+        "GetStringAtOffset" => {
+            let unit = unit_of(number(body, 1) ?? -1) ?? return .Refuse(.BadArguments)
+            .Say(slice(words, words.around(place(body, 0) ?? 0, unit)))
+        }
+        "GetTextAtOffset" | "GetTextBeforeOffset" | "GetTextAfterOffset" => answer_near(words, member, body)
+        "GetCharacterAtOffset" => {
+            let at = words.byte_at(place(body, 0) ?? 0)
+            say(.I32(if at < words.text.len() { ui.utf8_scalar(words.text, at, words.text.len()).0.to_i32() } else { 0 }))
+        }
+        "GetAttributeRun" | "GetAttributes" => {
+            let (run, attributes) = looks_at(words, words.byte_at(place(body, 0) ?? 0))
+            .Say([pairs(attributes), count(words.letter_at(run.from)), count(words.letter_at(run.to))])
+        }
+        "GetAttributeValue" => {
+            let (_, attributes) = looks_at(words, words.byte_at(place(body, 0) ?? 0))
+            let name = text_in(body, 1) ?? return .Refuse(.BadArguments)
+            say(.Text(if attributes.find({ one => one.0 == name }) is .Some(one) { one.1.clone() } else { "" }))
+        }
+        "GetDefaultAttributes" | "GetDefaultAttributeSet" => say(pairs([]))
+        "GetNSelections" => say(.I32(if text.selected is .Some(_) { 1 } else { 0 }))
+        "GetSelection" => {
+            let selected = text.selected ?? focus.heard.Reach { from: 0, to: 0 }
+            .Say([count(words.letter_at(selected.from)), count(words.letter_at(selected.to))])
+        }
+        "GetCharacterExtents" => {
+            let at = place(body, 0) ?? 0
+            .Say(box(place_in(w, t, words.box(focus.heard.Reach { from: at, to: at + 1 }) ?? nowhere(t), number(body, 1) ?? 0)))
+        }
+        "GetRangeExtents" => {
+            let reach = focus.heard.Reach { from: place(body, 0) ?? 0, to: place(body, 1) ?? 0 }
+            .Say(box(place_in(w, t, words.box(reach) ?? nowhere(t), number(body, 2) ?? 0)))
+        }
+        "GetOffsetAtPoint" => {
+            let (x, y) = (number(body, 0) ?? return .Refuse(.BadArguments), number(body, 1) ?? return .Refuse(.BadArguments))
+            say(if words.letter_near(x.to_f32(), y.to_f32()) is .Some(at) { count(at) } else { .I32(-1) })
+        }
+        "GetBoundedRanges" => say(.List { of: "(iisv)", items: [] })
+        "SetCaretOffset" => select_in(w, t, place(body, 0) ?? 0, place(body, 0) ?? 0)
+        "AddSelection" => select_in(w, t, place(body, 0) ?? 0, place(body, 1) ?? 0)
+        "SetSelection" => select_in(w, t, place(body, 1) ?? 0, place(body, 2) ?? 0)
+        "RemoveSelection" => {
+            let caret = words.letter_at(text.caret ?? 0)
+            if text.selected is .Some(_) { select_in(w, t, caret, caret) } else { say(.Bool(false)) }
+        }
+        "ScrollSubstringTo" | "ScrollSubstringToPoint" => say(.Bool(false))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn answer_near(words: focus.heard.Words, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    let unit = older_unit(number(body, 1) ?? -1) ?? return .Refuse(.BadArguments)
+    let here = words.around(place(body, 0) ?? 0, unit)
+    .Say(slice(words, match member {
+        "GetTextAtOffset" => here
+        "GetTextAfterOffset" => words.around(here.to, unit)
+        _ => if here.from == 0 { focus.heard.Reach { from: 0, to: 0 } } else { words.around(here.from - 1, unit) }
+    }))
+}
+
+priv fn nowhere(t: Thing) -> ui.Rect { ui.Rect { x: t.place.x, y: t.place.y, w: 0.0, h: 0.0 } }
+
+priv fn select_in(w: World, t: Thing, from: u64, to: u64) -> Answer {
+    let .Piece { passage, piece } = t.address else { return write_in(t, from, to, .None) }
+    let .Some(text) = t.text else { return say(.Bool(false)) }
+    let row = row_of(w.pages, passage) ?? return .Refuse(.NoObject)
+    let start = focus.heard.Spot { passage: row, piece, at: text.words.byte_at(from) }
+    let end = focus.heard.Spot { passage: row, piece, at: text.words.byte_at(to) }
+    .Do { deed: .Select { from: start, to: end }, answer: [.Bool(true)] }
+}
+
+priv fn write_in(t: Thing, from: u64, to: u64, move words: Option<str>) -> Answer {
+    let .Node(node) = t.address else { return say(.Bool(false)) }
+    let .Some(text) = t.text else { return say(.Bool(false)) }
+    if !t.states.has(.Editable) || !t.states.has(.Enabled) { return say(.Bool(false)) }
+    .Do { deed: .Write { node, from: text.words.byte_at(from), to: text.words.byte_at(to), text: words }, answer: [.Bool(true)] }
+}
+
+priv fn start_of(text: str, count: u64) -> str {
+    let words = focus.heard.Words { text: text.clone() }
+    words.said(focus.heard.Reach { from: 0, to: count })
+}
+
+priv fn answer_editable(t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "SetTextContents" => write_in(t, 0, END, .Some(text_in(body, 0) ?? return .Refuse(.BadArguments)))
+        "InsertText" => {
+            let (at, words) = (place(body, 0) ?? return .Refuse(.BadArguments), text_in(body, 1) ?? return .Refuse(.BadArguments))
+            write_in(t, at, at, .Some(start_of(words, place(body, 2) ?? END)))
+        }
+        "DeleteText" => write_in(t, place(body, 0) ?? return .Refuse(.BadArguments), place(body, 1) ?? return .Refuse(.BadArguments), .Some(""))
+        "CopyText" => .Say([])
+        "CutText" | "PasteText" => say(.Bool(false))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn looks_at(words: focus.heard.Words, at: u64) -> (focus.heard.Reach, Vec<(str, str)>) {
+    let run = focus.heard.Reach { from: 0, to: words.text.len() }
+    let all: Vec<(str, str)> = []
+    for mark in words.marks {
+        for edge in [mark.from, mark.to] { if edge <= at { run.from = std.num.max(run.from, edge) } else { run.to = std.num.min(run.to, edge) } }
+        if mark.from > at || mark.to <= at { continue }
+        all.push(match mark.is {
+            .Bold => ("weight", "700")
+            .Italic => ("style", "italic")
+            .Struck => ("strikethrough", "true")
+            .Lit => ("mark", "highlighted")
+            .Code => ("family-name", "monospace")
+        })
+    }
+    (run, all)
+}
+
+priv fn anchors_in(w: World, t: Thing) -> Vec<Thing> {
+    let found: Vec<Thing> = []
+    for address in kids_of(w, t.address) { if thing_at(w, address) is .Here(kid) && kid.covers is .Some(_) { found.push(kid) } }
+    found
+}
+
+priv fn answer_link(w: World, t: Thing, member: str, body: Vec<focus.dbus.Value>) -> Answer {
+    match member {
+        "GetNLinks" => say(count(anchors_in(w, t).len()))
+        "GetLink" => {
+            let (anchors, at) = (anchors_in(w, t), place(body, 0) ?? return .Refuse(.BadArguments))
+            say(link_to(w, if at < anchors.len() { anchors[at].address } else { .Nothing }))
+        }
+        "GetLinkIndex" => {
+            let .Some(text) = t.text else { return .Refuse(.NoMember) }
+            let at = text.words.byte_at(place(body, 0) ?? 0)
+            say(if anchors_in(w, t).find_index({ one => one.covers is .Some(reach) && reach.from <= at && at < reach.to }) is .Some(i) { count(i) } else { .I32(-1) })
+        }
+        "GetObject" => say(link_to(w, t.address))
+        "GetURI" => say(.Text(t.target.clone()))
+        "IsValid" => say(.Bool(true))
+        _ => .Refuse(.NoMember)
+    }
+}
+
+priv fn link_property(w: World, t: Thing, name: str) -> Option<focus.dbus.Value> {
+    if name == "NAnchors" { return .Some(.I16(1)) }
+    let covers = t.covers?
+    let .Here(holder) = thing_at(w, t.inside) else { return .None }
+    let .Some(text) = holder.text else { return .None }
+    match name {
+        "StartIndex" => .Some(count(text.words.letter_at(covers.from)))
+        "EndIndex" => .Some(count(text.words.letter_at(covers.to)))
+        _ => .None
+    }
+}

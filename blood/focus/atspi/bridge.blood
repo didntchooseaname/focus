@@ -1,0 +1,233 @@
+namespace focus.atspi
+
+priv const LAUNCHER: str = "org.a11y.Bus"
+priv const LAUNCHER_PATH: str = "/org/a11y/bus"
+priv const REGISTRY: str = "org.a11y.atspi.Registry"
+priv const REGISTRY_PATH: str = "/org/a11y/atspi/registry"
+
+priv const AT_ONCE: u64 = 400
+priv const PATIENCE: std.time.Duration = std.time.millis(3)
+
+pub linear struct Bridge {
+    priv session: Vec<focus.dbus.Bus>
+    priv readers: Vec<focus.dbus.Bus>
+    priv lost: Vec<focus.dbus.Bus>
+    priv seeking: Option<focus.dbus.Serial> = .None
+    priv waiting: Vec<(focus.dbus.Serial, About)> = []
+    priv joined: Joined = .NotYet
+    priv looks_again: bool = false
+    priv listeners: Vec<str> = []
+    priv calls: Vec<focus.dbus.Message> = []
+    priv world: World = World {}
+    priv attention: Attention = Attention {}
+    priv stamp: Option<u64> = .None
+    priv told: Told = .All
+    priv asked: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum About { Welcome, Listeners }
+
+@derive(Copy, Eq)
+priv enum Joined { NotYet, Yes }
+
+@derive(Copy, Eq)
+priv enum Told { All, NotYet }
+
+pub fn Bridge.open(bus: Option<str>) -> Bridge needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let b = Bridge { session: Vec.new_linear(), readers: Vec.new_linear(), lost: Vec.new_linear() }
+    if bus is .Some(socket) && move (try focus.dbus.Bus.open(socket)).ok() is .Some(line) {
+        b.session.push(move line)
+        if (try b.look_for_readers()) is .Err(_) { b.lose_session() }
+    }
+    b
+}
+
+pub fn Bridge.close(move b: Bridge) needs { std.sys.Net } {
+    let Bridge { session, readers, lost, .. } = move b
+    for line in move session { focus.dbus.Bus.close(move line) }
+    for line in move readers { focus.dbus.Bus.close(move line) }
+    for line in move lost { focus.dbus.Bus.close(move line) }
+}
+
+pub fn Bridge.descriptors(b: Bridge) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for line in b.session { all.push(line.descriptor()) }
+    for line in b.readers { all.push(line.descriptor()) }
+    all
+}
+
+priv fn Bridge.look_for_readers(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let _ = b.session[0].listen("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$LAUNCHER'")?
+    b.ask_address()?
+}
+
+priv fn Bridge.ask_address(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let call = focus.dbus.Call { to: LAUNCHER, path: LAUNCHER_PATH, interface: LAUNCHER, member: "GetAddress", wakes: .Nobody }
+    b.seeking = .Some(b.session[0].call(call)?)
+}
+
+priv fn Bridge.lose_session(mut b: Bridge) { if move (try b.session.pop()).ok() is .Some(line) { b.lost.push(move line) } }
+
+priv fn lose_readers(mut b: Bridge) {
+    if move (try b.readers.pop()).ok() is .Some(line) { b.lost.push(move line) }
+    b.waiting.clear()
+    if b.joined == .Yes { b.looks_again = true }
+    b.joined = .NotYet
+    b.listeners.clear()
+    b.calls.clear()
+    b.stamp = .None
+}
+
+pub fn Bridge.receive(mut b: Bridge) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if std.mem.take(mut b.looks_again) && !b.session.is_empty() && (try b.ask_address()) is .Err(_) { b.lose_session() }
+    if !b.session.is_empty() {
+        match try b.session[0].receive() {
+            .Ok(messages) => for message in messages { if (try b.hear_session(message)) is .Err(_) { b.lose_session(); break } }
+            .Err(_) => b.lose_session()
+        }
+    }
+    if !b.readers.is_empty() {
+        match try b.readers[0].receive() {
+            .Ok(messages) => for message in messages { if (try b.hear_reader(message)) is .Err(_) { lose_readers(mut b); break } }
+            .Err(_) => lose_readers(mut b)
+        }
+    }
+    if b.joined == .NotYet && !b.readers.is_empty() && b.readers[0].name() is .Some(name) {
+        b.joined = .Yes
+        b.world.name = name
+        if (try b.join()) is .Err(_) { lose_readers(mut b) }
+    }
+}
+
+priv fn Bridge.take_waiting(mut b: Bridge, m: focus.dbus.Message) -> Option<About> {
+    let about = b.waiting.find { one => m.answers(one.0) }?.1
+    b.waiting.retain { one => !m.answers(one.0) }
+    .Some(about)
+}
+
+priv fn Bridge.hear_session(mut b: Bridge, m: focus.dbus.Message) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    if m.purpose is .Signal { member: "NameOwnerChanged", .. } {
+        if text_in(m.body, 2) is .Some(owner) && owner != "" && b.readers.is_empty() { b.ask_address()? }
+        return
+    }
+    let is_answer = b.seeking is .Some(serial) && m.answers(serial)
+    if !is_answer || !(m.purpose is .Reply(_)) || !b.readers.is_empty() { return }
+    let address = text_in(m.body, 0) ?? return
+    let socket = focus.dbus.socket_in(address) ?? return
+    if move (try focus.dbus.Bus.open(socket)).ok() is .Some(line) { b.readers.push(move line) }
+}
+
+priv fn Bridge.join(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let _ = b.readers[0].listen("type='signal',interface='$REGISTRY',path='$REGISTRY_PATH'")?
+    let here = link_to(b.world, .App)
+    let welcome = focus.dbus.Call { to: REGISTRY, path: Address.App.path(), interface: "org.a11y.atspi.Socket", member: "Embed", body: [here] }
+    b.waiting.push((b.readers[0].call(welcome)?, .Welcome))
+    b.ask_listeners()?
+}
+
+priv fn Bridge.ask_listeners(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    b.waiting.push((b.readers[0].call(focus.dbus.Call { to: REGISTRY, path: REGISTRY_PATH, interface: REGISTRY, member: "GetRegisteredEvents" })?, .Listeners))
+}
+
+priv fn Bridge.hear_reader(mut b: Bridge, m: focus.dbus.Message) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    match m.purpose {
+        .Call { .. } => b.calls.push(m.clone())
+        .Signal { member, .. } => if member is "EventListenerRegistered" | "EventListenerDeregistered" { b.ask_listeners()? }
+        .Reply(_) | .Refusal { .. } => match b.take_waiting(m) {
+            .Some(.Welcome) => if m.body.get_view(0) is .Some(.Struct(parts)) && parts.len() == 2 {
+                b.world.registry = text_in(parts, 0) ?? ""
+                b.world.desktop = text_in(parts, 1) ?? NOTHING
+            }
+            .Some(.Listeners) => if m.body.get_view(0) is .Some(.List { items, .. }) {
+                let had = b.is_heard()
+                b.listeners = [if one is .Struct(parts) && parts.len() > 1 { text_in(parts, 1) ?? "" } else { "" } for one in items]
+                if !had { b.stamp = .None }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn Bridge.is_heard(b: Bridge) -> bool { !b.readers.is_empty() && !b.listeners.is_empty() }
+
+pub fn Bridge.is_busy(b: Bridge) -> bool { b.is_heard() || !b.calls.is_empty() }
+
+pub fn Bridge.wants(b: Bridge, stamp: u64) -> bool { b.is_busy() && b.stamp != .Some(stamp) }
+
+pub fn Bridge.show(mut b: Bridge, stamp: u64, stand: Stand, move scene: Scene, paper: Paper) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if b.readers.is_empty() { return }
+    let was = std.mem.replace(mut b.world.scene, move scene)
+    let (stood, is_first) = (b.world.stand, b.stamp is .None)
+    b.world.stand = stand
+    hold(mut b.world.scene, paper.node)
+    let numbers = b.world.pages.numbers.clone()
+    let splice = turn_pages(mut b.world.pages, paper)
+    b.stamp = .Some(stamp)
+    b.told = .NotYet
+    if !b.is_heard() { return }
+    if stood != stand || (is_first && stand == .Active) { b.say([Event { from: .Window, family: "Window", member: if stand == .Active { "Activate" } else { "Deactivate" } }]) }
+    if is_first { return }
+    b.say(window_changes(b.world, was))
+    b.say(passage_changes(b.world, splice, numbers[splice.at..splice.at + splice.gone]))
+    b.say(messages_since(b.world, was))
+}
+
+pub fn Bridge.awaited(b: Bridge) -> Option<u64> { b.asked }
+
+pub fn Bridge.tell(mut b: Bridge, passage: Option<focus.heard.Passage>) {
+    let row = std.mem.replace(mut b.asked, .None) ?? return
+    if row >= b.world.pages.numbers.len() { return }
+    keep_passage(mut b.world.pages, b.world.pages.numbers[row], passage.clone() ?? focus.heard.Passage { pieces: [focus.heard.Piece { kind: .Section }] })
+}
+
+pub fn Bridge.work(mut b: Bridge) -> Vec<Deed> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if b.readers.is_empty() { return [] }
+    if b.told == .NotYet {
+        if b.is_heard() && thing_at(b.world, focus_of(b.world)) is .Awaited(row) { b.asked = .Some(row); return [] }
+        let now = attention_of(b.world)
+        if b.is_heard() { b.say(attention_changes(b.world, b.attention, now)) }
+        b.attention = now
+        b.told = .All
+    }
+    let deeds: Vec<Deed> = []
+    let answered: u64 = 0
+    loop {
+        let calls = std.mem.take(mut b.calls)
+        for i in 0..calls.len() {
+            let .Call { path, interface, member } = calls[i].purpose else { continue }
+            let answer = answer_call(b.world, path, interface ?? "", member, calls[i].body)
+            let done = match answer {
+                .Say(body) => try b.readers[0].reply(calls[i], body)
+                .Do { deed, answer: body } => { deeds.push(deed); try b.readers[0].reply(calls[i], body) }
+                .Refuse(why) => try b.readers[0].refuse(calls[i], error_name(why))
+                .Awaited(row) => {
+                    b.asked = .Some(row)
+                    b.calls = [call.clone() for call in calls[i..]]
+                    return deeds
+                }
+            }
+            if done is .Err(_) { lose_readers(mut b); return deeds }
+        }
+        answered += calls.len()
+        if answered == 0 || answered >= AT_ONCE || !b.has_more() { return deeds }
+    }
+}
+
+priv fn Bridge.has_more(mut b: Bridge) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if b.readers.is_empty() || !b.readers[0].wait(PATIENCE) { return false }
+    match try b.readers[0].receive() {
+        .Ok(messages) => for message in messages { if (try b.hear_reader(message)) is .Err(_) { lose_readers(mut b); return false } }
+        .Err(_) => lose_readers(mut b)
+    }
+    !b.readers.is_empty()
+}
+
+priv fn Bridge.say(mut b: Bridge, events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if b.readers.is_empty() { return }
+    for event in events {
+        let purpose: focus.dbus.Purpose = .Signal { path: event.from.path(), interface: "${FAMILY}Event.${event.family}", member: event.member.clone() }
+        let body: Vec<focus.dbus.Value> = [.Text(event.detail.clone()), .I32(event.first), .I32(event.second), .Variant(event.what.clone()), focus.dbus.Value.options([])]
+        if (try b.readers[0].send(purpose, .None, body)) is .Err(why) && why == .Lost { lose_readers(mut b); return }
+    }
+}

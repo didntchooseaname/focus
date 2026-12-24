@@ -1,0 +1,176 @@
+namespace focus.atspi
+
+priv const SOON: std.time.Duration = std.time.seconds(5)
+
+priv struct Reader {
+    priv socket: str
+    priv program: str = ""
+    priv heard: Vec<str> = []
+}
+
+priv fn note_passage(row: u64) -> focus.heard.Passage {
+    match row {
+        0 => focus.heard.Passage { pieces: [focus.heard.Piece { kind: .Heading, level: 1, words: focus.heard.Words { text: "Title" } }] }
+        1 => focus.heard.Passage { pieces: [
+            focus.heard.Piece { kind: .Paragraph, words: focus.heard.Words { text: "One word and another.", lines: [0, 9] } }
+            focus.heard.Piece { kind: .Link, name: "word", target: "Other", words: focus.heard.Words { text: "word" }, covers: .Some(focus.heard.Reach { from: 4, to: 8 }) }
+        ] }
+        _ => focus.heard.Passage { pieces: [
+            focus.heard.Piece { kind: .List }
+            focus.heard.Piece { kind: .Item { task: .Done }, level: 1, words: focus.heard.Words { text: "done" } }
+        ] }
+    }
+}
+
+priv fn note_with(look: u64, passage: u64, at: u64) -> Paper {
+    Paper { node: 1, note: 7, sizes: [7, 21, 10], look, version: look, caret: .Some(focus.heard.Spot { passage, piece: 0, at }), writes: .Yes }
+}
+
+priv fn turn(mut b: Bridge, paper: Paper) -> Vec<Deed> needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    b.receive()
+    let nodes: Vec<ui.app.HeardNode> = [node_of(1, 0, .Group, ui.Standing { part: .Document }, 0, "Note"), node_of(2, 0, .Button, PLAIN, 0, "Save"), field_of(3)]
+    if b.wants(paper.look) { b.show(paper.look, .Active, scene_of(1, move nodes), paper) }
+    let deeds: Vec<Deed> = []
+    loop {
+        for deed in move b.work() { deeds.push(move deed) }
+        let .Some(row) = b.awaited() else { return deeds }
+        b.tell(.Some(note_passage(row)))
+    }
+}
+
+priv fn listen(mut line: focus.dbus.Bus, mut r: Reader, asked: Option<focus.dbus.Serial>) -> Option<focus.dbus.Message> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let answer: Option<focus.dbus.Message> = .None
+    for m in line.receive()? {
+        if asked is .Some(serial) && m.answers(serial) { answer = .Some(m.clone()) }
+        match m.purpose {
+            .Call { member: "GetAddress", .. } => line.reply(m, [.Text("unix:path=${r.socket}")])?
+            .Call { member: "Embed", .. } => {
+                r.program = m.sender.clone() ?? ""
+                line.reply(m, [.Struct([.Text(REGISTRY), .Path("/org/a11y/atspi/accessible/root")])])?
+            }
+            .Call { member: "GetRegisteredEvents", .. } => line.reply(m, [.List { of: "(ss)", items: [.Struct([.Text(":1.9"), .Text("Object:")])] }])?
+            .Signal { member, interface, .. } if interface.contains(".atspi.Event.") => {
+                let what: str = match m.body[3].inside() { .Text(words) => " $words", _ => "" }
+                r.heard.push("$member:${text_in(m.body, 0) ?? ""} ${if m.body[1] is .I32(n) { n } else { -1 }}$what")
+            }
+            _ => ()
+        }
+    }
+    answer
+}
+
+priv fn ask(mut line: focus.dbus.Bus, mut r: Reader, mut b: Bridge, paper: Paper, address: Address, family: str, member: str, body: Vec<focus.dbus.Value>) -> focus.dbus.Message
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let interface = if family == PROPERTIES { family.clone() } else { "$FAMILY$family" }
+    let serial = line.call(focus.dbus.Call { to: r.program.clone(), path: address.path(), interface, member: member.clone(), body: body.clone() })?
+    let since = std.time.Timer.start()
+    while since.elapsed_ms() < 5_000 {
+        let _ = turn(mut b, paper)
+        if listen(mut line, mut r, .Some(serial))? is .Some(answer) { return answer }
+        let _ = line.wait(std.time.millis(2))
+    }
+    fail focus.dbus.Error.Late
+}
+
+priv fn field_of(id: u64) -> ui.app.HeardNode { ui.app.HeardNode { value: "\u{e9}t\u{e9}", ..node_of(id, 0, .TextField, PLAIN, 0, "Name") } }
+
+priv fn deeds_of(mut line: focus.dbus.Bus, r: Reader, mut b: Bridge, paper: Paper, address: Address, family: str, member: str, body: Vec<focus.dbus.Value>) -> Vec<Deed>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let _ = line.call(focus.dbus.Call { to: r.program.clone(), path: address.path(), interface: "$FAMILY$family", member: member.clone(), body: body.clone() })?
+    let since = std.time.Timer.start()
+    while since.elapsed_ms() < 5_000 {
+        let deeds = turn(mut b, paper)
+        if !deeds.is_empty() { return deeds }
+    }
+    []
+}
+
+priv fn hears(mut line: focus.dbus.Bus, mut r: Reader, mut b: Bridge, paper: Paper, wanted: str) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let since = std.time.Timer.start()
+    while since.elapsed_ms() < 5_000 {
+        let _ = turn(mut b, paper)
+        let _ = listen(mut line, mut r, .None)?
+        if r.heard.contains(wanted) { return true }
+        let _ = line.wait(std.time.millis(2))
+    }
+    false
+}
+
+priv fn own(mut line: focus.dbus.Bus, name: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let _ = line.ask(focus.dbus.Call { to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "RequestName", body: [.Text(name.clone()), .U32(4)] }, SOON)?
+}
+
+test "a reader that comes finds the window, reads the note and hears where the caret goes" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let b = Bridge.open(.Some(socket.clone()))
+            defer b.close()
+            let start = note_with(1, 0, 0)
+            for _ in 0..5u64 { let _ = turn(mut b, start) }
+            assert !b.is_busy()
+            assert b.stamp is .None
+            let line = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move line)
+            let r = Reader { socket: socket.clone() }
+            own(mut line, REGISTRY)?
+            own(mut line, LAUNCHER)?
+            let _ = line.listen("type='signal'")?
+            assert hears(mut line, mut r, mut b, start, "Activate: 0")?
+            assert hears(mut line, mut r, mut b, start, "StateChanged:focused 1")?
+
+            assert ask(mut line, mut r, mut b, start, .App, "Accessible", "GetRoleName", [])?.body == [focus.dbus.Value.Text("application")]
+            assert ask(mut line, mut r, mut b, start, .Window, "Accessible", "GetChildren", [])?.body == [links_to(b.world, [.Node(1), .Node(2), .Node(3)])]
+            let passages = ask(mut line, mut r, mut b, start, .Node(1), "Accessible", "GetChildren", [])?.body
+            assert passages[0] is .List { items, .. } && items.len() == 3
+            let (title, words) = (Address.Piece { passage: b.world.pages.numbers[0], piece: 0 }, Address.Piece { passage: b.world.pages.numbers[1], piece: 0 })
+            assert ask(mut line, mut r, mut b, start, title, "Accessible", "GetRoleName", [])?.body == [focus.dbus.Value.Text("heading")]
+            assert ask(mut line, mut r, mut b, start, words, "Text", "GetStringAtOffset", [.I32(5), .U32(1)])?.body == [focus.dbus.Value.Text("word "), .I32(4), .I32(9)]
+            assert ask(mut line, mut r, mut b, start, words, PROPERTIES, "Get", [.Text("${FAMILY}Text"), .Text("CharacterCount")])?.body[0].inside() == .I32(21)
+            assert ask(mut line, mut r, mut b, start, .Node(99), "Accessible", "GetRoleName", [])?.purpose is .Refusal { .. }
+
+            r.heard.clear()
+            assert hears(mut line, mut r, mut b, note_with(2, 1, 4), "TextCaretMoved: 4")?
+            assert r.heard.contains("StateChanged:focused 1")
+            let selecting = note_with(3, 2, 2)
+            selecting.selected = .Some((focus.heard.Spot { passage: 1, piece: 0, at: 4 }, focus.heard.Spot { passage: 2, piece: 1, at: 2 }))
+            selecting.caret = .Some(focus.heard.Spot { passage: 2, piece: 1, at: 2 })
+            r.heard.clear()
+            assert hears(mut line, mut r, mut b, selecting, "TextSelectionChanged: 0")?
+
+            lose_readers(mut b)
+            r.heard.clear()
+            assert hears(mut line, mut r, mut b, start, "Activate: 0")?
+        }?
+    }
+}
+
+test "a reader presses a link, ticks a task and moves the caret" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let b = Bridge.open(.Some(socket.clone()))
+            defer b.close()
+            let paper = note_with(1, 0, 0)
+            let line = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move line)
+            let r = Reader { socket: socket.clone() }
+            own(mut line, REGISTRY)?
+            own(mut line, LAUNCHER)?
+            let _ = line.listen("type='signal'")?
+            assert hears(mut line, mut r, mut b, paper, "StateChanged:focused 1")?
+            let numbers = b.world.pages.numbers.clone()
+            let caret = focus.heard.Spot { passage: 1, piece: 0, at: 3 }
+            assert deeds_of(mut line, r, mut b, paper, .Piece { passage: numbers[1], piece: 1 }, "Action", "DoAction", [.I32(0)])? == [Deed.PressPiece { passage: 1, piece: 1 }]
+            assert deeds_of(mut line, r, mut b, paper, .Piece { passage: numbers[2], piece: 1 }, "Action", "DoAction", [.I32(0)])? == [Deed.PressPiece { passage: 2, piece: 1 }]
+            assert deeds_of(mut line, r, mut b, paper, .Node(2), "Action", "DoAction", [.I32(0)])? == [Deed.Press(2)]
+            assert deeds_of(mut line, r, mut b, paper, .Node(2), "Component", "GrabFocus", [])? == [Deed.Focus(2)]
+            assert deeds_of(mut line, r, mut b, paper, .Piece { passage: numbers[1], piece: 0 }, "Text", "SetCaretOffset", [.I32(3)])? == [Deed.Select { from: caret, to: caret }]
+            let written: [(str, str, Vec<focus.dbus.Value>, Deed); 4] = [
+                ("Text", "SetCaretOffset", [.I32(1)], Deed.Write { node: 3, from: 2, to: 2, text: .None })
+                ("EditableText", "SetTextContents", [.Text("a")], Deed.Write { node: 3, from: 0, to: 5, text: .Some("a") })
+                ("EditableText", "InsertText", [.I32(1), .Text("bcd"), .I32(2)], Deed.Write { node: 3, from: 2, to: 2, text: .Some("bc") })
+                ("EditableText", "DeleteText", [.I32(1), .I32(-1)], Deed.Write { node: 3, from: 2, to: 5, text: .Some("") })
+            ]
+            for (family, member, body, wanted) in written { assert deeds_of(mut line, r, mut b, paper, .Node(3), family, member, body)? == [wanted.clone()] }
+        }?
+    }
+}

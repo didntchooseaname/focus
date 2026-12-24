@@ -1,0 +1,214 @@
+namespace focus.page
+
+priv struct Lift {
+    priv text: str
+    priv version: u64
+    priv selection: Selection
+    priv folds: Map<u64, u32>
+    priv values: Vec<CodeValue>
+    priv rooms: Vec<KeptRoom>
+    priv outline: Outline
+    priv unit: Load
+    priv load: Load
+    priv x: f32
+    priv y: f32
+    priv under: f32 = 0.0
+    priv h: f32 = 0.0
+    priv state: LiftState = .Pressed
+    priv start: Side
+    priv step: i64 = 0
+    priv goal: Option<Goal> = .None
+    priv place: f32 = 0.0
+    priv rest: Rearranged
+    priv gaps: Vec<Gap> = []
+    priv measured: Option<i64> = .None
+    priv now: Rearranged
+}
+
+@derive(Copy, Eq, Show)
+priv enum LiftState { Pressed, Moving }
+
+priv const STEP: f32 = 24.0
+priv const NEXT_STEP: f32 = 0.65
+
+priv const NEARER: f32 = 3.0
+
+priv const LEAST_SHOWN: f32 = 20.0
+
+pub fn Page.is_carrying(p: Page) -> bool { is_lifting(p) }
+
+priv fn is_lifting(p: Page) -> bool { p.lift is .Some(lift) && lift.state == .Moving }
+
+priv fn take_grip(mut p: Page, grip: Grip, event: ui.InputEvent) {
+    let text: str = p.draft.text().to_owned()
+    let outline = outline_of(p.note, text)
+    let (first, last) = (line_at(outline.lines, grip.unit.start), line_at(outline.lines, grip.unit.end))
+    let .Some(unit) = load_of(outline, first, last) else { return }
+    let selection = p.draft.selection
+    let chosen: Option<Load> = if selection.is_empty() { .None } else { load_selected(outline, selection) }
+    if event.mods.shift && chosen is .Some(own) {
+        if load_of(outline, std.num.min(own.first, unit.first), std.num.max(own.last, unit.last)) is .Some(both) { select_load(mut p, outline, both) }
+        return
+    }
+    let load = if chosen is .Some(own) && carries(own, unit.first) && carries(own, unit.last) { own } else { unit }
+    let load = as_items(outline, load)
+    let (now, rest) = (as_it_was(text, outline), without(text, outline, load))
+    p.lift = .Some(Lift { text, version: p.version, selection, folds: p.folds.turned.clone(), values: p.values.clone(), rooms: p.press.rooms.all.clone(), unit, load, outline, start: grip.start, x: event.x, y: event.y, rest, now })
+}
+
+priv fn select_load(mut p: Page, o: Outline, load: Load) {
+    let (from, to) = (o.lines[load.first].from, o.lines[load.last].to)
+    let (start, end) = (come_to_rest(p, from, .Right) ?? from, come_to_rest(p, to, .Left) ?? to)
+    p.hand.is_there = true
+    p.hand.goal = .None
+    p.draft.select(if start < end { Selection { anchor: start, caret: end } } else { Selection { anchor: from, caret: to } })
+}
+
+priv fn as_it_was(text: str, o: Outline) -> Rearranged { Rearranged { text: text.clone(), lines: o.lines.clone(), now: [.Some(i) for i in 0..o.lines.len()] } }
+
+priv fn follow(mut p: Page, x: f32, y: f32) needs { Ruler } {
+    let .Some(lift) = std.mem.take(mut p.lift) else { return }
+    if lift.state == .Pressed {
+        if std.f32.abs(x - lift.x) + std.f32.abs(y - lift.y) < DRAG_FROM {
+            p.lift = .Some(lift)
+            return
+        }
+        start_lift(mut p, mut lift)
+    }
+    let further_in = (if lift.start == .Left { x - lift.x } else { lift.x - x }) / STEP
+    if std.f32.abs(further_in - lift.step.to_f32()) > NEXT_STEP { lift.step = std.f32.round(further_in).to_i64() }
+    let offset = p.rows.offset()
+    let is_new = lift.measured != .Some(offset)
+    if is_new { measure_gaps(mut p, mut lift, offset) }
+    let was = lift.goal
+    choose_goal(p, mut lift, ui.engine.points(offset) + y - lift.under, offset)
+    if is_new || lift.goal != was {
+        show_goal(mut p, mut lift, was)
+        let _ = lay_shown(mut p)
+        let _ = p.rows.scroll_to(offset)
+        let _ = lay_shown(mut p)
+    }
+    p.lift = .Some(lift)
+}
+
+priv fn start_lift(mut p: Page, mut l: Lift) needs { Ruler } {
+    close_all(mut p)
+    let _ = lay_shown(mut p)
+    l.state = .Moving
+    let band = band_in_note(p, l.now, l.load.first, l.load.last)
+    let rows = rows_in_note(p, l.now, l.load.first, l.load.last)
+    let own = if l.load.kind == .Block || band is .None { rows } else { band }
+    let .Some(at) = own else { return }
+    l.under = ui.engine.points(p.rows.offset()) + l.y - at.top
+    l.h = at.bottom - at.top
+}
+
+priv fn measure_gaps(mut p: Page, mut l: Lift, offset: i64) needs { Ruler } {
+    show_text(mut p, l, l.rest)
+    let _ = lay_shown(mut p)
+    l.gaps = gaps_of(p, l.outline, l.load, l.rest)
+    l.measured = .Some(offset)
+}
+
+priv fn close_all(mut p: Page) {
+    if p.bare is .Some(row) { forget(mut p, row) }
+    if field_near(p, p.hand.open) is .Some((row, _)) { forget(mut p, row) }
+    p.bare = .None
+    p.hand.open = .None
+    p.hand.pick = .Nothing
+}
+
+priv fn choose_goal(p: Page, mut l: Lift, y: f32, offset: i64) {
+    let depth = std.num.max(l.load.depth.to_i64() + l.step, 0).to_u64()
+    let top = ui.engine.points(offset)
+    let best: Option<Gap> = .None
+    for gap in l.gaps {
+        if gap.y + l.h < top + LEAST_SHOWN || gap.y > top + p.room.h - LEAST_SHOWN { continue }
+        if best is .None || (best is .Some(b) && std.f32.abs(gap.y - y) < std.f32.abs(b.y - y)) { best = .Some(gap) }
+    }
+    let .Some(gap) = best else { return }
+    if l.goal is .Some(_) && gap.y != l.place && std.f32.abs(gap.y - y) + NEARER > std.f32.abs(l.place - y) { return }
+    l.place = gap.y
+    l.goal = .Some(goal_of(l.outline, gap.place, depth))
+}
+
+priv fn show_goal(mut p: Page, mut l: Lift, before: Option<Goal>) {
+    let new: Option<Rearranged> = if l.goal is .Some(to) { rearranged(l.text, l.outline, l.load, to) } else { .None }
+    if new is .None && l.goal is .Some(to) && !is_home(l.outline, l.load, to) {
+        l.goal = before
+        new = if before is .Some(to) { rearranged(l.text, l.outline, l.load, to) } else { .None }
+    }
+    let now = if new is .Some(r) { r.clone() } else { as_it_was(l.text, l.outline) }
+    show_text(mut p, l, now)
+    l.now = move now
+}
+
+priv fn is_home(o: Outline, load: Load, to: Goal) -> bool {
+    match to {
+        .Over(line) => carries(load, line) || (unit_after(o, load) is .Some(under) && under.first == line)
+        .End => unit_after(o, load) is .None
+        .Before(_) | .After(_) | .In(_) => true
+    }
+}
+
+priv fn show_text(mut p: Page, l: Lift, now: Rearranged) {
+    let what = put_between(p.draft.text(), now.text, 0)
+    let edit = p.draft.show(what.span, what.text, followed_all(now, l.outline, l.selection))
+    if edit.removed > 0 || edit.added > 0 { reread(mut p, edit) }
+    let folds: Map<u64, u32> = Map.new()
+    for (at, to) in l.folds.entries() { folds.insert(followed(now, l.outline, at), to) }
+    p.folds.turned = move folds
+    if !l.values.is_empty() { put_values(mut p, values_after(l, now)) }
+    if !p.press.rooms.all.is_empty() || !l.rooms.is_empty() { put_rooms(mut p, rooms_after(l, now)) }
+}
+
+priv fn drop_lift(mut p: Page) {
+    let .Some(lift) = std.mem.take(mut p.lift) else { return }
+    if lift.state == .Pressed { return select_load(mut p, lift.outline, lift.unit) }
+    if p.draft.text() == lift.text { return put_back(mut p, move lift) }
+    p.draft.keep_since(lift.text, lift.selection)
+    p.hand.is_there = true
+    p.hand.goal = .None
+    if lift.load == as_items(lift.outline, lift.unit) {
+        let end = if lift.now.now[lift.load.last] is .Some(line) { lift.now.lines[line].to } else { p.draft.selection.caret }
+        p.draft.settle_at(Selection.at(come_to_rest(p, end, .Left) ?? end))
+    }
+}
+
+priv fn cancel_lift(mut p: Page) {
+    let .Some(lift) = std.mem.take(mut p.lift) else { return }
+    if lift.state == .Moving { put_back(mut p, move lift) }
+}
+
+priv fn put_back(mut p: Page, move l: Lift) {
+    show_text(mut p, l, as_it_was(l.text, l.outline))
+    p.draft.select(l.selection)
+    p.version = l.version
+    forget_found(mut p)
+}
+
+priv fn mark_grip(p: Page, mut marks: Marks) {
+    if p.lift is .Some(lift) {
+        let now = lift.now
+        let (.Some(first), .Some(last)) = (now.now[lift.load.first], now.now[lift.load.last]) else { return }
+        let span = focus.md.Span { start: now.lines[first].from, end: now.lines[last].to }
+        marks.unit = bands_of(p, span)
+        if marks.unit.is_empty() { return }
+        let band = marks.unit[0]
+        let own = grip_band(p, band.row, span)
+        let at = if own is .Some(b) { grip_place(p, b, 0.0 - row_top(p, band.row)) } else { grip_rect(p, lift.start, band.at.y) }
+        marks.grip = .Some(Grip { look: if lift.state == .Moving { .Carried } else { .Pointed }, row: band.row, at, start: lift.start, unit: span })
+        return
+    }
+    let .Some(at) = p.hand.pointer else { return }
+    marks.grip = grip_at(p, at.x, at.y)
+    if marks.grip is .Some(grip) && grip.look == .Pointed { marks.unit = bands_of(p, grip.unit) }
+}
+
+priv fn grip_band(p: Page, row: u64, span: focus.md.Span) -> Option<Band> {
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let (from, to) = part_span(p.note, p.draft.text(), row)
+    let start = std.num.max(span.start, from) - from
+    if start == 0 { return .Some(whole_band(sheet, body_voice(p.press.type).line)) }
+    band_of(sheet, start.to_u32(), (std.num.min(span.end, to) - from).to_u32())
+}

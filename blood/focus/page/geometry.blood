@@ -1,0 +1,195 @@
+namespace focus.page
+
+@derive(Copy, Eq, Show)
+priv struct Landing {
+    priv byte: u32
+    priv side: Side
+}
+
+@derive(Copy)
+priv struct Seat {
+    priv run: u64
+    priv byte: u32
+}
+
+priv const ALL: focus.md.Place = focus.md.Place { start: 0, end: std.u32.MAX }
+
+priv fn place_at(s: Sheet, x: f32, y: f32, within: focus.md.Place) -> Option<Landing> needs { Ruler } {
+    let best: Option<u64> = .None
+    let (rows_off, letters_off): (f32, f32) = (std.f32.MAX, std.f32.MAX)
+    for i in 0..s.runs.len() {
+        let run = s.runs[i]
+        if !is_within(run, within) { continue }
+        let (down, along) = (outside(y, run.y, run.h), outside(x, run.x, run.w))
+        if down < rows_off || (down == rows_off && along < letters_off) {
+            best = .Some(i)
+            rows_off = down
+            letters_off = along
+        }
+    }
+    let run = best?
+    .Some(landing_of(s, Seat { run, byte: byte_in(s, s.runs[run], x)? }))
+}
+
+priv fn outside(at: f32, from: f32, size: f32) -> f32 {
+    if at < from { from - at } else if at >= from + size { at - from - size } else { 0.0 }
+}
+
+priv fn next_on_line(s: Sheet, i: u64, side: Side) -> Option<u64> {
+    let at = i
+    loop {
+        if side == .Left && at == 0 { return .None }
+        at = if side == .Left { at - 1 } else { at + 1 }
+        if at >= s.runs.len() || s.runs[at].line != s.runs[i].line { return .None }
+        if s.runs[at].source is .Some(_) { return .Some(at) }
+    }
+}
+
+priv fn line_span(s: Sheet, i: u64) -> (u32, u32) {
+    let (from, to): (u32, u32) = (std.u32.MAX, 0)
+    let first = i
+    while first > 0 && s.runs[first - 1].line == s.runs[i].line { first -= 1 }
+    for at in first..s.runs.len() {
+        if s.runs[at].line != s.runs[i].line { break }
+        let .Some(source) = s.runs[at].source else { continue }
+        from = std.num.min(from, source.start)
+        to = std.num.max(to, source.end)
+    }
+    (from, to)
+}
+
+priv fn is_exact(run: Run, source: focus.md.Place) -> bool { run.voice.trim != .Value && run.to - run.from == source.end - source.start }
+
+priv fn byte_in(s: Sheet, run: Run, x: f32) -> Option<u32> needs { Ruler } {
+    let source = run.source?
+    let into = if run.start == .Left { x - run.x } else { run.x + run.w - x }
+    if !is_exact(run, source) { return .Some(if into < run.w / 2.0 { source.start } else { source.end }) }
+    let words = said_by(s, run)
+    let (low, high): (u64, u64) = (0, words.len())
+    let (before, after): (f32, f32) = (0.0, run.w)
+    loop {
+        let middle = ui.edit_snap(words, 0, words.len(), (low + high) / 2)
+        let cut = if middle > low { middle } else { ui.edit_step(words, 0, words.len(), low, true, .Grapheme) }
+        if cut >= high { break }
+        let w = measured(words, cut, run)
+        if w <= into {
+            low = cut
+            before = w
+        } else {
+            high = cut
+            after = w
+        }
+    }
+    .Some(source.start + (if into - before <= after - into { low } else { high }).to_u32())
+}
+
+priv fn landing_of(s: Sheet, seat: Seat) -> Landing {
+    let run = s.runs[seat.run]
+    let .Some(source) = run.source else { return Landing { byte: seat.byte, side: .Right } }
+    let own = Landing { byte: seat.byte, side: if seat.byte == source.end && source.end > source.start { .Left } else { .Right } }
+    if is_shallow(s, run) || (seat.byte != source.start && seat.byte != source.end) { return own }
+    let out: Side = if (seat.byte == source.start) == (run.start == .Left) { .Left } else { .Right }
+    if next_on_line(s, seat.run, out) is .Some(next) && s.runs[next].source is .Some(beside) {
+        if s.runs[next].level >= run.level { return own }
+        return if goes_on(s.runs[next], out) { Landing { byte: beside.start, side: .Right } } else { Landing { byte: beside.end, side: .Left } }
+    }
+    let (first, last) = line_span(s, seat.run)
+    if out == run.base { Landing { byte: first, side: .Right } } else { Landing { byte: last, side: .Left } }
+}
+
+priv fn is_shallow(s: Sheet, run: Run) -> bool { !s.is_mixed || run.level == 0 || (run.level == 1 && run.base == .Right) }
+
+priv fn seat_of(s: Sheet, at: u32, side: Side) -> Option<Seat> {
+    let i = run_at(s, at, side)?
+    let run = s.runs[i]
+    let source = run.source?
+    if is_shallow(s, run) || (at != source.start && at != source.end) { return .Some(Seat { run: i, byte: at }) }
+    let best = i
+    for away in [Side.Left, Side.Right] {
+        let k = i
+        while next_on_line(s, k, away) is .Some(next) {
+            k = next
+            if s.runs[k].source is .Some(place) && (place.start == at || place.end == at) && s.runs[k].level < s.runs[best].level { best = k }
+        }
+    }
+    let (first, last) = line_span(s, i)
+    if is_shallow(s, s.runs[best]) || (at != first && at != last) { return .Some(Seat { run: best, byte: at }) }
+    let out: Side = if at == first { run.base } else { other(run.base) }
+    let k = i
+    while next_on_line(s, k, out) is .Some(next) { k = next }
+    let ends = s.runs[k].source?
+    .Some(Seat { run: k, byte: if goes_on(s.runs[k], out) { ends.end } else { ends.start } })
+}
+
+priv fn run_at(s: Sheet, at: u32, side: Side) -> Option<u64> {
+    let best: Option<(u64, u32)> = .None
+    for i in 0..s.runs.len() {
+        let .Some(source) = s.runs[i].source else { continue }
+        if source.start > at { continue }
+        if best is .Some((_, start)) && (source.start < start || (side == .Left && source.start == at)) { continue }
+        best = .Some((i, source.start))
+    }
+    let (run, _) = best?
+    .Some(run)
+}
+
+priv fn caret_in(s: Sheet, at: u32, side: Side) -> Option<ui.Rect> needs { Ruler } {
+    let seat = seat_of(s, at, side)?
+    let run = s.runs[seat.run]
+    .Some(ui.Rect { x: x_of(s, run, seat.byte), y: run.y, w: 0.0, h: run.h })
+}
+
+priv fn goes_on(run: Run, side: Side) -> bool { (side == .Right) == (run.start == .Left) }
+
+priv fn x_of(s: Sheet, run: Run, at: u32) -> f32 needs { Ruler } {
+    let .Some(source) = run.source else { return run.x }
+    let into = if at <= source.start {
+        0.0
+    } else if at >= source.end || !is_exact(run, source) {
+        run.w
+    } else {
+        measured(said_by(s, run), (at - source.start).to_u64(), run)
+    }
+    if run.start == .Left { run.x + into } else { run.x + run.w - into }
+}
+
+priv fn said_by(s: Sheet, run: Run) -> view str from { s } { s.text[run.from.to_u64()..run.to.to_u64()] }
+
+priv fn measured(words: str, at: u64, run: Run) -> f32 needs { Ruler } {
+    if run.start == .Left { measured_all(words[..at], run.voice) } else { measured_to(words, at, run.voice) }
+}
+
+priv fn measured_all(words: str, voice: Voice) -> f32 needs { Ruler } { Ruler.width(words, slot_of(voice), voice.size) }
+
+priv fn measured_to(words: str, at: u64, voice: Voice) -> f32 needs { Ruler } { Ruler.reach(words, at, slot_of(voice), voice.size) }
+
+priv fn mark_bytes(s: Sheet, from: u32, to: u32, down: f32, mut out: Vec<ui.Rect>) needs { Ruler } {
+    for run in s.runs {
+        let .Some(source) = run.source else { continue }
+        if source.end < from || source.start >= to { continue }
+        let (one, two) = (x_of(s, run, from), x_of(s, run, to))
+        let (left, right) = (std.f32.min(one, two), std.f32.max(one, two))
+        if run.to == run.from && run.w == 0.0 { if run.base == .Left { right += 5.0 } else { left -= 5.0 } }
+        if right > left { out.push(ui.Rect { x: left, y: down + run.y, w: right - left, h: run.h }) }
+    }
+}
+
+priv fn is_within(run: Run, whole: focus.md.Place) -> bool { run.source is .Some(source) && source.start >= whole.start && source.end <= whole.end }
+
+@derive(Copy)
+priv struct LineAt { priv y: f32, priv line: u32 }
+
+priv fn line_beyond(s: Sheet, from: LineAt, side: Side, within: focus.md.Place) -> Option<f32> {
+    let best: Option<f32> = .None
+    for run in s.runs {
+        if run.line == from.line || !is_within(run, within) { continue }
+        let middle = run.y + run.h / 2.0
+        let is_beyond = if side == .Right { run.y > from.y } else { middle < from.y }
+        if !is_beyond { continue }
+        best = match best {
+            .None => .Some(middle)
+            .Some(m) => .Some(if side == .Right { std.f32.min(m, middle) } else { std.f32.max(m, middle) })
+        }
+    }
+    best
+}

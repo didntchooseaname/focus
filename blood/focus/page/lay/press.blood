@@ -1,0 +1,194 @@
+namespace focus.page
+
+@derive(Copy)
+priv struct Column {
+    priv x: f32
+    priv w: f32
+    priv start: Side = .Left
+}
+
+priv fn inset(c: Column, by: f32) -> Column { narrowed(c, by, c.start) }
+
+priv fn narrowed(c: Column, by: f32, side: Side) -> Column {
+    Column { x: if side == .Left { c.x + by } else { c.x }, w: std.f32.max(c.w - by, 1.0), ..c }
+}
+
+priv fn facing(c: Column, own: Option<Side>) -> Column { Column { start: own ?? c.start, ..c } }
+
+priv fn at_side(side: Side, c: Column) -> ui.tokens.TextAlign { if side == c.start { .Start } else { .End } }
+
+priv fn edge(c: Column) -> f32 { if c.start == .Left { c.x } else { c.x + c.w } }
+
+priv fn left_of(c: Column, by: f32, w: f32) -> f32 { if c.start == .Left { c.x + by } else { c.x + c.w - by - w } }
+
+pub struct Folds {
+    priv turned: Map<u64, u32> = Map.new()
+}
+
+priv struct Press {
+    priv sheet: Sheet = Sheet {}
+    priv y: f32 = 0.0
+    priv spare: f32 = 0.0
+    priv column: Column = Column { x: 0.0, w: 1.0 }
+    priv bottom: f32 = 0.0
+    priv line: u32 = 0
+    priv caret: Option<u32> = .None
+    priv next: u64 = 0
+    priv type: Typesetting
+    priv measures: Measures = Measures {}
+    priv charts: Charts = Charts {}
+    priv guests: Guests = Guests {}
+    priv rooms: Rooms = Rooms {}
+    priv story: Story
+    priv lines: ui.tokens.RichLayout
+}
+
+priv fn new_press(type: Typesetting) -> Press { Press { type, story: new_story(), lines: ui.tokens.RichLayout.new() } }
+
+priv fn set_story(mut p: Press, at: Column) needs { Ruler } {
+    if p.story.doc.styles[0].direction == .Auto { p.story.doc.styles[0].direction = if at.start == .Left { .AutoLtr } else { .Rtl } }
+    fit_atoms(mut p.story, mut p.measures, at.w)
+    learn_story(mut p.measures, p.story, at.w)
+    let set = ui.tokens.layout_rich(p.story.doc, ui.engine.units(at.w), p.measures, mut p.lines)
+    if set is .Err(_) { return }
+    let base = p.sheet.text.len().to_u32()
+    p.sheet.text.push(p.story.doc.text)
+    let pen: u64 = 0
+    for line in p.lines.lines {
+        if line.run_len == 0 {
+            let source = source_at(p.story, pen)
+            set_stop(mut p, source, at, p.y + ui.engine.points(line.y), ui.engine.points(line.height))
+        }
+        p.line += 1
+        for i in line.run_start..line.run_start + line.run_len {
+            let run = p.lines.runs[i.to_u64()]
+            set_run(mut p, run, line, at, base)
+            pen = std.num.max(pen, (run.byte_start + run.byte_len).to_u64())
+        }
+        pen = line_after(p.story.doc.text, pen)
+    }
+    p.y += ui.engine.points(p.lines.total_height)
+    if ends_in_pictures(p.story, p.lines) { p.y -= UNDER }
+    end_text(mut p, at)
+}
+
+priv fn ends_in_pictures(s: Story, lines: ui.tokens.RichLayout) -> bool {
+    let count = lines.lines.len()
+    if count == 0 || lines.lines[count - 1].run_len == 0 { return false }
+    let last = lines.lines[count - 1]
+    for run in lines.runs[last.run_start.to_u64()..(last.run_start + last.run_len).to_u64()] {
+        if !run.is_atom || !(s.atoms[run.atom_id.to_u64()].what is .Picture { .. }) { return false }
+    }
+    true
+}
+
+priv fn clear_press(mut p: Press, at: Column) {
+    p.sheet = Sheet {}
+    p.y = 0.0
+    p.column = at
+    p.bottom = 0.0
+    p.line = 0
+    p.next = 0
+    p.story.written.clear()
+}
+
+priv fn end_text(mut p: Press, at: Column) {
+    p.column = at
+    p.bottom = p.y
+}
+
+priv fn line_after(text: str, at: u64) -> u64 {
+    let next = text.skip_bytes(at) { c => c == ' ' }
+    if next < text.len() && text.byte(next) == '\n' { next + 1 } else { next }
+}
+
+priv fn set_stop(mut p: Press, source: Option<u32>, at: Column, y: f32, h: f32) {
+    let .Some(from) = source else { return }
+    set_block(mut p, focus.md.Place { start: from, end: from }, ui.Rect { x: edge(at), y, w: 0.0, h }, at.start)
+}
+
+priv fn set_block(mut p: Press, source: focus.md.Place, at: ui.Rect, start: Side) {
+    let from = p.sheet.text.len().to_u32()
+    p.line += 1
+    p.sheet.runs.push(Run {
+        from, to: from, x: at.x, y: at.y, w: at.w, h: at.h, voice: body_voice(p.type), source: .Some(source)
+        start, line: p.line, base: start
+    })
+}
+
+priv fn learn_story(mut m: Measures, s: Story, room: f32) needs { Ruler } {
+    let line = ui.engine.units(room)
+    m.enough = std.i64.saturating_add(line, line)
+    let grain: Learned = if s.doc.styles[0].direction == .Rtl || is_cut_finer(s.doc.text) { .Pieces } else { .Words }
+    for item in s.doc.items {
+        if item is .Text { span } { learn(mut m, text_of(s, span), s.voices[span.style_ix.to_u64()], room, grain) }
+    }
+}
+
+priv fn set_run(mut p: Press, run: ui.tokens.PositionedRun, line: ui.tokens.RichLine, at: Column, base: u32) {
+    let .Text { span } = p.story.doc.items[run.item_ix.to_u64()] else { return set_atom(mut p, run, p.y + ui.engine.points(line.baseline_y), at) }
+    let voice = p.story.voices[run.style_ix.to_u64()]
+    let piece = p.story.pieces[span.tag.to_u64()]
+    let box = ui.Rect {
+        x: at.x + ui.engine.points(run.x), y: p.y + ui.engine.points(run.y) + (if voice.face == .Lucide { voice.size * 0.22 } else { 0.0 })
+        w: ui.engine.points(run.width), h: voice.line
+    }
+    p.sheet.runs.push(Run {
+        from: base + run.byte_start, to: base + run.byte_start + run.byte_len
+        x: box.x, y: box.y, w: box.w, h: box.h, voice
+        source: if piece.source is .Some(place) { .Some(if voice.trim == .Value { place } else { part_of(place, span, run) }) } else { .None }
+        start: if run.is_rtl() { .Right } else { .Left }, level: run.level, line: p.line, base: at.start
+    })
+    if run.is_rtl() || at.start == .Right { p.sheet.is_mixed = true }
+    trim(mut p.sheet, box, p.y + ui.engine.points(line.baseline_y), voice)
+    if piece.act is .Some(act) { p.sheet.spots.push(Spot { at: box, act }) }
+}
+
+priv fn part_of(place: focus.md.Place, span: ui.tokens.TextSpan, run: ui.tokens.PositionedRun) -> focus.md.Place {
+    if place.end - place.start != span.len { return place }
+    let start = place.start + run.byte_start - span.start
+    focus.md.Place { start, end: start + run.byte_len }
+}
+
+priv fn trim(mut s: Sheet, box: ui.Rect, baseline: f32, voice: Voice) {
+    match voice.trim {
+        .None => {}
+        .Underline => s.shapes.push(Shape { at: ui.Rect { x: box.x, y: baseline + 3.0, w: box.w, h: 1.0 }, fill: .Some(.Off) })
+        .Strike => s.shapes.push(Shape { at: ui.Rect { x: box.x, y: baseline - voice.size * 0.3, w: box.w, h: 1.0 }, fill: .Some(.Faint) })
+        .Chip | .Value => back(mut s, box, .Chip)
+        .Missing => s.shapes.push(Shape { at: ui.Rect { x: box.x, y: baseline + 3.0, w: box.w, h: 1.0 }, fill: .Some(.Warn) })
+        .Tag => back(mut s, box, .Tag)
+        .Marker => back(mut s, box, .Marker)
+    }
+}
+
+priv fn back(mut s: Sheet, box: ui.Rect, fill: Ink) {
+    let at = ui.Rect { x: box.x, y: box.y + box.h * 0.12, w: box.w, h: box.h * 0.76 }
+    let count = s.shapes.len()
+    if count > 0 {
+        let last = s.shapes[count - 1]
+        let is_beside = std.f32.abs(last.at.x + last.at.w - at.x) < 0.5 && last.at.y < at.y + at.h && at.y < last.at.y + last.at.h
+        if last.fill == .Some(fill) && is_beside {
+            let high = if at.h > last.at.h { at } else { last.at }
+            s.shapes[count - 1].at = ui.Rect { x: last.at.x, y: high.y, w: at.x + at.w - last.at.x, h: high.h }
+            return
+        }
+    }
+    s.shapes.push(Shape { at, fill: .Some(fill), radius: 4.0 })
+}
+
+priv fn label_width(mut p: Press, text: str, voice: Voice) -> f32 needs { Ruler } {
+    learn(mut p.measures, text, voice, std.f32.MAX, .Words)
+    ui.engine.points(width_of(p.measures, text, font_key(slot_of(voice), ui.engine.units(voice.size))))
+}
+
+priv fn set_label(mut p: Press, text: str, at: Column, by: f32, y: f32, voice: Voice) -> f32 needs { Ruler } {
+    let w = label_width(mut p, text, voice)
+    let from = p.sheet.text.len().to_u32()
+    p.sheet.text.push(text)
+    p.sheet.runs.push(Run {
+        from, to: p.sheet.text.len().to_u32(), x: left_of(at, by, w), y, w, h: voice.line, voice, source: .None
+        start: side_of(text) ?? .Left
+    })
+    w
+}

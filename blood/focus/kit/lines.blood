@@ -1,0 +1,125 @@
+namespace focus.kit
+
+pub struct Lines { priv lines: Vec<ui.TextField> }
+
+pub enum LineInput {
+    Write(ui.FieldChange)
+    Split(ui.FieldSelection)
+    Join
+    Above(u64)
+    Below(u64)
+}
+
+priv fn line_of(text: view str) -> ui.TextField {
+    let line = ui.TextField {}
+    line.set(text)
+    line.select(0, 0)
+    line
+}
+
+pub fn Lines.of(text: str) -> Lines {
+    let lines = [line_of(line) for line in text.lines_views()]
+    if lines.is_empty() { lines.push(line_of("")) }
+    Lines { lines }
+}
+
+pub fn Lines.len(l: Lines) -> u64 { l.lines.len() }
+
+pub fn Lines.text(l: Lines) -> str { std.text.join([line.value.clone() for line in l.lines], "\n") }
+
+pub fn Lines.apply(mut l: Lines, at: u64, move input: LineInput) -> Option<u64> {
+    if at >= l.lines.len() { return .None }
+    let last = l.lines.len() - 1
+    match move input {
+        .Write(change) => {
+            let puts = change.operation is .Type | .Commit | .Paste
+            if puts && change.text.contains("\n") { return .Some(l.put(at, change)) }
+            let _ = l.lines[at].apply_change(change)
+            .None
+        }
+        .Split(chosen) => {
+            l.lines[at].select(chosen.anchor, chosen.caret)
+            let line = l.lines[at].value.clone()
+            let chosen = l.lines[at].selection
+            let (before, after) = ("${line[..chosen.start()]}", "${line[chosen.end()..]}")
+            l.fill(at, [before, after], at + 1)
+            .Some(at + 1)
+        }
+        .Join => {
+            if at == 0 { return .None }
+            let before = l.lines[at - 1].value.clone()
+            let caret = before.len()
+            l.fill(at - 1, ["$before${l.lines[at].value}"], at + 1)
+            l.lines[at - 1].select(caret, caret)
+            .Some(at - 1)
+        }
+        .Above(column) => if at > 0 { .Some(l.move_to(column, at - 1)) } else { .None }
+        .Below(column) => if at < last { .Some(l.move_to(column, at + 1)) } else { .None }
+    }
+}
+
+priv fn Lines.fill(mut l: Lines, start: u64, move texts: Vec<str>, end: u64) {
+    for i in end..l.lines.len() { texts.push(l.lines[i].value.clone()) }
+    for i in 0..texts.len() {
+        let at = start + i
+        if at == l.lines.len() { l.lines.push(ui.TextField {}) }
+        l.lines[at].set(texts[i])
+        l.lines[at].select(0, 0)
+    }
+    l.lines.truncate(start + texts.len())
+}
+
+priv fn Lines.put(mut l: Lines, at: u64, change: ui.FieldChange) -> u64 {
+    if change.basis is .Some(rev) && rev != l.lines[at].rev { return at }
+    l.lines[at].select(change.selection.anchor, change.selection.caret)
+    let line = l.lines[at].value.clone()
+    let chosen = l.lines[at].selection
+    let put: Vec<str> = [part.to_owned() for part in change.text.replace("\r\n", "\n").split_views("\n")]
+    let last = put.len() - 1
+    let caret = put[last].len()
+    put[0] = "${line[..chosen.start()]}${put[0]}"
+    put[last] = "${put[last]}${line[chosen.end()..]}"
+    l.fill(at, put, at + 1)
+    l.lines[at + last].select(caret, caret)
+    at + last
+}
+
+priv fn Lines.move_to(mut l: Lines, column: u64, to: u64) -> u64 {
+    l.lines[to].select(column, column)
+    to
+}
+
+priv fn key_of(at: u64, event: ui.InputEvent) -> Option<LineInput> {
+    let plain = ui.Mods {}
+    if event.mods != plain { return .None }
+    let chosen = event.selection ?? return .None
+    match event.kind {
+        .Key { key: .Enter, .. } => .Some(.Split(chosen))
+        .Key { key: .Up, .. } => .Some(.Above(chosen.caret))
+        .Key { key: .Down, .. } => .Some(.Below(chosen.caret))
+        .Key { key: .Backspace, .. } => if at > 0 && chosen.empty() && chosen.caret == 0 { .Some(.Join) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn line_id(control: ui.Id, at: u64) -> ui.Id { control.child("box").child("line").index(at).child("field") }
+
+pub fn lines<Msg>(mut v: ui.View<Msg>, t: Tokens, key: str, label: str, l: Lines, error: str, send: (u64, move LineInput) -> Msg) {
+    let ink = ui.Style { font: Type.Ui.font(), color: .Some(t.ink), caret_ink: .Some(t.ink), bg: .Some(t.bg_2), pad: ui.Insets.xy(S2 - 1.0, 0.0) }
+    let (written, empty) = (v.style(ink), v.style(ui.Style { color: .Some(if l.lines.len() == 1 { t.ink_3 } else { clear() }), ..ink }))
+    v.col(key, ui.Box { h: .Hug, gap: S1 }) { mut v =>
+        v.col("box", ui.Box { h: .Hug, pad: ui.Insets.xy(1.0, S1), style: v.style(field_box(t, .Enabled, error != "")) }) { mut v =>
+            for at in 0..l.lines.len() {
+                let line = l.lines[at]
+                v.row_at("line", at, ui.Box { h: .Fixed(LINE) }) { mut v =>
+                    let spec = ui.FieldSpec { h: .Fixed(LINE), style: if line.value.is_empty() { empty } else { written } }
+                    v.text_field("field", label, line, spec, { move change => send(at, .Write(move change)) })
+                    v.on_input { move event => if key_of(at, event) is .Some(input) { .Send(send(at, move input)) } else { .Pass } }
+                }
+            }
+        }
+        if error != "" { v.text("error", error, v.style(Type.UiSm.ink(t.danger))) }
+    }
+}
+
+priv const LINE: f32 = 20.0

@@ -1,0 +1,76 @@
+namespace focus.desk
+
+priv const WATCH_TURN: std.time.Duration = std.time.seconds(1)
+
+priv fn look(desk: Desk, term: u64, extent: Extent, move scan: focus.core.Scan) {
+    hand(desk.errands, .Look { term, turn: desk.turn.load(.Acquire), extent, scan }, { move errand => drop_errand(errand) })
+}
+
+priv fn tend(desk: Desk, term: u64, history: focus.history.History, care: Care) {
+    hand(desk.errands, .Tend { term, history: history.clone(), care }, { move errand => drop_errand(errand) })
+}
+
+priv fn keep_cache(desk: Desk, move reader: focus.core.Reader) {
+    hand(desk.errands, .Cache(reader), { move errand => drop_errand(errand) })
+}
+
+priv fn watch(desk: Desk, term: u64, move watcher: focus.core.Watcher) needs { std.sys.Fs } {
+    match move desk.watches.try_send(Watch { term, turn: desk.turn.load(.Acquire), watcher }) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_watch(item)
+    }
+}
+
+priv fn scout(desk: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let errand = desk.errands.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match move errand {
+            .Look { term, turn, extent, scan } => {
+                if !is_turn(desk, turn) { scan.release(); continue }
+                scan.run()
+                hand(desk.jobs, .Looked { term, extent, scan }, { move job => drop_job(job) })
+            }
+            .Cache(reader) => {
+                if (try reader.save_cache()) is .Err(why) { tell(desk, .NoCache(why)) }
+                reader.release()
+            }
+            .Tend { term, history, care } => if is_term(desk, term) { care_for(desk, history, care) }
+        }
+    }
+}
+
+priv fn care_for(desk: Desk, history: focus.history.History, care: Care) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    match care {
+        .Empty => tell(desk, .HistoryEmptied(try history.clear()))
+        .Shorten => if (try history.prune()) is .Err(why) { tell(desk, .NoHistory(why)) }
+        .Weigh => ()
+    }
+    match (try history.size()) {
+        .Ok(bytes) => tell(desk, .HistoryTakes(bytes))
+        .Err(why) => tell(desk, .NoHistory(why))
+    }
+}
+
+priv fn read_notes(desk: Desk) needs { std.os.Libc, std.sys.Fs } {
+    loop {
+        let reading = desk.readings.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Reading { term, reader, note } = move reading
+        let text = try reader.text(note)
+        if is_term(desk, term) { tell(desk, .Read { note, text }) }
+        reader.release()
+    }
+}
+
+priv fn watch_disk(desk: Desk) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let watch = desk.watches.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Watch { term, turn, watcher } = move watch
+        while is_term(desk, term) && is_turn(desk, turn) {
+            let touched = watcher.next(WATCH_TURN) catch {
+                why => { tell(desk, .Unwatched(why)); break }
+            }
+            if !(touched is .Nothing) { hand(desk.jobs, .Touched { term, touched }, { move job => drop_job(job) }) }
+        }
+        watcher.close()
+    }
+}

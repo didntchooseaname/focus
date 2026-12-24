@@ -1,0 +1,216 @@
+namespace focus.view.formula
+
+priv const FONT: str = "../assets/fonts/STIXTwoMath-Regular.ttf"
+
+priv fn math_font() -> MathFace needs { std.sys.Fs } fails { FaceError, std.sys.IoError } { MathFace.read(std.sys.Fs.read(FONT)?)? }
+
+priv fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "the triangles of a letter fill its outline and nothing else" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let wrong: Vec<u64> = []
+        for i in 0..face.metrics.num_glyphs.to_u64() {
+            let lines = outlines_of(face, i) ?? []
+            let whole = surface(lines)
+            if !close(filled(facets_of(lines)), whole, whole * 0.002 + 1.0) { wrong.push(i) }
+        }
+        assert wrong == []
+    }
+}
+
+priv fn square(from: f32, to: f32) -> Vec<Spot> { [Spot { x: from, y: from }, Spot { x: to, y: from }, Spot { x: to, y: to }, Spot { x: from, y: to }] }
+
+test "a ring keeps its hole, and its seams are marked" {
+    let hole = square(3.0, 7.0)
+    let lines: Vec<Vec<Spot>> = [square(0.0, 10.0), [hole[3], hole[2], hole[1], hole[0]]]
+    let facets = facets_of(lines)
+    assert filled(facets) == 2.0 * (100.0 - 16.0)
+    let soft: u64 = 0
+    for f in facets { for side in [ui.engine.TRI_SHARP_AB, ui.engine.TRI_SHARP_BC, ui.engine.TRI_SHARP_CA] { if f.sharp & side == 0 { soft += 1 } } }
+    assert soft == 8 && facets.len() == 8
+}
+
+test "a formula stands on its baseline" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let x = lay(face, "x", 16.0, .Inline, focus.tex.Labels.new())?.size
+        assert x.w > 6.0 && x.w < 12.0 && x.ascent > 5.0 && x.ascent < 12.0 && x.descent < 1.0
+        let raised = lay(face, "x^2", 16.0, .Inline, focus.tex.Labels.new())?.size
+        let lowered = lay(face, "x_i", 16.0, .Inline, focus.tex.Labels.new())?.size
+        assert raised.ascent > x.ascent && raised.w > x.w && lowered.descent > x.descent
+        let (inline, display) = (lay(face, "\\sum_{i=1}^n i", 16.0, .Inline, focus.tex.Labels.new())?.size, lay(face, "\\sum_{i=1}^n i", 16.0, .Display, focus.tex.Labels.new())?.size)
+        assert display.ascent + display.descent > inline.ascent + inline.descent
+        let twice = lay(face, "x^2", 32.0, .Inline, focus.tex.Labels.new())?.size
+        assert close(twice.w, raised.w * 2.0, 0.05) && close(twice.ascent, raised.ascent * 2.0, 0.05)
+    }
+}
+
+test "all that is painted is in the room of the formula" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        for tex in ["\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", "\\left( \\frac{a}{\\frac{b}{\\frac{c}{d}}} \\right)", "\\text{if } x \\ge 0", "\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}", "\\int_0^\\infty e^{-x} dx"] {
+            let f = lay(face, tex, 16.0, .Display, focus.tex.Labels.new())?
+            for t in f.facets { for p in [t.facet.a, t.facet.b, t.facet.c] {
+                assert p.x > -3.0 && p.x < f.size.w + 3.0 && p.y > -f.size.ascent - 1.0 && p.y < f.size.descent + 1.0
+            } }
+            assert !f.facets.is_empty()
+        }
+        assert lay(face, "\\frac{a}{b}", 16.0, .Inline, focus.tex.Labels.new())?.bars.len() == 1
+    }
+}
+
+test "a mistake in a formula says what it is and where" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        for (tex, at, why) in [
+            ("a + \\nothing", 4u64, math.tex.ParseErrorKind.UnknownCommand), ("{a", 0, .UnclosedGroup), ("\\left( a", 0, .UnclosedLeft)
+        ] {
+            let result = try lay(face, tex, 16.0, .Inline, focus.tex.Labels.new())
+            match result {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.why == .Source(why); assert e.at == at }
+            }
+        }
+        for size in [0.0f32, -4.0, 100_000.0, std.f32.NAN] { assert (try lay(face, "x", size, .Inline, focus.tex.Labels.new())) is .Err(_) }
+    }
+}
+
+test "a formula is painted with triangles and bars, from the start of its baseline" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let f = lay(face, "\\frac{a}{b}", 16.0, .Display, focus.tex.Labels.new())?
+        let v = ui.View.new<u8>(16, 200.0, 100.0)
+        v.col("root", ui.Box {}) { mut v => paint(mut v, ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, f, ui.canvas.Pt { x: 50.0, y: 40.0 }) }
+        assert v.decl.tris.len() == f.facets.len() && v.decl.paints.len() == 1
+        let bar = v.decl.paints[0].mark.at
+        assert bar.x == 50.0 + f.bars[0].at.x && bar.y == 40.0 + f.bars[0].at.y && bar.y < 40.0
+    }
+}
+
+test "a damaged font is refused or read, and never stops the application" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read(FONT)?
+        assert (try MathFace.read([])) is .Err(.Unreadable { .. })
+        for part in [1u64, 2, 3, 5, 8] { assert (try MathFace.read(whole[0..whole.len() / 9 * part].to_vec())) is .Err(_) }
+        let face = MathFace.read(whole.clone())?
+        let seed: u64 = 7
+        for _ in 0..300 {
+            seed = std.hash.mix64(seed)
+            let glyph = seed % face.metrics.num_glyphs.to_u64()
+            let place = place_of(face, glyph) ?? focus.outlines.Place { at: 0, end: 0 }
+            if place.at == place.end { continue }
+            let kept = face.data[place.at..place.end].to_vec()
+            for _ in 0..4 {
+                seed = std.hash.mix64(seed)
+                face.data[place.at + seed % (place.end - place.at)] = (seed >> 32 & 0xFF).to_u8()
+            }
+            if outlines_of(face, glyph) is .Some(lines) { let _ = facets_of(lines) }
+            for i in 0..kept.len() { face.data[place.at + i] = kept[i] }
+        }
+        assert outlines_of(face, 1_000_000) is .None
+    }
+}
+
+test "the formulas of a course are set" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        for tex in [
+            "\\widehat{abc} + \\underbrace{a + b}_{n} + \\overbrace{c}^m", "\\xrightarrow[k]{f \\circ g} \\cancel{x} \\boxed{y}", "\\bigl( \\phantom{x} \\Bigr) \\not\\in"
+            "\\left( a \\middle| \\frac{b}{c} \\right)", "\\begin{array}{l|r} a & b \\\\[4pt] \\hline c & d \\end{array}", "\\begin{align*} a &= b \\tag{1} \\\\ c &= d \\end{align*}"
+            "{a \\over b} {n \\choose k} \\ce{SO4^2- + Ba^2+ ->[\\Delta] BaSO4 v}", "\\begin{CD} A @>f>> B \\\\ @VgVV @VVhV \\\\ C @>>k> D \\end{CD}", "\\begin{rcases} a & b \\\\ c & d \\end{rcases}"
+            "\\overrightarrow{AB} \\underleftrightarrow{abc} \\xleftrightarrow[x]{y} \\braket{a|b} \\Braket{\\frac ab | c}", "\\left\\uparrow \\frac ab \\right\\downarrow \\Big\\Updownarrow \\lesssim \\varGamma"
+            "\\substack{i < n \\\\ j} \\cfrac{1}{1 + x} \\dbinom{n}{k}", "\\mathfrak{g} \\mathtt{x} \\boldsymbol{\\alpha} \\mathcal{L} \\pmod{n}", "\\begin{Bmatrix} 1 \\\\ 2 \\end{Bmatrix}"
+        ] {
+            let result = try lay(face, tex, 16.0, .Display, focus.tex.Labels.new())
+            assert result is .Ok(_)
+        }
+    }
+}
+
+test "a color of the note is on what it is written for, and nowhere else" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let f = lay(face, "a \\textcolor{red}{\\cancel{b}} \\frac{1}{2}", 16.0, .Inline, focus.tex.Labels.new())?
+        let red = [one for one in f.facets if one.color is .Some(c) && c.r == 255 && c.g == 0]
+        assert !red.is_empty()
+        assert red.len() < f.facets.len()
+        assert f.bars[0].color is .None
+        let ink = ui.Color.srgb(0, 0, 0, 0.5)
+        let (own, given) = (color_on(ink, .Some(math.tex.Color { r: 255, g: 0, b: 0 })), color_on(ink, .None))
+        assert own.r == 1.0 && own.g == 0.0 && own.a == 0.5
+        assert given.r == 0.0 && given.a == 0.5
+    }
+}
+
+test "no formula stops the application" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let pieces = ["\\binom", "\\dot", "{", "}", "\\begin{array}", "\\end{array}", "\\\\", "[", "\\mathcal", "é", "%", "\n", "&", "^", "_", "\\left(", "\\right)", "\\not", "\\text", "\\", "a", "\\frac", "\\sqrt", "\\color", "\\begin{", "\\sum", "\\hat", "∫", "\\over", "\\ce{", "\\ce", "->", "[", "\\begin{CD}", "\\end{CD}", "@>", "@V", "V", ">", "\\overrightarrow", "\\xleftrightarrow", "\\Braket{", "|", "\\left<", "\\Big\\uparrow", "\\mathop", "\\limits", "\\textcolor{red}", "\\eqref{a}", "$", "2", "\\rm"]
+        let (seed, laid): (u64, u64) = (3, 0)
+        for _ in 0..6_000 {
+            let tex = ""
+            for _ in 0..12 {
+                seed = std.hash.mix64(seed)
+                std.text.push(mut tex, pieces[seed % pieces.len()])
+            }
+            if (try lay(face, tex, 16.0, .Display, focus.tex.Labels.new())) is .Ok(_) { laid += 1 }
+        }
+        assert laid > 0
+        let deep = std.text.repeat("\\dot{", 8_000)
+        assert (try lay(face, deep, 16.0, .Inline, focus.tex.Labels.new())) is .Err(_)
+    }
+}
+
+test "an accent goes over a tall letter" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let (low, tall) = (lay(face, "\\dot{x}", 16.0, .Inline, focus.tex.Labels.new())?, lay(face, "\\dot{B}", 16.0, .Inline, focus.tex.Labels.new())?)
+        assert tall.size.ascent > lay(face, "B", 16.0, .Inline, focus.tex.Labels.new())?.size.ascent + 1.0
+        assert tall.size.ascent > low.size.ascent
+    }
+}
+
+test "a mistake has the piece where it is" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        for (tex, piece) in [("x + \\nothing{a}", "\\nothing"), ("中 + 1", "中"), ("a^b^c", "^")] {
+            let result = try lay(face, tex, 16.0, .Inline, focus.tex.Labels.new())
+            assert result is .Err(e) && e.piece(tex) == piece
+        }
+    }
+}
+
+test "an arrow is as wide as what it goes over, and has the color of its place" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        for (tex, plain) in [("\\overrightarrow{ABCD}", "ABCD"), ("\\underleftrightarrow{ABCD}", "ABCD"), ("\\overbracket{ABCD}", "ABCD")] {
+            let (f, bare) = (lay(face, tex, 16.0, .Inline, focus.tex.Labels.new())?, lay(face, plain, 16.0, .Inline, focus.tex.Labels.new())?)
+            assert f.bars.is_empty() && f.facets.len() > bare.facets.len()
+            let (left, right): (f32, f32) = (1_000.0, 0.0)
+            for t in f.facets[bare.facets.len()..] { for p in [t.facet.a, t.facet.b, t.facet.c] {
+                left = std.f32.min(left, p.x)
+                right = std.f32.max(right, p.x)
+                assert p.y > -f.size.ascent - 0.5 && p.y < f.size.descent + 0.5
+            } }
+            assert close(left, 0.0, 0.5) && close(right, bare.size.w, 0.5)
+        }
+        let red = lay(face, "\\textcolor{red}{\\overrightarrow{AB}} \\overrightarrow{CD}", 16.0, .Inline, focus.tex.Labels.new())?
+        let reds = red.facets.count { one => one.color is .Some(c) && c.r == 255 && c.a == 255 }
+        assert reds > 0 && reds < red.facets.len() && red.facets.all({ one => one.color is .None || one.color is .Some(c) && c.a == 255 })
+        let long = lay(face, "\\xRightarrow{\\text{a long way to go}}", 16.0, .Inline, focus.tex.Labels.new())?
+        assert long.size.w > lay(face, "\\text{a long way}", 10.0, .Inline, focus.tex.Labels.new())?.size.w
+    }
+}
+
+test "the font has every sign that a command writes" {
+    provide { std.sys.Host } {
+        let face = math_font()?
+        let missing: Vec<str> = []
+        for name in focus.tex.commands() {
+            let result = try lay(face, "a \\$name b", 16.0, .Inline, focus.tex.Labels.new())
+            if result is .Err(_) { missing.push(name.clone()) }
+        }
+        assert missing == []
+    }
+}

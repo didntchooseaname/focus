@@ -1,0 +1,234 @@
+namespace focus.atspi
+
+pub struct Scene {
+    pub things: Vec<Thing> = []
+    priv places: Map<u64, u64> = Map.new()
+    pub focus: Address = .Nothing
+    pub current: Address = .Nothing
+    pub paper: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stand { Active, Behind }
+
+pub fn Scene.read(heard: ui.app.HeardWindow, title: str, size: ui.Size, stand: Stand) -> Scene {
+    let s = Scene {}
+    let states = States.of([.Enabled, .Sensitive, .Showing, .Visible])
+    if stand == .Active { states.add(.Active) }
+    s.things.push(Thing { address: .Window, inside: .App, role: .Frame, name: title.clone(), states, place: ui.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h } })
+    let within: Map<u64, u64> = Map.new()
+    let currents: Vec<u64> = []
+    for node in heard.nodes {
+        let holder = within.get(node.parent.bits) ?? node.parent.bits
+        let owner = (try s.places.get(holder)).ok()
+        if (owner is .Some(at) && is_part(mut s.things[at], node)) || (is_bare(node) && node.id != heard.focus) {
+            within.insert(node.id.bits, holder)
+            continue
+        }
+        let thing = thing_of(node, if owner is .Some(at) { s.things[at].address } else { .Window })
+        if node.id == heard.focus && stand == .Active { thing.states.add(.Focused); s.focus = thing.address }
+        if heard.field is .Some(field) && field.id == node.id { write(mut thing, field) }
+        if owner is .Some(at) && thing.role == .TreeItem && s.things[at].role == .List { s.things[at].role = .Tree }
+        if node.flags & ui.CURRENT != 0 { currents.push(s.things.len()) }
+        s.places.insert(node.id.bits, s.things.len())
+        s.things.push(move thing)
+    }
+    for at in currents { if is_ahead(s, at) { s.current = s.things[at].address } }
+    enter_menu(mut s, stand)
+    count_places(mut s)
+    name_groups(mut s)
+    s
+}
+
+priv fn enter_menu(mut s: Scene, stand: Stand) {
+    if stand == .Behind { return }
+    let menu: Option<u64> = .None
+    for i in 0..s.things.len() { if s.things[i].role == .Menu { menu = .Some(i) } }
+    let open = menu ?? return
+    let entry = s.at(s.current) ?? open
+    let at = if is_inside(s, entry, open) { entry } else { open }
+    if s.at(s.focus) is .Some(before) { drop_focus(mut s.things[before].states) }
+    s.things[at].states.add(.Focused)
+    s.focus = s.things[at].address
+}
+
+priv fn is_ahead(s: Scene, at: u64) -> bool {
+    let has_keys = s.at(s.focus) ?? 0
+    if has_keys > 0 && is_inside(s, at, has_keys) { return true }
+    let up = at
+    while up > 0 {
+        up = s.at(s.things[up].inside) ?? 0
+        if s.things[up].role == .Menu { return true }
+        if s.things[up].role == .ListBox {
+            let beside = s.at(s.things[up].inside) ?? 0
+            return has_keys > 0 && (beside == 0 || is_inside(s, has_keys, beside))
+        }
+    }
+    false
+}
+
+priv fn is_part(mut holder: Thing, node: ui.app.HeardNode) -> bool {
+    if holder.role == .Document { return true }
+    if !is_leaf(holder.role) { return false }
+    if node.role is .Label && holder.name == "" { holder.name = node.label.clone() }
+    node.role is .Label || (node.role is .Group && node.label == "" && node.value == "")
+}
+
+priv fn is_bare(node: ui.app.HeardNode) -> bool {
+    node.role is .Group | .Grid | .Embed && node.standing.part == .Plain && node.label == "" && node.value == "" && node.flags & (ui.CURRENT | ui.DISABLED) == 0
+}
+
+priv fn hold(mut s: Scene, id: u64) { s.paper = if s.at(.Node(id)) is .Some(_) { .Some(id) } else { .None } }
+
+priv fn is_leaf(role: Role) -> bool {
+    role is .Button | .Toggle | .CheckBox | .Radio | .Tab | .MenuItem | .CheckItem | .RadioItem | .Combo | .Link | .Slider | .Entry | .Password
+}
+
+pub fn Scene.at(s: Scene, address: Address) -> Option<u64> {
+    match address {
+        .Window => .Some(0)
+        .Node(id) => (try s.places.get(id)).ok()
+        _ => .None
+    }
+}
+
+priv fn role_of(node: ui.app.HeardNode) -> Role {
+    match node.standing.part {
+        .Plain => match node.role {
+            .Group | .Label if node.flags & ui.DISABLED != 0 => .Button
+            .Group | .Grid | .Embed => .Panel
+            .ScrollView => .Scroll
+            .List => .List
+            .ListItem => .ListItem
+            .Heading => .Heading
+            .Label => .Label
+            .Button => if node.flags & ui.CHECKED != 0 { .Toggle } else { .Button }
+            .TextField => .Entry
+            .Switch => .Toggle
+            .Dialog => .Dialog
+        }
+        .Tab => .Tab
+        .TabList => .TabList
+        .Tree => .Tree
+        .TreeItem => .TreeItem
+        .Menu => .Menu
+        .MenuItem => .MenuItem
+        .CheckItem => .CheckItem
+        .RadioItem => .RadioItem
+        .ListBox => .ListBox
+        .Choice => .ListItem
+        .Combo => .Combo
+        .CheckBox => .CheckBox
+        .Radio => .Radio
+        .Slider => .Slider
+        .Link => .Link
+        .Image => .Image
+        .Document => .Document
+        .Table => .Table
+        .TableRow => .Row
+        .Cell => .Cell
+        .ColumnHeader => .ColumnHeader
+        .Password => .Password
+        .Status => .Notice
+        .Alert => .Alert
+        .ToolBar => .ToolBar
+        .Progress => .Progress
+        .Region => .Region
+        .Dialog => .Dialog
+    }
+}
+
+priv fn thing_of(node: ui.app.HeardNode, inside: Address) -> Thing {
+    let role = role_of(node)
+    let is_field = node.role is .TextField
+    let is_named = node.label != ""
+    let cut: Option<u64> = if role == .Slider && !is_named { (try node.value.rfind(", ")).ok() } else { .None }
+    let t = Thing {
+        address: .Node(node.id.bits), inside, role
+        name: if is_named { node.label.clone() } else if is_field { "" } else { node.value.clone() }
+        description: if is_named && !is_field { node.value.clone() } else { "" }
+        states: states_of(node, role)
+        level: node.standing.level.to_u32(), at: node.standing.at, of: node.standing.of
+        kind: if node.role is .Switch { "switch" } else { "" }
+        place: node.bounds
+        press: if node.role is .Button | .Switch { .Works } else { .Nothing }
+        live: match node.standing.part { .Status => .Polite, .Alert => .Now, _ => .Silent }
+    }
+    if cut is .Some(end) { t.name = node.value[..end].clone(); t.description = node.value[end + 2..].clone() }
+    if role == .Password { t.text = .Some(Text { words: focus.heard.Words { text: "\u{2022}".repeat(focus.heard.Words { text: node.value.clone() }.len()) } }) }
+    else if is_field { t.text = .Some(Text { words: focus.heard.Words { text: node.value.clone() } }) }
+    t
+}
+
+priv fn states_of(node: ui.app.HeardNode, role: Role) -> States {
+    let has = node.flags
+    let s = States.of([.Showing, .Visible])
+    if has & ui.DISABLED == 0 { s.add(.Enabled); s.add(.Sensitive) }
+    if node.role is .Button | .Switch | .TextField | .Dialog || node.standing.part == .Document { s.add(.Focusable) }
+    if has & ui.EXPANDED != 0 { s.add(.Expandable); s.add(.Expanded) }
+    if has & ui.COLLAPSED != 0 { s.add(.Expandable); s.add(.Collapsed) }
+    if has & ui.SELECTED != 0 { s.add(.Selected) }
+    if has & (ui.SELECTED | ui.SELECTABLE) != 0 || role is .Tab | .TreeItem { s.add(.Selectable) }
+    if role == .Radio && has & ui.SELECTED != 0 { s.add(.Checked) }
+    if has & ui.CHECKED != 0 { s.add(.Checked); if role is .Toggle | .Button { s.add(.Pressed) } }
+    if role is .CheckBox | .Radio | .CheckItem | .RadioItem | .Toggle || has & ui.CHECKED != 0 { s.add(.Checkable) }
+    if node.role is .TextField {
+        s.add(if has & ui.READ_ONLY != 0 { .ReadOnly } else { .Editable })
+        s.add(.SelectableText)
+        s.add(.SingleLine)
+    }
+    if role == .Dialog { s.add(.Modal) }
+    s
+}
+
+priv fn write(mut t: Thing, field: ui.app.HeardField) {
+    let .Some(text) = std.mem.replace(mut t.text, .None) else { return }
+    let selected = focus.heard.Reach { from: field.selection.start(), to: field.selection.end() }
+    text.selected = if selected.from == selected.to { .None } else { .Some(selected) }
+    text.caret = .Some(field.selection.caret)
+    if t.role == .Password { t.text = .Some(move text); return }
+    for i in 1..std.num.max(field.stops.len(), 1) {
+        let (from, to) = (field.stops[i - 1], field.stops[i])
+        if to.byte <= from.byte { continue }
+        let at = ui.Rect { x: t.place.x + std.f32.min(from.x, to.x), y: t.place.y, w: std.f32.abs(to.x - from.x), h: t.place.h }
+        text.words.strips.push(focus.heard.Strip { from: from.byte, to: to.byte, at, is_from_right: to.x < from.x })
+    }
+    t.text = .Some(move text)
+}
+
+priv fn count_places(mut s: Scene) {
+    let seen: Map<(u64, u32), u32> = Map.new()
+    for turn in 0..2u64 {
+        let so_far: Map<(u64, u32), u32> = Map.new()
+        for i in 1..s.things.len() {
+            let role = s.things[i].role
+            if s.things[i].of > 0 && turn == 0 || !(role is .Tab | .MenuItem | .CheckItem | .RadioItem | .Radio | .ListItem) { continue }
+            let key = (s.at(s.things[i].inside) ?? 0, if role is .CheckItem | .RadioItem { Role.MenuItem.number() } else { role.number() })
+            let n = (so_far.get(key) ?? 0) + 1
+            so_far.insert(key, n)
+            if turn == 0 { seen.insert(key, n) } else if s.things[i].of == 0 { s.things[i].at = n; s.things[i].of = seen.get(key) ?? 0 }
+        }
+    }
+}
+
+priv fn name_groups(mut s: Scene) {
+    for i in 1..s.things.len() {
+        let is_whole = s.things[i].live != .Silent || s.things[i].role is .Dialog | .ListItem | .TreeItem | .Row
+        if !is_whole || s.things[i].name != "" { continue }
+        let words: Vec<str> = []
+        for k in i + 1..s.things.len() {
+            if !is_inside(s, k, i) { break }
+            if s.things[k].role is .Label | .Heading && s.things[k].name != "" { words.push(s.things[k].name.clone()) }
+            if s.things[i].role == .Dialog && !words.is_empty() { break }
+        }
+        s.things[i].name = std.text.join(words, " ")
+    }
+}
+
+priv fn is_inside(s: Scene, k: u64, i: u64) -> bool {
+    let at = k
+    while at > i { at = s.at(s.things[at].inside) ?? 0 }
+    at == i
+}
+
+pub fn Scene.kids(s: Scene, address: Address) -> Vec<Address> { [thing.address for thing in s.things if thing.inside == address] }

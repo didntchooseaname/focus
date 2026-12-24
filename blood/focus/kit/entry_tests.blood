@@ -1,0 +1,158 @@
+namespace focus.kit
+
+priv fn typed(move text: str) -> ui.FieldChange { ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text } }
+
+priv fn at(operation: ui.FieldOperation, anchor: u64, caret: u64, move text: str) -> ui.FieldChange {
+    ui.FieldChange { operation, selection: ui.FieldSelection { anchor, caret }, text }
+}
+
+test "a secret is written and erased by its marks, and is never in the field" {
+    let s = SecretField.new()
+    s.apply(typed("clé-42\n"))
+    assert s.marks.value == "••••••"
+    s.apply(at(.Type, 6, 6, "X"))
+    assert s.typed.eq_str("clXé-42")
+    assert s.marks.selection.caret == 9
+    s.apply(at(.Cut, 21, 12, ""))
+    assert s.typed.eq_str("clXé")
+    s.apply(at(.Backspace, 12, 12, ""))
+    s.apply(at(.ForwardDelete, 0, 0, ""))
+    assert s.typed.eq_str("lX")
+    assert s.marks.value == "••"
+    for nothing in [at(.Backspace, 0, 0, ""), at(.ForwardDelete, 6, 6, ""), at(.Undo, 6, 6, "")] { s.apply(nothing) }
+    assert s.typed.eq_str("lX")
+}
+
+test "a secret leaves the field once, without the spaces around it" {
+    let s = SecretField.new()
+    assert s.is_empty()
+    s.apply(typed("  key 1 "))
+    assert !s.is_empty()
+    assert s.take().eq_str("key 1")
+    assert s.is_empty()
+    assert s.take().eq_str("")
+    s.apply(typed("other"))
+    s.clear()
+    assert s.is_empty()
+    assert s.typed.eq_str("")
+    assert !"${s.typed}".contains("other")
+}
+
+priv enum Msg {
+    Open(ui.Rect)
+    Flip
+    Choose(u64)
+    Leave
+    Typed(ui.FieldChange)
+}
+
+priv struct Form {
+    priv opened: Vec<ui.Rect> = []
+    priv on: Check = .Off
+    priv chosen: u64 = 1
+    priv left: u64 = 0
+    priv secret: SecretField
+    priv is_open: bool = false
+}
+
+priv fn form_draw(f: Form, mut v: ui.View<Msg>) {
+    let t = Mode.Light.tokens()
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        select(mut v, t, "font", "Font", "Inter", SelectLook { width: .Fixed(200.0), is_open: f.is_open }, { from => .Open(from) }, { mut _v => })
+        select(mut v, t, "closed", "Closed", "None", SelectLook { width: .Fixed(200.0), access: .Disabled }, { from => .Open(from) }, { mut _v => })
+        switch(mut v, t, "wrap", "Wrap the lines", f.on, .Enabled, .Flip, { mut v => v.on_key(.Down, ui.Mods {}, .Leave) })
+        choices(mut v, t, "theme", "Theme", ["Dark", "Light", "System"], f.chosen, .Enabled, { at => .Choose(at) }, { mut v => v.on_key(.Down, ui.Mods {}, .Leave) })
+        secret_field(mut v, t, "key", "Key", f.secret, "", FieldLook {}, { move change => .Typed(move change) }, { mut _v => }, { mut _v => })
+    }
+}
+
+priv fn form_on(mut f: Form, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Open(from) => { f.opened.push(from); f.is_open = true }
+        .Flip => f.on = if f.on == .On { .Off } else { .On }
+        .Choose(at) => {
+            f.chosen = at
+            cmds.focus(choice_id(ui.key("root").child("theme"), at))
+        }
+        .Leave => f.left += 1
+        .Typed(change) => f.secret.apply(change)
+    }
+    cmds
+}
+
+priv fn play(mut f: Form, inputs: [ui.Input]) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 400.0, 400.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Light)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(f, mut shell, text, form_draw)
+    for input in inputs {
+        w.input_with(mut f, input, form_draw, form_on)
+        let _ = w.step_with(f, mut shell, text, form_draw)
+    }
+    w
+}
+
+priv fn told(w: ui.Scene<Msg>, id: ui.Id) -> (str, str) {
+    let node = w.a11y.node(id) ?? return ("", "")
+    (words(w, node.label_at, node.label_len), words(w, node.value_at, node.value_len))
+}
+
+priv fn words(w: ui.Scene<Msg>, at: u32, len: u32) -> str {
+    std.text.from_utf8_lossy(w.a11y.curr.name_bytes()[at.to_u64()..(at + len).to_u64()])
+}
+
+priv fn fresh() -> Form { Form { secret: SecretField.new() } }
+
+test "a list to choose from opens where it is, by a press or a key" {
+    let pressed = fresh()
+    let _ = play(mut pressed, [.Down { x: 20.0, y: 10.0 }, .Up { x: 20.0, y: 10.0 }])
+    assert pressed.opened == [ui.Rect { x: 0.0, y: 0.0, w: 200.0, h: CONTROL }]
+    let keyed = fresh()
+    let _ = play(mut keyed, [.Key { key: .Tab }, .Key { key: .Down }])
+    assert keyed.opened == pressed.opened
+    let closed = fresh()
+    let _ = play(mut closed, [.Down { x: 20.0, y: CONTROL + 10.0 }, .Up { x: 20.0, y: CONTROL + 10.0 }])
+    assert closed.opened == []
+}
+
+test "the switch and the list say their names and what they hold" {
+    let f = fresh()
+    let w = play(mut f, [.Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Space }])
+    assert f.on == .On
+    let (list, box) = (ui.key("root").child("font").child("press"), ui.key("root").child("wrap").child("press"))
+    assert told(w, list) == ("Font", "Inter")
+    assert told(w, box) == ("Wrap the lines", "") && w.a11y.node(box) is .Some(node) && (node.flags & ui.CHECKED) != 0
+}
+
+test "the arrows choose a word, and the other keys are for the owner" {
+    let f = fresh()
+    let group = ui.key("root").child("theme")
+    let w = play(mut f, [.Focus { id: choice_id(group, 1) }, .Key { key: .Right }, .Key { key: .Right }, .Key { key: .Down }])
+    assert f.chosen == 2
+    assert f.left == 1
+    assert told(w, choice_id(group, 2)) == ("System", "Theme")
+    let _ = play(mut f, [.Focus { id: choice_id(group, 2) }, .Key { key: .Left }, .Key { key: .Left }, .Key { key: .Left }])
+    assert f.chosen == 0
+    let _ = play(mut f, [.Focus { id: ui.key("root").child("wrap").child("press") }, .Key { key: .Down }])
+    assert f.left == 2
+    assert f.on == .Off
+}
+
+test "what is typed in the field of a secret is drawn and told as marks" {
+    let f = fresh()
+    let field = ui.key("root").child("key").child("box").child("field")
+    let w = play(mut f, [.Focus { id: field }, .Key { key: .Char { ch: 'q' } }, .Key { key: .Char { ch: 'z' } }])
+    assert f.secret.typed.eq_str("qz")
+    assert told(w, field) == ("Key", "••")
+}
+
+test "what is composed in the field of a secret is drawn as marks too, and the input method hears what it is" {
+    let f = fresh()
+    let field = ui.key("root").child("key").child("box").child("field")
+    let w = play(mut f, [.Focus { id: field }, .Key { key: .Char { ch: 'q' } }, .Preedit { text: "ひみつ", cursor_start: 9, cursor_end: 9 }])
+    assert std.text.from_utf8_lossy(w.slab.shown.field_text.view_of()) == "••••"
+    assert w.slab.shown.ime_cursor.active == ui.IME_SECRET && w.a11y.node(field) is .Some(node) && node.part == .Password
+    assert f.secret.typed.eq_str("q")
+    assert told(w, field) == ("Key", "•")
+}

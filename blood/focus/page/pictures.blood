@@ -1,0 +1,351 @@
+namespace focus.page
+
+@derive(Eq, Show)
+pub struct Wanted {
+    pub note: str
+    pub target: str
+    pub box: Option<ui.Size>
+    pub nearness: Nearness
+}
+
+@derive(Eq, Show)
+pub struct PictureCalled { pub note: str, pub target: str }
+
+@derive(Copy, Eq, Show)
+pub enum Nearness { Near, Far }
+
+pub fn Page.pictures(p: Page) -> Vec<Wanted> {
+    let prints: view Prints = p.press.story.prints
+    if prints.all.is_empty() { return [] }
+    let boxes: Vec<Option<ui.Size>> = [.None for _ in prints.all]
+    let near: Vec<bool> = [false for _ in prints.all]
+    let shown = p.rows.shown()
+    let top = row_top(p, shown.first)
+    for row in shown.first..shown.end {
+        let leaf: view Leaf = p.leaves[row]
+        for number in leaf.prints { near[number.to_u64()] = true }
+        if leaf.sheet is .Some(sheet) {
+            for one in sheet.pictures { if is_near_window(p, top + one.at.y, one.at.h) { widen_box(mut boxes[one.print.to_u64()], box_asked(p, row, one)) } }
+        }
+        top += leaf.height
+    }
+    let out: Vec<Wanted> = []
+    for i in 0..prints.all.len() {
+        let print: view Print = prints.all[i]
+        let is_known = !(print.state is .Unknown)
+        if is_known && boxes[i] is .None { continue }
+        out.push(Wanted { note: print.note.clone(), target: print.target.clone(), box: boxes[i], nearness: if near[i] { .Near } else { .Far } })
+    }
+    out
+}
+
+pub fn Page.pictures_in_sight(p: Page) -> Vec<PictureCalled> {
+    let out: Vec<PictureCalled> = []
+    let prints: view Prints = p.press.story.prints
+    let shown = p.rows.shown()
+    let top = row_top(p, shown.first)
+    for row in shown.first..shown.end {
+        let leaf: view Leaf = p.leaves[row]
+        if leaf.sheet is .Some(sheet) {
+            for one in sheet.pictures {
+                if top + one.at.y >= p.room.h || top + one.at.y + one.at.h <= 0.0 { continue }
+                let print: view Print = prints.all[one.print.to_u64()]
+                out.push(PictureCalled { note: print.note.clone(), target: print.target.clone() })
+            }
+        }
+        top += leaf.height
+    }
+    out
+}
+
+priv fn is_near_window(p: Page, y: f32, h: f32) -> bool { y < p.room.h + AHEAD && y + h > 0.0 - AHEAD }
+
+priv fn box_asked(p: Page, row: u64, one: Picture) -> ui.Size {
+    if p.hand.sizing is .Some(sizing) && sizing.row == row && sizing.picture.place == one.place { ui.Size { w: sizing.picture.at.w, h: sizing.picture.at.h } } else { ui.Size { w: one.at.w, h: one.at.h } }
+}
+
+priv fn widen_box(mut box: Option<ui.Size>, size: ui.Size) {
+    box = .Some(if box is .Some(old) { ui.Size { w: std.f32.max(old.w, size.w), h: std.f32.max(old.h, size.h) } } else { size })
+}
+
+pub fn Page.tell_picture(mut p: Page, note: str, target: str, move fact: PictureFact) {
+    let number = print_of(mut p.press.story.prints, note, target)
+    let state: PrintState = match move fact {
+        .Textures(textures) => {
+            p.press.story.prints.all[number.to_u64()].textures = move textures
+            p.has_new_paint = true
+            return
+        }
+        .Awaited => .Unknown
+        .Size { w, h } => .Sized(ui.Size { w: std.f32.max(w.to_f32(), 1.0), h: std.f32.max(h.to_f32(), 1.0) })
+        .Held(words) => .Told { look: .Held, words }
+        .Missing(words) => .Told { look: .Missing, words }
+        .Refused(words) => .Told { look: .Refused, words }
+    }
+    if p.press.story.prints.all[number.to_u64()].state == state { return }
+    p.press.story.prints.all[number.to_u64()].state = move state
+    p.told.push(number)
+}
+
+pub fn Page.pictures_asked(mut p: Page) -> Vec<PictureCalled> { std.mem.take(mut p.asked) }
+
+priv fn relay_told(mut p: Page) -> Outcome {
+    let painted: Outcome = if p.has_new_paint { .Changed } else { .Same }
+    p.has_new_paint = false
+    if p.told.is_empty() && p.laid.is_empty() && p.drawn.is_empty() && p.housed.is_empty() && p.greeted.is_empty() { return painted }
+    let is_told: Vec<bool> = [false for _ in p.press.story.prints.all]
+    for number in p.told { is_told[number.to_u64()] = true }
+    let is_laid: Vec<bool> = [false for _ in p.press.story.equations.all]
+    for number in p.laid { is_laid[number.to_u64()] = true }
+    let is_drawn: Vec<bool> = [false for _ in p.press.charts.shelf.all]
+    for number in p.drawn { is_drawn[number.to_u64()] = true }
+    p.told.clear()
+    p.laid.clear()
+    p.drawn.clear()
+    for row in 0..p.leaves.len() {
+        let leaf: view Leaf = p.leaves[row]
+        let is_new = leaf.prints.any({ number => is_told[number.to_u64()] }) || leaf.formulas.any({ number => is_laid[number.to_u64()] })
+            || leaf.drawings.any({ number => is_drawn[number.to_u64()] }) || leaf.guests.any({ number => p.greeted.contains(number) })
+        if is_new { forget(mut p, row) }
+    }
+    p.greeted.clear()
+    for number in std.mem.take(mut p.housed) { if kept_room(p, number) is .Some(i) { forget(mut p, row_of(p, p.press.rooms.all[i].at)) } }
+    if std.mem.take(mut p.lift) is .Some(lift) { p.lift = .Some(Lift { measured: .None, ..lift }) }
+    .Changed
+}
+
+@derive(Copy, Eq, Show)
+priv enum Pick { Nothing, Closed, Open }
+
+@derive(Copy)
+priv struct WrittenPicture {
+    priv span: focus.md.Span
+    priv image: focus.md.Image
+}
+
+priv fn picture_around(p: Page, span: focus.md.Span) -> Option<WrittenPicture> {
+    let row = row_of(p, span.start)
+    if row == 0 || row > p.note.len() { return .None }
+    let part = p.note.part(p.draft.text(), row - 1)
+    for block in part.all_blocks() { if block.kind is .Image { image, .. } && holds(part.span(block.place), span) { return .Some(WrittenPicture { span: trimmed_span(p.draft.text(), part.span(block.place)), image }) } }
+    for inline in part.all_inlines() { if inline.kind is .Image(image) && holds(part.span(inline.place), span) { return .Some(WrittenPicture { span: part.span(inline.place), image }) } }
+    .None
+}
+
+priv fn holds(whole: focus.md.Span, span: focus.md.Span) -> bool { whole.start <= span.start && whole.end >= span.end }
+
+priv fn trimmed_span(text: str, span: focus.md.Span) -> focus.md.Span {
+    let words: view str = text[span.start..span.end]
+    let start = span.start + words.len() - words.trim_start_view().len()
+    focus.md.Span { start, end: std.num.max(start, span.start + words.trim_end_view().len()) }
+}
+
+priv fn picture_taken(p: Page) -> Option<WrittenPicture> {
+    if p.hand.pick == .Nothing || !p.hand.is_there { return .None }
+    let one = picture_around(p, p.draft.selection.span())?
+    if one.span == p.draft.selection.span() { .Some(one) } else { .None }
+}
+
+priv fn mind_pick(mut p: Page) { if p.hand.pick != .Nothing && picture_taken(p) is .None { p.hand.pick = .Nothing } }
+
+priv fn press_picture(mut p: Page, row: u64, print: u32, place: focus.md.Place, how: Opening) {
+    if p.press.story.prints.all[print.to_u64()].state is .Told { look: .Held, .. } { return ask_picture(mut p, print) }
+    let span = trimmed_span(p.draft.text(), p.note.part(p.draft.text(), row - 1).span(place))
+    if p.mode == .Read || how == .Beside || (picture_taken(p) is .Some(one) && one.span == span) { return open_picture(mut p, print, picture_form(p, span), how) }
+    take_picture(mut p, row, span)
+}
+
+priv fn take_picture(mut p: Page, row: u64, span: focus.md.Span) {
+    let is_open = field_near(p, p.hand.open) is .Some((open, _)) && open == row
+    p.hand.is_there = true
+    p.hand.goal = .None
+    p.hand.pick = if is_open { .Open } else { .Closed }
+    p.draft.select(Selection { anchor: span.start, caret: span.end })
+}
+
+priv fn ask_picture(mut p: Page, print: u32) {
+    let one: view Print = p.press.story.prints.all[print.to_u64()]
+    p.asked.push(PictureCalled { note: one.note.clone(), target: one.target.clone() })
+}
+
+priv fn open_picture(mut p: Page, print: u32, form: focus.md.LinkForm, how: Opening) {
+    let known: view Print = p.press.story.prints.all[print.to_u64()]
+    if known.state is .Told { look: .Missing, .. } { return }
+    let errand: Errand = if known.note.is_empty() { .Follow { form, target: known.target.clone(), beside: how == .Beside } } else { .FollowIn { note: known.note.clone(), form, target: known.target.clone(), beside: how == .Beside } }
+    p.errands.push(errand)
+}
+
+priv fn picture_form(p: Page, span: focus.md.Span) -> focus.md.LinkForm { if p.draft.text()[span.start..span.end].trim_start_view().starts_with("![[") { .Embed } else { .Markdown } }
+
+priv fn open_taken(mut p: Page) -> bool {
+    let .Some(one) = picture_taken(p) else { return false }
+    let target: str = p.note.part(p.draft.text(), row_of(p, one.span.start) - 1).words(one.image.target).to_owned()
+    let print = print_of(mut p.press.story.prints, "", target)
+    if p.press.story.prints.all[print.to_u64()].state is .Told { look: .Held, .. } { ask_picture(mut p, print) } else { open_picture(mut p, print, picture_form(p, one.span), .Here) }
+    true
+}
+
+@derive(Eq, Show)
+pub struct PictureHere {
+    pub target: str
+    pub form: focus.md.LinkForm
+    pub width: Option<u16>
+    pub own_width: Option<u16>
+    pub sizing: Sizing
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sizing { Free, Fixed }
+
+pub fn Page.picture_here(p: Page) -> Option<PictureHere> {
+    if p.mode != .Write || !p.hand.is_there || p.lift is .Some(_) { return .None }
+    let one = picture_around(p, p.draft.selection.span())?
+    let target: str = p.note.part(p.draft.text(), row_of(p, one.span.start) - 1).words(one.image.target).to_owned()
+    let own: Option<u16> = if p.press.story.prints.numbers.get_cloned(target) is .Some(number) { width_of_print(p.press.story.prints.all[number.to_u64()]) } else { .None }
+    .Some(PictureHere { target, form: picture_form(p, one.span), width: one.image.width, own_width: own, sizing: if label_of(p.draft.text()[one.span.start..one.span.end]) is .Some(_) { .Free } else { .Fixed } })
+}
+
+priv fn width_of_print(print: Print) -> Option<u16> { if print.state is .Sized(size) { .Some(std.f32.min(size.w, 65_535.0).to_u16()) } else { .None } }
+
+pub fn Page.size_picture(mut p: Page, to: Option<u16>) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let .Some(one) = picture_around(p, p.draft.selection.span()) else { return }
+    write_width(mut p, one, to)
+}
+
+priv fn write_width(mut p: Page, one: WrittenPicture, to: Option<u16>) {
+    let text: view str = p.draft.text()[one.span.start..one.span.end]
+    let .Some(label) = label_of(text) else { return }
+    let is_cell = field_near(p, .Some(one.span.start)) is .Some((_, field)) && field.kind == .Cell
+    let words = label_sized(text, label, asked_at(Asked { w: one.image.width, h: one.image.height }, to), if is_cell { "\\|" } else { "|" })
+    if words == text[label.start..label.end] { return }
+    let pick = p.hand.pick
+    let old = focus.md.Span { start: one.span.start + label.start, end: one.span.start + label.end }
+    let end = one.span.end + words.len() - (label.end - label.start)
+    put(mut p, old, words, Selection { anchor: one.span.start, caret: end }, .Other, 0)
+    p.hand.pick = if pick == .Nothing { .Closed } else { pick }
+    p.hand.reveals = false
+}
+
+priv fn label_of(text: str) -> Option<focus.md.Span> {
+    if text.starts_with("![[") && text.ends_with("]]") && text.len() >= 5 { return .Some(focus.md.Span { start: 3, end: text.len() - 2 }) }
+    if !text.starts_with("![") { return .None }
+    let (at, depth): (u64, u64) = (2, 0)
+    while at < text.len() {
+        match text.byte(at) {
+            '\\' => at += 1
+            '[' => depth += 1
+            ']' => {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    if at + 2 >= text.len() { return .None }
+    let is_apart = text.byte(at + 1) == '(' || (text.byte(at + 1) == '[' && text.byte(at + 2) != ']')
+    if is_apart { .Some(focus.md.Span { start: 2, end: at }) } else { .None }
+}
+
+priv fn label_sized(text: str, label: focus.md.Span, asked: Asked, bar: str) -> str {
+    let words: view str = text[label.start..label.end]
+    let is_name = label.start == 3 && !words.contains("|")
+    let kept: view str = if is_name { words } else { words[..focus.md.image_size(words).alt] }
+    let base: view str = if kept.len() < words.len() && kept.ends_with("\\") { kept[..kept.len() - 1] } else { kept }
+    let .Some(w) = asked.w else {
+        let is_width = focus.md.image_size(base).width is .Some(_) && (label.start == 2 || base.contains("|"))
+        let is_named = base.ends_with("]") && (label.start == 3 || base.starts_with("["))
+        return if is_width || is_named { "$base$bar" } else { base.to_owned() }
+    }
+    if asked.h is .Some(h) { "$base$bar${w}x$h" } else { "$base$bar$w" }
+}
+
+@derive(Copy)
+priv struct EdgeHeld {
+    priv row: u64
+    priv picture: Picture
+    priv x: f32
+    priv to: Option<Option<u16>> = .None
+}
+
+priv const EDGE_W: f32 = 10.0
+priv const NEAR_OWN: f32 = 6.0
+
+priv const NARROWEST: f32 = 24.0
+
+priv fn edge_at(p: Page, x: f32, y: f32) -> Option<(u64, Picture)> {
+    if p.mode == .Read || p.hand.drag is .Some(_) || p.lift is .Some(_) || p.press.story.prints.all.is_empty() { return .None }
+    let at = point_at(p, x, y)
+    if at.row == 0 || at.row > p.note.len() { return .None }
+    let .Some(sheet) = p.leaves[at.row].sheet else { return .None }
+    for one in sheet.pictures {
+        let .Some(place) = one.place else { continue }
+        if !edge_zone_in(one.at, one.start).contains(at.x, at.y) { continue }
+        let span = p.note.part(p.draft.text(), at.row - 1).span(place)
+        let own = trimmed_span(p.draft.text(), span)
+        return if label_of(p.draft.text()[own.start..own.end]) is .Some(_) { .Some((at.row, one)) } else { .None }
+    }
+    .None
+}
+
+priv fn edge_zone_in(at: ui.Rect, start: Side) -> ui.Rect {
+    let w = std.f32.min(EDGE_W, at.w / 3.0)
+    ui.Rect { x: if start == .Left { at.x + at.w - w } else { at.x }, y: at.y, w, h: at.h }
+}
+
+priv fn size_on(mut p: Page, held: EdgeHeld, event: ui.InputEvent) {
+    match event.kind {
+        .Move => {
+            let by = if held.picture.start == .Left { event.x - held.x } else { held.x - event.x }
+            if held.to is .None && std.f32.abs(by) < DRAG_FROM { return }
+            let to = width_near(p, held.picture, held.picture.at.w + by)
+            if held.to == .Some(to) { return }
+            p.hand.sizing = .Some(EdgeHeld { to: .Some(to), ..held })
+            forget(mut p, held.row)
+        }
+        .Up { .. } => {
+            p.hand.sizing = .None
+            let .Some(place) = held.picture.place else { return }
+            let span = trimmed_span(p.draft.text(), p.note.part(p.draft.text(), held.row - 1).span(place))
+            let .Some(to) = held.to else { return take_picture(mut p, held.row, span) }
+            forget(mut p, held.row)
+            let .Some(one) = picture_around(p, span) else { return }
+            take_picture(mut p, held.row, one.span)
+            write_width(mut p, one, to)
+        }
+        .Cancel | .Key { key: .Escape, .. } => {
+            p.hand.sizing = .None
+            forget(mut p, held.row)
+        }
+        .Focus => p.hand.has_keys = true
+        .Blur => p.hand.has_keys = false
+        _ => {}
+    }
+}
+
+priv fn width_near(p: Page, one: Picture, w: f32) -> Option<u16> {
+    let to = std.f32.round(std.f32.clamp(w, std.f32.min(NARROWEST, one.room), one.room))
+    let is_own = p.press.story.prints.all[one.print.to_u64()].state is .Sized(size) && std.f32.abs(std.f32.min(size.w, one.room) - to) <= NEAR_OWN
+    if is_own { .None } else { .Some(to.to_u16()) }
+}
+
+priv fn mark_pictures(p: Page, mut marks: Marks) {
+    if p.hand.sizing is .Some(held) {
+        if p.leaves[held.row].sheet is .Some(sheet) {
+            for one in sheet.pictures { if one.place == held.picture.place { marks.edge = .Some(EdgeMark { row: held.row, at: one.at, start: one.start, state: .Held }) } }
+        }
+    } else if p.hand.pointer is .Some(at) && edge_at(p, at.x, at.y) is .Some((row, one)) {
+        marks.edge = .Some(EdgeMark { row, at: one.at, start: one.start, state: .Pointed })
+    }
+    if picture_taken(p) is .Some(taken) { marks.taken = spot_of_picture(p, taken.span) }
+}
+
+priv fn spot_of_picture(p: Page, span: focus.md.Span) -> Option<Spread> {
+    let row = row_of(p, span.start)
+    let .Some(sheet) = p.leaves[row].sheet else { return .None }
+    let part = p.note.part(p.draft.text(), row - 1)
+    for one in sheet.pictures { if one.place is .Some(place) && trimmed_span(p.draft.text(), part.span(place)) == span { return .Some(Spread { row, at: one.at }) } }
+    .None
+}

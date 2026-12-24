@@ -1,0 +1,133 @@
+namespace focus.page
+
+@derive(Eq, Show)
+pub struct Room {
+    pub number: u32
+    pub name: str
+    pub text: str
+    pub width: f32
+    pub nearness: Nearness
+}
+
+pub fn Page.set_rooms(mut p: Page, names: [str]) {
+    if p.press.rooms.names.view_of() == names { return }
+    p.press.rooms.names = [name.clone() for name in names]
+    p.press.rooms.all.clear()
+    forget_all(mut p)
+}
+
+pub fn Page.rooms(p: Page) -> Vec<Room> {
+    let kept: view Rooms = p.press.rooms
+    if kept.all.is_empty() { return [] }
+    let order: Vec<u64> = [i for i in 0..kept.all.len()]
+    order.sort_by_key { i => kept.all[i].at }
+    let shown = p.rows.shown()
+    let out: Vec<Room> = []
+    for i in order {
+        let one: view KeptRoom = kept.all[i]
+        let row = row_of(p, one.at)
+        out.push(Room { number: one.number, name: one.name.clone(), text: one.text.clone(), width: one.width, nearness: if row >= shown.first && row < shown.end { .Near } else { .Far } })
+    }
+    out
+}
+
+pub fn Page.tell_room(mut p: Page, number: u32, height: f32) {
+    let .Some(i) = kept_room(p, number) else { return }
+    let new = std.f32.max(height, 1.0)
+    let is_same = p.press.rooms.all[i].height is .Some(old) && std.f32.abs(old - new) < 0.5
+    if is_same { return }
+    p.press.rooms.all[i].height = .Some(new)
+    p.housed.push(number)
+}
+
+pub fn Page.room_place(p: Page, page: ui.Id, number: u32) -> Option<ui.Id> {
+    .Some(page.child("rows").index(row_of(p, p.press.rooms.all[kept_room(p, number)?].at)).child("boxes").child("rooms").index(number.to_u64()).child("room"))
+}
+
+pub fn Page.open_room(mut p: Page, number: u32) {
+    give_up(mut p)
+    let .Some((from, lines)) = room_lines(p, number) else { return }
+    p.select(Selection.at(from + lines.from.to_u64()))
+}
+
+pub fn Page.rewrite_room(mut p: Page, number: u32, seen: str, text: str) -> bool {
+    give_up(mut p)
+    if p.mode == .Read || p.lift is .Some(_) { return false }
+    let is_file = kept_room(p, number) is .Some(i) && p.press.rooms.all[i].name.starts_with(".")
+    if is_file { return false }
+    let .Some((from, lines)) = room_lines(p, number) else { return false }
+    let part: view str = p.draft.text()[from..]
+    let first = from + lines.from.to_u64()
+    let own: str = part[lines.from.to_u64()..lines.to.to_u64()].clone()
+    if plain_lines(lines_filled(Reader { text: part, field: lines }, Filling { all: [], from: 0 })) != plain_lines(seen) { return false }
+    let new = led(plain_lines(text), if lines.lead == 0 { "" } else { lead_under(part, lines.open.to_u64()) })
+    if own.contains("\r\n") { new = new.replace("\n", "\r\n") }
+    let what = put_between(own, new, 0)
+    if what.span.is_empty() && what.text.is_empty() { return true }
+    let edit = focus.md.Edit { at: first + what.span.start, removed: what.span.len(), added: what.text.len() }
+    let s = p.draft.selection
+    let reveals = p.hand.reveals
+    put(mut p, focus.md.Span { start: edit.at, end: edit.at + edit.removed }, what.text, Selection { anchor: moved_by(edit, s.anchor), caret: moved_by(edit, s.caret) }, .Other, 0)
+    p.hand.reveals = reveals
+    true
+}
+
+priv fn plain_lines(code: str) -> str {
+    let plain = code.replace("\r\n", "\n")
+    if plain.ends_with("\n") { plain[..plain.len() - 1].clone() } else { plain }
+}
+
+priv fn kept_room(p: Page, number: u32) -> Option<u64> { p.press.rooms.all.find_index { one => one.number == number } }
+
+priv fn room_lines(p: Page, number: u32) -> Option<(u64, Field)> {
+    let room: view KeptRoom = p.press.rooms.all[kept_room(p, number)?]
+    let (at, is_file) = (room.at, room.name.starts_with("."))
+    if at >= p.draft.text().len() { return .None }
+    let row = row_of(p, at)
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let lines: Option<Field> = .None
+    for field in fields_in(p, row) {
+        let is_own = if is_file { from + field.from.to_u64() <= at && from + field.to.to_u64() > at } else { is_block(field) && field.kind != .Language && from + field.open.to_u64() == at }
+        if is_own { lines = .Some(field) }
+    }
+    .Some((from, lines?))
+}
+
+priv fn move_rooms(mut r: Rooms, edit: focus.md.Edit) {
+    let end = edit.at + edit.removed
+    r.all.retain { one => end <= one.at || edit.at > one.at }
+    for one in mut r.all { if end <= one.at { one.at = edit.moved(one.at) } }
+}
+
+priv fn rooms_after(l: Lift, now: Rearranged) -> Vec<KeptRoom> {
+    [KeptRoom { number: one.number, at: followed(now, l.outline, one.at), name: one.name.clone(), text: one.text.clone(), width: one.width, height: one.height } for one in l.rooms if now.now[line_at(l.outline.lines, one.at)] is .Some(_)]
+}
+
+priv fn put_rooms(mut p: Page, move rooms: Vec<KeptRoom>) {
+    let old = std.mem.replace(mut p.press.rooms.all, move rooms)
+    for one in old { if kept_room(p, one.number) is .None { forget(mut p, row_of(p, one.at)) } }
+}
+
+priv fn paint_rooms<Msg>(
+    mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, row: u64, s: Sheet, w: Window, unit: Option<ui.Rect>, room: (mut ui.View<Msg>, u32) -> (),
+) {
+    v.stack("rooms", ui.Box.fill()) { mut v =>
+        for one in s.rooms {
+            if one.at.y + one.at.h < w.from || one.at.y > w.to { continue }
+            let strength = strength_at(unit, one.at)
+            v.col_ix(one.number.to_u64(), ui.Box { h: .Fill, pad: ui.Insets { left: one.at.x + w.left, top: one.at.y } }) { mut v =>
+                let style = if strength == 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: strength }) }
+                v.col("room", ui.Box { w: .Fixed(one.at.w), h: .Fixed(one.at.h), style }) { mut v => room(mut v, one.number) }
+            }
+        }
+    }
+    let veils: Vec<ui.Rect> = []
+    for spread in p.marks.selected {
+        if spread.row != row { continue }
+        for one in s.rooms { if spread.at.contains(one.at.x + 1.0, one.at.y + 1.0) { veils.push(one.at) } }
+    }
+    if veils.is_empty() && !is_lifting(p) { return }
+    v.row("veil", ui.Box.fill()) { mut v =>
+        for at in veils { paint_shape(mut v, t, Shape { at, fill: .Some(.Selection) }, w.left, VEIL) }
+    }
+}

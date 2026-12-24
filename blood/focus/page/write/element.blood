@@ -1,0 +1,155 @@
+namespace focus.page
+
+@derive(Eq, Show)
+pub enum Element {
+    Table { align: focus.md.Align, acts: Vec<TableAct> }
+    Callout(str)
+    Quote
+    Code { language: str }
+}
+
+pub fn Page.elements(p: Page) -> Vec<Element> {
+    let out: Vec<Element> = []
+    if p.mode == .Read || !p.hand.is_there { return out }
+    let caret = p.draft.selection.caret
+    for block in blocks_around(p, caret) {
+        let part = p.note.part(p.draft.text(), row_of(p, caret) - 1)
+        match block.kind {
+            .Table(_) => if grid_around(p, block) is .Some((_, grid)) {
+                let acts: Vec<TableAct> = [.RowAbove, .RowBelow, .ColumnLeft, .ColumnRight, .DeleteRow, .DeleteColumn, .Tidy]
+                out.push(.Table { align: alignment(grid, grid.column), acts: [act for act in acts if allows(grid, act)] })
+            }
+            .Callout { family, .. } => out.push(.Callout(part.words(family).to_owned()))
+            .Quote(_) => out.push(.Quote)
+            .Code { language, .. } => out.push(.Code { language: part.words(language).to_owned() })
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn blocks_around(p: Page, at: u64) -> Vec<focus.md.Block> {
+    let out: Vec<focus.md.Block> = []
+    let row = row_of(p, at)
+    if row == 0 { return out }
+    let part = p.note.part(p.draft.text(), row - 1)
+    let byte = (at - part.start).to_u32()
+    let next = find_block(part.roots(), byte)
+    while next is .Some(block) {
+        out.insert(0, block) ?? ()
+        next = match block.kind {
+            .List { items: inside, .. } | .Item { inside, .. } | .Quote(inside) | .Callout { inside, .. } | .Footnote { inside, .. } => find_block(part.blocks(inside), byte)
+            _ => .None
+        }
+    }
+    out
+}
+
+priv fn find_block(blocks: [focus.md.Block], at: u32) -> Option<focus.md.Block> {
+    for block in blocks { if at >= block.place.start && at <= block.place.end { return .Some(block) } }
+    .None
+}
+
+priv fn grid_around(p: Page, table: focus.md.Block) -> Option<(focus.md.Span, Grid)> { grid_at(p, table, p.draft.selection.caret) }
+
+priv fn grid_at(p: Page, table: focus.md.Block, caret: u64) -> Option<(focus.md.Span, Grid)> {
+    let (from, to) = part_span(p.note, p.draft.text(), row_of(p, caret))
+    let text: view str = p.draft.text()[from..to]
+    let span = focus.md.Span { start: from + table.place.start.to_u64(), end: from + block_end(text, table.place) }
+    .Some((span, read_grid(p.draft.text()[span.start..span.end], caret - std.num.min(caret, span.start))?))
+}
+
+priv fn table_here(p: Page) -> Option<focus.md.Block> { table_at(p, p.draft.selection.caret) }
+
+priv fn table_at(p: Page, at: u64) -> Option<focus.md.Block> {
+    for block in blocks_around(p, at) { if block.kind is .Table(_) { return .Some(block) } }
+    .None
+}
+
+priv fn pipe_up(mut p: Page, span: focus.md.Span) -> (focus.md.Span, u64) {
+    let (out, count): (focus.md.Span, u64) = (span, 0)
+    if p.mode == .Source || span.is_empty() || !blanks_a_cell(p, span) { return (out, count) }
+    for side in [Side.Right, .Left] {
+        let at = if side == .Right { out.end } else { out.start }
+        let .Some(table) = table_at(p, at) else { continue }
+        let .Some((place, grid)) = grid_at(p, table, at) else { continue }
+        let text: str = p.draft.text()[place.start..place.end].clone()
+        if has_outer_pipes(text) { continue }
+        let (piped, to) = written(grid, line_break_of(text))
+        if side == .Left {
+            out = focus.md.Span { start: place.start + to, end: out.end + piped.len() - text.len() }
+        } else {
+            let start = if out.start < place.start { out.start } else if read_grid(text, out.start - place.start) is .Some(first) { place.start + written(first, line_break_of(text)).1 } else { out.start }
+            out = focus.md.Span { start, end: place.start + to }
+        }
+        let selection = p.draft.selection
+        put(mut p, place, piped, selection, .Other, 0)
+        count += 1
+    }
+    (out, count)
+}
+
+priv fn blanks_a_cell(p: Page, span: focus.md.Span) -> bool {
+    let .Some((row, field)) = field_near(p, .Some(span.start)) else { return true }
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let (start, end): (u64, u64) = (from + field.from.to_u64(), from + field.to.to_u64())
+    if field.kind != .Cell || span.end > end { return true }
+    let text = p.draft.text()
+    text[start..span.start].trim_view() == "" && text[span.end..end].trim_view() == ""
+}
+
+pub fn Page.change_table(mut p: Page, act: TableAct) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let .Some(table) = table_here(p) else { return }
+    let .Some((span, _)) = grid_around(p, table) else { return }
+    let .Some((text, caret)) = table_after(p.draft.text()[span.start..span.end], p.draft.selection.caret - span.start, act) else { return }
+    put(mut p, span, text, Selection.at(span.start + caret), .Other, 0)
+}
+
+pub fn Page.set_callout(mut p: Page, kind: str) {
+    give_up(mut p)
+    if p.mode == .Read || !p.hand.is_there { return }
+    let caret = p.draft.selection.caret
+    let (from, _) = part_span(p.note, p.draft.text(), row_of(p, caret))
+    for block in blocks_around(p, caret) {
+        match block.kind {
+            .Callout { marker, .. } => {
+                let start = from + marker.start.to_u64()
+                let end = p.draft.text().find_byte_in(start, p.draft.text().len(), ']')
+                return replace_near(mut p, focus.md.Span { start, end }, "[!$kind")
+            }
+            .Quote(_) => {
+                let start = from + block.place.start.to_u64()
+                return replace_near(mut p, focus.md.Span { start, end: start }, "> [!$kind]\n${lead_under(p.draft.text(), start)}")
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn lead_under(text: view str, at: u64) -> str {
+    let start = line_start(text, at)
+    let from = std.num.min(after_lead(text, start, ANY_LEAD), at)
+    "${text[start..from]}${" ".repeat(at - from)}"
+}
+
+priv fn replace_near(mut p: Page, span: focus.md.Span, words: str) {
+    let edit = focus.md.Edit { at: span.start, removed: span.len(), added: words.len() }
+    let s = p.draft.selection
+    put(mut p, span, words, Selection { anchor: pushed_by(edit, s.anchor), caret: pushed_by(edit, s.caret) }, .Other, 0)
+}
+
+priv fn pushed_by(edit: focus.md.Edit, at: u64) -> u64 { if at >= edit.at + edit.removed { edit.moved(at) } else { moved_by(edit, at) } }
+
+pub fn Page.turn_source(mut p: Page) {
+    give_up(mut p)
+    if p.mode != .Write || !p.hand.is_there { return }
+    let row = row_of(p, p.draft.selection.caret)
+    if row == 0 { return }
+    p.bare = if p.bare is .Some(_) { .None } else { .Some(row) }
+    forget(mut p, row)
+    p.hand.reveals = true
+}
+
+pub fn Page.shows_source(p: Page) -> bool { p.mode == .Source || p.bare is .Some(_) }

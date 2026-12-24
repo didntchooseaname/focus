@@ -1,0 +1,508 @@
+namespace focus.page
+
+priv const AHEAD: f32 = 400.0
+
+priv struct Leaf {
+    priv sheet: Option<Sheet> = .None
+    priv height: f32
+    priv from: HeightFrom = .Guess
+    priv prints: Vec<u32> = []
+    priv formulas: Vec<u32> = []
+    priv drawings: Vec<u32> = []
+    priv guests: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+priv enum HeightFrom {
+    Guess
+    Layout
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Read
+    Write
+    Source
+}
+
+pub struct Page {
+    priv draft: Draft
+    priv version: u64 = 0
+    priv note: focus.md.Note
+    priv parser: focus.md.Parser
+    priv mode: Mode
+    priv press: Press
+    priv leaves: Vec<Leaf> = []
+    priv rows: ui.VList
+    priv guesses: Rest = .Left
+    priv room: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv place: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    priv folds: Folds = Folds {}
+    priv start: Side = .Left
+    priv fonts: u64 = 0
+    priv scale: f32 = 1.0
+    priv opened: Option<u64> = .None
+    priv hand: Hand = Hand {}
+    priv marks: Marks = Marks {}
+    priv inbox: Vec<ui.InputEvent> = []
+    priv errands: Vec<Errand> = []
+    priv told: Vec<u32> = []
+    priv laid: Vec<u32> = []
+    priv drawn: Vec<u32> = []
+    priv housed: Vec<u32> = []
+    priv greeted: Vec<u32> = []
+    priv greetings: u64 = 0
+    priv has_new_paint: bool = false
+    priv asked: Vec<PictureCalled> = []
+    priv values: Vec<CodeValue> = []
+    priv prompt: str = ""
+    priv clips: Vec<Clip> = []
+    priv seek: Option<Seek> = .None
+    priv aids: Aids = Aids {}
+    priv bare: Option<u64> = .None
+    priv lent: Option<f32> = .None
+    priv above: Option<u64> = .None
+    priv headed: Option<u64> = .None
+    priv lift: Option<Lift> = .None
+    priv composed: Option<Composed> = .None
+    priv gutter: f32 = 0.0
+    priv numbered: Option<u64> = .None
+    priv counted: Counted = Counted {}
+    priv aside: f32 = 0.0
+    priv reserved: Vec<Reserved> = []
+}
+
+pub fn Page.new(move text: str, breaks: focus.md.LineBreaks, type: Typesetting, mode: Mode) -> Page {
+    let parser = focus.md.Parser.new()
+    let note = parser.read(text, breaks)
+    let p = Page { draft: Draft.new(move text), note: move note, parser: move parser, mode, press: new_press(type), rows: ui.VList.from(0, 0, [], [], 0.0, 0.0) }
+    p.start = start_of(p)
+    guess_leaves(mut p)
+    set_rows(mut p, 0, 0)
+    p.draft.select(Selection.at(first_place(p)))
+    p
+}
+
+priv fn first_place(p: Page) -> u64 {
+    if !p.note.is_empty() { return come_to_rest(p, part_span(p.note, p.draft.text(), 1).0, .Right) ?? 0 }
+    if p.mode == .Source { return p.draft.text().len() }
+    for field in fields_in(p, 0) { if is_gap(field) { return field.from.to_u64() } }
+    0
+}
+
+pub fn Page.set_prompt(mut p: Page, words: str) { p.prompt = words.clone() }
+
+priv fn start_of(p: Page) -> Side {
+    side_of_note(p.note, p.draft.text()) ?? (if p.press.type.dir == .Rtl { .Right } else { .Left })
+}
+
+pub fn Page.text(p: Page) -> view str from { p } {
+    if p.lift is .Some(lift) { lift.text } else if p.composed is .Some(c) { c.text } else { p.draft.text() }
+}
+
+pub fn Page.version(p: Page) -> u64 {
+    if p.lift is .Some(lift) { lift.version } else if p.composed is .Some(c) { c.version } else { p.version }
+}
+
+pub fn Page.selection(p: Page) -> Selection {
+    if p.lift is .Some(lift) { lift.selection } else if p.composed is .Some(c) { c.selection } else { p.draft.selection }
+}
+
+pub fn Page.select(mut p: Page, to: Selection) {
+    give_up(mut p)
+    p.draft.select(to)
+    p.hand.is_there = true
+    p.hand.reveals = true
+    p.hand.goal = .None
+}
+
+pub fn Page.is_written(p: Page) -> bool { p.hand.is_there }
+
+priv fn text_width(p: Page) -> f32 {
+    let side = std.f32.max(p.press.type.margins.side, p.gutter)
+    std.f32.max(std.f32.min(p.room.w - side * 2.0, p.press.type.measure), 40.0)
+}
+
+priv fn text_left(p: Page) -> f32 { std.f32.floor((p.room.w - text_width(p)) / 2.0) }
+
+priv fn part_span(note: focus.md.Note, text: str, row: u64) -> (u64, u64) {
+    let from = if row == 0 { 0 } else if row <= note.len() { note.part(text, row - 1).start } else { text.len() }
+    let to = if row < note.len() { note.part(text, row).start } else { text.len() }
+    (from, to)
+}
+
+priv fn row_of(p: Page, at: u64) -> u64 { if p.note.part_at(at) is .Some(i) { i + 1 } else { 0 } }
+
+priv fn row_count(p: Page) -> u64 { p.note.len() + 2 }
+
+priv fn foot_of(p: Page) -> f32 { p.press.type.margins.bottom ?? std.f32.max(160.0, p.room.h * 0.4) }
+
+pub fn Page.resize(mut p: Page, room: ui.Size) {
+    if room == p.room { return }
+    let was = text_width(p)
+    p.room = room
+    if text_width(p) != was { guess_leaves(mut p) }
+    let last = p.leaves.len() - 1
+    p.leaves[last].height = foot_of(p)
+    set_rows(mut p, p.rows.shown().anchor, 0)
+}
+
+pub fn Page.set_type(mut p: Page, type: Typesetting) {
+    if p.press.type == type { return }
+    p.press.type = type
+    p.numbered = .None
+    p.start = start_of(p)
+    guess_leaves(mut p)
+    set_rows(mut p, p.rows.shown().anchor, 0)
+}
+
+priv fn guess_leaves(mut p: Page) {
+    p.leaves = [guess_leaf(p, row) for row in 0..row_count(p)]
+    p.guesses = .Left
+}
+
+priv fn set_rows(mut p: Page, anchor: u64, within: i64) {
+    let heights: Vec<i64> = [ui.engine.height_units(leaf.height) for leaf in p.leaves]
+    let heads: Vec<bool> = [false for _ in p.leaves]
+    p.rows = ui.VList.from(p.leaves.len(), 0, heights, heads, p.room.h, AHEAD)
+    let _ = p.rows.scroll_to(top_of(p.leaves, std.num.min(anchor, p.leaves.len())) + within)
+}
+
+priv fn top_of(leaves: [Leaf], row: u64) -> i64 {
+    let total: i64 = 0
+    for i in 0..row { total += ui.engine.height_units(leaves[i].height) }
+    total
+}
+
+priv fn guess_leaf(p: Page, row: u64) -> Leaf {
+    if row == 0 { return Leaf { height: p.press.type.margins.top } }
+    if row > p.note.len() { return Leaf { sheet: .Some(Sheet {}), height: foot_of(p), from: .Layout } }
+    let (from, to) = part_span(p.note, p.draft.text(), row)
+    let voice = if p.mode == .Source { code_voice(p.press.type) } else { body_voice(p.press.type) }
+    let letters = std.f32.max(text_width(p) / (voice.size * (if p.mode == .Source { 0.6 } else { 0.5 })), 1.0)
+    let words: view str = p.draft.text()[from..to]
+    let cut = if is_uncut(p) { 1.0 } else { std.f32.ceil(words.len().to_f32() / letters) }
+    let lines = std.f32.max(cut, std.bytes.count_byte(words, '\n').to_f32())
+    Leaf { height: lines * voice.line }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Same, Changed }
+
+@derive(Copy, Eq, Show)
+pub struct Settled {
+    pub picture: Outcome
+    pub text: Outcome
+}
+
+@derive(Eq, Show)
+pub enum Errand {
+    Follow { form: focus.md.LinkForm, target: str, beside: bool }
+    FollowIn { note: str, form: focus.md.LinkForm, target: str, beside: bool }
+    Tag(str)
+    Menu { x: f32, y: f32, link: Option<(focus.md.LinkForm, str)> }
+    Paste { text: Option<str>, span: focus.md.Span }
+    Drop { paths: Vec<str>, span: focus.md.Span }
+    Secret(str)
+}
+
+pub fn Page.take(mut p: Page, move event: ui.InputEvent) { p.inbox.push(move event) }
+
+pub fn Page.errands(mut p: Page) -> Vec<Errand> { std.mem.take(mut p.errands) }
+
+pub fn Page.settle(mut p: Page, handle: u64) -> Settled needs { ui.WindowHost } {
+    mind_fonts(mut p, ui.WindowHost.font_epoch(handle))
+    let was = p.scale
+    p.scale = scale_of(handle)
+    let settled = provide { Ruler.Window(handle), Clipboard.Window(handle) } { settle_with(mut p) }
+    if p.scale != was { settled.picture = .Changed }
+    tell_method(mut p, handle)
+    settled
+}
+
+priv fn scale_of(handle: u64) -> f32 needs { ui.WindowHost } {
+    let screen = [ui.DisplayMetrics.zero()]
+    let is_known = ui.WindowHost.window_display(handle, mut screen) == 1
+    let scale = (if is_known { screen[0].scale } else { 1.0 }) * ui.WindowHost.ui_scale(handle)
+    if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+}
+
+priv fn mind_fonts(mut p: Page, fonts: u64) {
+    if fonts == p.fonts { return }
+    p.fonts = fonts
+    p.numbered = .None
+    p.press.measures.clear()
+    forget_all(mut p)
+}
+
+priv fn settle_with(mut p: Page) -> Settled needs { Ruler, Clipboard } {
+    let version = p.version()
+    let (scroll, aside) = (p.rows.offset(), p.aside)
+    let held: Option<f32> = if p.inbox.is_empty() && !p.hand.reveals && p.hand.is_there && p.marks.caret is .Some(at) && at.y >= 0.0 && at.y < p.room.h { .Some(at.y) } else { .None }
+    let shown = relay_told(mut p)
+    for event in std.mem.take(mut p.inbox) { answer(mut p, event) }
+    if p.hand.pulls { do_pull(mut p) }
+    for what in std.mem.take(mut p.clips) { do_clip(mut p, what) }
+    find_again(mut p)
+    mind_pick(mut p)
+    settle_caret(mut p)
+    mind_numbers(mut p)
+    open_block(mut p)
+    let laid = lay_shown(mut p)
+    if show_kept(mut p) == .Changed { laid = .Changed }
+    if p.hand.reveals {
+        p.hand.reveals = false
+        reveal(mut p)
+        laid = if lay_shown(mut p) == .Changed { .Changed } else { laid }
+    } else if held is .Some(y) && shown == .Changed {
+        hold_caret(mut p, y)
+    }
+    let marks = marks_of(mut p)
+    let is_same = laid == .Same && shown == .Same && marks == p.marks && scroll == p.rows.offset() && aside == p.aside && version == p.version()
+    p.marks = move marks
+    Settled { picture: if is_same { .Same } else { .Changed }, text: if version == p.version() { .Same } else { .Changed } }
+}
+
+priv fn hold_caret(mut p: Page, y: f32) needs { Ruler } {
+    let .Some((row, at)) = caret_at(mut p) else { return }
+    p.scroll(row_top(p, row) + at.y - y)
+    let _ = lay_shown(mut p)
+}
+
+priv fn settle_caret(mut p: Page) {
+    stay_below(mut p)
+    let s = p.draft.selection
+    if !p.hand.is_there || !s.is_empty() || field_near(p, .Some(s.caret)) is .Some(_) { return }
+    let row = row_of(p, s.caret)
+    let fields = fields_in(p, row)
+    let only = part_span(p.note, p.draft.text(), row).0 + (if fields.is_empty() { 0 } else { fields[0].from.to_u64() })
+    p.draft.select(Selection.at(come_to_rest(p, s.caret, .Right) ?? come_to_rest(p, s.caret, .Left) ?? only))
+}
+
+priv fn open_block(mut p: Page) {
+    if p.hand.drag is .Some(_) || is_lifting(p) || p.mode == .Source { return }
+    if p.bare is .Some(row) && row != row_of(p, p.draft.selection.caret) {
+        p.bare = .None
+        forget(mut p, row)
+    }
+    let at: Option<u64> = if p.hand.is_there && p.mode != .Read && p.hand.pick != .Closed { .Some(p.draft.selection.caret) } else { .None }
+    if at == p.hand.open { return }
+    let (was, is) = (field_near(p, p.hand.open), field_near(p, at))
+    let is_cell = is is .Some((_, field)) && field.kind == .Cell
+    if was != is || is_cell || is is .None {
+        for place in [p.hand.open, at] {
+            if place is .Some(byte) && byte <= p.draft.text().len() { forget(mut p, row_of(p, byte)) }
+        }
+    }
+    p.hand.open = at
+}
+
+priv fn field_near(p: Page, place: Option<u64>) -> Option<(u64, Field)> {
+    let at = place?
+    if at > p.draft.text().len() { return .None }
+    let row = row_of(p, at)
+    let (from, _) = part_span(p.note, p.draft.text(), row)
+    let fields = fields_in(p, row)
+    .Some((row, fields[field_at(fields.view_of(), (at - from).to_u32())?]))
+}
+
+priv fn fields_in(p: Page, row: u64) -> Vec<Field> {
+    if p.leaves[row].sheet is .Some(sheet) && row <= p.note.len() { return sheet.fields.clone() }
+    let text = p.draft.text()
+    let (from, to) = part_span(p.note, text, row)
+    if row > p.note.len() { return [] }
+    fields_made(p, row, text[from..to], next_text(text, from, to))
+}
+
+priv fn fields_made(p: Page, row: u64, text: str, next: u64) -> Vec<Field> {
+    if p.mode == .Source { written_fields(text, next) } else if p.bare == .Some(row) { bare_fields(text, next) } else if row == 0 { fields_above(p, text, next) } else { fields_of(p.note.part(p.draft.text(), row - 1), text, next) }
+}
+
+priv fn next_text(text: str, from: u64, to: u64) -> u64 { if to == text.len() { to - from + 1 } else { to - from } }
+
+priv fn lay_shown(mut p: Page) -> Outcome needs { Ruler } {
+    let outcome: Outcome = .Same
+    while first_missing(p.leaves, p.rows.shown()) is .Some(row) {
+        lay_leaf(mut p, row)
+        outcome = .Changed
+    }
+    outcome
+}
+
+pub fn Page.unmeasured(p: Page) -> Rest { p.guesses }
+
+pub fn Page.measure(mut p: Page, handle: u64, most: u64) -> Rest needs { ui.WindowHost } {
+    mind_fonts(mut p, ui.WindowHost.font_epoch(handle))
+    provide { Ruler.Window(handle) } { measure_with(mut p, most) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rest { Done, Left }
+
+priv fn measure_with(mut p: Page, most: u64) -> Rest needs { Ruler } {
+    if p.guesses == .Done { return .Done }
+    let left = most
+    for row in 0..p.leaves.len() {
+        if p.leaves[row].from == .Layout { continue }
+        if left == 0 { return .Left }
+        left -= 1
+        lay_leaf(mut p, row)
+        if row < p.rows.shown().first || row >= p.rows.shown().end { p.leaves[row].sheet = .None }
+    }
+    p.guesses = .Done
+    .Done
+}
+
+pub fn Page.whole_height(mut p: Page, handle: u64) -> f32 needs { ui.WindowHost } {
+    mind_fonts(mut p, ui.WindowHost.font_epoch(handle))
+    provide { Ruler.Window(handle) } { whole_height_with(mut p) }
+}
+
+priv fn whole_height_with(mut p: Page) -> f32 needs { Ruler } {
+    for row in 0..p.leaves.len() { if p.leaves[row].sheet is .None { lay_leaf(mut p, row) } }
+    ui.engine.points(top_of(p.leaves, p.leaves.len()))
+}
+
+priv fn forget(mut p: Page, row: u64) {
+    p.leaves[row].sheet = .None
+    p.leaves[row].from = .Guess
+    p.guesses = .Left
+}
+
+priv fn forget_all(mut p: Page) { for row in 0..=p.note.len() { forget(mut p, row) } }
+
+priv fn first_missing(leaves: [Leaf], shown: ui.ListAt) -> Option<u64> {
+    for i in shown.anchor..shown.end { if leaves[i].sheet is .None { return .Some(i) } }
+    for i in shown.first..shown.anchor { if leaves[i].sheet is .None { return .Some(i) } }
+    .None
+}
+
+priv fn width_in_hand(p: Page, row: u64) -> Option<OtherWidth> {
+    let held = p.hand.sizing?
+    let (width, place) = (held.to?, held.picture.place?)
+    if held.row == row { .Some(OtherWidth { at: place.start, width }) } else { .None }
+}
+
+priv fn lay_leaf(mut p: Page, row: u64) needs { Ruler } {
+    let at = Column { x: 0.0, w: text_width(p), start: p.start }
+    let (from, to) = part_span(p.note, p.draft.text(), row)
+    let next = next_text(p.draft.text(), from, to)
+    p.press.caret = match p.hand.open {
+        .Some(caret) if caret >= from && caret <= to && row_of(p, caret) == row => .Some((caret - from).to_u32())
+        _ => .None
+    }
+    if p.press.caret is .Some(_) { p.opened = .Some(row) }
+    p.press.story.sizing = width_in_hand(p, row)
+    start_guests(mut p.press.guests)
+    let text: view str = p.draft.text()[from..to]
+    let fields = fields_made(p, row, text, next)
+    let filling: Option<Filling> = if p.mode == .Source { .None } else { filling_of(p.values.view_of(), row, from, to) }
+    let source = Source { text, fields: fields.view_of(), filling }
+    let sheet = if p.mode == .Source {
+        let cuts: Cuts = if is_uncut(p) { .Never } else { .Width }
+        if row == 0 { lay_written_head(mut p.press, source, p.note.properties(), cuts, at) } else { lay_written(mut p.press, p.note.part(p.draft.text(), row - 1), source, cuts, at) }
+    } else if row == 0 {
+        lay_head(mut p.press, source, p.note.properties(), p.lent, at)
+    } else if p.bare == .Some(row) {
+        lay_bare(mut p.press, source, next, at)
+    } else {
+        lay_part(mut p.press, p.note.part(p.draft.text(), row - 1), source, next, p.folds, at)
+    }
+    sheet.fields = move fields
+    end_rooms(mut p.press.rooms, from, to)
+    let height = sheet.height
+    p.leaves[row] = Leaf {
+        sheet: .Some(move sheet), height, from: .Layout, prints: std.mem.take(mut p.press.story.seen)
+        formulas: std.mem.take(mut p.press.story.said), drawings: std.mem.take(mut p.press.charts.said)
+        guests: std.mem.take(mut p.press.guests.said)
+    }
+    let _ = p.rows.resize(row, height)
+}
+
+pub fn Page.scroll(mut p: Page, by: f32) { let _ = p.rows.scroll_by(by) }
+
+pub fn Page.track(p: Page) -> focus.kit.Track {
+    focus.kit.Track { top: ui.engine.points(p.rows.offset()), view: p.room.h, total: ui.engine.points(top_of(p.leaves, p.leaves.len())) }
+}
+
+priv fn reread(mut p: Page, edit: focus.md.Edit) {
+    let shown = p.rows.shown()
+    let within = p.rows.offset() - top_of(p.leaves, std.num.min(shown.anchor, p.leaves.len()))
+    let last = p.note.len()
+    if p.opened is .Some(row) { forget(mut p, row) }
+    p.opened = .None
+    let change = p.note.edit(mut p.parser, p.draft.text(), edit)
+    p.version += 1
+    move_folds(mut p.folds, edit)
+    move_values(mut p.values, edit)
+    move_rooms(mut p.press.rooms, edit)
+    move_reserved(mut p.reserved, edit)
+    p.hand.open = .None
+    if p.bare is .Some(_) { p.bare = .Some(row_of(p, p.draft.selection.caret)) }
+    let (first, removed, added) = (change.first + 1, change.removed, change.added)
+    let anchor = if shown.anchor >= first + removed { shown.anchor + added - removed } else { std.num.min(shown.anchor, first + added) }
+    if removed == added {
+        for row in first..first + added { forget(mut p, row) }
+    } else {
+        put_leaves(mut p, first, removed, added)
+        set_rows(mut p, anchor, within)
+    }
+    for row in [first - 1, row_of(p, edit.at), last, p.note.len()] { if row <= p.note.len() { forget(mut p, row) } }
+    let start = start_of(p)
+    if change.renumbers || start != p.start { forget_all(mut p) }
+    p.start = start
+}
+
+priv fn put_leaves(mut p: Page, first: u64, removed: u64, added: u64) {
+    let old = std.mem.take(mut p.leaves)
+    let leaves = Vec.with_capacity<Leaf>(old.len() + added)
+    let row: u64 = 0
+    for leaf in move old {
+        if row == first { for new in first..first + added { leaves.push(guess_leaf(p, new)) } }
+        if row < first || row >= first + removed { leaves.push(move leaf) }
+        row += 1
+    }
+    p.leaves = move leaves
+    p.guesses = .Left
+}
+
+pub fn Page.replace(mut p: Page, text: str) {
+    cancel_lift(mut p)
+    give_up(mut p)
+    let old: view str = p.draft.text()
+    let most = std.num.min(old.len(), text.len())
+    let from = ui.edit_snap(old, 0, old.len(), std.bytes.common_prefix_len(old, text))
+    let tail: u64 = 0
+    while tail < most - from && old.byte(old.len() - 1 - tail) == text.byte(text.len() - 1 - tail) { tail += 1 }
+    while !text.is_char_boundary(text.len() - tail) { tail -= 1 }
+    if from == old.len() && from == text.len() { return }
+    let span = focus.md.Span { start: from, end: old.len() - tail }
+    let added: str = text[from..text.len() - tail].clone()
+    let s = p.draft.selection
+    let edit = focus.md.Edit { at: from, removed: span.len(), added: added.len() }
+    let after = Selection { anchor: moved_by(edit, s.anchor), caret: moved_by(edit, s.caret) }
+    let _ = p.draft.put_with(span, added, after, .Other, 0)
+    reread(mut p, edit)
+}
+
+pub fn Page.follow(mut p: Page, text: str) {
+    p.replace(text)
+    p.draft.forget_past()
+}
+
+pub fn Page.take_past(mut p: Page, mut from: Page) {
+    give_up(mut p)
+    give_up(mut from)
+    p.draft.take_past(mut from.draft)
+}
+
+priv fn moved_by(edit: focus.md.Edit, at: u64) -> u64 {
+    if at <= edit.at { at } else if at >= edit.at + edit.removed { edit.moved(at) } else { edit.at + edit.added }
+}
+
+priv fn move_folds(mut f: Folds, edit: focus.md.Edit) {
+    if f.turned.is_empty() { return }
+    let moved: Map<u64, u32> = Map.new()
+    for (at, to) in f.turned.entries() { moved.insert(moved_by(edit, at), to) }
+    f.turned = move moved
+}

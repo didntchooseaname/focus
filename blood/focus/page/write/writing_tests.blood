@@ -1,0 +1,356 @@
+namespace focus.page
+
+priv layer Ruler.Even: Ruler {
+    fn width(text: str, _: u8, size: f32) -> f32 { text.char_count().to_f32() * size * 0.5 }
+    fn reach(text: str, at: u64, _: u8, size: f32) -> f32 { text[..at].char_count().to_f32() * size * 0.5 }
+    fn metrics(_: u8, size: f32) -> ui.FontMetrics { ui.FontMetrics.fallback(size / 13.0) }
+}
+
+priv layer Clipboard.Memory: Clipboard {
+    let held: Mutex<Option<str>> = Mutex.new(.None)
+    fn read() -> Option<str> { held.with { text => text.clone() } }
+    fn write(move text: str) { held.with { mut held => held = .Some(text.clone()) } }
+}
+
+priv layer Desk = { Ruler.Even, Clipboard.Memory }
+
+priv fn new_page(marked: str) -> Page {
+    let at = marked.find("^") ?? 0
+    let text = "${marked[..at]}${marked[std.num.min(at + 1, marked.len())..]}"
+    let p = Page.new(move text, .Kept, Typesetting {}, .Write)
+    p.enter()
+    p.draft.select(Selection.at(at))
+    p
+}
+
+priv fn page_on(marked: str) -> Page {
+    let p = new_page(marked)
+    p.resize(ui.Size { w: 600.0, h: 800.0 })
+    p
+}
+
+priv fn happens(mut p: Page, move kind: ui.InputKind, mods: ui.Mods, x: f32, y: f32) needs { Ruler, Clipboard } {
+    p.take(event_of(move kind, mods, x, y))
+    let _ = settled(mut p)
+}
+
+priv fn settled(mut p: Page) -> Settled needs { Ruler, Clipboard } {
+    let first = settle_with(mut p)
+    while tell_known(mut p) || measure_formulas(mut p) || draw_unknown(mut p) || tell_found(mut p) { let _ = settle_with(mut p) }
+    first
+}
+
+priv fn measure_formulas(mut p: Page) -> bool {
+    let unknown = [number for number in formulas_due(p) if p.press.story.equations.all[number.to_u64()].state is .Unknown]
+    for number in unknown {
+        let tex: view str = p.press.story.equations.all[number.to_u64()].tex
+        let high: f32 = if tex.contains("frac") { 30.0 } else { 10.0 }
+        let state: EquationState = if tex.contains("?") { .Wrong("a ? cannot be there") } else { .Measured(focus.view.formula.Size { w: tex.len().to_f32() * 8.0, ascent: high, descent: high / 2.0 }) }
+        know_formula(mut p, number, move state)
+    }
+    !unknown.is_empty()
+}
+
+priv fn tell_known(mut p: Page) -> bool {
+    let unknown = [one.target.clone() for one in p.pictures() if one.box is .None]
+    for name in unknown {
+        p.tell_picture("", name, match name {
+            "p.png" | "d.png" => .Size { w: 400, h: 300 }
+            "wide.png" => .Size { w: 3000, h: 1000 }
+            "tall.png" => .Size { w: 100, h: 4000 }
+            "bad.png" => .Refused("too heavy to show")
+            "held.png" => .Held("Load it")
+            _ => .Missing("not found")
+        })
+    }
+    !unknown.is_empty()
+}
+
+priv fn event_of(move kind: ui.InputKind, mods: ui.Mods, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 800.0 }, mods, time_ns: 1 }
+}
+
+priv fn strike(mut p: Page, name: str) needs { Ruler, Clipboard } {
+    p.take(stroke_named(name))
+    let _ = settled(mut p)
+    if answer_paste(mut p) { let _ = settled(mut p) }
+}
+
+priv fn answer_paste(mut p: Page) -> bool {
+    let is_asked = false
+    for errand in p.errands() {
+        if errand is .Paste { text, span } {
+            p.hold(99, span)
+            assert p.land(99, text ?? "")
+            is_asked = true
+        } else { p.errands.push(errand.clone()) }
+    }
+    is_asked
+}
+
+priv fn stroke_named(name: str) -> ui.InputEvent {
+    let mods = ui.Mods { cmd: name.contains("ctrl-"), shift: name.contains("shift-") }
+    let key: ui.KeyIn = match name.replace("ctrl-", "").replace("shift-", "") {
+        "left" => .Left
+        "right" => .Right
+        "up" => .Up
+        "down" => .Down
+        "home" => .Home
+        "end" => .End
+        "enter" => .Enter
+        "tab" => .Tab
+        "back" => .Backspace
+        "delete" => .Delete
+        "escape" => .Escape
+        "insert" => .Insert
+        other => .Char { ch: other.byte(0).to_u32() }
+    }
+    if key is .Char { .. } && !mods.cmd { return event_of(.Text { text: name.clone() }, ui.Mods {}, 0.0, 0.0) }
+    event_of(.Key { key, repeat: false }, mods, 0.0, 0.0)
+}
+
+priv fn shown_note(p: Page) -> str {
+    let s = p.selection()
+    let text = p.text()
+    if s.is_empty() { return "${text[..s.caret]}^${text[s.caret..]}" }
+    if s.anchor < s.caret { "${text[..s.anchor]}<${text[s.anchor..s.caret]}^${text[s.caret..]}" } else { "${text[..s.caret]}^${text[s.caret..s.anchor]}>${text[s.anchor..]}" }
+}
+
+priv fn after(marked: str, keys: str) -> str {
+    provide { Desk } {
+        let p = page_on(marked)
+        let _ = settle_with(mut p)
+        for key in keys.words_views() { strike(mut p, key) }
+        shown_note(p)
+    }
+}
+
+test "letters go where the caret is and come away one by one" {
+    assert after("a^b", "x y") == "axy^b"
+    assert after("ab^", "back") == "a^"
+    assert after("^ab", "delete") == "^b"
+    assert after("one two^", "ctrl-back") == "one ^"
+    assert after("^", "a") == "a^"
+    assert after("a^", "x y ctrl-z") == "a^"
+    assert after("a^", "x ctrl-z ctrl-shift-z") == "ax^"
+}
+
+test "the caret goes over the marks that do not show" {
+    assert after("- a^\n- b", "right") == "- a\n- ^b"
+    assert after("- a\n- ^b", "left") == "- a^\n- b"
+    assert after("a^\n\nb", "right") == "a\n\n^b"
+    assert after("> a^\n> b", "right") == "> a\n> ^b"
+    assert after("| a^ | b |\n|---|---|", "right") == "| a | ^b |\n|---|---|"
+}
+
+test "a new line goes on with a list or a quote" {
+    assert after("a^", "enter") == "a\n^"
+    assert after("- a^", "enter") == "- a\n- ^"
+    assert after("- [x] a^b", "enter") == "- [x] a\n- [ ] ^b"
+    assert after("9. a^", "enter") == "9. a\n10. ^"
+    assert after("- a\n  - b^", "enter enter") == "- a\n  - b\n- ^"
+    assert after("- a\n- ^", "enter") == "- a\n\n^"
+    assert after("- a^", "shift-enter") == "- a\n  ^"
+    assert after("> a^", "enter b") == "> a\n> b^"
+    assert after("> a^", "enter enter") == "> a\n\n^"
+    assert after("> - a^", "enter") == "> - a\n> - ^"
+}
+
+test "an item goes in under the one above and comes out" {
+    assert after("- a\n- b^", "tab") == "- a\n  - b^"
+    assert after("- a^", "tab") == "- a^"
+    assert after("- a\n  - b^\n    c", "shift-tab") == "- a\n- b^\n  c"
+    assert after("1. a\n2. b^", "tab") == "1. a\n   1. b^"
+}
+
+test "erasing at the start of a line takes its marks away" {
+    assert after("- ^a", "back") == "^a"
+    assert after("- a\n  - ^b", "back") == "- a\n- ^b"
+    assert after("> ^a", "back") == "^a"
+    assert after("a\n\n^b", "back back") == "a^b"
+    assert after("a^\n\nb", "delete delete") == "a^b"
+    assert after("- a^\n- b", "delete") == "- a^b"
+}
+
+test "code keeps its indent and closes by itself" {
+    assert after("^", "` ` `") == "```^\n```"
+    assert after("```^\n```", "enter x") == "```\nx^\n```"
+    assert after("```\n  a^\n```", "enter") == "```\n  a\n  ^\n```"
+    assert after("- ```\n  a^\n  ```", "enter") == "- ```\n  a\n  ^\n  ```"
+    assert after("a\n```\nb\n``^", "`") == "a\n```\nb\n```\n^"
+    assert after("```rs^", "enter x") == "```rs\nx^\n```"
+    assert after("- ```rs^\n  ```", "enter x") == "- ```rs\n  x^\n  ```"
+}
+
+test "a table is written cell by cell" {
+    let table = "| a^ | b |\n|---|---|\n| c | d |"
+    assert after(table, "x |") == "| ax\\|^ | b |\n|---|---|\n| c | d |"
+    assert after(table, "tab") == "| a | ^b |\n|---|---|\n| c | d |"
+    assert after(table, "enter") == "| a | b |\n|---|---|\n| ^c | d |"
+    assert after("| a | b |\n|---|---|\n| c | d^ |", "tab x") == "| a | b |\n|---|---|\n| c | d |\n| x^ |  |"
+    assert after("| a | b |\n|---|---|\n| ^c | d |", "back") == "| a | b^ |\n|---|---|\n| c | d |"
+}
+
+priv fn caret_top(p: Page) -> f32 { if p.marks.caret is .Some(at) { at.y } else { 0.0 } }
+
+test "the caret is in what says a formula and not in the formula" {
+    provide { Desk } {
+        let p = page_on("$$$$\nx^^2\ny\n$$$$")
+        let _ = settle_with(mut p)
+        let above = caret_top(p)
+        strike(mut p, "down")
+        assert p.selection().caret == 8
+        assert caret_top(p) > above
+    }
+}
+
+test "up from code leaves the line, whose words are not all as high" {
+    assert after("a\n\nb `c^` d", "up") == "a^\n\nb `c` d"
+    assert after("a\n\nb $$c^$$ d", "up") == "a^\n\nb $$c$$ d"
+    assert after("b `c^` d\n\na", "down") == "b `c` d\n\na^"
+}
+
+test "up and down follow the lines of the screen" {
+    assert after("abc^\n\nd\n\nefg", "down down") == "abc\n\nd\n\nefg^"
+    assert after("abc\n\nde^", "up") == "ab^c\n\nde"
+    assert after("ab^c", "home x end y") == "xabcy^"
+    assert after("# a *b* c^", "ctrl-home end x home y") == "y^# a *b* cx"
+    assert after("a\n\n```\nb^\n```", "down down down") == "a\n\n```\nb\n```\n^"
+}
+
+test "what is selected is copied, cut and written over" {
+    assert after("^abc", "shift-right shift-right") == "<ab^c"
+    assert after("^abc", "shift-right ctrl-c right ctrl-v") == "aa^bc"
+    assert after("^abc", "shift-right ctrl-x end ctrl-v") == "bca^"
+    assert after("a^b", "ctrl-a x") == "x^"
+}
+
+priv const PIECES: [str; 35] = [
+    "a word\n", "\n", "\n\n", "- item\n", "  - in\n", "1. one\n", "> said\n", "> - [ ] task\n", "# Head\n", "**bold** and `code` [l](u) #tag &amp;\n"
+    "```rs\n", "```\n", "| a | b |\n|---|---|\n| c |  |\n", "> [!tip]- T\n", "  goes on\n", "[^1]: note\n", "see [^1] [[n|m]] ==x==\n", "---\n", "k: v\n"
+    "$$$$\nx\n$$$$\n", "é\tà\r\n", "![[p.png]]\n", "a ![b|200](wide.png) c ![[tall.png]] ![[bad.png]]\n", "| ![[p.png\\|50]] | b |\n|---|---|\n| ![](wide.png) | c |\n"
+    "- ![[p.png|80x20]]\n", "> ![](gone.png) ![[p.png]]\n"
+    "a $$x^2$$ b $$\\frac{a}{b}$$\n", "- $$c$$ $$?$$\n", "$$$$\n\\frac x\n?\n$$$$\n", "| $$y$$ | b |\n|---|---|\n| $$\\frac1$$ | c |\n"
+    "```mermaid\ngraph TD\nA --> B\n```\n", "```mermaid\n", "A --> C\n"
+    "```sh\nnxc $$HOST -p '$$PASS' $$NO\n$$E$$E\n```\n", "ls $$HOST $$E$$NO\n"
+]
+
+priv const KEYS: [str; 26] = [
+    "a", " ", "`", "-", ">", "|", "é", "enter", "enter", "shift-enter", "tab", "shift-tab", "back", "back", "delete", "left", "right", "up", "down"
+    "home", "end", "shift-left", "shift-down", "ctrl-z", "ctrl-shift-z", "ctrl-back"
+]
+
+priv fn any_text(mut tape: std.Tape) -> str {
+    let text = ""
+    for _ in 0..tape.pick(7) { text.push(PIECES[tape.pick(PIECES.len())]) }
+    text
+}
+
+priv fn difference(one: Page, two: Page) -> str {
+    if one.leaves.len() != two.leaves.len() { return "${one.leaves.len()} rows, ${two.leaves.len()}" }
+    let seen: u64 = 0
+    for row in 0..one.leaves.len() - 1 {
+        if one.leaves[row].sheet is .None || two.leaves[row].sheet is .None { continue }
+        seen += 1
+        let (first, second) = (row_seen(one, row), row_seen(two, row))
+        if first != second { return "row $row: $first\n and $second" }
+    }
+    if seen == 0 { "no row is in both" } else { "" }
+}
+
+priv fn row_seen(p: Page, row: u64) -> str {
+    let out = "${p.leaves[row].height}\n"
+    if p.leaves[row].sheet is .Some(sheet) {
+        for run in sheet.runs { out.push("${run.x} ${run.y} ${sheet.text[run.from.to_u64()..run.to.to_u64()]}\n") }
+        for one in sheet.pictures { out.push("${p.press.story.prints.all[one.print.to_u64()].target} ${one.at.x} ${one.at.y} ${one.at.w} ${one.at.h} ${one.place}\n") }
+        for one in sheet.drawings { out.push("${p.press.charts.shelf.keys[one.number.to_u64()]} ${one.at.y} ${one.at.w} ${one.at.h}\n") }
+    }
+    out
+}
+
+test "the key Insert copies with Ctrl and pastes with Shift" {
+    assert after("a ^b c", "shift-right ctrl-insert end shift-insert") == "a b cb^"
+    assert after("a ^b c", "shift-right ctrl-insert end insert ctrl-shift-insert") == "a b c^"
+}
+
+test "Escape keeps the caret, and letters go on where it is" {
+    assert after("a^b", "escape X") == "aX^b"
+    assert after("^abc", "shift-right shift-right escape") == "ab^c"
+    assert after("- a^\n- b", "escape enter c") == "- a\n- c^\n- b"
+    assert after("^a\n\nb", "ctrl-a escape escape ctrl-end c") == "a\n\nbc^"
+}
+
+test "after Escape the next Tab leaves the page, and after another key it does not" {
+    provide { Desk } {
+        let p = page_on("- a\n- b^")
+        for tab in [ui.Mods {}, ui.Mods { shift: true }] {
+            assert is_our_key(p, .Tab, tab)
+            strike(mut p, "escape")
+            assert !is_our_key(p, .Tab, tab) && is_our_key(p, .Escape, ui.Mods {}) && p.is_written()
+            strike(mut p, "x")
+            assert is_our_key(p, .Tab, tab)
+            strike(mut p, "escape")
+            strike(mut p, "left")
+            assert is_our_key(p, .Tab, tab)
+            strike(mut p, "escape")
+            happens(mut p, .Down { button: .Left, clicks: 1 }, ui.Mods {}, 60.0, 30.0)
+            happens(mut p, .Up { button: .Left }, ui.Mods {}, 60.0, 30.0)
+            assert is_our_key(p, .Tab, tab)
+        }
+    }
+}
+
+test "a note whose lines end with two signs looks like one whose lines end with one" {
+    let text = "# Head\n\na\nb\n\n$$$$\n\\frac x\n?\n$$$$\n\n```sh\nls a\n\nls b\n```\n\n<details>\n<summary>s</summary>\n\n```sh\nls c\nls d\n```\n\n</details>\n\n> - a\n>   b\n\n| a |\n|---|\n| b |\n"
+    provide { Desk } {
+        let (one, two) = (page_at(text, 0), page_at(text.replace("\n", "\r\n"), 0))
+        let _ = settled(mut one)
+        let _ = settled(mut two)
+        assert difference(one, two) == ""
+    }
+}
+
+test "a block that is folded opens for a selection that ends in its marks" {
+    provide { Desk } {
+        let p = page_with("^a\n\n> [!tip]- T\n> b")
+        assert !words_seen(p, 5).contains("b")
+        p.select(Selection { anchor: 0, caret: 4 })
+        let _ = settled(mut p)
+        assert words_seen(p, 5).contains("b")
+        p.select(Selection.at(0))
+        let _ = settled(mut p)
+        assert !words_seen(p, 5).contains("b")
+    }
+}
+
+test "a page that was written in looks like one that is opened" {
+    verify.property(verify.TrialOptions { trials: 300 }) { tape =>
+        provide { Desk } {
+            let text = any_text(mut tape)
+            let first = text.clone()
+            let p = page_on("")
+            p.replace(text)
+            p.select(Selection.at(tape.pick(text.len() + 1)))
+            for _ in 0..1 + tape.pick(30) {
+                let key = KEYS[tape.pick(KEYS.len())]
+                tape.show("key", key)
+                strike(mut p, key)
+            }
+            forget_last(mut p)
+            let fresh = page_on("")
+            fresh.replace(p.text())
+            fresh.select(p.selection())
+            fresh.hand.is_there = p.hand.is_there
+            fresh.folds.turned = p.folds.turned.clone()
+            let _ = settled(mut fresh)
+            tape.show("note", first)
+            tape.show("written", p.text())
+            tape.show("caret", p.selection().caret)
+            let what = difference(p, fresh)
+            tape.show("difference", what)
+            let has_caret = p.marks.line is .Some(_) || !p.selection().is_empty() || !p.hand.is_there
+            while p.draft.undo() is .Some(edit) { reread(mut p, edit) }
+            what == "" && has_caret && (p.text() == first || p.text().is_empty())
+        }
+    }
+}
