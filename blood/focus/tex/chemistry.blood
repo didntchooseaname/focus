@@ -1,0 +1,258 @@
+namespace focus.tex
+
+@derive(Copy, Eq)
+priv enum Before { Start, Species, Number, Space }
+
+priv struct Reaction {
+    priv out: str = ""
+    priv before: Before = .Start
+    priv depth: u64
+}
+
+priv const REACTION_ARROWS: [(str, str); 14] = [
+    ("<=>>", "\\xrightleftharpoons"), ("<<=>", "\\xrightleftharpoons"), ("<-->", "\\xrightleftarrows"), ("<=>", "\\xrightleftharpoons"), ("<->", "\\xleftrightarrow"), ("->", "\\xrightarrow"), ("<-", "\\xleftarrow")
+    ("=>", "\\xRightarrow"), ("⇌", "\\xrightleftharpoons"), ("⟶", "\\xrightarrow"), ("→", "\\xrightarrow"), ("←", "\\xleftarrow"), ("↔", "\\xleftrightarrow"), ("⇄", "\\xrightleftarrows")
+]
+
+priv const BONDS: [(str, str); 12] = [
+    ("-", "{-}"), ("1", "{-}"), ("=", "{=}"), ("2", "{=}"), ("#", "{\\equiv}"), ("3", "{\\equiv}"), ("~", "{\\sim}"), ("~-", "{\\simeq}"), ("...", "{\\cdots}"), ("....", "{\\cdots}"), ("->", "{\\rightarrow}"), ("<-", "{\\leftarrow}")
+]
+
+priv fn formula_of(text: view str, depth: u64) -> str {
+    let r = Reaction { depth }
+    r.read(text)
+    move r.out
+}
+
+priv fn Reaction.add(mut r: Reaction, words: view str) { std.text.push(mut r.out, words) }
+
+priv fn Reaction.read(mut r: Reaction, text: view str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        if arrow_at(text, at) is .Some((length, command)) {
+            at = r.arrow(text, at + length, command)
+            continue
+        }
+        let c = bytes[at]
+        at = match c {
+            ' ' | '\n' | '\t' | '\r' => r.space(bytes, at)
+            _ if is_digit(c) => r.number(bytes, at)
+            _ if std.text.is_ascii_alpha(c) => r.letters(text, at)
+            '^' | '_' => r.script(text, at)
+            '+' | '-' => r.sign_or_bond(text, at)
+            '=' => r.piece("{=}", .Species, at + 1)
+            '#' => r.piece("{\\equiv}", .Species, at + 1)
+            '*' | '.' => if c == '.' && at + 1 < bytes.len() && is_digit(bytes[at + 1]) && r.before != .Species { r.number(bytes, at) } else { r.piece("\\cdot ", .Start, at + 1) }
+            '(' => match state_at(text, at) {
+                .Some(end) => r.state(text, at, end)
+                .None => r.piece("(", .Start, at + 1)
+            }
+            '[' => r.piece("[", .Start, at + 1)
+            ')' | ']' => r.piece(text[at..at + 1], .Species, at + 1)
+            ',' => r.piece(",\\ ", .Start, past_spaces(bytes, at + 1, bytes.len()))
+            '$' => r.formula(text, at)
+            '{' => r.group(text, at)
+            '\\' => r.command(text, at)
+            '"' => r.quote(text, at)
+            '&' | '}' | '%' => at + 1
+            _ => r.piece(text[at..letter_end(text, at)], .Species, letter_end(text, at))
+        }
+    }
+}
+
+priv fn Reaction.piece(mut r: Reaction, words: view str, before: Before, after: u64) -> u64 {
+    r.add(words)
+    r.before = before
+    after
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_end(bytes: [u8], at: u64) -> bool { at >= bytes.len() || bytes[at] == ' ' || bytes[at] == '\n' || bytes[at] == '\t' }
+
+priv fn arrow_at(text: view str, at: u64) -> Option<(u64, str)> {
+    for (written, command) in REACTION_ARROWS {
+        if text.len() - at >= written.len() && std.bytes.of_str(text)[at..at + written.len()] == std.bytes.of_str(written) { return .Some((written.len(), command.clone())) }
+    }
+    .None
+}
+
+priv fn Reaction.arrow(mut r: Reaction, text: view str, at: u64, command: view str) -> u64 {
+    let (over, next) = r.over_arrow(text, at)
+    let (under, after) = if next > at { r.over_arrow(text, next) } else { ("", at) }
+    r.add(command)
+    if under != "" { r.add("[{$under}]") }
+    r.add("{\\ $over\\ }")
+    r.before = .Start
+    past_spaces(text, after, text.len())
+}
+
+priv fn Reaction.over_arrow(r: Reaction, text: view str, at: u64) -> (str, u64) {
+    let bytes: [u8] = text
+    if at >= bytes.len() || bytes[at] != '[' { return ("", at) }
+    let (end, depth): (u64, u64) = (at + 1, 1)
+    while end < bytes.len() {
+        if bytes[end] == '[' || bytes[end] == '{' { depth += 1 }
+        if bytes[end] == ']' || bytes[end] == '}' { depth -= 1 }
+        if depth == 0 { break }
+        end += 1
+    }
+    if end >= bytes.len() || r.depth >= MOST_DEPTH { return ("", at) }
+    (formula_of(text[at + 1..end], r.depth + 1), end + 1)
+}
+
+priv fn Reaction.space(mut r: Reaction, bytes: [u8], at: u64) -> u64 {
+    let next = past_spaces(bytes, at, bytes.len())
+    if next >= bytes.len() { return next }
+    let c = bytes[next]
+    if (c == '+' || c == '-') && is_end(bytes, next + 1) {
+        r.add(if c == '+' { " + " } else { " - " })
+        r.before = .Start
+        return past_spaces(bytes, next + 1, bytes.len())
+    }
+    if (c == 'v' || c == '^') && is_end(bytes, next + 1) { return r.piece(if c == 'v' { "{\\downarrow}" } else { "{\\uparrow}" }, .Species, next + 1) }
+    if c == '<' || c == '-' || c == '=' || c >= 0x80 { return next }
+    if r.before == .Species { r.add("\\ ") }
+    if r.before == .Number { r.add("\\,") }
+    r.before = .Space
+    next
+}
+
+priv fn Reaction.number(mut r: Reaction, bytes: [u8], at: u64) -> u64 {
+    let end = at
+    while end < bytes.len() && (is_digit(bytes[end]) || bytes[end] == '.' && r.before != .Species && end + 1 < bytes.len() && is_digit(bytes[end + 1])) { end += 1 }
+    let digits = std.text.from_utf8_lossy(bytes[at..end])
+    if r.before == .Species {
+        r.add("_{$digits}")
+        return end
+    }
+    if end + 1 < bytes.len() && bytes[end] == '/' && is_digit(bytes[end + 1]) {
+        let last = end + 1
+        while last < bytes.len() && is_digit(bytes[last]) { last += 1 }
+        r.add("\\tfrac{$digits}{${std.text.from_utf8_lossy(bytes[end + 1..last])}}\\,")
+        r.before = .Number
+        return last
+    }
+    r.add(digits)
+    if !is_end(bytes, end) { r.add("\\,") }
+    r.before = .Number
+    end
+}
+
+priv fn Reaction.letters(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let end = at
+    while end < bytes.len() && std.text.is_ascii_alpha(bytes[end]) { end += 1 }
+    let word: view str = text[at..end]
+    let is_count = word.len() == 1 && (word == "n" || word == "x" || word == "m") && r.before != .Species
+    if is_count { r.add(word) } else { r.add("\\mathrm{$word}") }
+    r.before = if is_count { .Number } else { .Species }
+    end
+}
+
+priv fn Reaction.sign_or_bond(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let c = bytes[at]
+    let next = at + 1
+    let is_last = is_end(bytes, next) || bytes[next] == ')' || bytes[next] == ']' || bytes[next] == ',' || bytes[next] == '}'
+    if r.before == .Species && is_last { return r.piece(if c == '+' { "{}^{+}" } else { "{}^{-}" }, .Species, next) }
+    if c == '-' && r.before == .Species { return r.piece("{-}", .Species, next) }
+    r.piece(if c == '+' { " + " } else { "{-}" }, .Start, next)
+}
+
+priv fn Reaction.script(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    if bytes[at] == '^' && r.before != .Species && is_end(bytes, at + 1) { return r.piece("{\\uparrow}", .Species, at + 1) }
+    let (words, after) = script_at(text, at + 1)
+    let other: u8 = if bytes[at] == '^' { '_' } else { '^' }
+    let own: view str = text[at..at + 1]
+    if r.before == .Species && bytes[at] == '_' {
+        r.add("_{$words}")
+        return after
+    }
+    r.add("{}$own{$words}")
+    if r.before != .Species && after < bytes.len() && bytes[after] == other {
+        let (second, last) = script_at(text, after + 1)
+        r.add("${text[after..after + 1]}{$second}")
+        return last
+    }
+    after
+}
+
+priv fn script_at(text: view str, at: u64) -> (str, u64) {
+    let bytes: [u8] = text
+    if at >= bytes.len() { return ("", at) }
+    if bytes[at] == '{' && group_after(bytes, at) is .Some(end) {
+        let held: view str = text[at + 1..end - 1]
+        let has_word = held.len() > 1 && std.bytes.of_str(held).all({ c => std.text.is_ascii_alpha(c) || c == '(' || c == ')' })
+        let words: str = if has_word { "\\mathrm{$held}" } else if held == "." { "\\bullet" } else { held.to_owned() }
+        return (words, end)
+    }
+    if bytes[at] == '.' { return ("\\bullet", at + 1) }
+    let end = at
+    while end < bytes.len() && is_digit(bytes[end]) { end += 1 }
+    if end < bytes.len() && (bytes[end] == '+' || bytes[end] == '-') { end += 1 }
+    if end == at { end = if bytes[at] == '\\' { word_end(text, at) } else { letter_end(text, at) } }
+    (text[at..end].clone(), end)
+}
+
+priv fn group_after(bytes: [u8], at: u64) -> Option<u64> {
+    let (end, depth): (u64, u64) = (at + 1, 1)
+    while end < bytes.len() {
+        let c = bytes[end]
+        end += if c == '\\' { 2 } else { 1 }
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1 }
+        if depth == 0 { return .Some(end) }
+    }
+    .None
+}
+
+priv fn state_at(text: view str, at: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let end = at + 1
+    while end < bytes.len() && bytes[end] >= 'a' && bytes[end] <= 'z' { end += 1 }
+    if end == at + 1 || end > at + 4 || end >= bytes.len() || bytes[end] != ')' { .None } else { .Some(end + 1) }
+}
+
+priv fn Reaction.state(mut r: Reaction, text: view str, at: u64, end: u64) -> u64 {
+    if r.before == .Species { r.add("\\,") }
+    r.piece("\\mathrm{${text[at..end]}}", .Species, end)
+}
+
+priv fn Reaction.formula(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let end = at + 1
+    while end < bytes.len() && bytes[end] != '$' { end += if bytes[end] == '\\' { 2 } else { 1 } }
+    if end >= bytes.len() { return bytes.len() }
+    r.piece("{${text[at + 1..end]}}", .Species, end + 1)
+}
+
+priv fn Reaction.group(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let end = group_after(text, at) ?? return at + 1
+    if r.depth >= MOST_DEPTH { return end }
+    let inner = formula_of(text[at + 1..end - 1], r.depth + 1)
+    r.piece("{$inner}", .Species, end)
+}
+
+priv fn Reaction.command(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let end = word_end(text, at)
+    if text[at..end] == "\\bond" && end < bytes.len() && bytes[end] == '{' && group_after(bytes, end) is .Some(after) {
+        let kind: view str = text[end + 1..after - 1]
+        for (written, words) in BONDS { if written == kind { return r.piece(words, .Species, after) } }
+        return r.piece("{-}", .Species, after)
+    }
+    while end < bytes.len() && bytes[end] == '{' { end = group_after(bytes, end) ?? break }
+    r.add(text[at..end])
+    r.piece(" ", .Species, end)
+}
+
+priv fn Reaction.quote(mut r: Reaction, text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let end = at + 1
+    while end < bytes.len() && bytes[end] != '"' { end += 1 }
+    if end >= bytes.len() { return bytes.len() }
+    r.piece("\\text{${text[at + 1..end]}}", .Species, end + 1)
+}

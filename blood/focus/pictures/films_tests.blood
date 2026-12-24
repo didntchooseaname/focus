@@ -1,0 +1,151 @@
+namespace focus.pictures
+
+priv fn gif_of(colors: [u8], delay: u8, loops: Option<u8>) -> Vec<u8> {
+    let out = std.slice.to_vec(b"GIF89a\x04\x00\x03\x00\x91\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff")
+    if loops is .Some(n) {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        out.push_bytes([n, 0, 0])
+    }
+    for color in colors {
+        out.push_bytes([0x21, 0xf9, 4, 0, delay, 0, 0, 0, 0x2c, 0, 0, 0, 0, 4, 0, 3, 0, 0, 7, 14, 0x80])
+        for _ in 0u64..12 { out.push(color) }
+        out.push_bytes([0x81, 0])
+    }
+    out.push(0x3b)
+    out
+}
+
+priv fn webp_of(colors: [[u8; 4]], place: Patch, flags: u8, loops: u8) -> Vec<u8> fails { image.Error } {
+    let out = std.slice.to_vec(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x12\x00\x00\x00\x07\x00\x00\x05\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00")
+    out.push_bytes([loops, 0])
+    for i in 0..colors.len {
+        let at = if i == 0 { Patch { x: 0, y: 0, w: 8, h: 6 } } else { place }
+        let pixels: Vec<u8> = []
+        for _ in 0u64..at.w * at.h { pixels.push_bytes(colors[i][..]) }
+        let part = image.webp_encode(image.Image { w: at.w.to_u32(), h: at.h.to_u32(), pixels })?
+        out.push_bytes(b"ANMF")
+        push_u32(mut out, part.len() - 12 + 16)
+        for n in [at.x / 2, at.y / 2, at.w - 1, at.h - 1, 40] { push_u24(mut out, n) }
+        out.push(flags)
+        out.push_bytes(part[12..])
+    }
+    let size = out.len() - 8
+    for i in 0u64..4 { out[4 + i] = (size >> (8 * i.to_u32()) & 0xff).to_u8() }
+    out
+}
+
+priv fn reel_of(bytes: Vec<u8>) -> Reel fails { image.Error } { Reel { tape: tape_of(bytes)?, bytes: bytes.clone() } }
+
+priv fn corner(r: Reel) -> [u8; 4] {
+    let canvas = canvas_of(r.tape)
+    [canvas.pixels[0], canvas.pixels[1], canvas.pixels[2], canvas.pixels[3]]
+}
+
+test "a GIF plays its images at their pace, and as often as it says" {
+    let reel = reel_of(gif_of([0, 1, 2], 5, .Some(1)))?
+    let seen: Vec<(u64, u8, u8)> = []
+    for _ in 0..8 { if step(mut reel) is .Some(delay) { seen.push((delay, corner(reel)[0], corner(reel)[1])) } }
+    assert seen == [(50, 255, 0), (50, 0, 255), (50, 0, 0), (50, 255, 0), (50, 0, 255), (50, 0, 0)]
+    let once = reel_of(gif_of([0, 1], 5, .None))?
+    assert [step(mut once) is .Some(_) for _ in 0..4] == [true, true, false, false]
+    let ever = reel_of(gif_of([0, 1], 5, .Some(0)))?
+    for _ in 0..500 { assert step(mut ever) is .Some(50) }
+}
+
+test "an image stays twenty milliseconds at least, and a tenth of a second when it says nothing" {
+    assert [paced(delay) for delay in [0u32, 10, 11, 20, 30, 1000]] == [100, 100, 20, 20, 30, 1000]
+}
+
+test "a file with one image does not move" {
+    assert is_moving(gif_of([0, 1], 5, .None)) && !is_moving(gif_of([0], 5, .Some(0))) && !is_moving(image.png_encode(sample(4, 4))?)
+    let whole = Patch { x: 0, y: 0, w: 8, h: 6 }
+    assert is_moving(webp_of([[1, 2, 3, 255], [4, 5, 6, 255]], whole, 0, 0)?) && !is_moving(webp_of([[1, 2, 3, 255]], whole, 0, 0)?)
+    let cut = gif_of([0, 1], 5, .None)
+    cut.truncate(cut.len() - 12)
+    assert !is_moving(cut)
+}
+
+priv fn pixel_of(canvas: image.Image, x: u64, y: u64) -> Vec<u8> { std.slice.to_vec(canvas.pixels[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4]) }
+
+test "the images of a WebP lie over each other, and leave as they say" {
+    let (red, glass) = ([200u8, 0, 0, 255], [0u8, 0, 200, 128])
+    let place = Patch { x: 2, y: 2, w: 4, h: 2 }
+    let over = reel_of(webp_of([red, glass], place, 0, 1)?)?
+    assert step(mut over) is .Some(40) && step(mut over) is .Some(40)
+    assert pixel_of(canvas_of(over.tape), 0, 0) == [200, 0, 0, 255] && pixel_of(canvas_of(over.tape), 2, 2) == [99, 0, 100, 255] && pixel_of(canvas_of(over.tape), 6, 2) == [200, 0, 0, 255]
+    assert step(mut over) is .None
+    let instead = reel_of(webp_of([red, glass], place, 2, 1)?)?
+    let _ = step(mut instead)
+    let _ = step(mut instead)
+    assert pixel_of(canvas_of(instead.tape), 2, 2) == [0, 0, 200, 128]
+    let gone = reel_of(webp_of([red, glass], place, 1, 1)?)?
+    let _ = step(mut gone)
+    let _ = step(mut gone)
+    assert pixel_of(canvas_of(gone.tape), 0, 0) == [0, 0, 0, 0] && pixel_of(canvas_of(gone.tape), 2, 2) == [0, 0, 200, 128]
+}
+
+test "no film stops the reader of films" {
+    let place = Patch { x: 2, y: 2, w: 4, h: 2 }
+    let files = [gif_of([0, 1, 2], 5, .Some(0)), webp_of([[1, 2, 3, 255], [4, 5, 6, 90], [7, 8, 9, 0]], place, 1, 0)?]
+    verify.property(verify.TrialOptions { trials: 1500, seed: 5 }) { tape =>
+        let file = files[tape.pick(files.len())].clone()
+        for _ in 0..tape.pick(5) { file[tape.pick(file.len())] = tape.pick(256).to_u8() }
+        file.truncate(file.len() - tape.pick(file.len()) * tape.pick(2))
+        let _ = is_moving(file)
+        if move (try reel_of(file)).ok() is .Some(reel) { for _ in 0..12 { let _ = step(mut reel) } }
+        true
+    }
+}
+
+priv fn frames_in(g: Gallery, ms: i64) -> u64 needs { std.os.Libc, std.sys.Clock } {
+    let count: u64 = 0
+    for _ in 0..ms / 5 {
+        for news in g.news() { if news is .Pixels { .. } { count += 1 } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    count
+}
+
+priv fn first_nature(g: Gallery) -> Option<Nature> needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0..400 {
+        for news in g.news() { if news is .Pixels { nature, .. } { return .Some(nature) } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+test "films play while they are asked for, and not when nothing is to move" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("films")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        std.sys.Fs.write("$root/film.gif", gif_of([0, 1, 2], 2, .Some(0)))?
+        let g = Gallery.new()?
+        defer g.release()
+        scope {
+            let work = fork { g.serve() }
+            let film = Want { source: file_in(root, "film.gif"), w: 4, h: 0 }
+            g.want(film)
+            assert first_nature(g) == .Some(.Moving) && frames_in(g, 100) == 0
+            g.play([film.clone()])
+            let running = frames_in(g, 600)
+            assert running >= 5 && running <= 31
+            g.set_motion(.Still)
+            let _ = frames_in(g, 50)
+            assert frames_in(g, 200) == 0
+            g.want(Want { w: 2, ..film.clone() })
+            assert frames_in(g, 200) == 1
+            g.set_motion(.Full)
+            assert frames_in(g, 300) >= 3
+            g.keep([])
+            assert frames_in(g, 100) == 0
+            g.play([film.clone()])
+            assert frames_in(g, 300) >= 3
+            g.play([])
+            let _ = frames_in(g, 50)
+            assert frames_in(g, 200) == 0
+            g.close()
+            work.join_ok()
+        }
+    }
+}

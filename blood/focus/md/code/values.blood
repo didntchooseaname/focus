@@ -1,0 +1,202 @@
+namespace focus.md
+
+priv fn value_tone(value: str) -> Option<Tone> {
+    let s: [u8] = value
+    let first = peek(s, 0)
+    match first {
+        '"' | '\'' => return .Some(.String)
+        '|' | '>' => return if s.len() <= 3 { .Some(.Operator) } else { .None }
+        _ => ()
+    }
+    if s.len() <= 5 {
+        if std.text.lower(value) is "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" { return .Some(.Constant) }
+    }
+    if !(std.text.is_ascii_digit(first) || (first == '-' || first == '+' || first == '.') && std.text.is_ascii_digit(peek(s, 1))) { return .None }
+    for b in s {
+        match b {
+            '.' | ':' | '-' | '+' | '_' | '/' | '%' => ()
+            _ => if !std.text.is_ascii_alnum(b) { return .None }
+        }
+    }
+    .Some(.Number)
+}
+
+priv fn value_line(line: str, from: u64, to: u64, mut out: Tones) {
+    let s: [u8] = line
+    let at = from
+    let start = from
+    let depth: u32 = 0
+    while at < to {
+        let b = s[at]
+        if (b == '"' || b == '\'') && before_blank(s, start, at) == start {
+            let end = at + 1
+            while end < to && s[end] != b { end += if s[end] == '\\' && b == '"' { 2 } else { 1 } }
+            end = std.num.min(end + 1, to)
+            let after = peek(s, skip_blank(s, end))
+            out.add(at, end, if depth > 0 && (after == ':' || after == '=') { .Property } else { .String })
+            at = end
+            start = end
+            continue
+        }
+        if (b == '&' || b == '*' || b == '!') && before_blank(s, start, at) == start {
+            let end = at
+            while end < to && !is_space_byte(s[end]) && s[end] != ',' && s[end] != ']' && s[end] != '}' { end += 1 }
+            out.add(at, end, if b == '!' { .Type } else { .Variable })
+            at = end
+            start = end
+            continue
+        }
+        let opens = (b == '[' || b == '{') && before_blank(s, start, at) == start
+        if opens || depth > 0 && (b == ',' || b == ']' || b == '}' || (b == ':' || b == '=') && is_space_byte(peek(s, at + 1))) {
+            scalar(line, start, at, if b == ':' || b == '=' { .Some(.Property) } else { .None }, mut out)
+            out.add(at, at + 1, .Punctuation)
+            if opens { depth = depth.saturating_add(1) } else if b == ']' || b == '}' { depth -= 1 }
+            start = at + 1
+        }
+        at += 1
+    }
+    scalar(line, start, to, .None, mut out)
+}
+
+priv fn scalar(line: str, from: u64, to: u64, tone: Option<Tone>, mut out: Tones) {
+    let s: [u8] = line
+    let start = from
+    while start < to && is_space_byte(s[start]) { start += 1 }
+    let end = to
+    while end > start && is_space_byte(s[end - 1]) { end -= 1 }
+    if start == end { return }
+    let known: Option<Tone> = if tone is .Some(_) { tone } else { value_tone(line[start..end]) }
+    if known is .Some(known) { out.add(start, end, known) }
+}
+
+priv fn comment_start(s: [u8], from: u64) -> u64 {
+    let quote: u8 = 0
+    for at in from..s.len() {
+        let b = s[at]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' && !(at > from && is_code_word(s[at - 1])) {
+            quote = b
+        } else if b == '#' && (at == from || is_space_byte(s[at - 1])) {
+            return at
+        }
+    }
+    s.len()
+}
+
+@derive(Copy, Eq)
+priv enum YamlText { None, Under(u32) }
+
+priv fn yaml_line(mut text: YamlText, line: str, mut out: Tones) {
+    let s: [u8] = line
+    let at = skip_blank(s, 0)
+    if text is .Under(parent) {
+        if at >= before_blank(s, 0, s.len()) || at > parent.to_u64() {
+            out.add(at, s.len(), .String)
+            return
+        }
+        text = .None
+    }
+    let indent = at
+    if peek(s, at) == '%' && at == 0 {
+        out.add(at, s.len(), .Keyword)
+        return
+    }
+    if (line.starts_with("---") || line.starts_with("...")) && (s.len() == 3 || is_space_byte(s[3])) {
+        out.add(0, 3, .Punctuation)
+        at = skip_blank(s, 3)
+    }
+    while peek(s, at) == '-' && (at + 1 == s.len() || is_space_byte(s[at + 1])) {
+        out.add(at, at + 1, .Punctuation)
+        indent = at
+        at = skip_blank(s, at + 1)
+    }
+    if peek(s, at) == '?' && is_space_byte(peek(s, at + 1)) {
+        out.add(at, at + 1, .Punctuation)
+        at = skip_blank(s, at + 1)
+    }
+    let end = comment_start(s, at)
+    if yaml_key_end(s, at, end) is .Some(colon) {
+        out.add(at, before_blank(s, at, colon), .Property)
+        out.add(colon, colon + 1, .Punctuation)
+        at = skip_blank(s, colon + 1)
+    }
+    let first = peek(s, at)
+    if (first == '|' || first == '>') && before_blank(s, at, end) <= at + 3 { text = .Under(indent.to_u32()) }
+    value_line(line, std.num.min(at, end), end, mut out)
+    out.add(end, s.len(), .Comment)
+}
+
+priv fn yaml_key_end(s: [u8], from: u64, to: u64) -> Option<u64> {
+    let quote = peek(s, from)
+    let at = from
+    if quote == '"' || quote == '\'' {
+        at = std.bytes.find_byte(s, from + 1, to, quote) + 1
+        return if at < to && s[at] == ':' { .Some(at) } else { .None }
+    }
+    if quote == '[' || quote == '{' { return .None }
+    while at < to {
+        if s[at] == ':' && at > from && (at + 1 == s.len() || is_space_byte(s[at + 1])) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum TomlText { None, Basic, Literal }
+
+priv fn toml_line(mut text: TomlText, line: str, mut out: Tones) {
+    let s: [u8] = line
+    if !(text is .None) {
+        let end = line.find_sub_in(0, line.len(), if text is .Basic { "\"\"\"" } else { "'''" })
+        let .Some(end) = end else {
+            out.add(0, s.len(), .String)
+            return
+        }
+        out.add(0, end + 3, .String)
+        text = .None
+        return
+    }
+    let at = skip_blank(s, 0)
+    let end = comment_start(s, at)
+    let equals = std.bytes.find_byte(s, at, end, '=')
+    if peek(s, at) == '[' && (equals == end || s[equals - 1] == '[') {
+        out.add(at, before_blank(s, at, end), .Heading)
+    } else if equals < end {
+        out.add(at, before_blank(s, at, equals), .Property)
+        out.add(equals, equals + 1, .Operator)
+        at = skip_blank(s, equals + 1)
+        let opens: TomlText = if line.matches_at(at, "\"\"\"") { .Basic } else if line.matches_at(at, "'''") { .Literal } else { .None }
+        if !(opens is .None) {
+            if line.find_sub_in(at + 3, line.len(), if opens is .Basic { "\"\"\"" } else { "'''" }) is .None { text = opens }
+            out.add(at, s.len(), .String)
+            return
+        }
+        value_line(line, std.num.min(at, end), end, mut out)
+    } else {
+        value_line(line, at, end, mut out)
+    }
+    out.add(end, s.len(), .Comment)
+}
+
+priv fn ini_line(line: str, mut out: Tones) {
+    let s: [u8] = line
+    let at = skip_blank(s, 0)
+    let first = peek(s, at)
+    if first == '#' || first == ';' || line.matches_at(at, "//") {
+        out.add(at, s.len(), .Comment)
+        return
+    }
+    let end = before_blank(s, at, s.len())
+    if first == '[' {
+        out.add(at, end, .Heading)
+        return
+    }
+    let mark = at
+    while mark < end && s[mark] != '=' && s[mark] != ':' { mark += 1 }
+    if mark == end { return }
+    out.add(at, before_blank(s, at, mark), .Property)
+    out.add(mark, mark + 1, .Operator)
+    let value = skip_blank(s, mark + 1)
+    if value < end && value_tone(line[value..end]) is .Some(tone) { out.add(value, end, tone) }
+}

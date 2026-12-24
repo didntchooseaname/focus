@@ -1,0 +1,135 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum MarkupText {
+    Text
+    Comment
+    Data
+    Declaration
+    Tag(Element)
+    Value(Element, u8)
+}
+
+@derive(Copy, Eq)
+priv enum Element { Other, Script, Style }
+
+priv fn markup_line(mut text: MarkupText, line: str, from: u64, mut out: Tones) -> (u64, Element) {
+    let at = from
+    while at < line.len() {
+        match text {
+            .Text => at = markup_text(mut text, line, at, mut out)
+            .Comment => at = markup_until(mut text, line, at, "-->", .Comment, mut out)
+            .Data => at = markup_until(mut text, line, at, "]]>", .String, mut out)
+            .Declaration => at = markup_until(mut text, line, at, ">", .Keyword, mut out)
+            .Tag(element) => {
+                at = markup_tag(mut text, line, at, element, mut out)
+                if text is .Text && !(element is .Other) && !line[..at].ends_with("/>") { return (at, element) }
+            }
+            .Value(element, quote) => at = markup_value(mut text, line, at, element, quote, mut out)
+        }
+    }
+    (at, .Other)
+}
+
+priv fn markup_until(mut text: MarkupText, line: str, from: u64, end: str, tone: Tone, mut out: Tones) -> u64 {
+    let found = line.find_sub_in(from, line.len(), end)
+    if found is .Some(_) { text = .Text }
+    let stop = match found {
+        .Some(at) => at + end.len()
+        .None => line.len()
+    }
+    out.add(from, stop, tone)
+    stop
+}
+
+priv fn markup_text(mut text: MarkupText, line: str, from: u64, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let at = from
+    while at < s.len() && s[at] != '<' {
+        if s[at] == '&' && entity_end(s, at) is .Some(end) {
+            out.add(at, end, .Constant)
+            at = end
+        } else {
+            at += 1
+        }
+    }
+    if at == s.len() { return at }
+    if line.matches_at(at, "<!--") {
+        text = .Comment
+        return at
+    }
+    if line.matches_at(at, "<![CDATA[") {
+        text = .Data
+        return at
+    }
+    let next = peek(s, at + 1)
+    if next == '!' || next == '?' {
+        text = .Declaration
+        return at
+    }
+    let name = if next == '/' { at + 2 } else { at + 1 }
+    let end = name
+    while end < s.len() && (is_code_word(s[end]) || s[end] == ':' || s[end] == '-' || s[end] == '.') { end += 1 }
+    if end == name { return at + 1 }
+    out.add(at, name, .Punctuation)
+    out.add(name, end, .Tag)
+    let element: Element = if next == '/' { .Other } else if is_same_word(b"script", s[name..end], .Same) { .Script } else if is_same_word(b"style", s[name..end], .Same) { .Style } else { .Other }
+    text = .Tag(element)
+    end
+}
+
+priv fn entity_end(s: [u8], at: u64) -> Option<u64> {
+    let end = at + 1
+    while end < s.len() && end < at + 12 && (std.text.is_ascii_alnum(s[end]) || s[end] == '#') { end += 1 }
+    if end > at + 1 && peek(s, end) == ';' { .Some(end + 1) } else { .None }
+}
+
+priv fn markup_tag(mut text: MarkupText, line: str, at: u64, element: Element, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    match s[at] {
+        '>' => {
+            out.add(at, at + 1, .Punctuation)
+            text = .Text
+            at + 1
+        }
+        '/' | '?' => {
+            out.add(at, at + 1, .Punctuation)
+            at + 1
+        }
+        '<' => {
+            text = .Text
+            at
+        }
+        '=' => {
+            out.add(at, at + 1, .Operator)
+            at + 1
+        }
+        '"' | '\'' => {
+            text = .Value(element, s[at])
+            out.add(at, at + 1, .String)
+            at + 1
+        }
+        _ => {
+            if is_space_byte(s[at]) { return at + 1 }
+            let end = at
+            while end < s.len() && !ends_attribute(s[end]) { end += 1 }
+            out.add(at, end, if follows(s, before_blank(s, 0, at), '=') { .String } else { .Attribute })
+            end
+        }
+    }
+}
+
+priv fn ends_attribute(b: u8) -> bool {
+    match b {
+        '=' | '>' | '/' | '"' | '\'' | '<' => true
+        _ => is_space_byte(b)
+    }
+}
+
+priv fn markup_value(mut text: MarkupText, line: str, from: u64, element: Element, quote: u8, mut out: Tones) -> u64 {
+    let close = std.bytes.find_byte(line, from, line.len(), quote)
+    if close < line.len() { text = .Tag(element) }
+    let end = std.num.min(close + 1, line.len())
+    out.add(from, end, .String)
+    end
+}

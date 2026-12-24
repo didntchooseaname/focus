@@ -1,0 +1,517 @@
+namespace focus.md
+
+@derive(Copy, Eq, Show)
+priv enum LinkMark {
+    Markdown
+    Auto
+    Wiki { named: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LinkTo { priv form: LinkMark, priv target: Words }
+
+pub struct Reader {
+    priv first: FirstPass
+    priv seen: SeenHtml
+    priv runs: Runs
+    priv openers: Openers
+    priv wiki: Openers
+    priv codes: CodeMarks
+    priv maths: MathMarks
+}
+
+pub fn Reader.new() -> Reader {
+    Reader {
+        first: FirstPass.new(),
+        seen: SeenHtml {},
+        runs: Runs.new(),
+        openers: Openers { items: [], disabled: 0 },
+        wiki: Openers { items: [], disabled: 0 },
+        codes: CodeMarks { queues: [], skipped: false },
+        maths: MathMarks { queues: [], used: [], doubled: MathQueue { marks: [], first: 0 } },
+    }
+}
+
+pub fn Reader.forget(mut r: Reader) { r.seen = SeenHtml {} }
+
+pub fn Reader.read_inlines(mut r: Reader, text: str, names: Names) {
+    let end = r.first.tree.nodes[r.first.tree.up()].end
+    let block: view str = text[0..end]
+    let prev: u64 = 0
+    let cur = r.first.tree.cur
+    while cur != 0 {
+        let done = match r.first.tree.nodes[cur].body {
+            .MaybeHtml => r.tag(block, cur)
+            .MaybeMath { opens, braces, .. } => r.math(block, cur, opens, braces)
+            .MaybeCode { ticks, escaped } => r.code(block, cur, ticks, escaped)
+            .MaybeLink => r.open_bracket(cur, .Link)
+            .MaybeImage => r.open_bracket(cur, .Image)
+            .MaybeClose { untried } => r.close_bracket(block, names, cur, prev, untried)
+            _ => cur
+        }
+        prev = done
+        cur = r.first.tree.nodes[done].next
+    }
+    r.openers.clear()
+    r.wiki.clear()
+    r.codes.clear()
+    r.maths.clear()
+    r.runs.read(block, mut r.first.tree)
+}
+
+priv fn Tree.stretch(mut t: Tree, node: u64, next: u64, end: u64) {
+    let after = t.node_past(next, end)
+    t.nodes[node].end = end
+    t.nodes[node].next = after
+    if after != 0 { t.nodes[after].start = std.num.max(t.nodes[after].start, end) }
+}
+
+priv fn Reader.tag(mut r: Reader, text: str, cur: u64) -> u64 {
+    let s: [u8] = text
+    let next = r.first.tree.nodes[cur].next
+    if next != 0 {
+        let from = r.first.tree.nodes[next].start
+        if address_end(s, from) is .Some(end) {
+            let inner = r.first.tree.create(r.first.tree.nodes[cur].start + 1, end - 1, .Text)
+            r.first.tree.nodes[cur].body = .Link(LinkTo { form: .Auto, target: .Source(place(from, end - 1)) })
+            r.first.tree.nodes[cur].child = inner
+            r.first.tree.stretch(cur, next, end)
+            return cur
+        }
+        let c = peek(s, from)
+        let tag: Option<InlineTag> = if c == '!' {
+            match r.seen.after_bang(s, from + 1) { .Some(end) => .Some(InlineTag { end, text: .None }), .None => .None }
+        } else if c == '?' {
+            match r.seen.after_question(s, from + 1) { .Some(end) => .Some(InlineTag { end, text: .None }), .None => .None }
+        } else {
+            inline_tag(s, from - 1, r.first.tree)
+        }
+        if move tag is .Some(found) {
+            let end = found.end
+            let words: Words = match move found.text {
+                .Some(made) => .Made(r.first.keep(move made))
+                .None => .Source(place(r.first.tree.nodes[cur].start, end))
+            }
+            r.first.tree.nodes[cur].body = .InlineHtml(words)
+            r.first.tree.stretch(cur, next, end)
+            return cur
+        }
+    }
+    r.first.tree.turn_to_text(cur)
+    cur
+}
+
+@inline
+priv fn Tree.is_math(t: Tree, node: u64) -> bool { node != 0 && t.nodes[node].body is .MaybeMath }
+
+priv fn Reader.math(mut r: Reader, text: str, cur: u64, opens: bool, braces: u8) -> u64 {
+    let close = if opens { r.math_close(cur, braces) } else { 0 }
+    if close == 0 {
+        r.first.tree.turn_to_text(cur)
+    } else {
+        r.first.make_math(text, cur, close)
+    }
+    cur
+}
+
+priv fn Reader.math_close(mut r: Reader, cur: u64, braces: u8) -> u64 {
+    let next = r.first.tree.nodes[cur].next
+    let display = r.first.tree.is_math(next)
+    if r.maths.is_filled() { return r.maths.find(r.first.tree, cur, display, braces) }
+    let invalid = false
+    let scan = if display { r.first.tree.nodes[next].next } else { next }
+    while scan != 0 {
+        let after = r.first.tree.nodes[scan].next
+        if r.first.tree.nodes[scan].body is .MaybeMath { closes, braces: here, .. } {
+            let doubled = r.first.tree.is_math(after)
+            if !invalid && (here == braces || (display && doubled)) {
+                if if display { doubled } else { closes } {
+                    r.maths.clear()
+                    return scan
+                }
+                invalid = true
+            }
+            r.maths.insert(here, MathMark { node: scan, closes, display: doubled })
+        }
+        scan = after
+    }
+    0
+}
+
+priv fn FirstPass.make_math(mut p: FirstPass, text: str, open: u64, first_close: u64) {
+    let close = first_close
+    let inner = p.tree.nodes[open].next
+    let after = p.tree.nodes[close].next
+    let display = inner != close && p.tree.is_math(inner) && p.tree.is_math(after)
+    if display {
+        close = after
+        p.tree.nodes[open].end += 1
+        p.tree.nodes[close].start -= 1
+    }
+    let from = p.tree.nodes[open].end
+    let to = p.tree.nodes[close].start
+    if from > to || (from == to && !display) {
+        p.tree.turn_to_text(open)
+        return
+    }
+    let tex = p.math_words(text, from, to)
+    p.tree.nodes[open].body = .Math { tex, display }
+    p.tree.nodes[open].end = p.tree.nodes[close].end
+    p.tree.nodes[open].next = p.tree.nodes[close].next
+}
+
+priv fn FirstPass.math_words(mut p: FirstPass, text: str, from: u64, to: u64) -> Words {
+    let written: view str = text[0..to]
+    let s: [u8] = written
+    let in_table = p.tree.is_in_table()
+    let out = ""
+    let mark = from
+    let at = from
+    while at < to {
+        let b = s[at]
+        if b == '\n' || b == '\r' {
+            at += 1
+            let next = p.tree.after_marks(s, at)
+            if next > at {
+                out.push(text[mark..at])
+                mark = next
+            }
+            at = next
+        } else if b == '\\' && in_table && peek(s, at + 1) == '|' {
+            out.push(text[mark..at])
+            mark = at + 1
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    if mark == from { return .Source(place(from, to)) }
+    out.push(text[mark..to])
+    .Made(p.keep(move out))
+}
+
+priv fn Reader.code(mut r: Reader, text: str, cur: u64, run: u64, escaped: bool) -> u64 {
+    let ticks = if escaped { run - 1 } else { run }
+    let close = if ticks == 0 { 0 } else { r.code_close(cur, ticks) }
+    if close == 0 {
+        r.first.tree.turn_to_text(cur)
+        return cur
+    }
+    let from = r.first.tree.nodes[cur].end
+    let to = r.first.tree.nodes[close].start
+    let body: Body = .Code(r.first.code_words(text, from, to))
+    if escaped {
+        let start = r.first.tree.nodes[cur].start
+        r.first.tree.nodes[cur].body = .Text
+        r.first.tree.nodes[cur].end = start + 1
+        r.first.tree.nodes[cur].next = close
+        r.first.tree.nodes[close].body = body
+        r.first.tree.nodes[close].start = start + 1
+    } else {
+        r.first.tree.nodes[cur].body = body
+        r.first.tree.nodes[cur].end = r.first.tree.nodes[close].end
+        r.first.tree.nodes[cur].next = r.first.tree.nodes[close].next
+    }
+    cur
+}
+
+priv fn Reader.code_close(mut r: Reader, cur: u64, ticks: u64) -> u64 {
+    if r.codes.is_filled() { return r.codes.find(cur, ticks) }
+    let scan = r.first.tree.nodes[cur].next
+    while scan != 0 {
+        if r.first.tree.nodes[scan].body is .MaybeCode { ticks: here, .. } {
+            if here == ticks {
+                r.codes.clear()
+                return scan
+            }
+            r.codes.insert(here, scan)
+        }
+        scan = r.first.tree.nodes[scan].next
+    }
+    0
+}
+
+priv fn FirstPass.code_words(mut p: FirstPass, text: str, from: u64, to: u64) -> Words {
+    let written: view str = text[0..to]
+    let s: [u8] = written
+    let in_table = p.tree.is_in_table()
+    let out = ""
+    let mark = from
+    let at = from
+    while at < to {
+        let b = s[at]
+        if b == '\n' || b == '\r' {
+            out.push(text[mark..at])
+            out.push(" ")
+            at = p.tree.after_marks(s, at + 1)
+            mark = at
+        } else if b == '\\' && in_table && peek(s, at + 1) == '|' {
+            out.push(text[mark..at])
+            mark = at + 1
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    if mark == from {
+        let pad = padding(text[from..to])
+        return .Source(place(from + pad, to - pad))
+    }
+    out.push(text[mark..to])
+    let pad = padding(out)
+    .Made(p.keep(if pad > 0 { out[pad..out.len() - pad].clone() } else { move out }))
+}
+
+priv fn padding(code: str) -> u64 {
+    let s: [u8] = code
+    let n = s.len()
+    if n < 2 || s[0] != ' ' || s[n - 1] != ' ' || skip_byte(s, 0, ' ') == n { 0 } else { 1 }
+}
+
+priv fn Reader.open_bracket(mut r: Reader, cur: u64, kind: OpenerKind) -> u64 {
+    r.first.tree.turn_to_text(cur)
+    let next = r.first.tree.nodes[cur].next
+    if next != 0 && r.first.tree.nodes[next].body is .MaybeLink { r.wiki.push(cur, kind) }
+    r.openers.push(cur, kind)
+    cur
+}
+
+priv fn Reader.close_bracket(mut r: Reader, text: str, names: Names, cur: u64, prev: u64, untried: bool) -> u64 {
+    r.first.tree.turn_to_text(cur)
+    let opener = r.openers.pop()
+    let next = r.first.tree.nodes[cur].next
+    if next != 0 && r.first.tree.nodes[next].body is .MaybeClose {
+        let link = r.wiki_link(text, cur, next, prev)
+        if link != 0 { return link }
+    }
+    let .Some(open) = opener else { return cur }
+    if open.kind == .Disabled { return cur }
+    if open.kind == .Link && r.first.tree.nodes[r.first.tree.up()].body is .Link { return cur }
+
+    if r.first.tree.link_after(text, r.first.tree.nodes[cur].end, next) is .Some(found) {
+        let end = found.end
+        let target = r.first.unescaped(text, found.from, found.to)
+        if prev != 0 { r.first.tree.nodes[prev].next = 0 }
+        r.first.tree.nodes[open.node].child = r.first.tree.nodes[open.node].next
+        r.first.tree.stretch(open.node, next, end)
+        r.make_link(open, .Markdown, target)
+        return open.node
+    }
+    r.reference(text, names, open, cur, prev, next, untried)
+}
+
+priv fn Reader.make_link(mut r: Reader, open: Opener, form: LinkMark, target: Words) {
+    let link = LinkTo { form, target }
+    if open.kind == .Image {
+        r.first.tree.nodes[open.node].body = .Image(link)
+        return
+    }
+    r.first.tree.nodes[open.node].body = .Link(link)
+    r.disable_links()
+}
+
+priv fn Reader.disable_links(mut r: Reader) {
+    r.openers.disable()
+    r.wiki.disable()
+}
+
+priv fn Reader.reference(mut r: Reader, text: str, names: Names, open: Opener, cur: u64, prev: u64, next: u64, untried: bool) -> u64 {
+    if names.is_empty() { return cur }
+    let after = next
+    let named: Option<Bracket> = .None
+    let from = if next == 0 { text.len() } else { r.first.tree.nodes[next].start }
+    if peek(text, from) == '[' && peek(text, from + 1) == ']' {
+        if !untried { return cur }
+        let closing = r.first.tree.nodes[next].next
+        after = if closing == 0 { 0 } else { r.first.tree.nodes[closing].next }
+    } else {
+        named = r.first.tree.bracket_at(text, from)
+        if named is .Some(second) && !second.footnote {
+            let closing = r.first.tree.node_past(next, second.label.end - 1)
+            if closing == 0 { return cur }
+            r.first.tree.nodes[closing].body = .MaybeClose { untried: false }
+            after = r.first.tree.nodes[closing].next
+        } else {
+            if !untried { return cur }
+            named = .None
+        }
+    }
+    let label = match move named {
+        .Some(second) => second
+        .None => {
+            let end = r.first.tree.nodes[cur].end
+            let .Some(own) = r.first.tree.bracket_at(text[0..end], r.first.tree.nodes[open.node].end - 1) else { return cur }
+            if own.label.end != end { return cur }
+            own
+        }
+    }
+    let key = fold_label(label.label.text(text))
+    let end = label.label.end
+    if label.footnote {
+        if names.find(.Footnote, key) is .None { return cur }
+        return r.footnote_ref(r.first.label_words(move label.label), open, cur, next, end)
+    }
+    let .Some(link) = names.find(.Link, key) else { return cur }
+    let inner = r.first.tree.nodes[open.node].next
+    r.first.tree.nodes[open.node].next = after
+    if inner != cur {
+        r.first.tree.nodes[open.node].child = inner
+        if prev != 0 { r.first.tree.nodes[prev].next = 0 }
+    }
+    r.first.tree.nodes[open.node].end = end
+    r.make_link(open, .Markdown, .Defined(link))
+    open.node
+}
+
+priv fn Reader.footnote_ref(mut r: Reader, label: Words, open: Opener, cur: u64, next: u64, end: u64) -> u64 {
+    let node = open.node
+    if open.kind == .Image {
+        let start = r.first.tree.nodes[node].start + 1
+        r.first.tree.nodes[node].body = .Text
+        r.first.tree.nodes[node].child = 0
+        r.first.tree.nodes[node].next = cur
+        r.first.tree.nodes[node].end = start
+        r.first.tree.nodes[cur].start = start
+        node = cur
+    }
+    r.first.tree.nodes[node].body = .FootnoteRef { label }
+    r.first.tree.nodes[node].child = 0
+    r.first.tree.nodes[node].next = next
+    r.first.tree.nodes[node].end = end
+    r.openers.clear()
+    node
+}
+
+priv struct Bracket { priv label: Label, priv footnote: bool }
+
+priv fn Tree.bracket_at(t: Tree, text: str, from: u64) -> Option<Bracket> {
+    if text.len() < from + 2 || text.byte(from) != '[' { return .None }
+    if text.byte(from + 1) == '^' && peek(text, from + 2) != ']' && label_at(text, from + 2, t, .Never) is .Some(label) {
+        return .Some(Bracket { label: move label, footnote: true })
+    }
+    let .Some(label) = label_at(text, from + 1, t, .InBlock) else { return .None }
+    .Some(Bracket { label: move label, footnote: false })
+}
+
+priv fn Reader.wiki_link(mut r: Reader, text: str, cur: u64, next: u64, prev: u64) -> u64 {
+    let .Some(open) = r.wiki.pop() else { return 0 }
+    if open.kind == .Disabled { return 0 }
+    let inner = r.first.tree.nodes[r.first.tree.nodes[open.node].next].next
+    if inner == 0 { return 0 }
+    let start = r.first.tree.nodes[inner].start
+    let end = r.first.tree.nodes[cur].start
+    if end <= start { return 0 }
+    let pipe = std.bytes.find_byte(text, start, end, '|')
+    if pipe == start { return 0 }
+    let named = pipe < end
+    let body = inner
+    if !named {
+        body = r.first.tree.create(start, end, .Text)
+    } else if pipe + 1 >= end {
+        body = r.first.tree.create(pipe + 1, pipe + 1, .Text)
+    } else {
+        body = r.first.tree.node_past(inner, pipe + 1)
+        if body == 0 { return 0 }
+        r.first.tree.nodes[body].start = pipe + 1
+    }
+    let link = LinkTo { form: .Wiki { named }, target: .Source(place(start, pipe)) }
+    if prev != 0 { r.first.tree.nodes[prev].next = 0 }
+    r.first.tree.nodes[open.node].body = if open.kind == .Image { .Image(link) } else { .Link(link) }
+    r.first.tree.nodes[open.node].child = body
+    r.first.tree.nodes[open.node].next = r.first.tree.nodes[next].next
+    r.first.tree.nodes[open.node].end = end + 2
+    r.disable_links()
+    r.wiki.clear()
+    open.node
+}
+
+priv fn Tree.link_after(t: Tree, text: str, from: u64, next: u64) -> Option<TargetSpan> {
+    let s: [u8] = text
+    if peek(s, from) != '(' { return .None }
+    let at = t.skip_gap(s, from + 1)
+    let .Some(target) = target_at(s, at) else { return .None }
+    at = t.skip_gap(s, target.end)
+    if t.title_end(s, at, next) is .Some(end) { at = t.skip_gap(s, end) }
+    if peek(s, at) != ')' { return .None }
+    .Some(TargetSpan { end: at + 1, ..target })
+}
+
+priv fn Tree.skip_gap(t: Tree, s: [u8], from: u64) -> u64 {
+    let at = skip_blank(s, from)
+    if eol_at(s, at) is .Some(next) { at = t.after_marks(s, next) }
+    skip_blank(s, at)
+}
+
+priv fn Tree.title_end(t: Tree, s: [u8], from: u64, next: u64) -> Option<u64> {
+    let open = peek(s, from)
+    let close: u8 = match open {
+        '\'' | '"' => open
+        '(' => ')'
+        _ => return .None
+    }
+    let in_table = t.is_in_table()
+    let at = from + 1
+    while at < s.len() {
+        let b = s[at]
+        if b == close { return .Some(at + 1) }
+        if b == open { return .None }
+        if b == '\n' || b == '\r' {
+            let node = t.node_past(next, at + 1)
+            if node != 0 && t.nodes[node].start > at {
+                at = t.nodes[node].start
+                continue
+            }
+        }
+        if b == '&' && entity_at(s, at) is .Some(entity) {
+            at = entity.end
+            continue
+        }
+        if b == '\\' {
+            if in_table && peek(s, at + 1) == '\\' && peek(s, at + 2) == '|' { at += 2 }
+            if is_ascii_punct(peek(s, at + 1)) { at += 1 }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn address_end(s: [u8], from: u64) -> Option<u64> {
+    if uri_end(s, from) is .Some(end) { return .Some(end) }
+    mailbox_end(s, from)
+}
+
+priv fn uri_end(s: [u8], from: u64) -> Option<u64> {
+    if !std.text.is_ascii_alpha(peek(s, from)) { return .None }
+    let at = from + 1
+    while at < s.len() && (std.text.is_ascii_alnum(s[at]) || s[at] == '.' || s[at] == '-' || s[at] == '+') { at += 1 }
+    if peek(s, at) != ':' || at - from < 2 || at - from > 32 { return .None }
+    at += 1
+    while at < s.len() {
+        let b = s[at]
+        if b == '>' { return .Some(at + 1) }
+        if b <= ' ' || b == '<' { return .None }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_mailbox(b: u8) -> bool {
+    match b {
+        '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true
+        _ => std.text.is_ascii_alnum(b)
+    }
+}
+
+priv fn mailbox_end(s: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < s.len() && is_mailbox(s[at]) { at += 1 }
+    if at == from || peek(s, at) != '@' { return .None }
+    while true {
+        at += 1
+        let label = at
+        while at < s.len() && (std.text.is_ascii_alnum(s[at]) || s[at] == '-') { at += 1 }
+        if at == label || at - label > 63 || s[label] == '-' || s[at - 1] == '-' { return .None }
+        if peek(s, at) != '.' { break }
+    }
+    if peek(s, at) == '>' { .Some(at + 1) } else { .None }
+}

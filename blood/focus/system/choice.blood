@@ -1,0 +1,118 @@
+namespace focus.system
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_OBJECT: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
+priv const PORTAL_ANSWERS: str = "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response'"
+
+pub enum Wanted {
+    Folder
+    Files { several: bool = false, kinds: Vec<Kind> = [] }
+    NewFile { name: str }
+}
+
+pub struct Kind {
+    pub label: str
+    pub patterns: Vec<str>
+}
+
+pub struct Choice {
+    pub what: Wanted
+    pub title: str
+    pub start: Option<str> = .None
+    pub parent: str = ""
+}
+
+priv enum Subject {
+    Choice(Ask)
+    Address { url: str }
+}
+
+priv fn missing_for(s: Subject) -> Error {
+    match s {
+        .Choice(_) => .NoChooser
+        .Address { .. } => .NoProgram
+    }
+}
+
+priv struct Dialog {
+    priv subject: Subject
+    priv request: str
+    priv portal: Option<str>
+}
+
+pub fn Desktop.choose(mut d: Desktop, choice: Choice) -> Ask
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let ask = next_ask(mut d)
+    let options: Vec<(str, focus.dbus.Value)> = []
+    let member = match choice.what {
+        .Folder => {
+            options.push(("directory", .Bool(true)))
+            "OpenFile"
+        }
+        .Files { several, kinds } => {
+            options.push(("multiple", .Bool(several)))
+            if !kinds.is_empty() { options.push(("filters", filters_of(kinds))) }
+            "OpenFile"
+        }
+        .NewFile { name } => {
+            options.push(("current_name", .Text(name.clone())))
+            "SaveFile"
+        }
+    }
+    if choice.start is .Some(folder) { options.push(("current_folder", .Bytes(std.bytes.of_str("$folder\0")))) }
+    ask_service(mut d, focus.dbus.Call {
+        to: PORTAL, path: PORTAL_OBJECT, interface: "org.freedesktop.portal.FileChooser", member: member.clone()
+        body: [.Text(choice.parent.clone()), .Text(choice.title.clone()), focus.dbus.Value.options(options)]
+    }, .Dialog(.Choice(ask)), .NoChooser)?
+    ask
+}
+
+priv fn filters_of(kinds: Vec<Kind>) -> focus.dbus.Value {
+    .List { of: "(sa(us))", items: [
+        focus.dbus.Value.Struct([.Text(kind.label.clone()), .List { of: "(us)", items: [
+            focus.dbus.Value.Struct([.U32(0), .Text(pattern.clone())]) for pattern in kind.patterns
+        ] }]) for kind in kinds
+    ] }
+}
+
+priv fn begin_dialog(mut d: Desktop, subject: Subject, m: focus.dbus.Message) {
+    match text_at(m, 0) {
+        .Some(request) => d.dialogs.push(Dialog { subject: subject.clone(), request, portal: m.sender.clone() })
+        .None => fail_dialog(mut d, subject, unreadable())
+    }
+}
+
+priv fn end_dialog(mut d: Desktop, m: focus.dbus.Message) {
+    let .Signal { path, .. } = m.purpose else { return }
+    let at = d.dialogs.find_index { dialog => dialog.request == path && dialog.portal == m.sender } ?? return
+    let .Ok(dialog) = move (try d.dialogs.remove(at)) else { return }
+    let code = number_at(m, 0)
+    match dialog.subject {
+        .Address { .. } => if code != .Some(0) && code != .Some(1) { fail_dialog(mut d, dialog.subject, .NoProgram) }
+        .Choice(ask) => match code {
+            .Some(0) => match paths_in(m) {
+                .Some(paths) => d.news.push(.Chosen { ask, paths })
+                .None => fail_dialog(mut d, dialog.subject, unreadable())
+            }
+            .Some(1) => d.news.push(.Cancelled { ask })
+            _ => fail_dialog(mut d, dialog.subject, .Refused { reason: "" })
+        }
+    }
+}
+
+priv fn unreadable() -> Error { .Refused { reason: focus.dbus.Error.Malformed.message() } }
+
+priv fn fail_dialog(mut d: Desktop, subject: Subject, error: Error) {
+    d.news.push(match subject {
+        .Choice(ask) => News.Failed { ask, error: error.clone() }
+        .Address { url } => News.NotOpened { target: url.clone(), error: error.clone() }
+    })
+}
+
+priv fn paths_in(m: focus.dbus.Message) -> Option<Vec<str>> {
+    let paths: Vec<str> = []
+    for uri in (m.body.get_view(1)?).option("uris")?.as_strs() { paths.push(path_of(uri)?) }
+    if paths.is_empty() { .None } else { .Some(paths) }
+}

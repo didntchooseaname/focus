@@ -1,0 +1,211 @@
+namespace focus.md
+
+priv fn bare(line: str) -> u64 {
+    let at: u64 = 0
+    while true {
+        at = line.skip_bytes(at) { b => is_space_or_tab(b) }
+        if at == line.len() || line.byte(at) != '>' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn open_fence(line: str) -> Option<Fence> { fence_at(line, bare(line)) }
+
+pub fn Fence.closes(f: Fence, line: str) -> bool {
+    let from = bare(line)
+    let end = line.skip_bytes(from) { b => b == f.mark }
+    end - from >= f.len && is_blank(line[end..])
+}
+
+@derive(Copy)
+priv struct DirectiveLine { priv name: Span, priv args: Span }
+
+priv fn directive_line(line: view str) -> Option<DirectiveLine> {
+    let from = lead(line)
+    if !line.matches_at(from, "{{#") { return .None }
+    let to = tail(line)
+    from += 3
+    if to < from + 2 || !line.matches_at(to - 2, "}}") { return .None }
+    let end = line.skip_bytes(from) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+    if end == from || end > to - 2 || line.find_sub_in(from, to - 2, "}}") is .Some(_) { return .None }
+    .Some(DirectiveLine { name: Span { start: from, end }, args: trimmed_span(line, Span { start: end, end: to - 2 }) })
+}
+
+priv fn tab_title(line: view str, args: Span) -> Span {
+    let at = args.start
+    while line.find_sub_in(at, args.end, "name") is .Some(found) {
+        at = found + 4
+        let equal = space_end(line, at)
+        if equal >= args.end || line.byte(equal) != '=' { continue }
+        let from = space_end(line, equal + 1)
+        if from >= args.end { continue }
+        let quote = line.byte(from)
+        if quote == '"' || quote == '\'' {
+            let end = line.find_byte_in(from + 1, args.end, quote)
+            if end < args.end { return trimmed_span(line, Span { start: from + 1, end }) }
+        }
+        return Span { start: from, end: std.num.min(word_end(line, from), args.end) }
+    }
+    args
+}
+
+priv struct Region { priv whole: Span, priv tabs: Vec<Region.Tab> }
+
+@derive(Copy)
+pub struct Region.Tab { priv whole: Span, priv title: Span, priv body: Span }
+
+@derive(Copy)
+pub struct PlainLines { priv at: u64, priv fence: Option<Fence> }
+
+pub fn PlainLines.next(mut l: PlainLines, text: str, end: u64) -> Option<Span> {
+    while l.at < end {
+        let line = Span { start: l.at, end: text.find_byte_in(l.at, end, '\n') }
+        l.at = line.end + 1
+        if l.fence is .Some(fence) {
+            if fence.closes(text[line.start..line.end]) { l.fence = .None }
+            continue
+        }
+        l.fence = open_fence(text[line.start..line.end])
+        if l.fence is .None { return .Some(line) }
+    }
+    .None
+}
+
+priv const TABS: str = "{{#tabs"
+priv const TABS_END: str = "{{#endtabs"
+
+priv fn find_regions(text: str) -> Vec<Region> {
+    let regions: Vec<Region> = []
+    if !text.contains(TABS) { return regions }
+    let open: Vec<Span> = []
+    let lines = PlainLines { at: 0, fence: .None }
+    while lines.next(text, text.len()) is .Some(line) {
+        let .Some(found) = directive_line(text[line.start..line.end]) else { continue }
+        match text[line.start + found.name.start..line.start + found.name.end] {
+            "tabs" => open.push(line)
+            "endtabs" => {
+                let .Some(first) = open.try_pop() else { continue }
+                while regions.len() > 0 && regions[regions.len() - 1].whole.start > first.start { regions.truncate(regions.len() - 1) }
+                let whole = Span { start: first.start, end: std.num.min(line.end + 1, text.len()) }
+                regions.push(Region { whole, tabs: region_tabs(text, Span { start: std.num.min(first.end + 1, line.start), end: line.start }) })
+            }
+            _ => {}
+        }
+    }
+    regions
+}
+
+priv fn region_tabs(text: str, inside: Span) -> Vec<Region.Tab> {
+    let tabs: Vec<Region.Tab> = []
+    let depth: u64 = 1
+    let current: Option<Region.Tab> = .None
+    let lines = PlainLines { at: inside.start, fence: .None }
+    while lines.next(text, inside.end) is .Some(line) {
+        let none = Span { start: 0, end: 0 }
+        let found = directive_line(text[line.start..line.end]) ?? DirectiveLine { name: none, args: none }
+        let name: view str = text[line.start + found.name.start..line.start + found.name.end]
+        let closes = depth == 1 && (name == "tab" || name == "endtab")
+        if closes && current is .Some(tab) {
+            tabs.push(Region.Tab { whole: Span { start: tab.whole.start, end: line.start }, body: Span { start: tab.body.start, end: line.start }, ..tab })
+            current = .None
+        }
+        match name {
+            "tabs" => depth += 1
+            "endtabs" => depth -= 1
+            "tab" if depth == 1 => {
+                let title = tab_title(text[line.start..line.end], found.args).down(line.start)
+                let body = std.num.min(line.end + 1, inside.end)
+                current = .Some(Region.Tab { whole: line, title, body: Span { start: body, end: body } })
+            }
+            _ => {
+                if depth == 1 && current is .None && !closes && !is_blank(text[line.start..line.end]) {
+                    let start = Span { start: line.start, end: line.start }
+                    current = .Some(Region.Tab { whole: line, title: start, body: start })
+                }
+            }
+        }
+    }
+    if current is .Some(tab) {
+        tabs.push(Region.Tab { whole: Span { start: tab.whole.start, end: inside.end }, body: Span { start: tab.body.start, end: inside.end }, ..tab })
+    }
+    tabs
+}
+
+pub fn Builder.add_region(mut b: Builder, text: view str, found: Vec<Region.Tab>, span: Span) {
+    let from = b.blocks.len()
+    for tab in found { b.add_tab(text, tab.whole.less(b.base), tab.title.less(b.base), tab.body.less(b.base)) }
+    let tabs = b.store.close_blocks(mut b.blocks, from)
+    let start = span.start + bare(text[span.start..text.find_byte_in(span.start, span.end, '\n')])
+    let whole = block_place(text, Span { start, end: span.end })
+    b.add_block(whole, .Tabs { form: .Mdbook, tabs })
+}
+
+priv fn Span.less(s: Span, by: u64) -> Span { Span { start: s.start - by, end: s.end - by } }
+
+priv fn Builder.add_tab(mut b: Builder, text: view str, whole: Span, title: Span, body: Span) {
+    let from = b.blocks.len()
+    if b.again > 0 { b.read_inside(text[body.start..body.end], Origin.shift(body.start)) }
+    let inside = b.store.close_blocks(mut b.blocks, from)
+    let start = std.num.min(whole.start + bare(text[whole.start..text.find_byte_in(whole.start, whole.end, '\n')]), whole.end)
+    b.add_block(block_place(text, Span { start, end: whole.end }), .Tab { title: .Source(place(title.start, title.end)), inside })
+}
+
+priv fn fenced_title(line: str) -> Option<Span> {
+    let from: u64 = if line.starts_with("tab:") { 4 } else if line.starts_with("== ") && !is_blank(line[3..]) { 3 } else { return .None }
+    .Some(trimmed_span(line, Span { start: from, end: line.len() }))
+}
+
+pub fn Builder.add_fenced_tabs(mut b: Builder, text: view str, language: Words, code: Words, whole: Place) -> bool {
+    if b.again == 0 || b.store.part(text).words(language) != "tabs" { return false }
+    let written = b.store.part(text).words(code).to_owned()
+    let found = fenced_tabs(written)
+    if found.is_empty() { return false }
+    let origin = if code is .Source(at) { Origin.shift(at.start.to_u64()) } else { Origin.from_lines(text, second_line(text, whole).start, written) }
+    let from = b.blocks.len()
+    let since = b.store.nodes.counts()
+    let inner = b.nested()
+    for tab in found { inner.add_tab(written, tab.whole, tab.title, tab.body) }
+    b.take_back(move inner, written, move origin, since)
+    let tabs = b.store.close_blocks(mut b.blocks, from)
+    b.add_block(whole, .Tabs { form: .Fenced, tabs })
+    true
+}
+
+priv fn fenced_tabs(code: str) -> Vec<Region.Tab> {
+    let tabs: Vec<Region.Tab> = []
+    let titled = false
+    let fence: Option<Fence> = .None
+    let at: u64 = 0
+    while at < code.len() {
+        let line = Span { start: at, end: code.find_byte_in(at, code.len(), '\n') }
+        let next = std.num.min(line.end + 1, code.len())
+        at = line.end + 1
+        let written: view str = code[line.start..line.end]
+        let title: Option<Span> = if fence is .None { fenced_title(written) } else { .None }
+        let last = tabs.len()
+        if last > 0 && title is .Some(_) { tabs[last - 1].close(line.start) }
+        if title is .Some(name) {
+            titled = true
+            tabs.push(Region.Tab { whole: line, title: name.down(line.start), body: Span { start: next, end: next } })
+            continue
+        }
+        fence = match fence {
+            .Some(open) if open.closes(written) => .None
+            .Some(open) => .Some(open)
+            .None => open_fence(written)
+        }
+        if last == 0 && !is_blank(written) {
+            let start = Span { start: line.start, end: line.start }
+            tabs.push(Region.Tab { whole: line, title: start, body: start })
+        }
+    }
+    if !titled { return [] }
+    if tabs.len() > 0 { tabs[tabs.len() - 1].close(code.len()) }
+    tabs
+}
+
+pub fn Region.Tab.close(mut t: Region.Tab, end: u64) {
+    t.whole.end = end
+    t.body.end = std.num.max(t.body.start, end)
+}

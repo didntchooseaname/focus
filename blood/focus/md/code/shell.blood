@@ -1,0 +1,512 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum ShellText {
+    Code
+    Single
+    Ansi
+    Document(Heredoc)
+}
+
+@derive(Copy, Eq)
+priv struct Heredoc { priv mark: u32, priv margin: HeredocMargin, priv holds: HeredocHolds }
+
+@derive(Copy, Eq)
+priv enum HeredocMargin { Exact, Tabs }
+
+@derive(Copy, Eq)
+priv enum HeredocHolds { Variables, Text }
+
+@derive(Copy, Eq)
+pub struct ShellState {
+    priv nesting: Nesting
+    priv awaits: Awaits
+    priv text: ShellText
+    priv document: Option<Heredoc>
+}
+
+pub fn ShellState.new() -> ShellState { ShellState { nesting: Nesting.new(), awaits: .Command, text: .Code, document: .None } }
+
+pub fn ShellState.is_open(s: ShellState) -> bool { s != ShellState.new() }
+
+@inline
+priv fn ends_shell_word(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\r' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '"' | '\'' | '`' => true
+        _ => is_space_byte(b)
+    }
+}
+
+pub fn ShellState.line(mut state: ShellState, line: str, from: u64, mut out: Tones) {
+    let s: [u8] = line
+    if state.text is .Document(document) {
+        state.document_line(s, from, document, mut out)
+        return
+    }
+    let at = from
+    while at < s.len() {
+        at = match state.text {
+            .Single => state.single(s, at, at, mut out)
+            .Ansi => state.ansi(s, at, at, mut out)
+            _ => match state.nesting.top() {
+                .Some(.Quoted) => state.quoted(s, at, mut out)
+                .Some(.Parameter) => state.parameter(s, at, mut out)
+                .Some(.Arithmetic) => state.arithmetic(s, at, mut out)
+                _ => state.code(line, at, from, mut out)
+            }
+        }
+    }
+    if ends_with_escape(s, from) { return }
+    let is_in_text = !(state.text is .Code) || state.nesting.top() is .Some(.Quoted) || state.nesting.top() is .Some(.Values)
+    if !is_in_text { state.awaits = .Command }
+    if state.document is .Some(document) {
+        state.document = .None
+        state.text = .Document(document)
+    }
+}
+
+priv fn ends_with_escape(s: [u8], from: u64) -> bool {
+    let end = if s.len() > from && s[s.len() - 1] == '\r' { s.len() - 1 } else { s.len() }
+    let at = end
+    while at > from && s[at - 1] == '\\' { at -= 1 }
+    (end - at) % 2 == 1
+}
+
+priv fn ShellState.document_line(mut state: ShellState, s: [u8], from: u64, document: Heredoc, mut out: Tones) {
+    let start = if document.margin is .Tabs { skip_byte(s, from, '\t') } else { from }
+    let end = if s.len() > start && s[s.len() - 1] == '\r' { s.len() - 1 } else { s.len() }
+    if heredoc_mark(s[start..end]) == document.mark {
+        out.add(start, end, .Constant)
+        state.text = .Code
+        state.awaits = .Command
+        return
+    }
+    if document.holds is .Text {
+        out.add(from, s.len(), .String)
+        return
+    }
+    let at = from
+    while at < s.len() {
+        let next = std.bytes.find_byte(s, at, s.len(), '$')
+        out.add(at, next, .String)
+        if next == s.len() { break }
+        at = variable_end(s, next)
+        out.add(next, at, if at == next + 1 { .String } else { .Variable })
+    }
+}
+
+priv fn variable_end(s: [u8], at: u64) -> u64 {
+    let next = peek(s, at + 1)
+    if next == '{' || next == '(' {
+        let close = std.bytes.find_byte(s, at, s.len(), if next == '{' { '}' } else { ')' })
+        return std.num.min(close + 1, s.len())
+    }
+    simple_variable_end(s, at)
+}
+
+priv fn simple_variable_end(s: [u8], at: u64) -> u64 {
+    let next = peek(s, at + 1)
+    if is_word_start(next) { return code_word_end(s, at + 1) }
+    match next {
+        '?' | '$' | '!' | '@' | '*' | '#' | '-' => at + 2
+        _ => if std.text.is_ascii_digit(next) { at + 2 } else { at + 1 }
+    }
+}
+
+priv fn ShellState.single(mut state: ShellState, s: [u8], from: u64, at: u64, mut out: Tones) -> u64 {
+    let close = std.bytes.find_byte(s, at, s.len(), '\'')
+    let end = std.num.min(close + 1, s.len())
+    out.add(from, end, .String)
+    state.text = if close == s.len() { .Single } else { .Code }
+    end
+}
+
+priv fn ShellState.ansi(mut state: ShellState, s: [u8], from: u64, at: u64, mut out: Tones) -> u64 {
+    let end = at
+    while end < s.len() && s[end] != '\'' { end += if s[end] == '\\' { 2 } else { 1 } }
+    state.text = if end < s.len() { .Code } else { .Ansi }
+    end = std.num.min(end + 1, s.len())
+    out.add(from, end, .String)
+    end
+}
+
+priv fn ShellState.quoted(mut state: ShellState, s: [u8], from: u64, mut out: Tones) -> u64 {
+    let at = from
+    while at < s.len() {
+        match s[at] {
+            '\\' => at += 2
+            '"' => {
+                out.add(from, at + 1, .String)
+                state.awaits = state.nesting.close()
+                return at + 1
+            }
+            '$' => {
+                out.add(from, at, .String)
+                return state.dollar(s, at, mut out)
+            }
+            '`' => {
+                out.add(from, at, .String)
+                return state.tick(at, mut out)
+            }
+            _ => at += 1
+        }
+    }
+    out.add(from, s.len(), .String)
+    s.len()
+}
+
+priv fn ShellState.parameter(mut state: ShellState, s: [u8], from: u64, mut out: Tones) -> u64 {
+    let at = from
+    while at < s.len() {
+        match s[at] {
+            '\\' => at += 2
+            '}' => {
+                out.add(from, at + 1, .Variable)
+                state.awaits = state.nesting.close()
+                return at + 1
+            }
+            '$' => {
+                out.add(from, at, .Variable)
+                return state.dollar(s, at, mut out)
+            }
+            _ => at += 1
+        }
+    }
+    out.add(from, s.len(), .Variable)
+    s.len()
+}
+
+priv fn ShellState.arithmetic(mut state: ShellState, s: [u8], at: u64, mut out: Tones) -> u64 {
+    let b = s[at]
+    if b == '(' || b == ')' {
+        out.add(at, at + 1, .Punctuation)
+        if b == '(' { state.nesting.open(.Arithmetic, .Argument) } else { state.awaits = state.nesting.close() }
+        return at + 1
+    }
+    if b == '$' { return state.dollar(s, at, mut out) }
+    if is_word_start(b) || std.text.is_ascii_digit(b) {
+        let end = code_word_end(s, at)
+        out.add(at, end, if is_word_start(b) { .Variable } else { .Number })
+        return end
+    }
+    if !is_space_byte(b) { out.add(at, at + 1, .Operator) }
+    at + 1
+}
+
+priv fn ShellState.dollar(mut state: ShellState, s: [u8], at: u64, mut out: Tones) -> u64 {
+    let after: Awaits = match state.awaits {
+        .Command | .Wrapped if follows(s, at, '=') => state.awaits
+        .Name => .In
+        _ => .Argument
+    }
+    match peek(s, at + 1) {
+        '(' => {
+            if peek(s, at + 2) == '(' {
+                out.add(at, at + 3, .Punctuation)
+                state.nesting.open(.Arithmetic, after)
+                state.nesting.open(.Arithmetic, .Argument)
+                return at + 3
+            }
+            out.add(at, at + 2, .Punctuation)
+            state.nesting.open(.Substitution, after)
+            state.awaits = .Command
+            at + 2
+        }
+        '{' => {
+            state.nesting.open(.Parameter, after)
+            out.add(at, at + 2, .Variable)
+            at + 2
+        }
+        '\'' if !(state.nesting.top() is .Some(.Quoted)) => {
+            state.awaits = after
+            state.ansi(s, at, at + 2, mut out)
+        }
+        _ => {
+            let end = simple_variable_end(s, at)
+            let is_text = state.nesting.top() is .Some(.Quoted) && end == at + 1
+            out.add(at, end, if is_text { .String } else { .Variable })
+            state.awaits = after
+            end
+        }
+    }
+}
+
+priv fn ShellState.tick(mut state: ShellState, at: u64, mut out: Tones) -> u64 {
+    out.add(at, at + 1, .Punctuation)
+    if state.nesting.top() is .Some(.Ticks) {
+        state.awaits = state.nesting.close()
+    } else {
+        state.nesting.open(.Ticks, .Argument)
+        state.awaits = .Command
+    }
+    at + 1
+}
+
+priv fn ShellState.code(mut state: ShellState, line: str, at: u64, from: u64, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let b = s[at]
+    if is_space_byte(b) { return at + 1 }
+    let starts = at == from || is_space_byte(s[at - 1]) || s[at - 1] == ';' || s[at - 1] == '(' || s[at - 1] == '`'
+    match b {
+        '#' if starts => {
+            out.add(at, s.len(), .Comment)
+            s.len()
+        }
+        '\'' => {
+            state.word_starts()
+            state.single(s, at, at + 1, mut out)
+        }
+        '"' => {
+            state.word_starts()
+            state.nesting.open(.Quoted, state.awaits)
+            out.add(at, at + 1, .String)
+            at + 1
+        }
+        '$' => state.dollar(s, at, mut out)
+        '`' => state.tick(at, mut out)
+        '(' | ')' => state.paren(s, at, mut out)
+        '\\' if at + 1 == s.len() || is_space_byte(s[at + 1]) => at + 1
+        _ => {
+            if state.redirection(s, at, mut out) is .Some(end) { return end }
+            state.word(line, at, starts, mut out)
+        }
+    }
+}
+
+priv fn ShellState.word_starts(mut state: ShellState) {
+    state.awaits = match state.awaits {
+        .Assignment => .Assignment
+        .Pattern => .Pattern
+        .Name => .In
+        _ => .Argument
+    }
+}
+
+priv fn ShellState.paren(mut state: ShellState, s: [u8], at: u64, mut out: Tones) -> u64 {
+    out.add(at, at + 1, .Punctuation)
+    if s[at] == '(' && peek(s, at + 1) == '(' && !(state.awaits is .Argument) {
+        out.add(at + 1, at + 2, .Punctuation)
+        state.nesting.open(.Arithmetic, .Argument)
+        state.nesting.open(.Arithmetic, .Argument)
+        return at + 2
+    }
+    if s[at] == '(' {
+        let before = if at > 0 { s[at - 1] } else { 0 }
+        if before == '=' {
+            state.nesting.open(.Values, state.awaits)
+            state.awaits = .Argument
+        } else {
+            state.nesting.open(.Group, if before == '<' || before == '>' { .Argument } else { .Command })
+            state.awaits = .Command
+        }
+    } else if state.nesting.top() is .Some(.Ticks) || state.nesting.top() is .None {
+        state.awaits = .Command
+    } else {
+        state.awaits = state.nesting.close()
+    }
+    at + 1
+}
+
+priv fn ShellState.redirection(mut state: ShellState, s: [u8], at: u64, mut out: Tones) -> Option<u64> {
+    let digits = at
+    while digits < s.len() && std.text.is_ascii_digit(s[digits]) { digits += 1 }
+    let b = peek(s, digits)
+    let next = peek(s, digits + 1)
+    if b == '<' || b == '>' {
+        if b == '<' && next == '<' && peek(s, digits + 2) != '<' { return .Some(state.heredoc(s, at, digits + 2, mut out)) }
+        let end = digits + 1
+        while end < s.len() && end < digits + 3 && (s[end] == '<' || s[end] == '>' || s[end] == '&' || s[end] == '|') { end += 1 }
+        out.add(at, end, .Operator)
+        if end < s.len() && s[end - 1] == '&' && std.text.is_ascii_digit(s[end]) {
+            out.add(end, end + 1, .Operator)
+            end += 1
+        }
+        return .Some(end)
+    }
+    if digits > at { return .None }
+    let end = match b {
+        '|' => if next == '|' || next == '&' { at + 2 } else { at + 1 }
+        '&' => if next == '&' || next == '>' { at + 2 } else { at + 1 }
+        ';' => if next == ';' { at + 2 } else { at + 1 }
+        _ => return .None
+    }
+    if b == '&' && next == '>' {
+        if peek(s, end) == '>' { end += 1 }
+    } else if !(state.awaits is .Pattern) {
+        state.awaits = .Command
+    }
+    out.add(at, end, .Operator)
+    .Some(end)
+}
+
+priv fn heredoc_mark(word: [u8]) -> u32 { (word_hash(word) & 0xffff_ffff).to_u32() }
+
+priv fn ShellState.heredoc(mut state: ShellState, s: [u8], at: u64, after: u64, mut out: Tones) -> u64 {
+    let margin: HeredocMargin = if peek(s, after) == '-' { .Tabs } else { .Exact }
+    let end = if margin is .Tabs { after + 1 } else { after }
+    out.add(at, end, .Operator)
+    let start = skip_blank(s, end)
+    let quote = peek(s, start)
+    let holds: HeredocHolds = if quote == '\'' || quote == '"' || quote == '\\' { .Text } else { .Variables }
+    if holds is .Text { start += 1 }
+    end = start
+    while end < s.len() && (is_code_word(s[end]) || s[end] == '-' || s[end] == '.') { end += 1 }
+    if end == start { return start }
+    out.add(start, end, .Constant)
+    state.document = .Some(Heredoc { mark: heredoc_mark(s[start..end]), margin, holds })
+    if quote != '\\' && peek(s, end) == quote { end + 1 } else { end }
+}
+
+priv fn shell_word_end(s: [u8], at: u64) -> u64 {
+    let end = at
+    while end < s.len() && !ends_shell_word(s[end]) { end += if s[end] == '\\' { 2 } else { 1 } }
+    std.num.min(end, s.len())
+}
+
+priv const MOST_PATTERNS: u64 = 8
+
+priv fn ends_pattern(s: [u8], end: u64) -> bool {
+    let at = skip_blank(s, end)
+    for _ in 0..MOST_PATTERNS {
+        if peek(s, at) == ')' { return true }
+        if peek(s, at) != '|' { return false }
+        let word = skip_blank(s, at + 1)
+        let stop = shell_word_end(s, word)
+        if stop == word { return false }
+        at = skip_blank(s, stop)
+    }
+    false
+}
+
+priv fn ShellState.word(mut state: ShellState, line: str, at: u64, starts: bool, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let end = std.num.max(shell_word_end(s, at), at + 1)
+    if !starts && state.awaits is .Argument { return end }
+    match state.awaits {
+        .Command | .Wrapped => state.command(line, at, end, mut out)
+        .Name => {
+            out.add(at, end, .Variable)
+            state.awaits = .In
+            end
+        }
+        .In => {
+            if s[at..end] == b"in" { out.add(at, end, .Keyword) }
+            let next = shell_word_end(s, skip_blank(s, end))
+            state.awaits = if ends_pattern(s, next) { .Pattern } else { .Argument }
+            end
+        }
+        .Pattern => {
+            out.add(at, end, .String)
+            end
+        }
+        .Assignment => match assignment_end(s[at..end]) {
+            .Some(name) => add_assignment(s, at, name, mut out)
+            .None => argument(s, at, end, mut out)
+        }
+        .Argument => argument(s, at, end, mut out)
+    }
+}
+
+priv fn add_assignment(s: [u8], at: u64, name: u64, mut out: Tones) -> u64 {
+    let equals = if s[at + name] == '+' { at + name + 1 } else { at + name }
+    out.add(at, at + name, .Variable)
+    out.add(at + name, equals + 1, .Operator)
+    equals + 1
+}
+
+priv fn assignment_end(word: [u8]) -> Option<u64> {
+    if !is_word_start(peek(word, 0)) { return .None }
+    let end = code_word_end(word, 0)
+    if peek(word, end) == '[' { end = std.num.min(std.bytes.find_byte(word, end, word.len(), ']') + 1, word.len()) }
+    if peek(word, end) == '=' || peek(word, end) == '+' && peek(word, end + 1) == '=' { .Some(end) } else { .None }
+}
+
+priv fn argument(s: [u8], at: u64, end: u64, mut out: Tones) -> u64 {
+    let b = s[at]
+    if b == '[' && end == at + 1 || b == ']' {
+        out.add(at, end, .Punctuation)
+    } else if is_address(s[at..end]) {
+        out.add(at, end, .Number)
+    } else if b == '-' && end > at + 1 {
+        let equals = std.bytes.find_byte(s, at, end, '=')
+        out.add(at, equals, .Flag)
+        if equals < end { out.add(equals, equals + 1, .Operator) }
+        return std.num.min(equals + 1, end)
+    }
+    end
+}
+
+priv fn is_address(word: [u8]) -> bool {
+    let from: u64 = if peek(word, 0) == '-' { 1 } else { 0 }
+    if !std.text.is_ascii_digit(peek(word, from)) { return false }
+    for b in word[from..] {
+        match b {
+            '.' | ',' | '-' | '/' | ':' | '%' => ()
+            _ => if !std.text.is_ascii_digit(b) { return false }
+        }
+    }
+    true
+}
+
+priv fn function_name(s: [u8], from: u64, mut out: Tones) -> u64 {
+    let name = skip_blank(s, from)
+    let stop = name
+    while stop < s.len() && !ends_shell_word(s[stop]) { stop += 1 }
+    out.add(name, stop, .Function)
+    stop
+}
+
+priv fn ShellState.command(mut state: ShellState, line: str, at: u64, end: u64, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let word: view str = line[at..end]
+    if assignment_end(word) is .Some(name) {
+        let value = add_assignment(s, at, name, mut out)
+        return if value == end { end } else { argument(s, value, end, mut out) }
+    }
+    if state.nesting.top() is .None && ends_pattern(s, end) {
+        out.add(at, end, .String)
+        state.awaits = .Pattern
+        return end
+    }
+    if peek(s, end) == '(' && peek(s, end + 1) == ')' {
+        out.add(at, end, .Function)
+        out.add(end, end + 2, .Punctuation)
+        return end + 2
+    }
+    if state.awaits is .Wrapped {
+        if s[at] == '-' || is_address(word) { return argument(s, at, end, mut out) }
+    }
+    match word {
+        "[" | "[[" | "{" | "}" | "]" | "]]" => {
+            out.add(at, end, .Punctuation)
+            if s[at] == '[' { state.awaits = .Argument }
+        }
+        "!" => out.add(at, end, .Operator)
+        "for" | "select" | "case" => {
+            out.add(at, end, .Keyword)
+            state.awaits = .Name
+        }
+        "function" => {
+            out.add(at, end, .Keyword)
+            return function_name(s, end, mut out)
+        }
+        "export" | "local" | "declare" | "readonly" | "typeset" | "alias" => {
+            out.add(at, end, .Function)
+            state.awaits = .Assignment
+        }
+        "sudo" | "doas" | "env" | "nohup" | "exec" | "xargs" | "watch" | "nice" | "command" | "timeout" | "stdbuf" | "proxychains" | "proxychains4" | "rlwrap" | "strace" | "ltrace" | "unbuffer" | "torsocks" | "setsid" | "builtin" => {
+            out.add(at, end, .Function)
+            state.awaits = .Wrapped
+        }
+        _ => {
+            if tone_of(.Bash, word) == .Some(.Keyword) {
+                out.add(at, end, .Keyword)
+                state.awaits = if word == "fi" || word == "done" || word == "esac" { .Argument } else { .Command }
+            } else {
+                out.add(at, end, .Function)
+                state.awaits = .Argument
+            }
+        }
+    }
+    end
+}

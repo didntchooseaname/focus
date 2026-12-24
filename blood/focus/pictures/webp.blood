@@ -1,0 +1,110 @@
+namespace focus.pictures
+
+@derive(Copy, Eq, Show)
+priv struct Patch { priv x: u64, priv y: u64, priv w: u64, priv h: u64 }
+
+priv struct WebpReel {
+    priv canvas: image.Image
+    priv at: u64 = 12
+    priv end: u64
+    priv turns: u32 = 1
+    priv leaves: Option<Patch> = .None
+}
+
+@derive(Copy)
+priv struct Chunk { priv at: u64, priv end: u64, priv next: u64 }
+
+priv fn chunk_at(bytes: [u8], at: u64, end: u64) -> Option<Chunk> {
+    if end < 8 || at > end - 8 { return .None }
+    let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    if len > end - at - 8 { return .None }
+    .Some(Chunk { at: at + 8, end: at + 8 + len, next: at + 8 + len + (len & 1) })
+}
+
+priv fn is_chunk(bytes: [u8], at: u64, name: [u8]) -> bool { bytes[at..at + 4] == name }
+
+priv fn load_u24_le(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() | bytes[at + 2].to_u64() << 16 }
+
+priv fn webp_reel(bytes: [u8]) -> WebpReel fails { image.Error } {
+    if bytes.len() < 30 || !bytes.starts_with(b"RIFF") || bytes[8..16] != b"WEBPVP8X" || bytes[20] & 2 == 0 { fail image.Error.Unsupported }
+    let (w, h) = (load_u24_le(bytes, 24) + 1, load_u24_le(bytes, 27) + 1)
+    if w * h > MOST_REEL_PIXELS { fail image.Error.PixelLimit { w: w.to_u32(), h: h.to_u32() } }
+    let end = std.num.min(std.bytes.load_u32_le(bytes, 4).to_u64() + 8, bytes.len())
+    let reel = WebpReel { canvas: image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled(w * h * 4, 0u8) }, end }
+    let at: u64 = 12
+    while chunk_at(bytes, at, end) is .Some(part) {
+        if is_chunk(bytes, at, b"ANMF") { break }
+        if is_chunk(bytes, at, b"ANIM") && part.end - part.at >= 6 { reel.turns = std.bytes.load_u16_le(bytes, part.at + 4).to_u32() }
+        at = part.next
+    }
+    reel.at = at
+    reel
+}
+
+priv fn next_webp(bytes: [u8], mut reel: WebpReel) -> Option<u32> fails { image.Error } {
+    while chunk_at(bytes, reel.at, reel.end) is .Some(part) {
+        let at = reel.at
+        reel.at = part.next
+        if !is_chunk(bytes, at, b"ANMF") { continue }
+        if part.end - part.at <= 16 { fail image.Error.Malformed }
+        let place = Patch { x: load_u24_le(bytes, part.at) * 2, y: load_u24_le(bytes, part.at + 3) * 2, w: load_u24_le(bytes, part.at + 6) + 1, h: load_u24_le(bytes, part.at + 9) + 1 }
+        if place.x + place.w > reel.canvas.w.to_u64() || place.y + place.h > reel.canvas.h.to_u64() { fail image.Error.Malformed }
+        let flags = bytes[part.at + 15]
+        let drawn = image.decode(alone(bytes[part.at..part.end], place), REEL_CAPS)?
+        if drawn.w.to_u64() != place.w || drawn.h.to_u64() != place.h { fail image.Error.Malformed }
+        if reel.leaves is .Some(gone) { wipe(mut reel.canvas, gone) }
+        lay(mut reel.canvas, drawn, place, if flags & 2 == 0 { .Over } else { .Instead })
+        reel.leaves = if flags & 1 == 0 { .None } else { .Some(place) }
+        return .Some(load_u24_le(bytes, part.at + 12).to_u32())
+    }
+    .None
+}
+
+priv fn alone(part: [u8], place: Patch) -> Vec<u8> {
+    let out = std.slice.to_vec(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x12\x00\x00\x00")
+    push_u24(mut out, place.w - 1)
+    push_u24(mut out, place.h - 1)
+    out.push_bytes(b"ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00ANMF")
+    push_u32(mut out, part.len())
+    out.push_bytes([0, 0, 0, 0, 0, 0])
+    out.push_bytes(part[6..15])
+    out.push(2)
+    out.push_bytes(part[16..])
+    if part.len() & 1 == 1 { out.push(0) }
+    let size = out.len() - 8
+    for i in 0u64..4 { out[4 + i] = (size >> (8 * i.to_u32()) & 0xff).to_u8() }
+    out
+}
+
+priv fn push_u24(mut out: Vec<u8>, n: u64) { for shift in [0u32, 8, 16] { out.push((n >> shift & 0xff).to_u8()) } }
+
+priv fn push_u32(mut out: Vec<u8>, n: u64) { for shift in [0u32, 8, 16, 24] { out.push((n >> shift & 0xff).to_u8()) } }
+
+priv fn wipe(mut canvas: image.Image, gone: Patch) {
+    let line = canvas.w.to_u64()
+    for row in gone.y..gone.y + gone.h { std.slice.fill(mut canvas.pixels[(row * line + gone.x) * 4..(row * line + gone.x + gone.w) * 4], 0u8) }
+}
+
+@derive(Copy, Eq)
+priv enum Laying { Over, Instead }
+
+priv fn lay(mut canvas: image.Image, drawn: image.Image, place: Patch, how: Laying) {
+    let line = canvas.w.to_u64()
+    for row in 0u64..place.h {
+        let (from, to) = (row * place.w * 4, ((place.y + row) * line + place.x) * 4)
+        if how == .Instead {
+            let _ = std.slice.copy_bytes(mut canvas.pixels[to..to + place.w * 4], drawn.pixels[from..from + place.w * 4])
+            continue
+        }
+        for i in 0u64..place.w { blend(mut canvas.pixels, to + i * 4, drawn.pixels, from + i * 4) }
+    }
+}
+
+priv fn blend(mut under: Vec<u8>, to: u64, over: Vec<u8>, from: u64) {
+    let alpha = over[from + 3].to_u32()
+    if alpha == 0 { return }
+    let rest = under[to + 3].to_u32() * (255 - alpha) / 255
+    let whole = alpha + rest
+    for i in 0u64..3 { under[to + i] = ((over[from + i].to_u32() * alpha + under[to + i].to_u32() * rest) / whole).to_u8() }
+    under[to + 3] = whole.to_u8()
+}

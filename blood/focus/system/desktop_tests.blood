@@ -1,0 +1,176 @@
+namespace focus.system
+
+priv fn with_desktop(work: (mut Desktop, mut focus.dbus.Bus) -> () fails E)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { focus.dbus.Error, E }
+{
+    let (here, there) = focus.dbus.Bus.pair()?
+    defer focus.dbus.Bus.close(move there)
+    let d = desktop_on(move here)?
+    defer d.close()
+    let _ = there.receive()?
+    work(mut d, mut there)?
+}
+
+priv fn asked(mut services: focus.dbus.Bus) -> focus.dbus.Message needs { std.sys.Net } fails { focus.dbus.Error } {
+    let came = services.receive()?
+    assert came.len() == 1
+    came[0].clone()
+}
+
+priv fn refuse(mut services: focus.dbus.Bus, m: focus.dbus.Message, name: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let _ = services.send(.Refusal { to: m.serial, name: "org.freedesktop.DBus.Error.$name" }, m.sender.clone(), [.Text("the words of $name")])?
+}
+
+priv fn is_call(m: focus.dbus.Message, named: str) -> bool { m.purpose is .Call { member, .. } && member == named }
+
+priv fn says(v: focus.dbus.Value, text: str) -> bool { v.as_str() is .Some(held) && held == text }
+
+priv fn await_news(mut d: Desktop) -> Vec<News> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    for _ in 0..1000 {
+        let news = d.news()
+        if !news.is_empty() { return news }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    []
+}
+
+priv const SOON: std.time.Duration = std.time.seconds(5)
+
+priv fn listen(d: Desktop) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(descriptor) = d.descriptor() else { return }
+    let queue = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    std.sys.Poll.register(mut queue, descriptor, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut queue, mut events, .Some(SOON.ns.to_u64()))?
+}
+
+priv fn own_name(mut services: focus.dbus.Bus, name: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let _ = services.ask(focus.dbus.Call {
+        to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "RequestName", body: [.Text(name.clone()), .U32(4)]
+    }, SOON)?
+}
+
+test "through a real bus, the services answer and a stranger does not" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let services = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move services)
+            own_name(mut services, PORTAL)?
+            own_name(mut services, NOTICES)?
+            let stranger = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move stranger)
+            let d = Desktop.open(.Some(socket.clone()))
+            defer d.close()
+            assert d.descriptor() is .Some(_)
+
+            let ask = d.choose(Choice { what: .Folder, title: "A vault" })?
+            let call = services.await(SOON) { m => is_call(m, "OpenFile") }?
+            let answer: Vec<focus.dbus.Value> = [.U32(0), focus.dbus.Value.options([("uris", focus.dbus.Value.texts(["file:///v"]))])]
+            services.reply(call, [.Path("/r")])?
+            let _ = stranger.send(.Signal { path: "/r", interface: PORTAL_REQUEST, member: "Response" }, call.sender.clone(), [.U32(1), focus.dbus.Value.options([])])?
+            own_name(mut stranger, "org.focus.Done")?
+            let _ = services.send(.Signal { path: "/r", interface: PORTAL_REQUEST, member: "Response" }, .None, answer)?
+            assert await_news(mut d) == [News.Chosen { ask, paths: ["/v"] }]
+
+            let told = d.notify(Notice { title: "Done", text: "1 < 2" })?
+            let abilities = services.await(SOON) { m => is_call(m, "GetCapabilities") }?
+            services.reply(abilities, [focus.dbus.Value.texts(["body"])])?
+            listen(d)?
+            assert d.news().is_empty()
+            let shown = services.await(SOON) { m => is_call(m, "Notify") }?
+            services.reply(shown, [.U32(7)])?
+            let _ = services.send(.Signal { path: NOTICES_OBJECT, interface: NOTICES, member: "ActionInvoked" }, .None, [.U32(7), .Text(ITSELF)])?
+            assert await_news(mut d) == [News.Pressed { ask: told, button: .None, token: .None }]
+        }?
+    }
+}
+
+priv fn break_down(mut services: focus.dbus.Bus) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let sent = try services.send(.Signal { path: "/", interface: "org.x", member: "Long" }, .None, [.Text("x".repeat(2_000_000))])
+    assert sent is .Err(.Lost)
+}
+
+test "once the bus is gone, all that waited for it fails and nothing is left to wait for" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.opener = "true"
+            let chosen = d.choose(Choice { what: .Folder, title: "" })?
+            let told = d.notify(Notice { title: "" })?
+            d.show_file("/v/a.md")?
+            break_down(mut services)
+            assert d.descriptor() is .Some(_)
+            assert d.news() == [News.Failed { ask: chosen, error: .NoChooser }, News.Failed { ask: told, error: .NoNotices }]
+            assert d.descriptor() is .None
+            assert d.news().is_empty()
+            assert (try d.choose(Choice { what: .Folder, title: "" })) is .Err(.NoChooser)
+            assert (try d.notify(Notice { title: "" })) is .Err(.NoNotices)
+        }?
+    }
+}
+
+test "without a bus, files still open" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = Desktop.open(.None)
+        defer d.close()
+        d.opener = "true"
+        assert d.descriptor() is .None
+        assert d.news().is_empty()
+        d.open_document("/v/report.pdf")?
+        d.show_file("/v/a.md")?
+        assert (try d.choose(Choice { what: .Folder, title: "" })) is .Err(.NoChooser)
+    }
+}
+
+priv fn odd_body(mut t: std.Tape) -> Vec<focus.dbus.Value> {
+    t.vec(3) { mut t => match t.pick(8) {
+        0 => focus.dbus.Value.U32(t.pick(4).to_u32())
+        1 => .Text(["default", "0", "99", "", "/r", "file://"][t.pick(6)].clone())
+        2 => .Path("/r")
+        3 => focus.dbus.Value.options([("uris", focus.dbus.Value.texts(["file:///a%", "x"][..t.pick(3)]))])
+        4 => focus.dbus.Value.texts(["body-markup"])
+        5 => .Struct([.Byte(0)])
+        6 => focus.dbus.Value.options([("uris", .U32(1))])
+        _ => .I32(-1)
+    } }
+}
+
+priv fn answers_choice(news: News, choice: Ask) -> bool {
+    match news {
+        .Chosen { ask, .. } | .Cancelled { ask } | .Failed { ask, .. } => ask == choice
+        .NotOpened { .. } | .Pressed { .. } | .Closed { .. } | .Theme(_) | .Motion(_) => false
+    }
+}
+
+priv fn answers_of_odd_services(mut t: std.Tape) -> u64
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { focus.dbus.Error, Error }
+{
+    let (here, services) = focus.dbus.Bus.pair()?
+    defer focus.dbus.Bus.close(move services)
+    let d = desktop_on(move here)?
+    defer d.close()
+    let chosen = d.choose(Choice { what: .Folder, title: "" })?
+    let _ = d.notify(Notice { title: "", buttons: ["One"] })?
+    d.follow_theme()
+    let answers = 0u64
+    for _ in 0..t.pick(12) {
+        for call in services.receive()? { services.reply(call, odd_body(mut t))? }
+        let (interface, member) = [(PORTAL_REQUEST, "Response"), (NOTICES, "ActionInvoked"), (NOTICES, "NotificationClosed"), (NOTICES, "Other"), (SETTINGS, "SettingChanged")][t.pick(5)]
+        let _ = services.send(.Signal { path: "/r", interface: interface.clone(), member: member.clone() }, .None, odd_body(mut t))?
+        for news in d.news() { if answers_choice(news, chosen) { answers += 1 } }
+    }
+    answers
+}
+
+test "whatever the services say, nothing traps and each question is answered once at most" {
+    provide { std.sys.Host, std.os.Libc } {
+        verify.property(verify.TrialOptions { trials: 200 }) { mut t =>
+            let answers: Option<u64> = try answers_of_odd_services(mut t)
+            answers is .Some(count) && count <= 1
+        }
+    }
+}

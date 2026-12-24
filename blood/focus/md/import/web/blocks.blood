@@ -1,0 +1,173 @@
+namespace focus.md
+
+pub fn WebReader.open(mut w: WebReader, html: str, tag: Place, element: WebElement) {
+    match element {
+        .Mark(.Link) => {
+            let address = web_attribute(html, tag, "href") ?? ""
+            let label = if w.from == .Clip { "" } else { web_attribute(html, tag, "aria-label") ?? web_attribute(html, tag, "title") ?? "" }
+            let is_lost = w.from == .Clip && url_scheme(address) is .None
+            if address.is_empty() || is_lost || !is_safe_url(address, .Link) { w.open_mark(.Link, "", "") } else { w.open_mark(.Link, encoded_target(squeeze(address), .Cell), squeeze(label)) }
+        }
+        .Mark(mark) => w.open_mark(mark, "", "")
+        .Code => w.verbatim = Verbatim { kind: .Inline }
+        .Picture => w.add_picture(html, tag)
+        .Input => if (web_attribute(html, tag, "type") ?? "").eq_ignore_ascii_case("checkbox") { w.add_box(attribute(html, tag, "checked") is .Some(_)) }
+        .Break => w.break_line()
+        .Other => {}
+        .Table => {
+            let is_layout = web_attribute(html, tag, "role") is .Some("presentation" | "none")
+            w.start_table(is_layout)
+        }
+        .Row => w.start_row()
+        .Cell => w.start_cell(Cover { down: covered(html, tag, "rowspan"), across: covered(html, tag, "colspan") })
+        .Paragraph => w.part()
+        .Meaning => w.end_words()
+        _ if w.is_in_cell() => {
+            w.end_words()
+            if element is .Item { w.words.push_str("\u{2022} ") }
+            if element is .Preformatted { w.verbatim = Verbatim { kind: .Block } }
+        }
+        .Heading { level } => {
+            w.end_words()
+            w.line = .Heading { level }
+        }
+        .Term => {
+            w.end_words()
+            w.line = .Term
+        }
+        .Rule => {
+            w.end_words()
+            w.start_block()
+            w.push_line("---")
+        }
+        .Preformatted => {
+            w.end_words()
+            w.verbatim = Verbatim { kind: .Block, language: web_language(html, tag) }
+        }
+        .Quote => w.enclose(.Quote, "> ")
+        .List { ordered } => w.start_list(ordered, std.text.parse_u64(web_attribute(html, tag, "start") ?? "") ?? 1)
+        .Item => w.start_item()
+    }
+}
+
+pub fn WebReader.close(mut w: WebReader, element: WebElement) {
+    match element {
+        .Mark(mark) => w.close_mark(mark)
+        .Table => w.close_table()
+        .Row | .Cell => w.close_cell()
+        .Paragraph => w.part()
+        .Heading { .. } | .Term | .Meaning | .Preformatted => w.end_words()
+        .Quote => w.close_enclosure { kind => kind == .Quote }
+        .List { ordered } => w.close_enclosure { kind => kind == .List { ordered } }
+        .Item => w.close_enclosure { kind => kind == .Item }
+        .Code | .Rule | .Break | .Picture | .Input | .Other => {}
+    }
+}
+
+pub fn WebReader.part(mut w: WebReader) {
+    if w.line == .Words { w.end_words() } else { w.add_text(" ") }
+}
+
+priv fn WebReader.break_line(mut w: WebReader) {
+    if w.is_in_cell() {
+        w.words.push_str("<br>")
+    } else if w.line != .Words {
+        w.add_text(" ")
+    } else if w.last_byte() == '\n' {
+        w.end_words()
+    } else {
+        w.words.push_str("\n")
+    }
+}
+
+priv fn WebReader.add_picture(mut w: WebReader, html: str, tag: Place) {
+    for name in ["src", "data-src"] {
+        let address = web_attribute(html, tag, name) ?? ""
+        if address.is_empty() || !is_safe_url(address, .Image) { continue }
+        if w.from == .Clip {
+            if url_scheme(address) != .Some("https") || is_dot(html, tag) { continue }
+            w.has_more = true
+        }
+        let alt = squeeze(web_attribute(html, tag, "alt") ?? "")
+        w.words.push_str("![${escaped_words(alt, .Cell)}](${encoded_target(trimmed(address), .Cell)})")
+        return
+    }
+}
+
+priv fn is_dot(html: str, tag: Place) -> bool {
+    for name in ["width", "height"] { if web_attribute(html, tag, name) is .Some("0" | "1" | "0px" | "1px") { return true } }
+    false
+}
+
+priv fn WebReader.add_box(mut w: WebReader, checked: bool) {
+    let is_first = w.around.len() > 0 && w.around[w.around.len() - 1].kind == .Item && w.lead != w.margin && w.words.is_empty()
+    if is_first && !w.is_in_cell() { w.box = if checked { "[x] " } else { "[ ] " } }
+}
+
+priv fn WebReader.enclose(mut w: WebReader, kind: EnclosureKind, mark: view str) {
+    w.end_words()
+    let width = w.margin.len()
+    if w.around.len() < MOST_ENCLOSURES {
+        w.lead.push(mark)
+        if kind == .Quote { w.margin.push(mark) } else { w.margin.push(" ".repeat(mark.len())) }
+    }
+    w.around.push(Enclosure { kind, width, next: 1, items: 0 })
+}
+
+pub fn WebReader.start_list(mut w: WebReader, ordered: bool, start: u64) {
+    w.end_words()
+    w.go_in_item()
+    if w.around.len() > 0 && w.around[w.around.len() - 1].kind == .Item { w.gap = .None }
+    w.around.push(Enclosure { kind: .List { ordered }, width: w.margin.len(), next: if start > MOST_NUMBER { 1 } else { start }, items: 0 })
+}
+
+priv fn WebReader.go_in_item(mut w: WebReader) {
+    if w.around.is_empty() { return }
+    let list = w.around[w.around.len() - 1]
+    if !(list.kind is .List { .. }) || list.items == 0 { return }
+    let width = w.margin.len()
+    if w.around.len() < MOST_ENCLOSURES { w.margin.push(" ".repeat(item_mark(list.kind, list.next - 1).len())) }
+    w.lead = w.margin.clone()
+    w.around.push(Enclosure { kind: .Item, width, next: 1, items: 0 })
+}
+
+priv fn item_mark(list: EnclosureKind, number: u64) -> str { if list is .List { ordered: true } { "$number. " } else { "- " } }
+
+pub fn WebReader.start_item(mut w: WebReader) {
+    w.end_words()
+    if w.around.len() > 0 && w.around[w.around.len() - 1].kind == .Item { w.close_last() }
+    if w.around.is_empty() || !(w.around[w.around.len() - 1].kind is .List { .. }) { w.start_list(false, 1) }
+    let last = w.around.len() - 1
+    let list = w.around[last]
+    if list.items > 0 { w.gap = .None }
+    w.around[last].items += 1
+    w.around[last].next = std.num.min(list.next + 1, MOST_NUMBER)
+    w.enclose(.Item, item_mark(list.kind, list.next))
+}
+
+priv fn WebReader.close_enclosure(mut w: WebReader, is_it: EnclosureKind -> bool) {
+    w.end_words()
+    if w.is_in_cell() { return }
+    let count = w.around.len()
+    for back in 1..=std.num.min(count, ENDS_LOOK) {
+        let kind = w.around[count - back].kind
+        if is_it(kind) {
+            for _ in 0..back { w.close_last() }
+            return
+        }
+        if is_it(.Item) && kind is .List { .. } { return }
+    }
+}
+
+pub fn WebReader.close_last(mut w: WebReader) {
+    w.end_words()
+    let last = w.around.try_pop() ?? return
+    if last.kind == .Item && w.lead != w.margin {
+        let box = std.mem.take(mut w.box)
+        w.start_block()
+        w.push_line(trimmed_end(box))
+    }
+    w.margin = w.margin[..last.width].clone()
+    w.lead = w.lead[..last.width].clone()
+    w.shared = std.num.min(w.shared, last.width)
+}

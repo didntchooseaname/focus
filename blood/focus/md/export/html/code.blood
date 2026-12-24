@@ -1,0 +1,145 @@
+namespace focus.md
+
+priv struct CodeName {
+    priv shown: str
+    priv language: Option<Language>
+    priv reader: Option<CodeReader>
+    priv is_guess: bool
+}
+
+priv fn name_code(name: view str, code: view str, hints: view CodeHints) -> CodeName {
+    if !name.is_empty() && language_named(name.to_owned()) is .None {
+        return CodeName { shown: name.to_owned(), language: .None, reader: CodeReader.from_name(name.to_owned()), is_guess: false }
+    }
+    let language = if name.is_empty() { detect_in_note(code, hints) } else { language_named(name.to_owned()) }
+    let .Some(known) = language else { return CodeName { shown: "", language, reader: .None, is_guess: false } }
+    CodeName { shown: known.label(), language, reader: .Some(CodeReader.new(known)), is_guess: name.is_empty() }
+}
+
+priv fn write_code(mut w: HtmlWriter, note: PageNote, language: view str, code: view str) needs { Nearby } {
+    if language == "mermaid" && w.form == .Page && note.options.drawings == .Drawn { write_drawing(mut w, note, code) } else { write_listing(mut w, note, language, code) }
+}
+
+priv fn write_listing(mut w: HtmlWriter, note: PageNote, language: view str, code: view str) {
+    let name = name_code(language, code, note.shown.hints)
+    if w.form == .Piece {
+        w.out.push("<pre><code")
+        if name.language is .Some(known) { push_attribute(mut w.out, "class", "language-${known.id()}") }
+        w.out.push(">")
+        push_escaped(mut w.out, code)
+        w.out.push("</code></pre>\n")
+        return
+    }
+    w.out.push("<figure class=\"code\" dir=\"ltr\"><header><span>")
+    push_escaped(mut w.out, name.shown)
+    if name.is_guess { push_element(mut w.out, "span class=\"detected\"", "span", note.options.labels.detected) }
+    w.out.push("</span>")
+    push_element(mut w.out, "button type=\"button\" class=\"copy\"", "button", note.options.labels.copy)
+    w.out.push("</header><pre><code>")
+    let from: u64 = 0
+    if name.reader is .Some(reader) {
+        for toned in tones_of(code, reader) {
+            let at = toned.place.span()
+            push_escaped(mut w.out, code[from..at.start])
+            push_element(mut w.out, tone_tag(toned.tone), "span", code[at.start..at.end])
+            from = at.end
+        }
+    }
+    push_escaped(mut w.out, code[from..])
+    w.out.push("</code></pre></figure>\n")
+    w.copies = true
+}
+
+priv fn tone_tag(tone: Tone) -> str {
+    match tone {
+        .Keyword => "span class=\"t-kw\""
+        .Function => "span class=\"t-fn\""
+        .Type => "span class=\"t-ty\""
+        .String => "span class=\"t-str\""
+        .Number => "span class=\"t-num\""
+        .Constant => "span class=\"t-const\""
+        .Variable => "span class=\"t-var\""
+        .Property => "span class=\"t-prop\""
+        .Flag => "span class=\"t-flag\""
+        .Operator => "span class=\"t-op\""
+        .Punctuation => "span class=\"t-punct\""
+        .Comment => "span class=\"t-cmt\""
+        .Prompt => "span class=\"t-prompt\""
+        .Tag => "span class=\"t-tag\""
+        .Attribute => "span class=\"t-attr\""
+        .Inserted => "span class=\"t-ins\""
+        .Deleted => "span class=\"t-del\""
+        .Heading => "span class=\"t-head\""
+    }
+}
+
+priv const LEAST_SCALE: f32 = 0.75
+
+priv fn write_drawing(mut w: HtmlWriter, note: PageNote, source: view str) needs { Nearby } {
+    let style = drawing_style(palette_of(note.options.theme))
+    let drawing = draw(source, style, PageMeasure {}) catch {
+        mermaid.Error.UnsupportedDiagram { .. } => { return write_listing(mut w, note, "mermaid", source) }
+        problem => {
+            write_listing(mut w, note, "mermaid", source)
+            push_element(mut w.out, "p class=\"mermaid-error\"", "p", drawing_problem(problem))
+            w.out.push("\n")
+            return
+        }
+    }
+    w.out.push("<figure class=\"mermaid\"><header>")
+    push_element(mut w.out, "span", "span", note.options.labels.diagram)
+    push_element(mut w.out, "code", "code", kind_of_drawing(source))
+    w.out.push("</header><div class=\"diagram\">")
+    let svg = mermaid.to_svg_bare(drawing.scene, style)
+    let width = drawing.scene.width
+    w.out.push("<svg style=\"width:${pixels_of(width)}px;max-width:100%;min-width:${pixels_of(width * LEAST_SCALE)}px;height:auto\"")
+    let end = svg.rfind("</svg>") ?? svg.len()
+    let start = "<svg".len()
+    w.out.push(svg[start..end])
+    for link in drawing.links {
+        let lead: LinkWay = if link.form == .Markdown { .Away(link.target.clone()) } else { near(Nearby.address(note.shown.file.path, split_target(link.target))) }
+        let to = match lead {
+            .Near(address) | .Away(address) => address
+            .Nowhere => continue
+        }
+        w.out.push("<a")
+        push_attribute(mut w.out, "href", to)
+        w.out.push("><rect x=\"${link.rect.x}\" y=\"${link.rect.y}\" width=\"${link.rect.w}\" height=\"${link.rect.h}\" fill=\"transparent\"/></a>")
+    }
+    w.out.push("</svg></div></figure>\n")
+}
+
+priv fn pixels_of(width: f32) -> u64 { if width > 0.0 && width < 1_000_000.0 { std.f32.round(width).to_u64() } else { 0 } }
+
+priv fn kind_of_drawing(source: view str) -> view str from { source } {
+    let word = kind_word(source)
+    word[..word.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b == '-' }]
+}
+
+@derive(Copy)
+priv struct PageMeasure {}
+
+impl mermaid.TextMeasure for PageMeasure {
+    fn measure_line(_: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        let own = mermaid.TextMeasure.measure_line(mermaid.HeadlessMeasure {}, text, font)
+        if !has_wide_letters(text) { return own }
+        let wide: f32 = 0.0
+        for c in text.chars() { if std.text.char_width(c) == 2 { wide += WIDE_MORE } }
+        mermaid.TextBox { w: own.w + wide * font.size_pt, h: own.h, wrapped: false }
+    }
+
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        if has_wide_letters(text) { wrapped_box(m, text, font, max_w) } else { mermaid.TextMeasure.measure_wrap(mermaid.HeadlessMeasure {}, text, font, max_w) }
+    }
+}
+
+priv const WIDE_MORE: f32 = 0.45
+
+pub fn drawing_problem(problem: mermaid.Error) -> str {
+    match problem {
+        .Empty => "The drawing is empty."
+        .UnsupportedDiagram { header, .. } => "Unknown kind of drawing: $header."
+        .Syntax { line, message, .. } => "Line $line: $message"
+        .LimitExceeded { line, limit, .. } => "Line $line: the drawing is too large (at most $limit)."
+    }
+}

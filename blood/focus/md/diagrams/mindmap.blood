@@ -1,0 +1,167 @@
+namespace focus.md
+
+pub struct MindMap { priv all: Vec<Thought> }
+
+pub struct Thought { priv name: Named, priv shape: ThoughtShape, priv parent: u64, priv depth: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum ThoughtShape { Plain, Square, Rounded, Circle, Cloud, Hexagon }
+
+pub struct Bough { priv words: Wording, priv w: f32, priv h: f32, priv all: f32, priv is_left: bool, priv under: Vec<u64> }
+
+priv const BRANCH: f32 = 40.0
+
+priv const TWIG: f32 = 10.0
+
+priv const NEARLY_LEVEL: f32 = 14.0
+
+priv const THOUGHT_ROOM: f32 = 190.0
+
+priv const THOUGHT_SHAPES: [(str, str, ThoughtShape); 8] = [
+    ("((", "))", .Circle), ("{{", "}}", .Hexagon), ("))", "((", .Cloud), (")", "(", .Cloud), ("([", "])", .Rounded), ("(-", "-)", .Rounded), ("[", "]", .Square), ("(", ")", .Rounded),
+]
+
+priv fn read_mindmap(u: Unlinked, rows: Rows, limits: mermaid.Limits) -> MindMap fails { mermaid.Error } {
+    let all: Vec<Thought> = []
+    let above: Vec<(u64, u64)> = []
+    let (most, deepest) = (limits.max_nodes.to_u64(), limits.max_depth.to_u64() * 4)
+    for row in rows.all {
+        if row.words.starts_with("::icon") || row.words.starts_with(":::") { continue }
+        if all.len() >= most { fail too_many(.Nodes, most, row) }
+        while !above.is_empty() && above[above.len() - 1].0 >= row.indent { above.truncate(above.len() - 1) }
+        if above.is_empty() && !all.is_empty() { fail wrong_row(row, "a map has one thought in the middle") }
+        if above.len() > deepest { fail too_many(.Depth, deepest, row) }
+        let (words, shape) = thought_in(row.words)
+        let parent = if above.is_empty() { 0 } else { above[above.len() - 1].1 }
+        all.push(Thought { name: u.name(words)?, shape, parent, depth: above.len().to_u32() })
+        above.push((row.indent, all.len() - 1))
+    }
+    if all.is_empty() { fail wrong_start(rows, "no nodes: a map has at least one thought") }
+    MindMap { all: move all }
+}
+
+priv fn thought_in(raw: view str) -> (view str, ThoughtShape) from { raw } {
+    let look = raw.find_sub_in(0, raw.len(), ":::") ?? raw.len()
+    let words = trimmed(raw[..look])
+    for (open, close, shape) in THOUGHT_SHAPES {
+        let at = words.find_sub_in(0, words.len(), open) ?? words.len()
+        let is_shape = words.ends_with(close) && at + open.len() + close.len() <= words.len() && !words[..at].contains(" ")
+        if is_shape { return (trimmed(words[at + open.len()..words.len() - close.len()]), shape) }
+    }
+    (words, .Plain)
+}
+
+priv fn thought_font(depth: u32, style: mermaid.Style) -> mermaid.FontSpec { if depth == 0 { title_font(style) } else if depth == 1 { strong_font(style) } else { name_font(style) } }
+
+pub fn MindMap.texts(map: MindMap, style: mermaid.Style) -> Vec<SketchText> { [SketchText { text: one.name.text.clone(), font: thought_font(one.depth, style) } for one in map.all] }
+
+priv fn new_bough<M: mermaid.TextMeasure>(one: Thought, style: mermaid.Style, m: M) -> Bough {
+    let words = cut_words(m, one.name.text, thought_font(one.depth, style), THOUGHT_ROOM)
+    let (more_x, more_y): (f32, f32) = match one.shape {
+        .Plain => if one.depth == 0 { (18.0, 12.0) } else { (10.0, 6.0) }
+        .Circle | .Cloud | .Hexagon => (20.0, 11.0)
+        .Square | .Rounded => (13.0, 8.0)
+    }
+    let (w, h) = (words.w + 2.0 * more_x, words.h() + 2.0 * more_y)
+    Bough { words: move words, w, h, all: 0.0, is_left: false, under: [] }
+}
+
+priv fn height_of(boughs: Vec<Bough>, some: Vec<u64>) -> f32 {
+    let high: f32 = 0.0
+    for k in some { high += boughs[k].all + TWIG }
+    std.f32.max(high - TWIG, 0.0)
+}
+
+priv fn side_of_first(boughs: Vec<Bough>, is_left: bool) -> Vec<u64> { [k for k in boughs[0].under if boughs[k].is_left == is_left] }
+
+priv fn part_sides(mut boughs: Vec<Bough>, map: MindMap) {
+    let first = boughs[0].under.clone()
+    let (right, left): (f32, f32) = (0.0, 0.0)
+    for k in first {
+        if left < right { boughs[k].is_left = true }
+        if boughs[k].is_left { left += boughs[k].all + TWIG } else { right += boughs[k].all + TWIG }
+    }
+    for i in 1..boughs.len() { if map.all[i].depth > 1 { boughs[i].is_left = boughs[map.all[i].parent].is_left } }
+}
+
+priv fn reach_of(map: MindMap, boughs: Vec<Bough>, is_left: bool) -> f32 {
+    let far: f32 = 0.0
+    let ends: Vec<f32> = [0.0 for _ in boughs]
+    for i in 1..boughs.len() {
+        if boughs[i].is_left != is_left { continue }
+        let before: f32 = if map.all[i].depth > 1 { ends[map.all[i].parent] } else { 0.0 }
+        ends[i] = before + BRANCH + boughs[i].w
+        far = std.f32.max(far, ends[i])
+    }
+    far
+}
+
+pub fn MindMap.lay<M: mermaid.TextMeasure>(map: MindMap, style: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let boughs = [new_bough(one, style, m) for one in map.all]
+    for i in 1..boughs.len() { boughs[map.all[i].parent].under.push(i) }
+    for n in 1..=boughs.len() {
+        let i = boughs.len() - n
+        let under = height_of(boughs, boughs[i].under)
+        boughs[i].all = std.f32.max(boughs[i].h, under)
+    }
+    part_sides(mut boughs, map)
+    let room: f32 = if style.max_width > 0.0 { style.max_width / style.min_scale - 2.0 * style.padding } else { std.f32.MAX }
+    let (aside, ahead) = (reach_of(map, boughs, true), reach_of(map, boughs, false))
+    if aside + boughs[0].w + ahead > room {
+        for one in mut boughs { one.is_left = false }
+        aside = 0.0
+    }
+    let high = std.f32.max(boughs[0].h, std.f32.max(height_of(boughs, side_of_first(boughs, true)), height_of(boughs, side_of_first(boughs, false))))
+    let places = [mermaid.Pt {} for _ in 0..boughs.len()]
+    places[0] = mermaid.Pt { x: style.padding + aside + boughs[0].w / 2.0, y: style.padding + high / 2.0 }
+    for is_left in [true, false] { spread(mut places, boughs, side_of_first(boughs, is_left), places[0].y) }
+    let b = new_board(style)
+    for i in 0..boughs.len() {
+        if i > 0 {
+            let from = map.all[i].parent
+            let way: f32 = if boughs[i].is_left { -1.0 } else { 1.0 }
+            places[i].x = places[from].x + way * (boughs[from].w / 2.0 + BRANCH + boughs[i].w / 2.0)
+            let start = mermaid.Pt { x: places[from].x + way * boughs[from].w / 2.0, y: places[from].y }
+            b.bough(map.all[i].depth, start, mermaid.Pt { x: places[i].x - way * boughs[i].w / 2.0, y: places[i].y })
+            spread(mut places, boughs, boughs[i].under, places[i].y)
+        }
+        b.thought(map.all[i], boughs[i], places[i])
+    }
+    b.done("")?
+}
+
+priv fn spread(mut places: Vec<mermaid.Pt>, boughs: Vec<Bough>, some: Vec<u64>, middle: f32) {
+    let y = middle - height_of(boughs, some) / 2.0
+    for k in some {
+        places[k].y = y + boughs[k].all / 2.0
+        y += boughs[k].all + TWIG
+    }
+}
+
+pub fn Board.bough(mut b: Board, depth: u32, from: mermaid.Pt, to: mermaid.Pt) {
+    let pen = Pen { color: b.style.line, width: std.f32.max(3.0 - depth.to_f32() * 0.75, 1.25) }
+    if std.f32.abs(to.y - from.y) < NEARLY_LEVEL { return b.line(from, to, pen) }
+    let middle = mermaid.Pt { x: (from.x + to.x) / 2.0, y: (from.y + to.y) / 2.0 }
+    b.curve(from, mermaid.Pt { x: middle.x, y: from.y }, middle, pen)
+    b.curve(middle, mermaid.Pt { x: middle.x, y: to.y }, to, pen)
+}
+
+pub fn Board.thought(mut b: Board, one: Thought, own: Bough, middle: mermaid.Pt) {
+    let style = b.style.clone()
+    let at = mermaid.Rect { x: middle.x - own.w / 2.0, y: middle.y - own.h / 2.0, w: own.w, h: own.h }
+    let look = if one.depth == 0 { BoxLook { fill: style.node_fill, line: .Some(style.text), width: 1.75 } } else { card_look(style) }
+    match one.shape {
+        .Plain => b.box(at, BoxLook { line: .Some(if one.depth < 2 { look.line ?? style.line } else { style.cluster_border }), ..look })
+        .Square => b.box(at, BoxLook { radius: 2.0, ..look })
+        .Rounded => b.box(at, BoxLook { radius: 12.0, ..look })
+        .Circle | .Cloud => b.box(at, BoxLook { radius: own.h / 2.0, ..look })
+        .Hexagon => {
+            b.reach(at)
+            let (left, right, cut) = (at.x, at.x + at.w, 12.0f32)
+            let around: Vec<mermaid.Pt> = [mermaid.Pt { x: left, y: middle.y }, mermaid.Pt { x: left + cut, y: at.y }, mermaid.Pt { x: right - cut, y: at.y }, mermaid.Pt { x: right, y: middle.y }, mermaid.Pt { x: right - cut, y: at.y + at.h }, mermaid.Pt { x: left + cut, y: at.y + at.h }]
+            b.outline(around, look.fill, Pen { color: look.line ?? style.line, width: look.width, layer: 2 })
+        }
+    }
+    b.write(own.words, at.x, middle.y - own.words.h() / 2.0, own.w, .Center, style.text)
+    b.link(one.name.lead, at)
+}

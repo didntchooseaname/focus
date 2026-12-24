@@ -1,0 +1,111 @@
+namespace focus.md
+
+priv fn font_file(name: str, features: Vec<str>) -> FontFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    FontFile { family: name.clone(), features: features.clone(), bytes: std.sys.Fs.read("focus/md/export/pdf/fixtures/$name.ttf")? }
+}
+
+priv fn glyphs_of(font: PdfFont, text: str, side: Direction) -> str {
+    let units = font.units
+    let out = ""
+    for g in shaped(font, text, Span { start: 0, end: text.len() }, side) {
+        if !out.is_empty() { out.push("|") }
+        let (right, up) = (std.f32.round(g.right * units).to_i64(), std.f32.round(g.up * units).to_i64())
+        out.push("${g.glyph}")
+        if right != 0 || up != 0 { out.push("@$right,$up") }
+        out.push("+${std.f32.round(g.advance * units).to_i64()}")
+    }
+    out
+}
+
+priv fn glyphs_in(name: str, features: Vec<str>, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = font_file(name, features)?
+    let .Some(font) = pdf_font(file) else { return "no font" }
+    glyphs_of(font, text, if name == "arabic" { .Rtl } else { .Ltr })
+}
+
+test "letters are kerned when the font may kern them" {
+    provide { std.sys.Host } {
+        assert glyphs_in("latin", ["kern"], "AVTo")? == "1+1273|6+1413|5+1162|24+1228"
+        assert glyphs_in("latin", [], "AVTo")? == "1+1413|6+1413|5+1322|24+1228"
+    }
+}
+
+test "a sign looks at the letters around it" {
+    provide { std.sys.Host } {
+        assert glyphs_in("latin", ["calt"], "(a)")? == "42+747|8+1150|43+747"
+        assert glyphs_in("latin", ["calt"], "(A)")? == "48+747|1+1413|49+747"
+        assert glyphs_in("latin", ["calt"], "1:2")? == "32+833|62+590|33+1249"
+        assert glyphs_in("latin", ["calt"], "(x) (A)")? == "42+747|27+1118|43+747|71+576|48+747|1+1413|43+747"
+        assert glyphs_in("latin", ["calt"], "a->b")? == "8+1150|76+1954|14+1254"
+        assert glyphs_in("latin", ["cv11"], "ab")? == "11+1254|14+1254"
+    }
+}
+
+test "marks stand on their letter, and on each other" {
+    provide { std.sys.Host } { assert glyphs_in("latin", [], "x\u{301}\u{303}")? == "27+1118|69@-806,0+0|70@-1076,440+0" }
+}
+
+test "arabic letters take the form of their place" {
+    provide { std.sys.Host } {
+        assert glyphs_in("arabic", [], "السلام")? == "32+484|5+379|29+220|16+850|30+260|2+238"
+        assert glyphs_in("arabic", [], "بـ ب")? == "56@410,-23+0|8+993|1+260|0+600|56@31,-3+0|12+269"
+    }
+}
+
+test "arabic vowels stand on their letters, also when these are joined in one" {
+    provide { std.sys.Host } {
+        assert glyphs_in("arabic", [], "بِسْمِ")? == "66@139,0+0|35+562|65@301,-126+0|16+850|66@-35,-191+0|56@31,-3+0|12+269"
+        assert glyphs_in("arabic", [], "سلَا")? == "5+379|62@-119,256+0|29+220|17+784"
+        let named = "66@111,0+0|39+486|62@-35,456+0|60@-27,256+0|28+300|30+260|55@-73,126+0|6+235"
+        assert glyphs_in("arabic", [], "ٱلل\u{64e}\u{651}هِ")? == named
+        assert glyphs_in("arabic", [], "ٱلل\u{651}\u{64e}هِ")? == named
+    }
+}
+
+test "a bracket that is read from the right faces the other way" {
+    provide { std.sys.Host } {
+        let file = font_file("latin", [])?
+        let glyphs = if pdf_font(file) is .Some(font) { glyphs_of(font, "(a]", .Rtl) } else { "" }
+        assert glyphs == "44+747|8+1150|43+747"
+    }
+}
+
+test "each glyph knows the bytes of its letters" {
+    provide { std.sys.Host } {
+        let file = font_file("arabic", [])?
+        let text = "سلَا"
+        let places = ""
+        if pdf_font(file) is .Some(font) {
+            for g in shaped(font, text, Span { start: 0, end: text.len() }, .Rtl) { places.push("${g.from}-${g.to} ") }
+        }
+        assert places == "6-8 4-6 2-4 0-2 "
+    }
+}
+
+test "a character without a form takes no place" {
+    provide { std.sys.Host } { assert glyphs_in("latin", [], "a\u{200b}b")?.contains("+0|") }
+}
+
+test "a file that is no font is none" {
+    let short = FontFile { family: "x", bytes: [0, 1, 0, 0, 0, 9] }
+    assert pdf_font(short) is .None
+    let empty = FontFile { family: "x", bytes: [] }
+    assert pdf_font(empty) is .None
+}
+
+test "a damaged font never stops the reader" {
+    provide { std.sys.Host } {
+        for name in ["latin", "arabic"] {
+            let whole = font_file(name, ["calt", "kern", "liga"])?
+            let text = if name == "latin" { "AVTo (x)[1]{A}a->b 1:2 x\u{301}\u{303}" } else { "بِسْمِ ٱللَّهِ سلَا" }
+            verify.property(verify.TrialOptions { trials: 100, seed: 7 }) { tape =>
+                let bytes = whole.bytes.clone()
+                for _ in 0..1 + tape.pick(6) { bytes[tape.pick(bytes.len())] = tape.pick(256).to_u8() }
+                let file = FontFile { family: "x", features: whole.features.clone(), bytes: move bytes }
+                let .Some(font) = pdf_font(file) else { return true }
+                let glyphs = shaped(font, text, Span { start: 0, end: text.len() }, if name == "latin" { .Ltr } else { .Rtl })
+                glyphs.all({ g => g.from < g.to && g.to.to_u64() <= text.len() && font.outline_of(g.glyph.to_u64()).end <= file.bytes.len() })
+            }
+        }
+    }
+}

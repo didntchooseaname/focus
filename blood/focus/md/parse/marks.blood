@@ -1,0 +1,248 @@
+namespace focus.md
+
+priv fn source_text(inline: Inline) -> Option<Place> {
+    if inline.kind is .Text(.Source(at)) { .Some(at) } else { .None }
+}
+
+priv fn text_at(at: Place) -> Inline { Inline { place: at, kind: .Text(.Source(at)) } }
+
+pub fn Builder.close_words(mut b: Builder, text: view str, from: u64) -> Inlines {
+    b.read_marks(text, from)
+    b.store.close_inlines(mut b.inlines, from)
+}
+
+pub fn Builder.close_plain(mut b: Builder, text: view str, from: u64, none: u64) -> Words {
+    let count = b.inlines.len() - from
+    if count == 0 { return .Source(place(none, none)) }
+    if count == 1 && b.inlines[from].kind is .Text(words) {
+        b.inlines.truncate(from)
+        return words
+    }
+    let plain = ""
+    b.store.part(text).push_plain_of(b.inlines[from..], mut plain)
+    b.inlines.truncate(from)
+    b.store.keep(move plain)
+}
+
+pub fn Builder.read_marks(mut b: Builder, text: view str, from: u64) {
+    let count = b.inlines.len()
+    if count == from { return }
+    let found = sought(text, Span { start: b.inlines[from].place.start.to_u64(), end: b.inlines[count - 1].place.end.to_u64() })
+    if (found.addresses || found.tags) && !b.is_in_link() { b.expand_texts(text, from) }
+    if found.highlights { b.mark_highlights(text, from) }
+}
+
+priv fn Builder.is_in_link(b: Builder) -> bool {
+    b.frames.any({ f => f.kind is .Link(_) || f.kind is .Html(tag) && tag.mark == .Link })
+}
+
+@derive(Copy)
+priv struct Sought { priv addresses: bool, priv tags: bool, priv highlights: bool }
+
+priv fn sought(text: str, span: Span) -> Sought {
+    let end = std.num.max(span.start, span.end)
+    Sought {
+        tags: text.find_byte_in(span.start, end, '#') < end
+        highlights: text.find_sub_in(span.start, end, "==") is .Some(_)
+        addresses: text.find_sub_in(span.start, end, "http") is .Some(_)
+    }
+}
+
+priv fn is_break(inline: Inline) -> bool { inline.kind is .SoftBreak | .HardBreak }
+
+priv fn Builder.expand_texts(mut b: Builder, text: view str, from: u64) {
+    b.spare.clear()
+    for i in from..b.inlines.len() {
+        let inline = b.inlines[i]
+        if source_text(inline) is .Some(at) {
+            let count = b.spare.len()
+            let opens_line = count == 0 || is_break(b.spare[count - 1])
+            b.split_text(text, at.span(), opens_line)
+        } else {
+            b.spare.push(inline)
+        }
+    }
+    b.take_spare(from)
+}
+
+pub fn Builder.take_spare(mut b: Builder, from: u64) {
+    b.inlines.truncate(from)
+    b.inlines.append_copy(b.spare)
+}
+
+priv fn Builder.split_text(mut b: Builder, text: view str, whole: Span, opens_line: bool) {
+    let written: view str = text[whole.start..whole.end]
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < written.len() {
+        let mark = written.byte(at)
+        let end: Option<u64> = if mark == '#' && opens_tag(written, at, opens_line && !is_escaped(text, whole.start)) {
+            tag_end(written, at)
+        } else if mark == 'h' && (at == 0 || !is_word(char_before(written, at))) {
+            address_text_end(written, at)
+        } else {
+            .None
+        }
+        let .Some(to) = end else {
+            at += 1
+            continue
+        }
+        if kept < at { b.spare.push(text_at(place(whole.start + kept, whole.start + at))) }
+        let there = place(whole.start + at, whole.start + to)
+        let kind: Inline.Kind = if mark == '#' {
+            .Tag(.Source(Place { start: there.start + 1, end: there.end }))
+        } else {
+            .Link { form: .Auto, target: .Source(there), inside: b.store.one_text(there) }
+        }
+        b.spare.push(Inline { place: there, kind })
+        kept = to
+        at = to
+    }
+    if kept < written.len() { b.spare.push(text_at(place(whole.start + kept, whole.end))) }
+}
+
+priv fn is_escaped(text: str, at: u64) -> bool { (at - text.rskip_bytes(at) { b => b == '\\' }) % 2 == 1 }
+
+pub fn Builder.split_block_id(mut b: Builder, text: view str, from: u64) {
+    let count = b.inlines.len()
+    if count == from { return }
+    let .Some(at) = source_text(b.inlines[count - 1]) else { return }
+    let span = at.span()
+    let written: view str = text[span.start..span.end]
+    let .Some(id) = block_id_in(written) else { return }
+    if (id.start == 0 && count - 1 > from && !is_break(b.inlines[count - 2])) || is_escaped(text, span.start + id.start) { return }
+    b.inlines.truncate(count - 1)
+    let kept = tail(written[..id.start])
+    if kept > 0 { b.inlines.push(text_at(place(span.start, span.start + kept))) }
+    let word: Words = .Source(place(span.start + id.start + 1, span.start + id.end))
+    b.inlines.push(Inline { place: place(span.start + id.start, span.start + id.end), kind: .BlockId(word) })
+}
+
+priv fn block_id_in(text: str) -> Option<Span> {
+    let end = tail(text)
+    let start = text.rskip_bytes(end) { b => std.text.is_ascii_alnum(b) || b == '-' }
+    if start == end || start == 0 || text.byte(start - 1) != '^' { return .None }
+    let mark = start - 1
+    if mark > 0 && !is_space(char_before(text, mark)) { return .None }
+    .Some(Span { start: mark, end })
+}
+
+priv fn opens_tag(text: str, at: u64, at_start: bool) -> bool {
+    if at == 0 { return at_start }
+    let before = char_before(text, at)
+    is_space(before) || before == '('
+}
+
+priv fn tag_end(text: str, from: u64) -> Option<u64> {
+    let at = from + 1
+    while at < text.len() {
+        let c = text.decode_char(at)
+        if !is_word(c.c) && c.c != '_' && c.c != '-' && c.c != '/' { break }
+        at += c.len
+    }
+    let end = std.num.max(from + 1, text[..at].rskip_bytes(at) { b => b == '/' })
+    let digits = text.skip_bytes(from + 1) { b => std.text.is_ascii_digit(b) }
+    if digits >= end { .None } else { .Some(end) }
+}
+
+priv fn address_text_end(text: str, from: u64) -> Option<u64> {
+    let host = if text.matches_at(from, "https://") { from + 8 } else if text.matches_at(from, "http://") { from + 7 } else { return .None }
+    let end = host
+    let round = Pairs { open: 0, close: 0 }
+    let square = Pairs { open: 0, close: 0 }
+    while end < text.len() {
+        let c = text.decode_char(end)
+        if is_space(c.c) || c.c == '<' || c.c == '>' || c.c == '"' || c.c == '`' { break }
+        match c.c {
+            '(' => round.open += 1
+            ')' => round.close += 1
+            '[' => square.open += 1
+            ']' => square.close += 1
+            _ => {}
+        }
+        end += c.len
+    }
+    while end > host {
+        match text.byte(end - 1) {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' => {}
+            ')' if round.close > round.open => round.close -= 1
+            ']' if square.close > square.open => square.close -= 1
+            _ => break
+        }
+        end -= 1
+    }
+    if end > host { .Some(end) } else { .None }
+}
+
+@derive(Copy)
+priv struct Pairs { priv open: u64, priv close: u64 }
+
+@derive(Copy)
+priv struct Mark { priv inline: u64, priv at: u64 }
+
+priv fn Builder.mark_highlights(mut b: Builder, text: view str, first: u64) {
+    b.spare.clear()
+    let from = Mark { inline: first, at: 0 }
+    while b.opening_mark(text, from) is .Some(open) {
+        let inside = Mark { inline: open.inline, at: open.at + 2 }
+        let .Some(close) = b.closing_mark(text, inside) else { break }
+        b.copy_between(from, open)
+        let inner = b.spare.len()
+        b.copy_between(inside, close)
+        let words = b.store.close_inlines(mut b.spare, inner)
+        let start = b.inlines[open.inline].place.start.to_u64() + open.at
+        let end = b.inlines[close.inline].place.start.to_u64() + close.at + 2
+        b.spare.push(Inline { place: place(start, end), kind: .Highlight(words) })
+        from = Mark { inline: close.inline, at: close.at + 2 }
+    }
+    b.copy_between(from, Mark { inline: b.inlines.len(), at: 0 })
+    b.take_spare(first)
+}
+
+priv fn Builder.copy_between(mut b: Builder, from: Mark, to: Mark) {
+    for i in from.inline..std.num.min(to.inline + 1, b.inlines.len()) {
+        let inline = b.inlines[i]
+        let start = if i == from.inline { from.at } else { 0 }
+        if start == 0 && i < to.inline {
+            b.spare.push(inline)
+            continue
+        }
+        let there = inline.place.span()
+        let end = if i == to.inline { there.start + to.at } else { there.end }
+        if there.start + start < end { b.spare.push(text_at(place(there.start + start, end))) }
+    }
+}
+
+priv fn Builder.opening_mark(b: Builder, text: view str, from: Mark) -> Option<Mark> {
+    for i in from.inline..b.inlines.len() {
+        let .Some(there) = source_text(b.inlines[i]) else { continue }
+        let span = there.span()
+        let at = span.start + if i == from.inline { from.at } else { 0 }
+        while text.find_sub_in(at, span.end, "==") is .Some(mark) {
+            at = mark + 2
+            let opens = if at == span.end { i + 1 < b.inlines.len() } else {
+                let after = text.decode_char(at).c
+                !is_space(after) && after != '='
+            }
+            if opens && !(mark == span.start && is_escaped(text, mark)) { return .Some(Mark { inline: i, at: mark - span.start }) }
+        }
+    }
+    .None
+}
+
+priv fn Builder.closing_mark(b: Builder, text: view str, from: Mark) -> Option<Mark> {
+    for i in from.inline..b.inlines.len() {
+        let .Some(there) = source_text(b.inlines[i]) else { continue }
+        let span = there.span()
+        let at = span.start + if i == from.inline { from.at } else { 0 }
+        while text.find_sub_in(at, span.end, "==") is .Some(mark) {
+            at = mark + 2
+            let closes = if mark == span.start { i > from.inline && !is_escaped(text, mark) } else {
+                let before = char_before(text, mark)
+                !is_space(before) && before != '='
+            }
+            if closes { return .Some(Mark { inline: i, at: mark - span.start }) }
+        }
+    }
+    .None
+}

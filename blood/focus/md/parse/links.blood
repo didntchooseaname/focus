@@ -1,0 +1,99 @@
+namespace focus.md
+
+priv const IMAGE_EXTENSIONS: [str; 11] = ["png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "avif", "ico", "tif", "tiff"]
+
+priv fn is_image_target(target: str) -> bool {
+    let end = target.skip_bytes(0) { b => b != '#' && b != '^' }
+    let from = target[..end].rskip_bytes(end) { b => b != '.' }
+    if from == 0 { return false }
+    for extension in IMAGE_EXTENSIONS { if target[from..end].eq_ignore_ascii_case(extension) { return true } }
+    false
+}
+
+priv fn anchor_in(target: str) -> Option<Span> {
+    let hash = target.find_byte_in(0, target.len(), '#')
+    if hash < target.len() { return .Some(Span { start: hash, end: hash + 1 }) }
+    let block = target.find_byte_in(0, target.len(), '^')
+    if block > 0 && block < target.len() { .Some(Span { start: block, end: block }) } else { .None }
+}
+
+@derive(Copy)
+pub struct Target { pub note: view str, pub anchor: Option<view str> }
+
+pub fn split_target(target: view str) -> Target from { target } {
+    if target.contains("://") || target.starts_with("mailto:") { return Target { note: target, anchor: .None } }
+    let .Some(mark) = anchor_in(target) else { return Target { note: target, anchor: .None } }
+    let anchor: Option<view str> = if mark.end < target.len() { .Some(target[mark.end..]) } else { .None }
+    Target { note: target[..mark.start], anchor }
+}
+
+pub fn Builder.close_link(mut b: Builder, text: view str, to: LinkTo, frame: Frame) {
+    let form: LinkForm = match to.form { .Wiki(_) => .Wiki, .Auto => .Auto, .Markdown => .Markdown }
+    if to.form is .Wiki(false) && to.target is .Source(at) {
+        b.inlines.truncate(frame.inlines())
+        b.add_target_text(text, at)
+    } else {
+        b.read_marks(text, frame.inlines())
+    }
+    let inside = b.store.close_inlines(mut b.inlines, frame.inlines())
+    b.frames.truncate(b.top())
+    b.add(.Link { form, target: to.target, inside }, frame.span())
+}
+
+priv fn Builder.add_target_text(mut b: Builder, text: view str, at: Place) {
+    let span = at.span()
+    let .Some(mark) = anchor_in(text[span.start..span.end]) else {
+        b.inlines.push(text_at(at))
+        return
+    }
+    let note = place(span.start, span.start + mark.start)
+    let anchor = place(span.start + mark.end, span.end)
+    if !note.is_empty() { b.inlines.push(text_at(note)) }
+    if !note.is_empty() && !anchor.is_empty() {
+        let between = b.store.keep(" > ")
+        b.inlines.push(Inline { place: Place { start: note.end, end: anchor.start }, kind: .Text(between) })
+    }
+    if !anchor.is_empty() { b.inlines.push(text_at(anchor)) }
+}
+
+pub fn Builder.close_image(mut b: Builder, text: view str, to: LinkTo, frame: Frame) {
+    let is_image = !(to.form is .Wiki(_)) || is_image_target(b.store.part(text).words(to.target))
+    if to.form is .Wiki(false) && to.target is .Source(at) {
+        b.inlines.truncate(frame.inlines())
+        if is_image { b.add(.Image(Image { target: to.target, alt: to.target }), frame.span()) } else {
+            let inside = b.store.one_text(at)
+            b.add(.Link { form: .Embed, target: to.target, inside }, frame.span())
+        }
+        return
+    }
+    if !is_image {
+        let inside = b.close_words(text, frame.inlines())
+        b.add(.Link { form: .Embed, target: to.target, inside }, frame.span())
+        return
+    }
+    let words = b.close_plain(text, frame.inlines(), frame.span().start)
+    let size = image_size(b.store.part(text).words(words))
+    let alt = b.store.cut(words, 0, size.alt)
+    if size.alt == 0 && to.form is .Wiki(_) { alt = to.target }
+    b.add(.Image(Image { target: to.target, alt, width: size.width, height: size.height }), frame.span())
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageSize { pub alt: u64, pub width: Option<u16>, pub height: Option<u16> }
+
+pub fn image_size(words: str) -> ImageSize {
+    let none = ImageSize { alt: words.len(), width: .None, height: .None }
+    let bar = words.rskip_bytes(words.len()) { b => b != '|' }
+    let sized = bar > 0 || (words.skip_bytes(0) { b => std.text.is_ascii_digit(b) || b == 'x' }) == words.len()
+    if !sized { return none }
+    let cross = words.find_byte_in(bar, words.len(), 'x')
+    let width = pixels(words[bar..cross])
+    if width is .None { return none }
+    let height: Option<u16> = if cross < words.len() { pixels(words[cross + 1..]) } else { .None }
+    ImageSize { alt: if bar > 0 { bar - 1 } else { 0 }, width, height }
+}
+
+priv fn pixels(text: view str) -> Option<u16> {
+    let number = std.num.parse_u32(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(std.num.min(number, 65_535).to_u16())
+}

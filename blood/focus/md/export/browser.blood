@@ -1,0 +1,135 @@
+namespace focus.md
+
+pub struct Browser { pub program: str, pub environment: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum PdfEngine {
+    Auto
+    Browser
+    Native
+}
+
+@derive(Copy, Eq, Show)
+pub enum PdfPrinter { Browser, Native }
+
+pub struct PrintedNote {
+    pub by: PdfPrinter
+    pub bytes: Vec<u8>
+    pub refused: Option<PrintError> = .None
+    pub left_out: Vec<LeftOut>
+}
+
+@derive(Eq, Show)
+pub enum PrintError {
+    NoBrowser
+    Slow { seconds: u64 }
+    NoFile { said: str }
+    System(std.sys.IoError)
+}
+
+priv const BROWSERS: [str; 4] = ["chromium", "google-chrome-stable", "chromium-browser", "brave"]
+
+priv const KNOWN_TO_BROWSER: [str; 13] = [
+    "PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LOCALE_ARCHIVE", "FONTCONFIG_FILE", "FONTCONFIG_PATH", "XDG_CONFIG_DIRS"
+    "XDG_DATA_DIRS", "XDG_RUNTIME_DIR", "LD_LIBRARY_PATH"
+]
+
+priv const PRINT_SECONDS: u64 = 120
+
+priv const PRIVATE_MODE: u32 = 0o700
+
+pub fn find_browser() -> Option<Browser> needs { std.sys.Env, std.sys.Fs } {
+    for name in BROWSERS {
+        let .Some(program) = std.sys.which(name, .BinaryOnly) else { continue }
+        let environment: Vec<str> = []
+        for key in KNOWN_TO_BROWSER { if std.sys.Env.var(key) is .Some(value) { environment.push("$key=$value") } }
+        return .Some(Browser { program, environment: move environment })
+    }
+    .None
+}
+
+pub fn choose_printer(engine: PdfEngine, browser: Option<Browser>) -> Option<PdfPrinter> {
+    match engine {
+        .Native => .Some(.Native)
+        .Auto => .Some(if browser is .Some(_) { .Browser } else { .Native })
+        .Browser => if browser is .Some(_) { .Some(.Browser) } else { .None }
+    }
+}
+
+pub fn print_note(file: NoteFile, options: HtmlOptions, engine: PdfEngine, browser: Option<Browser>, folder: str) -> PrintedNote
+    needs { Nearby, std.sys.Fs, std.sys.Process } fails { PdfError, PrintError }
+{
+    let .Some(printer) = choose_printer(engine, browser) else { fail PrintError.NoBrowser }
+    let refused: Option<PrintError> = .None
+    if printer == .Browser && browser is .Some(found) {
+        let page = export_html(file, options)
+        match (try print_page(found, page.file, folder)) {
+            .Ok(bytes) => return PrintedNote { by: .Browser, bytes, left_out: page.left_out.clone() }
+            .Err(problem) => if engine == .Browser { fail problem } else { refused = .Some(problem) }
+        }
+    }
+    let Exported { file: bytes, left_out } = export_pdf(file, options)?
+    PrintedNote { by: .Native, bytes: move bytes, refused, left_out: move left_out }
+}
+
+pub fn print_page(browser: Browser, page: str, folder: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { PrintError } {
+    let made = run_browser(browser, page, folder) catch {
+        problem => if problem.kind is .TimedOut { fail .Slow { seconds: PRINT_SECONDS } } else { fail .System(problem) }
+    }
+    match made {
+        .File(bytes) => bytes
+        .Said(line) => fail .NoFile { said: line.clone() }
+    }
+}
+
+priv enum Left { File(Vec<u8>), Said(str) }
+
+priv fn run_browser(browser: Browser, page: str, folder: str) -> Left needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (process, seed) = std.sys.Fs.temp_seed(folder)
+    let work = std.path.join(std.sys.Fs.resolve(folder)?, ".focus-print-$process-${std.u64.wrapping_add(seed, std.sync.next_unique_id())}")
+    std.sys.Fs.create_dir_mode(work, PRIVATE_MODE)?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let source = std.path.join(work, "page.html")
+    let made = std.path.join(work, "out.pdf")
+    std.sys.Fs.write(source, std.slice.to_vec(with_print_policy(page)))?
+    let command = std.sys.command(browser.program)
+    command.args = print_arguments(work, made, source)
+    command.env = .Some(browser.environment.clone())
+    command.stdout = .Null
+    command.timeout_ns = PRINT_SECONDS * 1_000_000_000
+    let said = std.sys.Process.run_status(command)?.stderr
+    if std.sys.Fs.exists(made)? { .File(std.sys.Fs.read(made)?) } else { .Said(last_line(said).to_owned()) }
+}
+
+priv fn print_arguments(work: str, made: str, source: str) -> Vec<str> {
+    [
+        "--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--hide-scrollbars", "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=<-loopback>"
+        "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-background-networking"
+        "--disable-breakpad", "--no-first-run", "--no-default-browser-check", "--user-data-dir=$work/profile", "--print-to-pdf=$made", file_address(source)
+    ]
+}
+
+priv const PRINT_POLICY: str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\">"
+
+priv fn with_print_policy(page: str) -> str {
+    let at = after_tag(page, "head") ?? after_tag(page, "html") ?? 0
+    "${page[..at]}$PRINT_POLICY${page[at..]}"
+}
+
+priv fn after_tag(page: str, name: str) -> Option<u64> {
+    for piece in html_pieces(page) { if piece.token is .Open { name: found, .. } && tag_name(page, found) == name { return .Some(piece.span.end) } }
+    .None
+}
+
+priv fn file_address(path: str) -> str {
+    let out = "file://"
+    let bytes: [u8] = path
+    for b in bytes { if std.text.is_ascii_alnum(b) || b is '/' | '-' | '_' | '.' | '~' { out.push_scalar(b.to_u32()) } else { out.push("%${std.enc.hex_str([b])}") } }
+    out
+}
+
+priv fn last_line(text: view str) -> view str from { text } {
+    let whole = trimmed(text)
+    let from = whole.rskip_bytes(whole.len()) { b => b != '\n' }
+    whole[from..]
+}

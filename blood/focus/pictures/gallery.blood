@@ -1,0 +1,177 @@
+namespace focus.pictures
+
+@derive(Eq, Hash, Show)
+pub enum Source {
+    File { root: str, path: str }
+    Address(str)
+}
+
+impl std.SipHash for Source {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(match x { .File { path, .. } => path, .Address(url) => url }) }
+}
+
+@derive(Eq, Show)
+pub struct Want {
+    pub source: Source
+    pub w: u32
+    pub h: u32
+    pub quarter: Quarter = .Upright
+    pub seat: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quarter {
+    Upright
+    Right
+    UpsideDown
+    Left
+}
+
+pub fn Quarter.next(q: Quarter) -> Quarter { match q { .Upright => .Right, .Right => .UpsideDown, .UpsideDown => .Left, .Left => .Upright } }
+
+pub fn Quarter.previous(q: Quarter) -> Quarter { q.next().next().next() }
+
+pub fn Quarter.is_sideways(q: Quarter) -> bool { q is .Right | .Left }
+
+pub enum News {
+    Size { source: Source, w: u32, h: u32, seat: u32 }
+    Pixels { source: Source, w: u32, h: u32, rgba: Vec<u8>, quarter: Quarter, seat: u32, nature: Nature = .Still }
+    Refused { source: Source, why: Refusal, seat: u32 }
+    Copied { source: Source, png: Result<Vec<u8>, Refusal> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Nature { Still, Moving }
+
+@derive(Eq, Show)
+pub enum Refusal {
+    NotFound
+    Outside
+    NotAFile
+    TooLarge { most: u64 }
+    TooManyPixels { w: u32, h: u32 }
+    UnknownFormat
+    Damaged
+    NotHttps
+    NotPublic
+    NoServer
+    TooManyLeads
+    Status(u16)
+    Unreached(focus.http.Failure)
+    System(std.sys.IoError)
+}
+
+pub fn is_picture(path: str) -> bool { NAMES.any { name => path.len() > name.len() && std.text.ascii_lower_str(path).ends_with(name) } }
+
+priv const NAMES: [str; 10] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".tif", ".tiff", ".ico"]
+
+pub struct Gallery {
+    priv desk: std.sync.Mutex<Desk>
+    priv shelf: std.sync.Mutex<Shelf>
+    priv large: std.sync.Mutex<u64>
+    priv measures: std.sync.Channel<u8>
+    priv paints: std.sync.Channel<u8>
+    priv fetches: std.sync.Channel<u8>
+    priv cues: std.sync.Channel<u8>
+    priv news: std.sync.Channel<News>
+    priv bell: focus.wire.Bell
+    priv faces: str
+}
+
+pub fn Gallery.new(faces: str = "") -> Gallery needs { std.os.Libc, std.sys.ProcSys, std.sys.Random } fails { std.os.Errno } {
+    let key = std.crypto.SipKey.random()?
+    Gallery {
+        bell: focus.wire.Bell.new()?, faces: faces.clone()
+        desk: std.sync.Mutex.new(Desk { key, held: std.SecureMap.with_key(key) }), shelf: std.sync.Mutex.new(Shelf {}), large: std.sync.Mutex.new(0)
+        measures: std.sync.Channel.new(0), paints: std.sync.Channel.new(0), fetches: std.sync.Channel.new(0), cues: std.sync.Channel.new(0), news: std.sync.Channel.new(0)
+    }
+}
+
+pub fn Gallery.release(move g: Gallery) needs { std.os.Libc } {
+    let Gallery { desk, shelf, large, measures, paints, fetches, cues, news, bell, .. } = move g
+    measures.close_drain { move _ => }
+    paints.close_drain { move _ => }
+    fetches.close_drain { move _ => }
+    cues.close_drain { move _ => }
+    news.close_drain { move _ => }
+    let Desk { downloads, .. } = desk.into_inner()
+    for download in move downloads { end_wait(download.stop) }
+    let _ = shelf.into_inner()
+    let _ = large.into_inner()
+    bell.close()
+}
+
+pub fn Gallery.descriptor(g: Gallery) -> i32 { g.bell.descriptor() }
+
+pub fn Gallery.news(g: Gallery) -> Vec<News> needs { std.os.Libc } {
+    g.bell.answer()
+    let all: Vec<News> = []
+    let _ = g.news.drain(mut all)
+    if !all.is_empty() {
+        g.desk.with { mut desk =>
+            desk.unheard.clear()
+            all.retain { told => if ask_of(told) is .Some(ask) { desk.held.contains(ask) } else { true } }
+        }
+    }
+    all
+}
+
+pub fn Gallery.measure(g: Gallery, source: Source, seat: u32 = 0) {
+    let is_new = g.desk.with { mut desk => ask_size(mut desk, Ask { source: source.clone(), seat }) }
+    if is_new { let _ = if source is .File { .. } { g.measures.try_send(0) } else { g.fetches.try_send(0) } }
+}
+
+pub fn Gallery.want(g: Gallery, want: Want) {
+    if g.desk.with({ mut desk => ask_film(mut desk, want) }) {
+        let _ = g.cues.try_send(0)
+        return
+    }
+    let is_new = g.desk.with { mut desk => ask_pixels(mut desk, want) }
+    if want.source is .File { .. } { g.measure(want.source, want.seat) }
+    if is_new { let _ = if want.source is .File { .. } { g.paints.try_send(0) } else { g.fetches.try_send(0) } }
+}
+
+pub fn Gallery.copy_png(g: Gallery, source: Source) {
+    g.desk.with { mut desk => desk.copies.push(source.clone()) }
+    let _ = g.paints.try_send(0)
+}
+
+pub fn Gallery.keep(g: Gallery, sources: Vec<Source>, seat: u32 = 0) {
+    let left = g.desk.with { mut desk => hold_only(mut desk, sources, seat) }
+    for download in move left { end_wait(download.stop) }
+}
+
+pub fn Gallery.play(g: Gallery, wants: Vec<Want>, seat: u32 = 0) {
+    g.desk.with { mut desk => set_plays(mut desk, wants, seat) }
+    let _ = g.cues.try_send(0)
+}
+
+pub fn Gallery.set_motion(g: Gallery, motion: Motion) {
+    g.desk.with { mut desk => desk.motion = motion }
+    let _ = g.cues.try_send(0)
+}
+
+pub fn Gallery.serve(g: Gallery) needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, focus.http.Http } {
+    scope {
+        let measuring = fork { measure_files(g) }
+        let painting = fork { paint_files(g) }
+        let fetching = fork { fetch_addresses(g) }
+        let more = fork { fetch_addresses(g) }
+        let playing = fork { play_films(g) }
+        paint_files(g)
+        measuring.join_ok()
+        painting.join_ok()
+        fetching.join_ok()
+        more.join_ok()
+        playing.join_ok()
+    }
+}
+
+pub fn Gallery.close(g: Gallery) {
+    g.measures.close()
+    g.paints.close()
+    g.fetches.close()
+    g.cues.close()
+    let left = g.desk.with { mut desk => hold_nothing(mut desk) }
+    for download in move left { end_wait(download.stop) }
+}

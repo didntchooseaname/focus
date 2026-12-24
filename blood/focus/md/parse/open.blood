@@ -1,0 +1,151 @@
+namespace focus.md
+
+pub fn Builder.open(mut b: Builder, mut reader: Reader, text: view str, tag: Tag, span: Span) {
+    let is_block = !(tag is .Emphasis | .Strong | .Strike | .Link(_) | .Image(_) | .Row | .Cell)
+    if is_block {
+        b.unwrap_html()
+        if !(tag is .Item) { b.flush_loose(text) }
+    }
+    let top = b.top()
+    if tag is .Paragraph && top > 0 && b.frames[top].kind is .Item { b.frames[top - 1].spaced = true }
+    if tag is .Code(_) | .HtmlBlock | .Metadata { b.gathered = Gathered.new() }
+    let kind = b.frame_of(mut reader, text, tag)
+    b.frames.push(Frame.new(kind, span, b.blocks.len(), b.inlines.len()))
+}
+
+priv fn Builder.frame_of(mut b: Builder, mut reader: Reader, text: view str, tag: Tag) -> Frame.Kind {
+    let deep = b.frames.len() > DEEPEST
+    if deep && tag is .Quote | .List { .. } { return .DeepBlock }
+    if b.frames[b.top()].kind is .DeepBlock && tag is .Item { return .DeepBlock }
+    if deep && tag is .Emphasis | .Strong | .Strike | .Link(_) { return .DeepInline }
+    match tag {
+        .Paragraph => .Paragraph
+        .Heading { level } => .Heading { level }
+        .Quote => .Quote
+        .Code { info: .Some(info) } => {
+            let words = b.taken(mut reader, info)
+            .Code { language: b.language(text, words) }
+        }
+        .Code { info: .None } => .Code { language: .Source(place(0, 0)) }
+        .HtmlBlock => .HtmlBlock
+        .List { first } => .List { first }
+        .Item => .Item
+        .Footnote { label } => .Footnote { label: b.taken(mut reader, label) }
+        .Metadata => .Metadata
+        .Table(columns) => .Table(columns)
+        .Row => .Row
+        .Cell => .Cell
+        .Emphasis => .Emphasis
+        .Strong => .Strong
+        .Strike => .Strike
+        .Link(to) => .Link(b.link_target(mut reader, text, to))
+        .Image(to) => .Image(b.link_target(mut reader, text, to))
+    }
+}
+
+priv fn Builder.language(mut b: Builder, text: view str, info: Words) -> Words {
+    let written: view str = b.store.part(text).words(info)
+    let from = lead(written)
+    let to = word_end(written, from)
+    let name = std.text.lower(written[from..to])
+    if written[from..to] == name { b.store.cut(info, from, to) } else { b.store.keep(move name) }
+}
+
+priv fn Builder.link_target(mut b: Builder, mut reader: Reader, text: view str, to: LinkTo) -> LinkTo {
+    let target = b.taken(mut reader, to.target)
+    if to.form is .Wiki(true) && target is .Source(at) && at.end > at.start && text.byte(at.end.to_u64() - 1) == '\\' {
+        target = .Source(Place { start: at.start, end: at.end - 1 })
+    }
+    LinkTo { form: to.form, target }
+}
+
+pub fn Builder.add_tag(mut b: Builder, text: view str, raw: Words, span: Span) {
+    let html = b.store.part(text).words(raw).to_owned()
+    if html.starts_with("<!--") { return }
+    if !is_known_tag(html) {
+        if raw is .Source(_) { b.add_source(text, span) } else { b.add(.Text(raw), span) }
+        return
+    }
+    let at: Option<u64> = if raw is .Source(there) { .Some(there.start.to_u64()) } else { .None }
+    let .Tag { token, .. } = read_tag(html, 0) else {
+        b.add(.Html(raw), span)
+        return
+    }
+    match token {
+        .Open { name, closed } => {
+            if is_word_at(html, name, "br") {
+                b.add(.HardBreak, span)
+            } else if is_word_at(html, name, "img") && b.image_of(html, at, name) is .Some(image) {
+                b.add(.Image(image), span)
+            } else if !closed && b.frames.len() <= DEEPEST && b.tag_mark(html, at, name) is .Some((mark, target)) {
+                b.frames.push(Frame.new(.Html(OpenTag { mark, raw, target }), span, b.blocks.len(), b.inlines.len()))
+            } else {
+                b.add(.Html(raw), span)
+            }
+        }
+        .Close { name } => {
+            if b.frames[b.top()].kind is .Html(open) && mark_named(tag_name(html, name)) == .Some(open.mark) { b.close_html(text, span) }
+            else { b.add(.Html(raw), span) }
+        }
+        .Text | .Comment => b.add(.Html(raw), span)
+    }
+}
+
+priv fn mark_named(name: str) -> Option<TagMark> {
+    match name {
+        "em" | "i" => .Some(.Emphasis)
+        "strong" | "b" => .Some(.Strong)
+        "mark" => .Some(.Highlight)
+        "del" | "s" | "strike" => .Some(.Strike)
+        "code" => .Some(.Code)
+        "a" => .Some(.Link)
+        _ => .None
+    }
+}
+
+priv fn Builder.tag_mark(mut b: Builder, html: view str, at: Option<u64>, name: Place) -> Option<(TagMark, Words)> {
+    let mark = mark_named(tag_name(html, name))?
+    if mark != .Link { return .Some((mark, .Source(place(0, 0)))) }
+    let href = attribute(html, name, "href")?
+    if href.is_empty() { return .None }
+    .Some((mark, b.value(html, at, href)))
+}
+
+pub fn Builder.value(mut b: Builder, html: view str, at: Option<u64>, value: Place) -> Words {
+    let span = value.span()
+    let written: view str = html[span.start..span.end]
+    if at is .Some(from) && !written.contains("&") { return .Source(place(from + span.start, from + span.end)) }
+    b.store.keep(value_said(written))
+}
+
+priv fn Builder.close_html(mut b: Builder, text: view str, end: Span) {
+    let frame = b.frames[b.top()]
+    let .Html(tag) = frame.kind else { return }
+    let span = Span { start: frame.span().start, end: end.end }
+    let kind: Inline.Kind = match tag.mark {
+        .Emphasis => .Emphasis(b.close_words(text, frame.inlines()))
+        .Strong => .Strong(b.close_words(text, frame.inlines()))
+        .Highlight => .Highlight(b.close_words(text, frame.inlines()))
+        .Strike => .Strike(b.close_words(text, frame.inlines()))
+        .Code => .Code(b.close_plain(text, frame.inlines(), frame.span().end))
+        .Link => .Link { form: .Markdown, target: tag.target, inside: b.close_words(text, frame.inlines()) }
+    }
+    b.frames.truncate(b.top())
+    b.add(kind, span)
+}
+
+pub fn Builder.unwrap_html(mut b: Builder) {
+    while b.frames[b.top()].kind is .Html(tag) {
+        let frame = b.frames[b.top()]
+        b.frames.truncate(b.top())
+        b.inlines.insert(frame.inlines(), Inline { place: place(frame.span().start, frame.span().end), kind: .Html(tag.raw) }) ?? ()
+    }
+}
+
+priv const KNOWN_TAGS: str = " a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption center cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hr html i iframe img input ins kbd label legend li link main map mark marquee menu meta meter nav noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp script section select small source span strike strong style sub summary sup svg table tbody td template textarea tfoot th thead time title tr track tt u ul var video wbr xmp "
+
+priv fn is_known_tag(tag: str) -> bool {
+    let from = tag.skip_bytes(tag.skip_bytes(0) { b => b == '<' }) { b => b == '/' }
+    let end = tag.skip_bytes(from) { b => std.text.is_ascii_alnum(b) || b == '-' }
+    end > from && KNOWN_TAGS.contains(" ${small(tag[from..end])} ")
+}

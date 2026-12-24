@@ -1,0 +1,206 @@
+namespace focus.md
+
+priv fn code_lines(code: str) -> Vec<CodeLine> {
+    let s: [u8] = code
+    let lines: Vec<CodeLine> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.bytes.find_byte(s, at, s.len(), '\n')
+        let first = at
+        while first < end && is_space_byte(s[first]) { first += 1 }
+        let last = end
+        while last > first && is_space_byte(s[last - 1]) { last -= 1 }
+        if first < last { lines.push(CodeLine { first, last }) }
+        at = end + 1
+    }
+    lines
+}
+
+priv fn told_by_form(code: str, lines: [CodeLine]) -> Option<Language> {
+    let first: view str = code[lines[0].first..lines[0].last]
+    let all: view str = code[lines[0].first..lines[lines.len() - 1].last]
+    if is_http(first) { return .Some(.Http) }
+    if is_diff(code, lines) { return .Some(.Diff) }
+    if is_json(all) { return .Some(.Json) }
+    for start in ["<?xml", "<!entity", "<!element", "<!attlist"] { if starts_fold(all, start) { return .Some(.Xml) } }
+    if starts_fold(all, "<!doctype html") || starts_fold(all, "<html") { return .Some(.Html) }
+    if tag_language(all) is .Some(language) { return .Some(language) }
+    if is_dockerfile(code, lines) { return .Some(.Dockerfile) }
+    if is_console(code, lines) { return .Some(.Console) }
+    settings_language(code, lines)
+}
+
+priv fn is_http(first: str) -> bool {
+    for start in [":method:", ":path:", ":authority:"] { if first.starts_with(start) { return true } }
+    if first.starts_with("HTTP/") {
+        let s: [u8] = first
+        let status = skip_blank(s, std.bytes.find_byte(s, 0, s.len(), ' '))
+        return std.text.is_ascii_digit(peek(s, status)) && std.text.is_ascii_digit(peek(s, status + 2))
+    }
+    for method in ["GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ", "CONNECT ", "TRACE "] {
+        if first.starts_with(method) { return first.contains(" HTTP/") }
+    }
+    false
+}
+
+priv fn is_diff(code: str, lines: [CodeLine]) -> bool {
+    let has_old = false
+    for line in lines {
+        let text: view str = code[line.first..line.last]
+        if text.starts_with("@@ -") || text.starts_with("diff --git ") || has_old && text.starts_with("+++ ") { return true }
+        has_old = text.starts_with("--- ")
+    }
+    false
+}
+
+priv fn is_json(all: str) -> bool {
+    let s: [u8] = all
+    let opens = s[0]
+    let closes = s[s.len() - 1]
+    if !(opens == '{' && closes == '}' || opens == '[' && closes == ']') { return false }
+    let names: u64 = 0
+    let values: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s[at]
+        if b == '"' {
+            let end = at + 1
+            while end < s.len() && s[end] != '"' && s[end] != '\n' { end += if s[end] == '\\' { 2 } else { 1 } }
+            if peek(s, end) != '"' { return false }
+            at = end + 1
+            if peek(s, skip_blank(s, at)) == ':' { names += 1 } else { values += 1 }
+        } else if is_word_start(b) || std.text.is_ascii_digit(b) {
+            let end = code_word_end(s, at)
+            let word: view str = all[at..end]
+            if is_word_start(b) && word != "true" && word != "false" && word != "null" { return false }
+            values += 1
+            at = end
+        } else {
+            match b {
+                '{' | '}' | '[' | ']' | ',' | ':' | '.' | '-' | '+' => ()
+                _ => if !is_space_byte(b) { return false }
+            }
+            at += 1
+        }
+    }
+    if opens == '{' { names > 0 || s.len() == 2 } else { values > 1 || names > 0 }
+}
+
+priv fn tag_language(all: str) -> Option<Language> {
+    let s: [u8] = all
+    if s[0] != '<' || s[s.len() - 1] != '>' || peek(s, 1) == '?' { return .None }
+    if !(is_word_start(peek(s, 1)) || peek(s, 1) == '!') { return .None }
+    let tags: u64 = 0
+    let is_html = false
+    let at: u64 = 0
+    while at < s.len() {
+        at = std.bytes.find_byte(s, at, s.len(), '<')
+        if at == s.len() { break }
+        tags += 1
+        let name = if peek(s, at + 1) == '/' { at + 2 } else { at + 1 }
+        let end = name
+        while end < s.len() && std.text.is_ascii_alnum(s[end]) { end += 1 }
+        is_html = is_html || is_html_tag(all[name..end])
+        at += 1
+    }
+    if tags < 2 && !is_html { return .None }
+    .Some(if is_html { .Html } else { .Xml })
+}
+
+priv fn is_html_tag(name: str) -> bool {
+    std.text.lower(name) is "div" | "span" | "a" | "body" | "head" | "script" | "p" | "br" | "table" | "img" | "input" | "form" | "ul" | "ol" | "li" | "h1" | "h2" | "style" | "link" | "meta" | "button" | "iframe" | "svg" | "html"
+}
+
+priv fn is_dockerfile(code: str, lines: [CodeLine]) -> bool {
+    let instructions: u64 = 0
+    let is_first = true
+    for line in lines {
+        let text: view str = code[line.first..line.last]
+        if text.starts_with("#") { continue }
+        if is_first && text.starts_with("FROM ") && !text.contains(",") { return true }
+        is_first = false
+        for name in ["RUN ", "COPY ", "CMD ", "ENTRYPOINT ", "WORKDIR ", "EXPOSE ", "ENV ", "ADD ", "ARG ", "USER ", "LABEL ", "FROM ", "VOLUME "] {
+            if text.starts_with(name) { instructions += 1 }
+        }
+    }
+    instructions >= 3 && instructions * 2 >= lines.len()
+}
+
+priv fn is_console(code: str, lines: [CodeLine]) -> bool {
+    let prompts: u64 = 0
+    let is_first = false
+    for i in 0..lines.len() {
+        let text: view str = code[lines[i].first..lines[i].last]
+        if text.starts_with("# ") || text.starts_with("% ") || text.starts_with("... ") { continue }
+        let is_box = text.starts_with("┌") || text.starts_with("╭")
+        if !is_box && (text == "$" || prompt_end(text) is .None) { continue }
+        prompts += 1
+        if i == 0 { is_first = true }
+    }
+    prompts > 0 && (is_first || prompts * 3 >= lines.len())
+}
+
+priv fn settings_language(code: str, lines: [CodeLine]) -> Option<Language> {
+    let sections: u64 = 0
+    let pairs: u64 = 0
+    let comments: u64 = 0
+    let toml: u64 = 0
+    let ini: u64 = 0
+    let json: u64 = 0
+    for line in lines {
+        let text: view str = code[line.first..line.last]
+        if text.starts_with("[") && text.ends_with("]") && !text.contains(",") && text.len() > 2 {
+            sections += 1
+            if text.starts_with("[[") { toml += 1 }
+        } else if text.starts_with("#") || text.starts_with(";") {
+            comments += 1
+            if text.starts_with(";") { ini += 1 }
+        } else if text.starts_with("\"") && text.contains("\":") {
+            json += 1
+        } else if setting_equals(text) is .Some(equals) {
+            pairs += 1
+            let value = peek(text, skip_blank(text, equals + 1))
+            let word: view str = text[skip_blank(text, equals + 1)..]
+            if value == '"' || value == '[' || value == '{' || word == "true" || word == "false" { toml += 1 } else { ini += 1 }
+        }
+    }
+    if json >= 2 && json * 10 >= lines.len() * 6 { return .Some(.Json) }
+    let known = sections + pairs + comments
+    if sections >= 1 && pairs >= 1 && known * 10 >= lines.len() * 7 { return .Some(if toml > ini { .Toml } else { .Ini }) }
+    if sections == 0 && pairs >= 3 && known == lines.len() && toml * 2 >= pairs { .Some(.Toml) } else { .None }
+}
+
+priv fn setting_equals(text: [u8]) -> Option<u64> {
+    let equals = std.bytes.find_byte(text, 0, text.len(), '=')
+    if equals == 0 || equals == text.len() { return .None }
+    let end = before_blank(text, 0, equals)
+    for b in text[..end] {
+        if !(is_code_word(b) || b == '-' || b == '.' || b == '"') { return .None }
+    }
+    .Some(equals)
+}
+
+priv fn yaml_lines(code: str, lines: [CodeLine]) -> u64 {
+    let count: u64 = 0
+    for line in lines {
+        let s: [u8] = code[line.first..line.last]
+        let from: u64 = if s[0] == '-' && peek(s, 1) == ' ' { skip_blank(s, 1) } else { 0 }
+        let end = from
+        while end < s.len() && (is_code_word(s[end]) || s[end] == '-' || s[end] == '.' || s[end] == '/') { end += 1 }
+        let is_key = end > from && peek(s, end) == ':' && (end + 1 == s.len() || s[end + 1] == ' ')
+        let last = s[s.len() - 1]
+        if (is_key || from > 0) && last != ';' && last != '{' && last != ',' { count += 1 }
+    }
+    count
+}
+
+priv fn css_lines(code: str, lines: [CodeLine]) -> u64 {
+    let count: u64 = 0
+    for line in lines {
+        let s: [u8] = code[line.first..line.last]
+        let end: u64 = 0
+        while end < s.len() && (std.text.is_ascii_lower(s[end]) || s[end] == '-') { end += 1 }
+        if end > 0 && peek(s, end) == ':' && s[s.len() - 1] == ';' { count += 1 }
+    }
+    count
+}

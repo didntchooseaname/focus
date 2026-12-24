@@ -1,0 +1,157 @@
+namespace focus.md
+
+priv const DETAILS: str = "<details"
+priv const DETAILS_END: str = "</details>"
+priv const SUMMARY_END: str = "</summary>"
+
+@derive(Copy)
+priv struct Depth { priv opens: u64, priv closes: u64 }
+
+priv fn depth_of(html: str) -> Depth { Depth { opens: count_tag(html, DETAILS), closes: count_tag(html, DETAILS_END) } }
+
+priv const DETAILS_STEPS: u64 = 2_000_000
+
+priv struct Level { priv blocks: Vec<Block>, priv depths: Vec<Depth>, priv steps: u64 }
+
+priv fn Builder.html_of(b: Builder, text: view str, block: Block) -> Option<view str> from { b, text } {
+    match block.kind { .Html(words) => .Some(b.store.part(text).words(words)), _ => .None }
+}
+
+priv fn Builder.opens_details(b: Builder, text: view str, block: Block) -> bool {
+    b.html_of(text, block) is .Some(html) && has_tag_at(html, lead(html), DETAILS)
+}
+
+pub fn Builder.group_details(mut b: Builder, text: view str, from: u64) {
+    if b.again == 0 { return }
+    let opens = false
+    for block in b.blocks[from..] { if block.kind is .Html(_) && b.opens_details(text, block) { opens = true } }
+    if !opens { return }
+    let blocks = b.blocks[from..].to_vec()
+    let depths: Vec<Depth> = []
+    for block in blocks { depths.push(if b.html_of(text, block) is .Some(html) { depth_of(html) } else { Depth { opens: 0, closes: 0 } }) }
+    let level = Level { blocks: move blocks, depths: move depths, steps: DETAILS_STEPS }
+    b.blocks.truncate(from)
+    b.again -= 1
+    let i: u64 = 0
+    while i < level.blocks.len() {
+        if b.opens_details(text, level.blocks[i]) && b.add_details(text, mut level, i) is .Some(next) {
+            i = next
+        } else {
+            b.blocks.push(level.blocks[i])
+            i += 1
+        }
+    }
+    b.again += 1
+}
+
+@derive(Copy)
+priv struct DetailsHead {
+    priv open: bool
+    priv summary: Option<Span>
+    priv rest: u64
+}
+
+priv fn details_head(html: str) -> Option<DetailsHead> {
+    let tag = lead(html)
+    let tag_end = html.find_byte_in(tag, html.len(), '>')
+    if tag_end == html.len() { return .None }
+    let head = DetailsHead { open: names_open(html[tag + DETAILS.len()..tag_end]), summary: .None, rest: tag_end + 1 }
+    let after = space_end(html, head.rest)
+    if has_tag_at(html, after, "<summary") {
+        let from = html.find_byte_in(after, html.len(), '>') + 1
+        if from > html.len() { return .None }
+        let close = find_tag(html, from, SUMMARY_END)?
+        head.summary = .Some(Span { start: from, end: close })
+        head.rest = close + SUMMARY_END.len()
+    }
+    .Some(head)
+}
+
+priv fn Builder.add_details(mut b: Builder, text: view str, mut level: Level, start: u64) -> Option<u64> {
+    let first = level.blocks[start]
+    let html = b.html_of(text, first)?.to_owned()
+    let head = details_head(html)?
+    let origin = b.origin_of(text, first, html)
+    let depth = depth_of(html[head.rest..])
+    if depth.closes > depth.opens {
+        let close = head.rest + find_last_tag(html[head.rest..], DETAILS_END)?
+        if !is_blank(html[close + DETAILS_END.len()..]) { return .None }
+        let summary = b.summary_words(html, head.summary, origin)
+        let from = b.blocks.len()
+        b.read_piece(html, Span { start: head.rest, end: close }, origin)
+        let inside = b.store.close_blocks(mut b.blocks, from)
+        b.add_block(first.place, .Details { open: head.open, summary, inside })
+        return .Some(start + 1)
+    }
+
+    let next = start + 1
+    let named = head.summary is .None && is_blank(html[head.rest..]) && next < level.blocks.len() && b.is_summary(text, level.blocks[next])
+    if named { next += 1 }
+    let end = level.end_of(b, text, next, 1 + depth.opens - depth.closes)?
+    let summary = if named { b.summary_of(text, level.blocks[start + 1]) } else { b.summary_words(html, head.summary, origin) }
+    let from = b.blocks.len()
+    b.read_piece(html, Span { start: head.rest, end: html.len() }, origin)
+    for i in next..end { b.blocks.push(level.blocks[i]) }
+    b.group_details(text, from)
+    let inside = b.store.close_blocks(mut b.blocks, from)
+    b.add_block(Place { start: first.place.start, end: level.blocks[end].place.end }, .Details { open: head.open, summary, inside })
+    .Some(end + 1)
+}
+
+priv fn Level.end_of(mut level: Level, b: Builder, text: view str, from: u64, depth: u64) -> Option<u64> {
+    let left = depth
+    for i in from..level.blocks.len() {
+        if level.steps == 0 { return .None }
+        level.steps -= 1
+        left += level.depths[i].opens
+        if left > level.depths[i].closes {
+            left -= level.depths[i].closes
+            continue
+        }
+        let html = b.html_of(text, level.blocks[i])?
+        let tag = lead(html)
+        return if has_tag_at(html, tag, DETAILS_END) && is_blank(html[tag + DETAILS_END.len()..]) { .Some(i) } else { .None }
+    }
+    .None
+}
+
+pub fn Builder.origin_of(b: Builder, text: view str, block: Block, html: str) -> Origin {
+    if block.kind is .Html(.Source(at)) { return Origin.shift(at.start.to_u64()) }
+    Origin.from_lines(text, line_start(text, block.place.start.to_u64()), html)
+}
+
+priv fn names_open(attributes: str) -> bool {
+    let at = lead(attributes)
+    while at < attributes.len() {
+        if has_tag_at(attributes, at, "open") { return true }
+        at = space_end(attributes, word_end(attributes, at))
+    }
+    false
+}
+
+priv fn Builder.is_summary(b: Builder, text: view str, block: Block) -> bool {
+    let .Some(html) = b.html_of(text, block) else { return false }
+    let end = tail(html)
+    has_tag_at(html, lead(html), "<summary") && end >= SUMMARY_END.len() && has_tag_at(html, end - SUMMARY_END.len(), SUMMARY_END)
+}
+
+priv fn Builder.summary_of(mut b: Builder, text: view str, block: Block) -> Inlines {
+    let html = (b.html_of(text, block) ?? "").to_owned()
+    let from = std.num.min(html.find_byte_in(0, html.len(), '>') + 1, html.len())
+    let close = std.num.max(from, find_last_tag(html, SUMMARY_END) ?? from)
+    let origin = b.origin_of(text, block, html)
+    b.summary_words(html, .Some(Span { start: from, end: close }), origin)
+}
+
+priv fn Builder.summary_words(mut b: Builder, html: view str, summary: Option<Span>, origin: Origin) -> Inlines {
+    let .Some(span) = summary else { return Inlines { from: 0, count: 0 } }
+    let written: view str = html[span.start..span.end]
+    let from = lead(written)
+    b.read_words(trimmed(written), origin.after(span.start + from))
+}
+
+priv fn Builder.read_piece(mut b: Builder, html: view str, piece: Span, origin: Origin) {
+    let from = space_end(html, piece.start)
+    if from >= piece.end { return }
+    b.read_inside(trimmed_end(html[from..piece.end]), origin.after(from))
+}

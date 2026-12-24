@@ -1,0 +1,134 @@
+namespace focus.md
+
+pub struct Sketch { priv chart: Chart }
+
+priv enum Chart {
+    Flow(mermaid.Flowchart, Owners)
+    States(mermaid.StateDiagram, Owners)
+    Sequence(SequenceChart)
+    Classes(ClassChart)
+    Entities(EntityChart)
+    Gantt(Gantt)
+    Mind(MindMap)
+    Pie(Pie)
+    Time(Timeline)
+}
+
+pub struct SketchText { pub text: str, pub font: mermaid.FontSpec }
+
+pub fn Sketch.read(source: view str, style: mermaid.Style) -> Sketch fails { mermaid.Error } {
+    let written = without_links(source)
+    let limits = mermaid.Limits.clamped(style.limits)
+    let kind = std.text.ascii_lower_str(kind_word(source).to_owned())
+    Sketch {
+        chart: match kind {
+            "pie" => .Pie(read_pie(written, rows_of(written.text, limits)?, limits)?)
+            "gantt" => .Gantt(read_gantt(written, rows_of(written.text, limits)?, limits)?)
+            "mindmap" => .Mind(read_mindmap(written, rows_of(written.text, limits)?, limits)?)
+            "timeline" => .Time(read_timeline(written, rows_of(written.text, limits)?, limits)?)
+            "classdiagram" | "classdiagram-v2" => .Classes(read_classes(written, rows_of(written.text, limits)?, limits)?)
+            "erdiagram" => .Entities(read_entities(written, rows_of(written.text, limits)?, limits)?)
+            "sequencediagram" => .Sequence(read_sequence(written, style)?)
+            _ => read_shapes(written, style)?
+        }
+    }
+}
+
+priv fn read_shapes(written: Unlinked, style: mermaid.Style) -> Chart fails { mermaid.Error } {
+    match mermaid.parse_with_limits(written.text, style.limits)? {
+        .Flowchart(read) => {
+            let chart = move read
+            let owners = name_shapes(written, mut chart, style, .Kept)?
+            color_words(mut chart, style)
+            .Flow(move chart, move owners)
+        }
+        .State(read) => {
+            let states = move read
+            let owners = name_shapes(written, mut states.graph, style, .Cut)?
+            color_words(mut states.graph, style)
+            .States(move states, move owners)
+        }
+        .Sequence(_) => .Sequence(read_sequence(written, style)?)
+    }
+}
+
+pub fn Sketch.texts(s: Sketch, style: mermaid.Style) -> Vec<SketchText> {
+    match s.chart {
+        .Flow(chart, _) => shape_texts(chart, style)
+        .States(states, _) => shape_texts(states.graph, style)
+        .Sequence(chart) => chart.texts(style)
+        .Classes(chart) => chart.texts(style)
+        .Entities(chart) => chart.texts(style)
+        .Gantt(plan) => plan.texts(style)
+        .Mind(map) => map.texts(style)
+        .Pie(pie) => pie.texts(style)
+        .Time(line) => line.texts(style)
+    }
+}
+
+priv fn shape_texts(chart: mermaid.Flowchart, style: mermaid.Style) -> Vec<SketchText> {
+    let out = [SketchText { text: node.label.clone(), font: name_font(style) } for node in chart.nodes.values_view()]
+    for part in chart.subgraphs.values_view() { out.push(SketchText { text: part.title.clone(), font: small_strong_font(style) }) }
+    for edge in chart.edges.values_view() { if edge.label is .Some(label) { out.push(SketchText { text: label.clone(), font: small_font(style) }) } }
+    if chart.title is .Some(title) { out.push(SketchText { text: title.clone(), font: title_font(style) }) }
+    out
+}
+
+pub fn Sketch.lay<M: mermaid.TextMeasure + Copy>(s: Sketch, style: mermaid.Style, measure: M) -> Drawing fails { mermaid.Error } {
+    match s.chart {
+        .Flow(chart, owners) => shapes_drawn(mermaid.layout_flowchart(chart, style, measure)?, owners)
+        .States(states, owners) => {
+            let scene = mermaid.layout_state(states, style, measure)?
+            stop_at_groups(mut scene, style)
+            clear_frames(mut scene)
+            shapes_drawn(move scene, owners)
+        }
+        .Sequence(chart) => chart.lay(style, measure)?
+        .Classes(chart) => chart.lay(style, measure)?
+        .Entities(chart) => chart.lay(style, measure)?
+        .Gantt(plan) => plan.lay(style, measure)?
+        .Mind(map) => map.lay(style, measure)?
+        .Pie(pie) => pie.lay(style, measure)?
+        .Time(line) => line.lay(style, measure)?
+    }
+}
+
+priv fn shapes_drawn(move scene: mermaid.Scene, owners: Owners) -> Drawing {
+    let links: Vec<DrawingLink> = []
+    for node in scene.nodes { add_link(mut links, owners.nodes[node.id.index()], node.rect) }
+    for group in scene.subgraphs { add_link(mut links, owners.groups[group.id.index()], group.title_rect) }
+    for edge in scene.edges { if edge.label_rect is .Some(rect) { add_link(mut links, owners.edges[edge.id.index()], rect) } }
+    drawn_with(move scene, move links)
+}
+
+priv fn drawn_with(move scene: mermaid.Scene, move links: Vec<DrawingLink>) -> Drawing {
+    let sorted = move links
+    sorted.sort_by { a, b => a.rect.y.cmp(b.rect.y).then(a.rect.x.cmp(b.rect.x)) }
+    Drawing { scene, links: move sorted }
+}
+
+priv fn color_words(mut chart: mermaid.Flowchart, style: mermaid.Style) {
+    let classes = [(class.name.clone(), class.style.clone()) for class in chart.classes.values_view()]
+    classes.sort_by { a, b => a.0.cmp(b.0) }
+    for id in chart.nodes.ids() {
+        let ink = words_on(classes, chart.nodes.at_view(id).classes, chart.nodes.at_view(id).style, style)
+        if ink is .Some(color) { chart.nodes.update_at(id) { node => node.style.text_color = .Some(color) } }
+    }
+    for id in chart.subgraphs.ids() {
+        let ink = words_on(classes, chart.subgraphs.at_view(id).classes, chart.subgraphs.at_view(id).style, style)
+        if ink is .Some(color) { chart.subgraphs.update_at(id) { group => group.style.text_color = .Some(color) } }
+    }
+}
+
+priv fn words_on(classes: Vec<(str, mermaid.NodeStyle)>, names: Vec<str>, own: mermaid.NodeStyle, style: mermaid.Style) -> Option<color.Rgba> {
+    let all = style_named(classes, "default")
+    for name in names { all = mermaid.NodeStyle.merge(all, style_named(classes, name)) }
+    all = mermaid.NodeStyle.merge(all, own)
+    if all.text_color is .Some(_) { return .None }
+    .Some(ink_on(laid_over(all.fill?, style.surface), style))
+}
+
+priv fn style_named(classes: Vec<(str, mermaid.NodeStyle)>, name: str) -> mermaid.NodeStyle {
+    let at = std.slice.partition_point(classes.view_of()) { class => class.0.cmp(name) is .Less }
+    if at < classes.len() && classes[at].0 == name { classes[at].1.clone() } else { mermaid.NodeStyle {} }
+}

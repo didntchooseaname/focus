@@ -1,0 +1,185 @@
+namespace focus.md
+
+@derive(Copy)
+priv enum HtmlToken {
+    Text
+    Open { name: Place, closed: bool }
+    Close { name: Place }
+    Comment
+}
+
+@derive(Copy)
+priv struct HtmlPiece { priv span: Span, priv token: HtmlToken }
+
+@derive(Copy)
+priv enum TagRead {
+    NotATag
+    Unfinished
+    Tag { end: u64, token: HtmlToken }
+}
+
+priv fn holds_text(html: str, name: Place) -> bool {
+    is_word_at(html, name, "script") || is_word_at(html, name, "style") || is_word_at(html, name, "textarea") || is_word_at(html, name, "title")
+        || is_word_at(html, name, "iframe")
+}
+
+priv fn closing_tag(html: str, from: u64, name: Place) -> u64 {
+    let word = small(html[name.span().start..name.span().end])
+    let at = from
+    while true {
+        at = html.find_sub_in(at, html.len(), "</") ?? html.len()
+        if at == html.len() || has_tag_at(html, at + 2, word) { return at }
+        at += 2
+    }
+    at
+}
+
+priv fn html_pieces(html: str) -> Vec<HtmlPiece> {
+    let out: Vec<HtmlPiece> = []
+    let text_from: u64 = 0
+    let spare = 65_536 + 4 * html.len()
+    let comments = true
+    let declarations = true
+    let at: u64 = 0
+    while true {
+        at = html.find_byte_in(at, html.len(), '<')
+        if at == html.len() { break }
+        let read: TagRead = if html.matches_at(at, "<!--") {
+            let end: Option<u64> = if comments { html.find_sub_in(at, html.len(), "-->") } else { .None }
+            comments = end is .Some(_)
+            match end { .Some(e) => .Tag { end: e + 3, token: .Comment }, .None => .NotATag }
+        } else if html.matches_at(at, "<!") || html.matches_at(at, "<?") {
+            let end = if declarations { html.find_byte_in(at, html.len(), '>') } else { html.len() }
+            declarations = end < html.len()
+            if declarations { .Tag { end: end + 1, token: .Comment } } else { .NotATag }
+        } else {
+            read_tag(html, at)
+        }
+        match read {
+            .Tag { end, token } => {
+                if text_from < at { out.push(HtmlPiece { span: Span { start: text_from, end: at }, token: .Text }) }
+                out.push(HtmlPiece { span: Span { start: at, end }, token })
+                text_from = end
+                at = if token is .Open { name, closed: false } && holds_text(html, name) { closing_tag(html, end, name) } else { end }
+            }
+            .NotATag => at += 1
+            .Unfinished => {
+                let read = html.len() - at
+                if read > spare { break }
+                spare -= read
+                at += 1
+            }
+        }
+    }
+    if text_from < html.len() { out.push(HtmlPiece { span: Span { start: text_from, end: html.len() }, token: .Text }) }
+    out
+}
+
+@inline
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == ':' || b == '_' || b == '.' }
+
+priv fn read_tag(html: str, from: u64) -> TagRead {
+    let closing = html.matches_at(from, "</")
+    let name_from = from + if closing { 2 } else { 1 }
+    let at = html.skip_bytes(name_from) { b => is_name_byte(b) }
+    if at == name_from || !std.text.is_ascii_alpha(html.byte(name_from)) { return .NotATag }
+    let name = place(name_from, at)
+    while true {
+        match attribute_at(html, at) {
+            .Found(attribute) => at = attribute.end
+            .Unfinished => return .Unfinished
+            .End { closed, end } => return .Tag { end, token: if closing { .Close { name } } else { .Open { name, closed } } }
+        }
+    }
+    .Unfinished
+}
+
+@derive(Copy)
+priv struct Attribute { priv name: Place, priv value: Place, priv end: u64 }
+
+@derive(Copy)
+priv enum AttributeRead {
+    Found(Attribute)
+    End { closed: bool, end: u64 }
+    Unfinished
+}
+
+priv fn attribute_at(html: str, from: u64) -> AttributeRead {
+    let at = from
+    while true {
+        at = space_end(html, at)
+        if at == html.len() { return .Unfinished }
+        if html.byte(at) == '>' { return .End { closed: false, end: at + 1 } }
+        if html.matches_at(at, "/>") { return .End { closed: true, end: at + 2 } }
+        if html.byte(at) != '/' { break }
+        at += 1
+    }
+    let name_to = std.num.max(name_end(html, at), at + html.decode_char(at).len)
+    let name = place(at, name_to)
+    let equal = space_end(html, name_to)
+    if equal == html.len() || html.byte(equal) != '=' { return .Found(Attribute { name, value: place(name_to, name_to), end: name_to }) }
+    let value = space_end(html, equal + 1)
+    let quote = if value < html.len() { html.byte(value) } else { 0 }
+    if quote == '"' || quote == '\'' {
+        let end = html.find_byte_in(value + 1, html.len(), quote)
+        if end == html.len() { return .Unfinished }
+        return .Found(Attribute { name, value: place(value + 1, end), end: end + 1 })
+    }
+    let end = value_end(html, value)
+    .Found(Attribute { name, value: place(value, end), end })
+}
+
+priv fn is_word_at(html: str, at: Place, word: str) -> bool {
+    let span = at.span()
+    span.len() == word.len() && has_fold_at(html, span.start, word)
+}
+
+priv fn attribute(html: str, tag: Place, name: str) -> Option<Place> {
+    let at = tag.span().end
+    while attribute_at(html, at) is .Found(found) {
+        if is_word_at(html, found.name, name) { return .Some(found.value) }
+        at = found.end
+    }
+    .None
+}
+
+priv fn tag_name(html: str, name: Place) -> str {
+    let span = name.span()
+    small(html[span.start..span.end])
+}
+
+priv fn name_end(html: str, from: u64) -> u64 {
+    let at = from
+    while at < html.len() {
+        let c = html.decode_char(at)
+        if is_space(c.c) || c.c == '=' || c.c == '>' || c.c == '/' { break }
+        at += c.len
+    }
+    at
+}
+
+priv fn value_end(html: str, from: u64) -> u64 {
+    let at = from
+    while at < html.len() {
+        let c = html.decode_char(at)
+        if is_space(c.c) || c.c == '>' { break }
+        at += c.len
+    }
+    at
+}
+
+priv fn text_said(raw: view str) -> str { html.decode_entities(raw.to_owned()) }
+
+priv fn value_said(raw: view str) -> str { html.decode_entities_in(raw.to_owned(), .Attribute) }
+
+priv fn html_text(html: str) -> str {
+    let out = ""
+    for piece in html_pieces(html) {
+        match piece.token {
+            .Text => out.push(text_said(html[piece.span.start..piece.span.end]))
+            .Open { name, .. } if is_word_at(html, name, "br") => out.push(" ")
+            _ => {}
+        }
+    }
+    squeeze(out)
+}

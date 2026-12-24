@@ -1,0 +1,105 @@
+namespace focus.system
+
+priv fn tell(mut services: focus.dbus.Bus, member: str, id: u32, rest: focus.dbus.Value)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let _ = services.send(.Signal { path: NOTICES_OBJECT, interface: NOTICES, member: member.clone() }, .None, [.U32(id), rest.clone()])?
+}
+
+test "a notice shows its text as it is, whatever the server reads" {
+    provide { std.sys.Host, std.os.Libc } {
+        for (abilities, text) in [(["body", "body-markup"], "a &lt;b&gt; &amp;amp;"), (["body", "actions"], "a <b> &amp;")] {
+            with_desktop() { mut d, mut services =>
+                let first = d.notify(Notice { title: "T", text: "a <b> &amp;", buttons: ["Open", "Later"] })?
+                let second = d.notify(Notice { title: "U" })?
+                let question = asked(mut services)?
+                assert is_call(question, "GetCapabilities")
+                assert first != second
+                services.reply(question, [focus.dbus.Value.texts(abilities)])?
+                assert d.news().is_empty()
+                let calls = services.receive()?
+                assert calls.len() == 2
+                assert is_call(calls[0], "Notify")
+                assert says(calls[1].body[3], "U")
+                assert says(calls[0].body[4], text)
+                assert calls[0].body[5].as_strs() == ["default", "", "0", "Open", "1", "Later"]
+                let _ = d.notify(Notice { title: "V" })?
+                assert is_call(asked(mut services)?, "Notify")
+            }?
+        }
+    }
+}
+
+test "a press is told with its button, and the end once" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let ask = d.notify(Notice { title: "T", buttons: ["Open"] })?
+            services.reply(asked(mut services)?, [focus.dbus.Value.texts([])])?
+            let _ = d.news()
+            services.reply(asked(mut services)?, [.U32(4)])?
+            for (id, key) in [(4u32, "0"), (4, "default"), (4, "1"), (4, "x"), (5, "0")] { tell(mut services, "ActionInvoked", id, .Text(key.clone()))? }
+            tell(mut services, "NotificationClosed", 4, .U32(2))?
+            tell(mut services, "NotificationClosed", 4, .U32(2))?
+            assert d.news() == [News.Pressed { ask, button: .Some(0), token: .None }, News.Pressed { ask, button: .None, token: .None }, News.Closed { ask }]
+        }?
+    }
+}
+
+test "a press has the token that came before it, once" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let ask = d.notify(Notice { title: "T" })?
+            services.reply(asked(mut services)?, [focus.dbus.Value.texts([])])?
+            let _ = d.news()
+            services.reply(asked(mut services)?, [.U32(4)])?
+            tell(mut services, "ActivationToken", 4, .Text("front-1"))?
+            for _ in 0..2 { tell(mut services, "ActionInvoked", 4, .Text("default"))? }
+            assert d.news() == [News.Pressed { ask, button: .None, token: .Some("front-1") }, News.Pressed { ask, button: .None, token: .None }]
+        }?
+    }
+}
+
+test "a notice is withdrawn at any time, and nothing more is told about it" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let held = d.notify(Notice { title: "held" })?
+            let sent = d.notify(Notice { title: "sent" })?
+            d.withdraw(held)
+            services.reply(asked(mut services)?, [focus.dbus.Value.texts([])])?
+            let _ = d.news()
+            let call = asked(mut services)?
+            assert says(call.body[3], "sent")
+            d.withdraw(sent)
+            services.reply(call, [.U32(9)])?
+            assert d.news().is_empty()
+            let gone = asked(mut services)?
+            assert is_call(gone, "CloseNotification")
+            assert gone.body == [focus.dbus.Value.U32(9)]
+            tell(mut services, "NotificationClosed", 9, .U32(3))?
+            let shown = d.notify(Notice { title: "shown" })?
+            services.reply(asked(mut services)?, [.U32(10)])?
+            let _ = d.news()
+            d.withdraw(shown)
+            assert is_call(asked(mut services)?, "CloseNotification")
+            assert d.news().is_empty()
+        }?
+    }
+}
+
+test "a desktop that shows no notices says it for each, and is asked again later" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let first = d.notify(Notice { title: "1" })?
+            let second = d.notify(Notice { title: "2" })?
+            let call = asked(mut services)?
+            refuse(mut services, call, "ServiceUnknown")?
+            assert d.news() == [News.Failed { ask: first, error: .NoNotices }, News.Failed { ask: second, error: .NoNotices }]
+            let third = d.notify(Notice { title: "3" })?
+            services.reply(asked(mut services)?, [focus.dbus.Value.texts([])])?
+            let _ = d.news()
+            let notice = asked(mut services)?
+            refuse(mut services, notice, "LimitsExceeded")?
+            assert d.news() == [News.Failed { ask: third, error: .Refused { reason: "the words of LimitsExceeded" } }]
+        }?
+    }
+}

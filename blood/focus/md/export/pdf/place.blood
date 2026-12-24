@@ -1,0 +1,153 @@
+namespace focus.md
+
+pub fn Shaper.place_all(mut s: Shaper, font: PdfFont, rule: u64) {
+    let lookup = font.positions.lookups[rule]
+    let at: u64 = 0
+    while at < s.glyphs.len() {
+        if lookup.can_start(s.glyphs[at].glyph) && !s.is_passed(font, lookup, at) { s.place(font, lookup, at) }
+        at += 1
+    }
+}
+
+pub fn Shaper.place(mut s: Shaper, font: PdfFont, lookup: Lookup, at: u64) {
+    let data: [u8] = font.data
+    let glyph = s.glyphs[at].glyph
+    for place in lookup.tables {
+        let table = place.to_u64()
+        let .Some(rank) = rank_in(data, table + u16_at(data, table + 2), glyph) else { continue }
+        let is_done = match lookup.kind {
+            1 => {
+                let values = u16_at(data, table + 4)
+                s.move_by(font, at, values, table + if u16_at(data, table) == 1 { 6 } else { 8 + rank * value_size(values) })
+                true
+            }
+            2 => s.place_pair(font, lookup, table, rank, at)
+            4 | 5 | 6 => s.hang(font, lookup, table, rank, at)
+            _ => return
+        }
+        if is_done { return }
+    }
+}
+
+priv fn value_size(values: u64) -> u64 { (values & 0xff).popcount() * 2 }
+
+pub fn Shaper.move_by(mut s: Shaper, font: PdfFont, at: u64, values: u64, from: u64) {
+    let data: [u8] = font.data
+    let next = from
+    for bit in 0..3 {
+        if values >> bit & 1 == 0 { continue }
+        let by = i16_at(data, next)
+        next += 2
+        match bit {
+            0 => s.glyphs[at].right += by
+            1 => s.glyphs[at].up += by
+            _ => s.glyphs[at].advance += by
+        }
+    }
+}
+
+pub fn Shaper.place_pair(mut s: Shaper, font: PdfFont, lookup: Lookup, table: u64, rank: u64, at: u64) -> bool {
+    let data: [u8] = font.data
+    let .Some(next) = s.seen_after(font, lookup, at) else { return false }
+    let second = s.glyphs[next].glyph
+    let first_values = u16_at(data, table + 4)
+    let second_values = u16_at(data, table + 6)
+    let size = value_size(first_values) + value_size(second_values)
+    if u16_at(data, table) == 1 {
+        let set = table + u16_at(data, table + 10 + rank * 2)
+        let (low, high) = (0u64, u16_at(data, set))
+        while low < high {
+            let middle = (low + high) / 2
+            let entry = set + 2 + middle * (size + 2)
+            let found = u16_at(data, entry)
+            if found == second.to_u64() {
+                s.move_by(font, at, first_values, entry + 2)
+                s.move_by(font, next, second_values, entry + 2 + value_size(first_values))
+                return true
+            }
+            if found < second.to_u64() { low = middle + 1 } else { high = middle }
+        }
+        return false
+    }
+    let row = class_in(data, table + u16_at(data, table + 8), s.glyphs[at].glyph)
+    let column = class_in(data, table + u16_at(data, table + 10), second)
+    let columns = u16_at(data, table + 14)
+    if row >= u16_at(data, table + 12) || column >= columns { return false }
+    let entry = table + 16 + (row * columns + column) * size
+    s.move_by(font, at, first_values, entry)
+    s.move_by(font, next, second_values, entry + value_size(first_values))
+    true
+}
+
+pub fn Shaper.hang(mut s: Shaper, font: PdfFont, lookup: Lookup, table: u64, rank: u64, at: u64) -> bool {
+    let data: [u8] = font.data
+    let mark = s.glyphs[at]
+    let holder = at
+    if lookup.kind == 6 {
+        let .Some(found) = s.seen_before(font, lookup, at) else { return false }
+        if s.glyphs[found].class != MARK_CLASS || s.glyphs[found].at != mark.at && s.glyphs[found].holder is .None { return false }
+        holder = found
+    } else {
+        while true {
+            if holder == 0 { return false }
+            holder -= 1
+            if s.glyphs[holder].class != MARK_CLASS { break }
+        }
+    }
+    let .Some(place) = rank_in(data, table + u16_at(data, table + 4), s.glyphs[holder].glyph) else { return false }
+    let classes = u16_at(data, table + 6)
+    let marks = table + u16_at(data, table + 8)
+    let class = u16_at(data, marks + 2 + rank * 4)
+    if class >= classes { return false }
+    let mark_point = marks + u16_at(data, marks + 4 + rank * 4)
+    let holders = table + u16_at(data, table + 10)
+    let point = if lookup.kind == 5 {
+        let letters = holders + u16_at(data, holders + 2 + place * 2)
+        let count = u16_at(data, letters)
+        if count == 0 { return false }
+        let letter = if mark.letter == 0 { count } else { std.num.min(mark.letter.to_u64(), count) }
+        point_at(data, letters, letters + 2 + ((letter - 1) * classes + class) * 2)
+    } else {
+        point_at(data, holders, holders + 2 + (place * classes + class) * 2)
+    }
+    let .Some((right, up)) = point else { return false }
+    s.glyphs[at].right = right - i16_at(data, mark_point + 2)
+    s.glyphs[at].up = up - i16_at(data, mark_point + 4)
+    s.glyphs[at].holder = .Some(holder.to_u32())
+    true
+}
+
+priv fn point_at(data: [u8], from: u64, at: u64) -> Option<(i32, i32)> {
+    let offset = u16_at(data, at)
+    if offset == 0 { .None } else { .Some((i16_at(data, from + offset + 2), i16_at(data, from + offset + 4))) }
+}
+
+pub fn Shaper.finish(mut s: Shaper, font: PdfFont, end: u64, side: Direction) -> Vec<PlacedGlyph> {
+    for i in 0..s.glyphs.len() {
+        let .Some(on) = s.glyphs[i].holder else { continue }
+        let holder = on.to_u64()
+        let right = s.glyphs[holder].right
+        if side == .Ltr {
+            for k in holder..i { right -= s.glyphs[k].advance }
+        } else {
+            for k in holder + 1..=i { right += s.glyphs[k].advance }
+        }
+        s.glyphs[i].right += right
+        s.glyphs[i].up += s.glyphs[holder].up
+    }
+    let units = font.units
+    let placed: Vec<PlacedGlyph> = Vec.with_capacity(s.glyphs.len())
+    let to = end.to_u32()
+    let last_at = to
+    let count = s.glyphs.len()
+    for k in 0..count {
+        let g = s.glyphs[count - 1 - k]
+        if g.at < last_at {
+            to = last_at
+            last_at = g.at
+        }
+        placed.push(PlacedGlyph { glyph: g.glyph, from: g.at, to, advance: g.advance.to_f32() / units, right: g.right.to_f32() / units, up: g.up.to_f32() / units })
+    }
+    if side == .Ltr { placed.reverse() }
+    placed
+}

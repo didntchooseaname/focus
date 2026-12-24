@@ -1,0 +1,374 @@
+namespace focus.md
+
+priv fn out_of_place(d: Drawing) -> str {
+    let (w, h) = (d.scene.width, d.scene.height)
+    if !(w > 0.0 && h > 0.0 && w < 1.0e6 && h < 1.0e6) { return "a drawing of $w by $h" }
+    for one in d.scene.labels {
+        if !(one.x >= -1.0 && one.y >= -1.0 && one.x + one.w <= w + 1.0 && one.y + one.h <= h + 1.0) { return "${one.text} is at ${one.x} ${one.y}, of ${one.w} by ${one.h}, in $w by $h" }
+    }
+    for one in d.scene.fills { if one is .Rect { x, y, w: wide, h: high, .. } && !(x >= -1.0 && y >= -1.0 && x + wide <= w + 1.0 && y + high <= h + 1.0) { return "a box is at $x $y, of $wide by $high, in $w by $h" } }
+    for one in d.scene.tris { for p in [one.a, one.b, one.c] { if !(p.x > -20.0 && p.x < w + 20.0 && p.y > -20.0 && p.y < h + 20.0) { return "a corner is at ${p.x} ${p.y}" } } }
+    for one in d.scene.strokes { if !(std.f32.is_finite(one.p0.x) && std.f32.is_finite(one.p0.y) && std.f32.is_finite(one.p1.x) && std.f32.is_finite(one.p1.y)) { return "a line goes nowhere" } }
+    for one in d.links { if !(one.rect.x >= -1.0 && one.rect.y >= -1.0 && one.rect.right() <= w + 1.0 && one.rect.bottom() <= h + 1.0) { return "the link to ${one.target} is out of the drawing" } }
+    ""
+}
+
+priv fn label_of(d: Drawing, words: str) -> Option<mermaid.Rect> {
+    if d.scene.labels.find_index({ one => one.text == words }) is .Some(i) { .Some(label_rect(d.scene.labels[i])) } else { .None }
+}
+
+priv fn wrong(source: str) -> str {
+    match refusal(source) { .Some(.Syntax { line, message, .. }) => "$line: $message", .Some(.LimitExceeded { .. }) => "too large", .Some(_) => "refused", .None => "" }
+}
+
+priv fn tells_all(source: str) -> str fails { mermaid.Error } {
+    let style = mermaid.Style.dark()
+    let sketch = Sketch.read(source, style)?
+    let known: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for one in sketch.texts(style) { for word in one.text.split_whitespace() { known.insert("${one.font.weight >= 600} $word", true) } }
+    for label in sketch.lay(style, mermaid.HeadlessMeasure {})?.scene.labels {
+        for word in label.text.split_whitespace() { if !known.contains("${label.font.weight >= 600} $word") { return word.clone() } }
+    }
+    ""
+}
+
+test "a pie says what each slice is of the whole" {
+    let d = drawn("pie showData title Pets of [[Ada]]\n  \"Dogs\" : 386\n  \"[[Cats]]\" : 85.9\n  \"Rats\" : 1\n")?
+    assert out_of_place(d) == ""
+    for words in ["Pets of Ada", "Dogs", "Cats", "82%", "82% (386)", "18% (85.9)", "<1% (1)"] { assert names(d).contains(words) }
+    assert targets(d) == [(LinkForm.Wiki, "Ada"), (.Wiki, "Cats")]
+    let colors = [fill for fill in d.scene.fills if fill is .Tris { .. }]
+    assert colors.len() == 3
+    assert drawn("pie\n\"All\" : 3\n\"None\" : 0")?.scene.tris.is_empty()
+    for (source, said) in [
+        ("pie\n", "1: no nodes: a pie has at least one value"), ("pie\n\"a\" : 0", "1: no nodes: a pie has at least one value"), ("pie\n\"a\"", "2: a slice is \"name\" : value")
+        ("pie\ntitle x\n\"a\" : b", "3: the value of a slice is a number"), ("pie\n\"a\" : -1", "2: the value of a slice is a number from 0 on"), ("pie\n\"a\" : nan", "2: the value of a slice is a number from 0 on")
+    ] { assert wrong(source) == said }
+}
+
+test "the names of a pie go under it when the column is narrow" {
+    let source = "pie\n\"The first of the names\" : 1\n\"The second of the names\" : 2\n"
+    for (wide, is_beside) in [(680.0f32, true), (240.0, false)] {
+        let d = draw(source, mermaid.Style { max_width: wide, ..mermaid.Style.light() }, mermaid.HeadlessMeasure {})?
+        let .Some(first) = label_of(d, if is_beside { "The first of the names" } else { "The first of" }) else { return assert names(d) == [] }
+        assert out_of_place(d) == ""
+        assert (first.y > 2.0 * DISK) == !is_beside
+    }
+}
+
+test "a plan has its tasks at their days" {
+    let d = drawn("""
+        gantt
+          title Release
+          dateFormat YYYY-MM-DD
+          excludes weekends
+          section [[Work]]
+          Design :done, des, 2024-01-04, 3d
+          Build :crit, active, after des, 5d
+          section Checks
+          Review of [[Build]] : 2024-01-08, 2024-01-12
+          Ship :milestone, after des, 0d
+        """)?
+    assert out_of_place(d) == ""
+    for words in ["Release", "Work", "Checks", "Design", "Build", "Review of Build", "Ship", "2024-01-08"] { assert names(d).contains(words) }
+    assert targets(d).contains((LinkForm.Wiki, "Work")) && targets(d).contains((LinkForm.Wiki, "Build"))
+    assert d.scene.tris.len() == 2
+}
+
+priv fn task_days(source: str) -> str fails { mermaid.Error } {
+    let limits = mermaid.Limits {}
+    let plan = read_gantt(without_links(source), rows_of(source, limits)?, limits)?
+    std.text.join(["${time_shown(task.start, "%m-%d %H:%M")} ${time_shown(task.end, "%m-%d %H:%M")}" for task in plan.tasks], "|")
+}
+
+test "a task starts and ends when the note says" {
+    for (rest, days) in [
+        ("excludes weekends\nA : 2024-01-04, 3d", "01-04 00:00 01-09 00:00"), ("A : a, 2024-01-04, 12h\nB : after a, 30min", "01-04 00:00 01-04 12:00|01-04 12:00 01-04 12:30")
+        ("B : after a b, 1d\nA : a, 2024-01-01, 1w\nC : b, 2024-01-02, 1d", "01-08 00:00 01-09 00:00|01-01 00:00 01-08 00:00|01-02 00:00 01-03 00:00")
+        ("A : 2024-01-31, 1M\nB : 1.5d", "01-31 00:00 02-29 00:00|02-29 00:00 03-01 12:00"), ("inclusiveEndDates\nA : 2024-01-01, 2024-01-02", "01-01 00:00 01-03 00:00")
+        ("dateFormat DD/MM/YY HH:mm\nA : 04/01/24 13:30, until b\nB : b, 05/01/24 00:00, 1h", "01-04 13:30 01-05 00:00|01-05 00:00 01-05 01:00")
+        ("dateFormat D MMM YYYY h:mm A\nA : 4 Mar 2024 1:05 PM, 2h", "03-04 13:05 03-04 15:05"), ("dateFormat X\nA : 86400, 172800", "01-02 00:00 01-03 00:00")
+        ("excludes friday, 2024-01-08\nA : 2024-01-04, 4d", "01-04 00:00 01-10 00:00")
+    ] { assert task_days("gantt\n$rest")? == days }
+    for (rest, said) in [
+        ("A : after b, 1d", "2: no task has the name that this one waits for"), ("A : a, after b, 1d\nB : b, after a, 1d", "2: tasks wait for each other"), ("A : 2024-02-30, 1d", "2: the start of a task is a date or `after` and a name")
+        ("A : 2024-01-01, soon", "2: the end of a task is a date or a length such as 3d"), ("A", "2: a task is name : start, length"), ("A : 9999-12-01, 999999d", "2: it ends after every calendar"), ("", "1: no nodes: a plan has at least one task")
+    ] { assert wrong("gantt\n$rest") == said }
+}
+
+test "the days under a plan fit in it" {
+    for (long, first) in [("40s", "00:00:00"), ("3h", "00:00"), ("20d", "2024-01-01"), ("8M", "2024-01"), ("30y", "2030"), ("7000y", "")] {
+        let d = drawn("gantt\nA : 2024-01-01, $long")?
+        assert out_of_place(d) == ""
+        assert first == "" || names(d).contains(first)
+        let ends = [label.x + label.w for label in d.scene.labels if label.color == mermaid.Style.dark().muted]
+        for i in 1..ends.len() { assert ends[i] > ends[i - 1] }
+    }
+    let d = drawn("gantt\nA : a, 3d\nB : after a, 2d")?
+    for words in ["0 d", "1 d", "5 d"] { assert names(d).contains(words) }
+    assert drawn("gantt\naxisFormat %d/%m\nA : 2024-01-01, 10d")?.scene.labels.any { label => label.text == "03/01" }
+}
+
+test "a timeline goes across, and down when the column is narrow" {
+    let source = "timeline\n  title The [[Web]]\n  section Early\n    1989 : A proposal\n    1991 : First page : http is read\n         : More [[Pages]]\n  section Late\n    10:30 : https://example.com\n"
+    for wide in [680.0f32, 300.0, 0.0] {
+        let d = draw(source, mermaid.Style { max_width: wide, ..mermaid.Style.dark() }, mermaid.HeadlessMeasure {})?
+        assert out_of_place(d) == ""
+        for words in ["The Web", "Early", "1989", "A proposal", "First page", "http is read", "More Pages", "10:30", "https://example.com"] { assert names(d).contains(words) }
+        let (.Some(first), .Some(second)) = (label_of(d, "1989"), label_of(d, "1991")) else { return assert false }
+        assert if wide == 300.0 { second.y > first.y } else { second.y == first.y && second.x > first.x }
+        assert targets(d) == [(LinkForm.Wiki, "Web"), (.Wiki, "Pages")]
+    }
+    assert wrong("timeline\n: x") == "2: an event comes after its period" && wrong("timeline\ntitle a") == "1: no nodes: a timeline has at least one period"
+}
+
+test "a map of thoughts has its branches on both sides" {
+    let source = "mindmap\n  root((The [[Plan]]))\n    Origins\n      Long history\n      ::icon(fa fa-book)\n    id[Research]\n      a(On effectiveness)\n      b{{Tools}}\n    )Cloud(\n    Last"
+    let d = drawn(source)?
+    assert out_of_place(d) == ""
+    for words in ["The Plan", "Origins", "Long history", "Research", "On effectiveness", "Tools", "Cloud", "Last"] { assert names(d).contains(words) }
+    let (.Some(root), .Some(one), .Some(two), .Some(under)) = (label_of(d, "The Plan"), label_of(d, "Origins"), label_of(d, "Research"), label_of(d, "Long history")) else { return assert false }
+    assert (one.x > root.x) != (two.x > root.x) && (under.x > one.x) == (one.x > root.x)
+    for i in 0..d.scene.labels.len() { for k in 0..i { assert !label_rect(d.scene.labels[i]).overlaps(label_rect(d.scene.labels[k]), 0.5) } }
+    let narrow = draw(source, mermaid.Style { max_width: 260.0, ..mermaid.Style.dark() }, mermaid.HeadlessMeasure {})?
+    assert out_of_place(narrow) == ""
+    let (.Some(root), .Some(one), .Some(two)) = (label_of(narrow, "The Plan"), label_of(narrow, "Origins"), label_of(narrow, "Research")) else { return assert false }
+    assert one.x > root.x && two.x > root.x
+    assert wrong("mindmap\n  a\n  b") == "3: a map has one thought in the middle" && wrong("mindmap\n") == "1: no nodes: a map has at least one thought"
+}
+
+test "classes have what they are made of, and lines between them" {
+    let d = drawn("""
+        ---
+        title: Animals
+        ---
+        classDiagram
+          direction LR
+          class Animal["An [[Animal]]"] {
+            <<interface>>
+            +int age
+            +List~int~ sizes
+            +isMammal() bool
+          }
+          Animal <|-- Duck : is one
+          Duck "1" *-- "many" Feather
+          Duck : +String beak
+          Duck : +swim()$$
+          Pond~T~ o-- Duck
+          note for Duck "can [[Fly]]"
+          note "free words"
+          namespace Water {
+            class Pond
+            class Lake
+          }
+          Lake ..> Pond
+          click Lake "https://example.com/lake"
+          style Lake fill:#fff
+        """)?
+    assert out_of_place(d) == ""
+    for words in ["Animals", "An Animal", "\u{ab}interface\u{bb}", "+int age", "+List<int> sizes", "+isMammal() bool", "Duck", "is one", "1", "many", "Feather", "+String beak", "+swim()", "Pond<T>", "can Fly", "free words", "Water", "Lake"] {
+        assert names(d).contains(words)
+    }
+    let found = targets(d)
+    for link in [(LinkForm.Wiki, "Animal"), (.Wiki, "Fly"), (.Markdown, "https://example.com/lake")] { assert found.contains(link) }
+    assert found.len() == 3
+    let (.Some(name), .Some(has), .Some(does)) = (label_of(d, "An Animal"), label_of(d, "+int age"), label_of(d, "+isMammal() bool")) else { return assert false }
+    assert name.y < has.y && has.y < does.y
+    assert wrong("classDiagram\n") == "1: no nodes: there is no class" && wrong("classDiagram\nclass A {\n+x") == "2: unclosed class" && wrong("classDiagram\nA B C") == "2: expected the name of a class"
+}
+
+test "the ends of a line between two classes are those that the note writes" {
+    for (line, from, to, first, last) in [
+        ("A <|-- B", "A", "B", TieEnd.Triangle, TieEnd.Plain), ("A --|> B", "A", "B", .Plain, .Triangle), ("A *--> B", "A", "B", .FullDiamond, .Arrow), ("A o-- B", "A", "B", .Diamond, .Plain)
+        ("Foo--Bar", "Foo", "Bar", .Plain, .Plain), ("Foo \"1\" ..> \"*\" old : x--y", "Foo", "old", .Plain, .Arrow), ("A --o B", "A", "B", .Plain, .Diamond), ("A ()-- B", "A", "B", .Ring, .Plain)
+    ] {
+        let .Some(found) = tie_in(line, .Classes) else { return assert false }
+        assert found.from == from && found.to == to && found.ends == (first, last) && found.is_dotted == line.contains("..")
+    }
+    for line in ["A : a--b", "A", "-- B", "A --"] { assert tie_in(line, .Classes) is .None }
+}
+
+test "entities have their fields, and how many go together" {
+    let d = drawn("""
+        erDiagram
+          CUSTOMER ||--o{ ORDER : places
+          ORDER }|..|{ "LINE ITEM" : "is in [[Basket]]"
+          p[Person] {
+            string name PK, FK "who [[Ada]] is"
+            int age
+          }
+          CUSTOMER one to zero or more p : knows
+          CUSTOMER { string id }
+        """)?
+    assert out_of_place(d) == ""
+    for words in ["CUSTOMER", "ORDER", "LINE ITEM", "Person", "places", "is in Basket", "string", "name", "PK, FK", "who Ada is", "int", "age", "knows", "id"] { assert names(d).contains(words) }
+    assert targets(d).len() == 2
+    assert wrong("erDiagram\n") == "1: no nodes: there is no entity" && wrong("erDiagram\nA {\nint\n}") == "3: what is known of an entity is a type and a name" && wrong("erDiagram\nA {") == "2: unclosed entity"
+    let .Some(found) = tie_in_words("A zero or one optionally to many(1) B : x") else { return assert false }
+    assert found.ends == (TieEnd.MaybeOne, TieEnd.Many) && found.is_dotted && found.from == "A" && found.to == "B" && found.words == "x"
+}
+
+test "a class with a great many lines says how many are left out" {
+    let lines = std.text.join(["+int field$i" for i in 0..60], "\n")
+    let d = drawn("classDiagram\nclass A {\n$lines\n}\nA --> B")?
+    assert out_of_place(d) == "" && names(d).contains("+ 20") && names(d).contains("+int field39") && !names(d).contains("+int field40")
+}
+
+test "the sketch of a drawing says all the words that are measured" {
+    for source in [
+        "pie showData title A b\n\"c d\" : 1\n\"e\" : 200", "gantt\ntitle A b\nsection c d\ne f : 2024-01-01, 40d\ng : 3d", "timeline\ntitle a b\nsection c\nd e : f g : h", "mindmap\n  a b\n    c d\n      e f"
+        "classDiagram\nclass A { <<b c>>\n+int d\n+e() f }\nA \"1\" --> \"g h\" B : i j\nnote for A \"k l\"\nnamespace m { \nclass N\n}", "erDiagram\nA ||--o{ B : c d\nB { int e PK \"f g\" }"
+        "sequenceDiagram\ntitle a b\nautonumber\nparticipant c as d e\nc->>f: g h\nloop i j\nf-->>c: k\nend\nNote over c: l m", "stateDiagram-v2\n[*] --> A\nA --> B : c d\nstate \"e f\" as B\nnote right of A : g h"
+    ] { assert tells_all(source)? == "" }
+}
+
+priv const COMMON_PIECES: str = "\n¦\n  ¦\n    ¦ ¦:¦::¦:::¦,¦\"¦[[N]]¦[[a|b]]¦[¦]¦(¦)¦{¦}¦\\¦A¦B¦ab cd¦é¦\u{e000}0\u{e001}¦\u{e000}¦\u{5d0}\u{5d1}¦\u{4f60}\u{597d}\u{ff0c}\u{4e16}¦title x¦%%{¦%%¦accDescr {¦click A \"[[N]]\"¦aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa¦#35;¦<br>"
+
+priv fn first_fault(kind: str, own: str) -> str needs { std.test.Asserts } {
+    let pieces = "$COMMON_PIECES¦$own".split("¦")
+    verify.property(verify.TrialOptions { trials: 400 }) { tape =>
+        let source = "$kind\n"
+        for _ in 0..tape.pick(30) { source.push(pieces[tape.pick(pieces.len())]) }
+        tape.show("source", source.clone())
+        let style = mermaid.Style { max_width: match tape.pick(3) { 0 => 0.0, 1 => 300.0, _ => 680.0 }, ..mermaid.Style.dark() }
+        let drawing = try draw(source, style, mermaid.HeadlessMeasure {})
+        match drawing {
+            .Err(_) => true
+            .Ok(d) => {
+                let fault = out_of_place(d)
+                tape.show("fault", fault.clone())
+                fault.is_empty()
+            }
+        }
+    }
+    ""
+}
+
+test "any pie is in its place, or refused" { assert first_fault("pie", "showData¦\"a\" : 5¦\"b\" : 1e299¦\"c\" : 0.001¦ : 0¦ : -1") == "" }
+
+test "any plan is in its place, or refused" { assert first_fault("gantt", "section y¦dateFormat YYYY¦dateFormat DD-MM¦axisFormat %Y %q¦excludes weekends¦excludes monday,tuesday¦excludes monday,tuesday,wednesday,thursday,friday,saturday,sunday¦weekend friday¦2024-01-01¦9999-12-31¦0000-01-01¦3d¦9e9d¦999999y¦after A¦until B¦milestone¦crit¦done¦A : a, 2024-01-01, 3d¦B : b, after a, 1w") == "" }
+
+test "any map of thoughts is in its place, or refused" { assert first_fault("mindmap", "((x))¦{{x}}¦)x(¦))x((¦::icon(x)¦\n      ¦\n        C") == "" }
+
+test "any timeline is in its place, or refused" { assert first_fault("timeline", "section y¦a : b : c¦: d¦ : ¦LR¦TD") == "" }
+
+test "any drawing of classes is in its place, or refused" { assert first_fault("classDiagram", "--¦..¦<|--¦--|>¦*--¦ o-- ¦~¦<<x>>¦class A¦class A {¦namespace N {¦note for A \"x\"¦direction LR¦direction ZZ¦A <|-- B : c¦A \"1\" --> \"*\" A¦style A fill:#fff¦classDef x fill:#123,stroke-width:9px¦cssClass \"A,B\" x¦+int a¦f()") == "" }
+
+test "any drawing of entities is in its place, or refused" { assert first_fault("erDiagram", "||--o{¦}|..|{¦A one to many B¦A ||--o{ B : c¦A {¦int a PK \"b\"¦int b¦style A fill:#fff¦class A,B x¦classDef x fill:#123¦direction LR") == "" }
+
+test "any sequence is in its place, or refused" { assert first_fault("sequenceDiagram", "A->>B: x¦B-->>-A: y¦A->>+B: z¦A-xB: w¦A->>A: self¦box Aqua Name¦box¦end¦participant A¦participant B@{ \"type\": \"queue\" } as Q¦actor C¦Note over A,B: n¦Note left of A: n¦loop x¦alt x¦else y¦par x¦and y¦rect rgb(0,0,0)¦autonumber 10 5¦autonumber¦activate A¦deactivate A¦create participant D¦destroy D") == "" }
+
+test "any drawing of states is in its place, or refused" { assert first_fault("stateDiagram-v2", "[*] --> A¦A --> B : c¦state A {¦state \"x y\" as B¦state f <<fork>>¦note right of A : n¦note left of B¦end note¦--¦direction LR¦classDef x fill:#fff¦class A x¦A:::x¦hide empty description¦A --> A") == "" }
+
+priv fn text_rect(label: mermaid.Label) -> mermaid.Rect {
+    let w = mermaid.TextMeasure.measure_line(mermaid.HeadlessMeasure {}, label.text, label.font).w
+    let x = match label.align { .Left => label.x, .Center => label.x + (label.w - w) / 2.0, .Right => label.x + label.w - w }
+    mermaid.Rect { x, y: label.y, w, h: label.h }
+}
+
+priv fn words_that_touch(d: Drawing) -> str {
+    let rects = [text_rect(label) for label in d.scene.labels]
+    for i in 0..rects.len() { for k in 0..i { if rects[i].overlaps(rects[k], 1.0) { return "${d.scene.labels[k].text} and ${d.scene.labels[i].text}" } } }
+    ""
+}
+
+priv const EXAMPLES: [str; 14] = [
+    "stateDiagram-v2\n[*] --> Brouillon\nBrouillon --> Relecture : envoyé\nRelecture --> Brouillon : à revoir\nstate Relecture {\n[*] --> Lu\nLu --> Commente : une remarque\n}\nnote right of Brouillon : Visible de son auteur"
+    "pie showData title Time of a week\n\"Writing\" : 38\n\"Meetings and calls\" : 9\n\"Reading\" : 5\n\"Mail\" : 0.4"
+    "gantt\ntitle A release\ndateFormat YYYY-MM-DD\nexcludes weekends\nsection Design\nSketches of the pages :done, s, 2024-03-04, 5d\nReview with everyone who has a say in it :active, r, after s, 3d\nsection Building\nWrite :crit, w, after r, 10d\nShip it :milestone, after w, 0d"
+    "mindmap\n  root((Garden))\n    Vegetables\n      Tomatoes\n      Beans that climb along the south wall of the house\n    Flowers\n      Roses\n    Tools\n      Spade\n      Rake"
+    "timeline\ntitle The web\nsection Beginnings\n1989 : A proposal\n1991 : First page : First server outside of Europe\nsection Growth\n1995 : Scripts\n2004 : Maps and mail in the browser"
+    "classDiagram\nclass Animal {\n<<abstract>>\n+String name\n+eat(food) bool\n}\nAnimal <|-- Dog\nAnimal <|-- Cat\nDog \"1\" o-- \"0..*\" Toy : plays with\nnote for Cat \"sleeps a lot\""
+    "erDiagram\nCUSTOMER ||--o{ ORDER : places\nORDER ||--|{ LINE-ITEM : contains\nCUSTOMER {\nstring name PK \"as on the card\"\nstring address\n}\nORDER {\nint id PK\ndate day\n}"
+    "sequenceDiagram\nbox Aqua The team\nparticipant A as Alice\nparticipant B as Bob\nend\nactor C as A customer\nA->>+B: Is it ready?\nalt yes\nB-->>A: It is\nelse no\nB-->>-A: Not yet\nend\nNote over A,B: They talk\nloop every day\nB->>C: News\nend"
+    "stateDiagram-v2\n[*] --> Draft\nDraft --> Review : sent\nReview --> Draft : changes\nReview --> Published : accepted\nstate Published {\n[*] --> Live\nLive --> Old : a year later\n}\nPublished --> [*]\nnote right of Draft : only its author sees it"
+    "gantt\nA name that is much longer than the whole width of the plan where it stands, so that it goes over its bar : 2024-01-01, 300d\nNext : 2024-06-01, 1d"
+    "mindmap\n  a\n    b\n      c\n        d\n          e\n            f"
+    "sequenceDiagram\ntitle An order\nautonumber\nbox Aqua The shop\nparticipant S as Site\nparticipant E as Stock\nend\nactor C as Customer\nC->>+S: I want the book\nS->>+E: Is there one left?\nalt there is\nE-->>S: Yes, three\nNote over S,E: One of them is set aside for an hour\nelse there is none\nE-->>-S: No\nend\nloop every day\nS->>S: Read the orders again\nend\nrect rgb(255, 240, 200)\nS-->>-C: A message\nend"
+    "stateDiagram-v2\n[*] --> Draft\nDraft --> Review : sent\nReview --> Draft : to be seen again\nstate Review {\n[*] --> Read\nRead --> Commented : a remark\n}\nstate choice <<choice>>\nReview --> choice\nchoice --> Published : accepted\nchoice --> [*] : refused\nnote right of Draft : Only its author sees it"
+    "classDiagram\nclass Animal {\n+String name\n}\nnamespace House {\nclass Dog\nclass Cat { +sleep() }\n}\nAnimal <|-- Dog\nAnimal <|-- Cat\nDog \"1\" o-- \"0..*\" Toy : loses\nCat \"1\" ..> \"many\" Toy : looks at\nnote for Cat \"Sleeps sixteen hours\""
+]
+
+test "the words of a drawing do not touch" {
+    for source in EXAMPLES {
+        for wide in [680.0f32, 320.0, 0.0] {
+            let d = draw(source, mermaid.Style { max_width: wide, ..mermaid.Style.light() }, mermaid.HeadlessMeasure {})?
+            assert out_of_place(d) == ""
+            assert words_that_touch(d) == ""
+        }
+    }
+}
+
+priv fn words_crossed(d: Drawing) -> str {
+    for label in d.scene.labels {
+        let whole = text_rect(label)
+        let (x, y) = (whole.x, whole.y)
+        let inner = mermaid.Rect { x: whole.x + 1.0, y: whole.y + 2.0, w: whole.w - 2.0, h: whole.h - 4.0 }
+        for one in d.scene.strokes {
+            if one.kind == .Line && part_inside(one.p0, one.p1, inner) is .Some(_) { return "${label.text}: ${one.p0.x} ${one.p0.y} ${one.p1.x} ${one.p1.y} at $x $y" }
+        }
+        let is_on_top = d.scene.fills.any { fill => fill is .Rect { x: left, y: top, w, h, layer: 2, .. } && is_around(mermaid.Rect { x: left, y: top, w, h }, inner) }
+        for fill in d.scene.fills {
+            if is_on_top { break }
+            let .Rect { x: left, y: top, w, h, layer: 1, .. } = fill else { continue }
+            let box = mermaid.Rect { x: left, y: top, w, h }
+            if box.overlaps(inner, 0.0) && !is_around(mermaid.Rect.expand(box, 1.0, 1.0), inner) { return "${label.text}: over ${box.x} ${box.y} ${box.w} ${box.h} at $x $y" }
+        }
+    }
+    ""
+}
+
+test "no line goes through the words" {
+    for source in EXAMPLES {
+        for wide in [680.0f32, 320.0, 0.0] { assert words_crossed(draw(source, mermaid.Style { max_width: wide, ..mermaid.Style.light() }, mermaid.HeadlessMeasure {})?) == "" }
+    }
+}
+
+test "a frame goes around its participants" {
+    let d = drawn("sequenceDiagram\ntitle A [[Talk]]\nbox rgb(200, 255, 200) The [[Team]]\nparticipant A\nparticipant B@{ \"type\": \"queue\" } as Bob\nend\nbox transparent Aqua\nactor C\nend\nA->>B: hi [[Note]]\nB->>C: ho\n")?
+    assert out_of_place(d) == ""
+    for words in ["A Talk", "The Team", "Bob", "Aqua", "hi Note"] { assert names(d).contains(words) }
+    let found = targets(d)
+    for words in ["Talk", "Team", "Note"] { assert found.contains((LinkForm.Wiki, words.clone())) }
+    let frames = [mermaid.Rect { x, y, w, h } for fill in d.scene.fills if fill is .Rect { x, y, w, h, layer: 0, .. }]
+    let (.Some(a), .Some(b), .Some(c), .Some(team)) = (label_of(d, "A"), label_of(d, "Bob"), label_of(d, "C"), label_of(d, "The Team")) else { return assert false }
+    assert frames.len() == 2
+    assert is_around(frames[0], a) && is_around(frames[0], b) && !is_around(frames[0], c) && is_around(frames[1], c)
+    assert team.y >= frames[0].y && team.bottom() <= a.y
+    assert wrong("sequenceDiagram\nA->>B: x\nbox Aqua\nparticipant C") == "3: unclosed box"
+}
+
+test "a sequence counts from the number that the note says" {
+    let d = drawn("sequenceDiagram\nautonumber 10 5\nA->>B: one [[Note]]\nB->>A: two\nA->>A:\n")?
+    for words in ["10. one Note", "15. two", "20"] { assert names(d).contains(words) }
+    assert targets(d) == [(LinkForm.Wiki, "Note")]
+}
+
+test "long words of any writing are cut and stay whole" {
+    let chinese = "\u{8fd9}\u{662f}\u{4e00}\u{4e2a}\u{975e}\u{5e38}\u{957f}\u{7684}\u{540d}\u{5b57}\u{ff0c}\u{6ca1}\u{6709}\u{7a7a}\u{683c}\u{ff0c}\u{5b83}\u{5fc5}\u{987b}\u{5206}\u{6210}\u{51e0}\u{884c}\u{624d}\u{80fd}\u{653e}\u{8fdb}\u{65b9}\u{6846}\u{91cc}\u{9762}\u{3002}"
+    let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645}"
+    for long in [chinese, "https://example.com/${"abcdefgh".repeat(9)}"] {
+        for source in ["pie\n\"$long\" : 1\n\"b\" : 2", "mindmap\n  a\n    [$long]", "timeline\n1 : $long", "classDiagram\nclass A[\"$long\"]", "erDiagram\nA[\"$long\"] {\nint a\n}", "sequenceDiagram\nparticipant A as $long\nA->>B: $long", "stateDiagram-v2\nstate \"$long\" as A\nA --> B : $long"] {
+            let d = draw(source, mermaid.Style.dark(), PageMeasure {})?
+            assert out_of_place(d) == ""
+            assert std.text.join(names(d), "").contains(long)
+            for label in d.scene.labels { assert std.text.char_count(label.text) <= 40 }
+        }
+    }
+    for source in ["pie\n\"$arabic\" : 1", "mindmap\n  a\n    $arabic", "timeline\n1 : $arabic", "classDiagram\nclass A[\"$arabic\"]", "erDiagram\nA[\"$arabic\"]", "sequenceDiagram\nA->>B: $arabic", "gantt\n$arabic : 2024-01-01, 3d"] { assert names(drawn(source)?).contains(arabic) }
+}
+
+test "a class and an entity take the style that the note gives" {
+    let dark = mermaid.Style.dark()
+    for source in [
+        "classDiagram\nclass A\nclass B:::hot\nclass C\nstyle A fill:#ffffff\nclassDef hot fill:#000,color:#0f0\ncssClass \"C\" hot"
+        "erDiagram\nA\nB:::hot\nC\nstyle A fill:#ffffff\nclassDef hot fill:#000,color:#0f0\nclass C hot"
+    ] {
+        for label in drawn(source)?.scene.labels { assert label.color == if label.text == "A" { dark.surface } else { color.from_rgba_u32(0x00ff00ff) } }
+    }
+}
+
+test "a drawing says its words once, in their order" {
+    assert drawn("sequenceDiagram\ntitle A talk\nA->>B: hi\nB->>A: ho\n")?.words() == "A talk, hi, ho, A, B"
+    assert drawn("mindmap\n  a\n    ${"long ".repeat(20)}end")?.words() == "a, ${"long ".repeat(20)}end"
+}

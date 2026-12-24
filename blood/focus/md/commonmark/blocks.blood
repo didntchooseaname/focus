@@ -1,0 +1,527 @@
+namespace focus.md
+
+@derive(Copy)
+priv enum Frontmatter { Read, Ignored }
+
+pub struct FirstPass {
+    priv tree: Tree
+    priv empty_item: Option<u64>
+    priv blank: bool
+    priv made: Vec<str>
+    priv columns: Vec<Align>
+    priv definitions: Vec<Definition>
+    priv regions: Vec<Region>
+    priv braces: Vec<u8>
+    priv next_brace: u64
+}
+
+pub fn FirstPass.new() -> FirstPass {
+    FirstPass {
+        tree: Tree.new(), empty_item: .None, blank: false, made: [], columns: [], definitions: [], regions: [], braces: [], next_brace: 0,
+    }
+}
+
+pub fn FirstPass.restart(mut p: FirstPass, size: u64) {
+    p.tree.restart(size)
+    p.empty_item = .None
+    p.blank = false
+    p.made.clear()
+    p.columns.clear()
+    p.definitions.clear()
+    p.regions.clear()
+}
+
+pub fn FirstPass.read(mut p: FirstPass, text: str, from: u64, properties: Frontmatter) {
+    p.restart(text.len() - from)
+    let at = from
+    if properties is .Read && opens_metadata(text, at) { at = p.metadata(text, at) }
+    p.regions = find_regions(text)
+    for i in 0..p.regions.len() {
+        let whole = p.regions[i].whole
+        let above: view str = text[..whole.start]
+        while at < whole.start { at = p.block(above, at) }
+        p.close_all(whole.start)
+        p.tree.append(whole.start, whole.end, .Region { at: i })
+        at = whole.end
+    }
+    while at < text.len() { at = p.block(text, at) }
+    p.close_all(at)
+    p.tree.rewind()
+}
+
+pub fn FirstPass.close_all(mut p: FirstPass, at: u64) {
+    while p.tree.path.len() > 0 { p.close(at) }
+    p.empty_item = .None
+    p.blank = false
+}
+
+@inline
+pub fn FirstPass.keep(mut p: FirstPass, move text: str) -> MadeId {
+    p.made.push(move text)
+    std.arena.Ordinal.of(p.made.len() - 1)
+}
+
+pub fn FirstPass.unescaped(mut p: FirstPass, text: view str, from: u64, to: u64) -> Words {
+    let written: view str = text[from..to]
+    if reads_as_written(written) { return .Source(place(from, to)) }
+    .Made(p.keep(unescape(written, p.tree.is_in_table())))
+}
+
+pub fn FirstPass.block(mut p: FirstPass, text: str, from: u64) -> u64 {
+    let s: [u8] = text
+    let line = margin_at(from)
+    p.braces.clear()
+    p.next_brace = 0
+    let inside = p.tree.enter_blocks(s, mut line)
+    let depth = p.tree.path.len()
+    for _ in inside..depth { p.close(from) }
+    match p.open_around(text, from, line) {
+        .Ended(next) => next
+        .Leaf { start, line } => p.leaf(text, start, line)
+    }
+}
+
+@derive(Copy)
+priv enum BlockStart {
+    Leaf { start: u64, line: Margin }
+    Ended(u64)
+}
+
+priv fn FirstPass.open_around(mut p: FirstPass, text: str, from: u64, first: Margin) -> BlockStart {
+    let s: [u8] = text
+    let start = from
+    let line = first
+    while true {
+        let save = line
+        let outer = 4 - line.skip(s, 4)
+        if outer >= 4 {
+            line = save
+            break
+        }
+        let at = line.at
+        if p.footnote(text, at) is .Some(next) {
+            start = next
+            line = margin_at(next)
+        } else if line.item_mark(s, outer) is .Some(mark) {
+            let after = line.at
+            let item = at - std.num.min(outer, at)
+            p.continue_list(item, mark)
+            p.tree.append(item, after, .Item { indent: mark.indent })
+            p.tree.push()
+            if blank_line(s, after) is .Some(next) {
+                p.empty_item = .Some(next)
+                return .Ended(next)
+            }
+            if line.takes_task(s) {
+                let task = Node { start: after, end: line.at, body: .Task }
+                if blank_line(s, line.at) is .Some(next) {
+                    p.tree.append(task.start, task.end, task.body)
+                    p.empty_item = .Some(next)
+                    return .Ended(next)
+                }
+                line.skip_all(s)
+                return .Ended(p.paragraph(text, line.at, .Some(task)))
+            }
+        } else if line.takes_quote(s) {
+            p.finish_list(start)
+            p.tree.append(at, 0, .Quote)
+            p.tree.push()
+        } else {
+            line = save
+            break
+        }
+    }
+    .Leaf { start, line }
+}
+
+priv fn FirstPass.leaf(mut p: FirstPass, text: str, from: u64, first: Margin) -> u64 {
+    let s: [u8] = text
+    let start = from
+    let line = first
+    if blank_line(s, line.at) is .Some(next) {
+        p.blank_line()
+        return next
+    }
+    let held = line.spaces
+    let indent = 4 - line.skip(s, 4)
+    let at = line.at
+    if indent == 4 {
+        p.finish_list(start)
+        return p.indented_code(text, at, line.spaces)
+    }
+    if s[at] == '<' {
+        if html_end(s, at + 1) is .Some(end) {
+            p.finish_list(start)
+            return p.html_until(text, at, end, std.num.max(held, indent))
+        }
+        if opens_html_block(s, at + 1) || opens_html_line(s, at) {
+            p.finish_list(start)
+            return p.html_until_blank(text, at, std.num.max(held, indent))
+        }
+    }
+    if rule_at(s, at) is .Ends(next) {
+        p.finish_list(start)
+        p.tree.append(at, next, .Rule)
+        return next
+    }
+    let level = atx_level(s, at)
+    if level > 0 {
+        p.finish_list(start)
+        return p.heading(text, at, level)
+    }
+    if fence_at(s, at) is .Some(fence) {
+        p.finish_list(start)
+        return p.fenced_code(text, at, indent, fence)
+    }
+    while p.definition(text, line.at) is .Some(end) {
+        p.finish_list(start)
+        let .Some(next) = blank_line(s, end) else { return end }
+        let .Some(more) = p.goes_on(text, next) else { return next }
+        line = more
+        start = next
+    }
+    p.paragraph(text, line.at, .None)
+}
+
+priv fn FirstPass.blank_line(mut p: FirstPass) {
+    let up = p.tree.up()
+    match p.tree.nodes[up].body {
+        .Quote => return
+        .Item(_) if p.empty_item is .Some(_) => p.tree.nodes[up].body = .Item { indent: 0 }
+        _ => ()
+    }
+    p.blank = true
+}
+
+pub fn FirstPass.goes_on(p: FirstPass, text: str, at: u64) -> Option<Margin> {
+    let line = margin_at(at)
+    let inside = p.tree.match_blocks(text, mut line)
+    if !line.takes(text, 4) && p.tree.breaks_paragraph(text, line.at, inside) { return .None }
+    if is_blank_line(text, line.at) { return .None }
+    line.skip_all(text)
+    .Some(line)
+}
+
+pub fn FirstPass.close(mut p: FirstPass, at: u64) {
+    let node = p.tree.pop()
+    p.tree.nodes[node].end = at
+    if p.tree.nodes[node].body is .List { tight: true, .. } {
+        p.tree.tighten(node)
+        p.empty_item = .None
+    }
+}
+
+priv fn Tree.tighten(mut t: Tree, list: u64) {
+    let item = t.nodes[list].child
+    while item != 0 {
+        let node = t.nodes[item].child
+        while node != 0 {
+            if t.nodes[node].body is .Paragraph { t.nodes[node].body = .TightParagraph }
+            node = t.nodes[node].next
+        }
+        item = t.nodes[item].next
+    }
+}
+
+priv fn Tree.loosen(mut t: Tree, node: u64) {
+    if t.nodes[node].body is .List { blank, mark, first, .. } {
+        t.nodes[node].body = .List { tight: false, blank, mark, first }
+    }
+}
+
+priv fn FirstPass.finish_list(mut p: FirstPass, at: u64) {
+    p.finish_empty_item()
+    if p.tree.nodes[p.tree.up()].body is .List { p.close(at) }
+    if p.blank {
+        p.tree.loosen(p.tree.up_twice())
+        p.blank = false
+    }
+}
+
+priv fn FirstPass.finish_empty_item(mut p: FirstPass) {
+    if p.empty_item is .Some(at) && p.blank && p.tree.nodes[p.tree.up()].body is .Item { p.close(at) }
+    p.empty_item = .None
+}
+
+priv fn FirstPass.continue_list(mut p: FirstPass, start: u64, mark: ItemMark) {
+    p.finish_empty_item()
+    let up = p.tree.up()
+    if up != 0 {
+        if p.tree.nodes[up].body is .List { mark: known, .. } && known == mark.mark {
+            if p.blank {
+                p.tree.loosen(up)
+                p.blank = false
+            }
+            return
+        }
+        p.finish_list(start)
+    }
+    p.tree.append(start, 0, .List { tight: true, blank: false, mark: mark.mark, first: mark.first.to_u32() })
+    p.tree.push()
+    p.blank = false
+}
+
+priv fn FirstPass.footnote(mut p: FirstPass, text: str, at: u64) -> Option<u64> {
+    let s: [u8] = text
+    if peek(s, at) != '[' || peek(s, at + 1) != '^' { return .None }
+    let .Some(label) = label_at(text, at + 2, p.tree, .Never) else { return .None }
+    if peek(s, label.end) != ':' { return .None }
+    let end = label.end + 1
+    let above = p.tree.nodes[p.tree.up()]
+    if above.body is .Footnote {
+        if text.find_byte_in(above.start, at, '\n') == at { return .None }
+    }
+    p.finish_list(at)
+    if p.tree.nodes[p.tree.up()].body is .Footnote { p.close(at) }
+    p.definitions.push(Definition { label: fold_label(label.text(text)), at, kind: .Footnote { number: 0 } })
+    let words = p.label_words(move label)
+    p.tree.append(at, 0, .Footnote { label: words })
+    p.tree.push()
+    .Some(skip_blank(s, end))
+}
+
+priv fn FirstPass.paragraph(mut p: FirstPass, text: str, start: u64, task: Option<Node>) -> u64 {
+    let s: [u8] = text
+    p.finish_list(start)
+    let node = p.tree.append(start, 0, .Paragraph)
+    p.tree.push()
+    if task is .Some(mark) { p.tree.append(mark.start, mark.end, mark.body) }
+    let at = start
+    while true {
+        let (next, end) = p.line(text, at, if at == start { .MaybeHead } else { .Text })
+        if end is .Head(columns) {
+            p.tree.nodes[node].body = .Table(columns)
+            p.tree.nodes[node].child = 0
+            p.tree.pop()
+            p.tree.push()
+            return p.table(text, columns.count, at, next)
+        }
+        let backslash = if end is .Break { start: from, body: .HardBreak { backslash: true }, .. } { from + 1 } else { 0 }
+        let line = margin_at(next)
+        let inside = p.tree.match_blocks(s, mut line)
+        if !line.takes(s, 4) {
+            if inside == p.tree.path.len() && p.underline(text, line.at, node, backslash) is .Some(after) {
+                p.end_backslash(backslash)
+                p.close(after)
+                return after
+            }
+            if p.tree.breaks_paragraph(text, line.at, inside) {
+                p.end_backslash(backslash)
+                at = next
+                break
+            }
+        }
+        line.skip_all(s)
+        if line.is_at_eol(s) {
+            p.end_backslash(backslash)
+            at = next
+            break
+        }
+        at = line.at
+        if end is .Break { start: from, end: to, body } { p.tree.append(from, to, body) }
+    }
+    p.close(at)
+    at
+}
+
+priv fn FirstPass.end_backslash(mut p: FirstPass, after: u64) {
+    if after > 0 { p.tree.append_text(after - 1, after) }
+}
+
+priv fn FirstPass.underline(mut p: FirstPass, text: str, at: u64, node: u64, backslash: u64) -> Option<u64> {
+    let .Some(under) = underline_at(text, at) else { return .None }
+    let last = p.tree.cur
+    if last != 0 && backslash == 0 {
+        p.tree.nodes[last].end = before_blank(text, p.tree.nodes[node].start, p.tree.nodes[last].end)
+    }
+    p.tree.nodes[node].body = .Heading { level: under.level }
+    .Some(under.end)
+}
+
+priv fn FirstPass.heading(mut p: FirstPass, text: str, start: u64, level: u8) -> u64 {
+    let s: [u8] = text
+    let node = p.tree.append(start, 0, .Heading { level })
+    let at = start + level.to_u64()
+    if eol_at(s, at) is .Some(end) {
+        p.tree.nodes[node].end = end
+        return end
+    }
+    let from = skip_blank(s, at)
+    p.tree.push()
+    let (end, last) = p.line(text, from, .Text)
+    if last is .Break { start: mark, end: to, body: .HardBreak { backslash: true } } {
+        p.tree.append_text(mark, to)
+    }
+    p.tree.nodes[node].end = end
+    let cur = p.tree.cur
+    if cur == 0 {
+        p.tree.pop()
+        return end
+    }
+    let limit = end
+    while limit > from && (s[limit - 1] == '\n' || s[limit - 1] == '\r' || s[limit - 1] == ' ') { limit -= 1 }
+    let closer = limit
+    while closer > from && s[closer - 1] == '#' { closer -= 1 }
+    if closer == from {
+        limit = from
+    } else {
+        let words = closer
+        while words > from && s[words - 1] == ' ' { words -= 1 }
+        if words < closer { limit = words }
+    }
+    p.tree.nodes[cur].end = limit
+    if limit == from { p.tree.pop_empty() } else { p.tree.pop() }
+    end
+}
+
+priv fn FirstPass.keep_spaces(mut p: FirstPass, at: u64, spaces: u64) {
+    if spaces == 0 { return }
+    let kept = p.keep(" ".repeat(spaces))
+    let _ = p.tree.append(at, at, .Made(kept))
+}
+
+priv fn FirstPass.raw_line(mut p: FirstPass, s: [u8], spaces: u64, start: u64, end: u64, body: Body) {
+    p.keep_spaces(start, spaces)
+    let carriage = end >= start + 2 && s[end - 2] == '\r'
+    if body is .Text {
+        if carriage {
+            p.tree.append_text(start, end - 2)
+            p.tree.append_text(end - 1, end)
+        } else {
+            p.tree.append_text(start, end)
+        }
+    } else if carriage {
+        p.tree.append(start, end - 2, body)
+        let _ = p.tree.append(end - 1, end, body)
+    } else {
+        let _ = p.tree.append(start, end, body)
+    }
+}
+
+priv fn FirstPass.indented_code(mut p: FirstPass, s: [u8], start: u64, held: u64) -> u64 {
+    p.tree.append(start, 0, .Indented)
+    p.tree.push()
+    p.blank = false
+    let last: u64 = 0
+    let end: u64 = 0
+    let spaces = held
+    let at = start
+    while true {
+        let from = at
+        at = next_line(s, at)
+        p.raw_line(s, spaces, from, at, .Text)
+        if !p.blank {
+            last = p.tree.cur
+            end = at
+        }
+        let line = margin_at(at)
+        let inside = p.tree.match_blocks(s, mut line)
+        if inside < p.tree.path.len() || !(line.takes(s, 4) || line.is_at_eol(s)) || line.at == s.len() { break }
+        at = line.at
+        spaces = line.spaces
+        p.blank = is_blank_line(s, at)
+    }
+    if last != 0 {
+        p.tree.nodes[last].next = 0
+        p.tree.nodes[last].end = end
+    }
+    p.close(end)
+    at
+}
+
+priv fn FirstPass.fenced_code(mut p: FirstPass, text: str, start: u64, indent: u64, fence: Fence) -> u64 {
+    let s: [u8] = text
+    let info = skip_blank(s, start + fence.len)
+    let at = next_line(s, info)
+    let info_end = at
+    while info_end > info && is_space_byte(s[info_end - 1]) { info_end -= 1 }
+    let words = p.unescaped(text, info, info_end)
+    p.tree.append(start, 0, .Fenced { info: words })
+    p.tree.push()
+    while true {
+        let line = margin_at(at)
+        if p.tree.match_blocks(s, mut line) < p.tree.path.len() {
+            p.close(at)
+            return at
+        }
+        line.skip(s, indent)
+        let closing = line
+        let closed: Option<u64> = if closing.takes(s, 4 - indent) { .None } else { fence_end(s, closing.at, fence) }
+        if closed is .Some(end) {
+            p.close(end)
+            return blank_line(s, end) ?? end
+        }
+        at = next_line(s, line.at)
+        p.raw_line(s, line.spaces, line.at, at, .Text)
+    }
+    at
+}
+
+priv fn FirstPass.metadata(mut p: FirstPass, s: [u8], start: u64) -> u64 {
+    let at = next_line(s, start + 3)
+    p.tree.append(start, 0, .Metadata)
+    p.tree.push()
+    while at < s.len() {
+        let line = margin_at(at)
+        if p.tree.match_blocks(s, mut line) < p.tree.path.len() { break }
+        if !is_indented(s, at) && metadata_end(s, at) is .Some(end) {
+            at = end
+            break
+        }
+        at = next_line(s, line.at)
+        p.raw_line(s, line.spaces, line.at, at, .Text)
+    }
+    p.close(at)
+    blank_line(s, at) ?? at
+}
+
+priv fn FirstPass.html_until(mut p: FirstPass, text: str, start: u64, end: str, held: u64) -> u64 {
+    let s: [u8] = text
+    p.tree.append(start, 0, .HtmlBlock)
+    p.tree.push()
+    let at = start
+    let spaces = held
+    while true {
+        let from = at
+        at = next_line(s, at)
+        p.raw_line(s, spaces, from, at, .Html)
+        let line = margin_at(at)
+        let inside = p.tree.match_blocks(s, mut line)
+        if inside < p.tree.path.len() || text.find_sub_in(from, at, end) is .Some(_) {
+            p.close(at)
+            return at
+        }
+        if line.at == s.len() {
+            p.close(line.at)
+            return at
+        }
+        at = line.at
+        spaces = line.spaces
+    }
+    at
+}
+
+priv fn FirstPass.html_until_blank(mut p: FirstPass, s: [u8], start: u64, held: u64) -> u64 {
+    p.tree.append(start, 0, .HtmlBlock)
+    p.tree.push()
+    let at = start
+    let spaces = held
+    while true {
+        let from = at
+        at = next_line(s, at)
+        p.raw_line(s, spaces, from, at, .Html)
+        let line = margin_at(at)
+        let inside = p.tree.match_blocks(s, mut line)
+        if inside < p.tree.path.len() || line.is_at_eol(s) {
+            p.close(at)
+            return at
+        }
+        if is_blank_line(s, line.at) {
+            p.close(line.at)
+            return at
+        }
+        at = line.at
+        spaces = line.spaces
+    }
+    at
+}

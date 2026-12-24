@@ -1,0 +1,150 @@
+namespace focus.system
+
+priv fn scheme(number: u32) -> focus.dbus.Value { .Variant(.U32(number)) }
+
+priv fn change(mut services: focus.dbus.Bus, space: str, key: str, value: u32)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let _ = services.send(.Signal { path: PORTAL_OBJECT, interface: SETTINGS, member: "SettingChanged" }, .None, [.Text(space.clone()), .Text(key.clone()), scheme(value)])?
+}
+
+priv fn asked_theme(mut services: focus.dbus.Bus, member: str) -> focus.dbus.Message needs { std.sys.Net } fails { focus.dbus.Error } {
+    let call = asked(mut services)?
+    assert is_call(call, member)
+    assert says(call.body[0], APPEARANCE)
+    assert says(call.body[1], COLOR_SCHEME)
+    call
+}
+
+test "the theme of the desktop is told, then each change once" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            change(mut services, APPEARANCE, COLOR_SCHEME, 2)?
+            assert d.news().is_empty()
+            assert services.receive()?.is_empty()
+            d.follow_theme()
+            let came = services.receive()?
+            assert came.len() == 2
+            assert is_call(came[0], "AddMatch")
+            assert is_call(came[1], "ReadOne")
+            services.reply(came[1], [scheme(1)])?
+            assert d.news() == [News.Theme(.Some(.Dark))]
+            let changes: Vec<(u32, Vec<News>)> = [(2, [.Theme(.Some(.Light))]), (2, []), (1, [.Theme(.Some(.Dark))])]
+            for (value, told) in changes {
+                change(mut services, APPEARANCE, COLOR_SCHEME, value)?
+                assert d.news().is_empty()
+                services.reply(asked_theme(mut services, "ReadOne")?, [scheme(value)])?
+                assert d.news() == told
+            }
+            let told: Vec<News> = []
+            for value in [0u32, 7] {
+                change(mut services, APPEARANCE, COLOR_SCHEME, value)?
+                for news in d.news() { told.push(news.clone()) }
+                services.reply(asked_theme(mut services, "ReadOne")?, [scheme(value)])?
+            }
+            for news in d.news() { told.push(news.clone()) }
+            assert told == [News.Theme(.None)]
+        }?
+    }
+}
+
+test "another setting is no reason to ask" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.follow_theme()
+            let _ = services.receive()?
+            for (space, key) in [(APPEARANCE, "accent-color"), ("org.gnome.desktop.interface", COLOR_SCHEME)] { change(mut services, space, key, 1)? }
+            assert d.news().is_empty()
+            assert services.receive()?.is_empty()
+        }?
+    }
+}
+
+test "an older portal is asked in its own way" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.follow_theme()
+            let came = services.receive()?
+            refuse(mut services, came[1], "UnknownMethod")?
+            assert d.news().is_empty()
+            services.reply(asked_theme(mut services, "Read")?, [.Variant(scheme(2))])?
+            assert d.news() == [News.Theme(.Some(.Light))]
+        }?
+    }
+}
+
+test "a desktop without a portal, without this setting or without a bus says so once" {
+    provide { std.sys.Host, std.os.Libc } {
+        for name in ["ServiceUnknown", "UnknownInterface", "NoReply"] {
+            with_desktop() { mut d, mut services =>
+                d.follow_theme()
+                let came = services.receive()?
+                refuse(mut services, came[1], name)?
+                assert d.news() == [News.Theme(.None)]
+                assert services.receive()?.is_empty()
+            }?
+        }
+        with_desktop() { mut d, mut services =>
+            d.follow_theme()
+            break_down(mut services)
+            assert d.news() == [News.Theme(.None)]
+        }?
+        let d = Desktop.open(.None)
+        defer d.close()
+        d.follow_theme()
+        assert d.news() == [News.Theme(.None)]
+        assert d.news().is_empty()
+        d.follow_theme()
+        assert d.news() == [News.Theme(.None)]
+    }
+}
+
+test "the theme that was told holds when the bus goes" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.follow_theme()
+            let came = services.receive()?
+            services.reply(came[1], [scheme(2)])?
+            assert d.news() == [News.Theme(.Some(.Light))]
+            change(mut services, APPEARANCE, COLOR_SCHEME, 1)?
+            assert d.news().is_empty()
+            break_down(mut services)
+            assert d.news().is_empty()
+            assert d.descriptor() is .None
+        }?
+    }
+}
+
+priv fn await_question(mut d: Desktop, mut services: focus.dbus.Bus) -> focus.dbus.Message
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { focus.dbus.Error }
+{
+    for _ in 0..1000 {
+        assert d.news().is_empty()
+        for message in services.receive()? { if is_call(message, "ReadOne") { return message.clone() } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail focus.dbus.Error.Lost
+}
+
+test "through a real bus, only the portal is believed" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let services = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move services)
+            own_name(mut services, PORTAL)?
+            let stranger = focus.dbus.Bus.open(socket)?
+            defer focus.dbus.Bus.close(move stranger)
+            let d = Desktop.open(.Some(socket.clone()))
+            defer d.close()
+            d.follow_theme()
+            let first = services.await(SOON) { m => is_call(m, "ReadOne") }?
+            services.reply(first, [scheme(2)])?
+            assert await_news(mut d) == [News.Theme(.Some(.Light))]
+            let _ = stranger.send(.Signal { path: PORTAL_OBJECT, interface: SETTINGS, member: "SettingChanged" }, first.sender.clone(), [.Text(APPEARANCE), .Text(COLOR_SCHEME), scheme(1)])?
+            services.reply(await_question(mut d, mut services)?, [scheme(2)])?
+            change(mut services, APPEARANCE, COLOR_SCHEME, 1)?
+            services.reply(await_question(mut d, mut services)?, [scheme(1)])?
+            assert await_news(mut d) == [News.Theme(.Some(.Dark))]
+        }?
+    }
+}

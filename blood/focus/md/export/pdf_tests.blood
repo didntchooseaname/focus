@@ -1,0 +1,225 @@
+namespace focus.md
+
+priv fn paper_options(title: str) -> HtmlOptions needs { std.sys.Fs } fails { std.sys.IoError } {
+    let latin = font_file("latin", ["kern", "calt"])?
+    let arabic = font_file("arabic", [])?
+    HtmlOptions { title: title.clone(), fonts: Fonts { text: "latin", files: [move latin, move arabic] } }
+}
+
+priv fn printed(title: str, source: str) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        let options = paper_options(title)?
+        let made = provide { Nearby.InTests } { to_pdf(NoteFile { path: "Note.md", text: source.clone() }, options)? }
+        text_of_pages(made)?
+    } catch {
+        std.sys.IoError { .. } => ["no fixture"]
+        PdfError.NoFont => ["no font"]
+        problem => ["no PDF: ${pdf.format_pdf_error(problem)}"]
+    }
+}
+
+priv fn printed_bytes(title: str, source: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let options = paper_options(title)?
+        provide { Nearby.InTests } { to_pdf(NoteFile { path: "Note.md", text: source.clone() }, options)? }
+    } catch { std.sys.IoError { .. } | PdfError.NoFont => [] }
+}
+
+priv fn says_bytes(made: Vec<u8>, words: str) -> bool { count_in(made, words) > 0 }
+
+test "a PDF has the text of each kind of block" {
+    provide { std.sys.Host } {
+        let source = "---\nstatus: draft\n---\n# Over\n\nSome **bold**, *slanted* and `code`.\n\n- one\n  - inner\n- [x] done\n\n> [!warning] Care\n> held\n\n```rust\nfn main() {}\n```\n\n| Host | Port |\n|--|--:|\n| here | 22 |\n\nA word[^1].\n\n[^1]: Under it.\n"
+        let pages = printed("The note", source)
+        assert pages.len() == 1
+        for words in ["Thenote", "Properties", "status", "draft", "Over", "Somebold,slantedandcode.", "one", "inner", "done", "Care", "held", "Rust", "fnmain(){}", "HostPort", "here22", "Under", "1/1"] {
+            assert pages[0].contains(words)
+        }
+    }
+}
+
+test "a title that the note starts with is not there twice" {
+    provide { std.sys.Host } {
+        assert printed("Over", "# Over\n\nText\n")[0].starts_with("OverText")
+        assert printed("Other", "# Over\n\nText\n")[0].starts_with("OtherOverText")
+    }
+}
+
+test "an empty note is one page" {
+    provide { std.sys.Host } {
+        assert printed("", "").len() == 1
+        assert printed("Name", "\n\n")[0].starts_with("Name")
+    }
+}
+
+test "a page without a font is no PDF" {
+    provide { Nearby.Nothing } {
+        let options = HtmlOptions { fonts: Fonts { files: [FontFile { family: "Broken", bytes: [1, 2, 3] }] } }
+        assert try { to_pdf(NoteFile { path: "Note.md", text: "a" }, options)?.len() } catch { PdfError.NoFont => 0 } == 0
+    }
+}
+
+test "links lead out, to other notes and into the page" {
+    provide { std.sys.Host } {
+        let made = printed_bytes("", "[out](https://example.org/a(b)) and [[Known#Part]] and [[Nowhere]] and [bad](javascript:alert(1)) and [[#Down]] and a word[^1]\n\n# Down\n\n[^1]: Under.\n")
+        assert says_bytes(made, "/URI(https://example.org/a\\(b\\))") || says_bytes(made, "/URI(https://example.org/a%28b%29)")
+        assert says_bytes(made, "/URI(known.md#Part)")
+        assert !says_bytes(made, "javascript")
+        assert !says_bytes(made, "Nowhere")
+        assert count_in(made, "/Dest[") == 4
+    }
+}
+
+test "headings are the outline of the file" {
+    provide { std.sys.Host } {
+        let made = printed_bytes("", "# One\n\n## Two\n\n# Three\n")
+        for name in ["004f006e0065", "00540077006f", "00540068007200650065"] { assert says_bytes(made, "/Title<FEFF$name>") }
+        assert !says_bytes(printed_bytes("", "text"), "/Outlines")
+    }
+}
+
+test "the head of a long table is on each of its pages" {
+    provide { std.sys.Host } {
+        let source = "| Host | Port |\n|--|--|\n"
+        for i in 0..70 { source.push("| 10.0.0.$i | $i |\n") }
+        let pages = printed("", source)
+        assert pages.len() == 3
+        for page in pages { assert page.starts_with("HostPort") }
+        let whole = ""
+        for page in pages { whole.push(page) }
+        for i in 0..70 { assert whole.contains("10.0.0.$i$i") }
+    }
+}
+
+test "a cell that is higher than a page goes on to the next" {
+    provide { std.sys.Host } {
+        let source = "| A | B |\n|--|--|\n| "
+        for i in 0..1_500 { source.push("w$i ") }
+        source.push("| end |\n")
+        let pages = printed("", source)
+        assert pages.len() > 1
+        let whole = ""
+        for page in pages { whole.push(page) }
+        assert whole.contains("w0w1")
+        assert whole.contains("w1498w1499")
+    }
+}
+
+test "a heading goes to the next page with what is under it" {
+    provide { std.sys.Host } {
+        for lines in 30u64..45 {
+            let source = ""
+            for _ in 0..lines { source.push("line\n\n") }
+            source.push("## Head\n\nunder\n")
+            let pages = printed("", source)
+            let on = [page.contains("Head") for page in pages]
+            let under = [page.contains("under") for page in pages]
+            assert on == under
+        }
+    }
+}
+
+test "a small box is not cut" {
+    provide { std.sys.Host } {
+        for lines in 26u64..42 {
+            let source = ""
+            for _ in 0..lines { source.push("line\n\n") }
+            source.push("> [!tip] Head\n> first\n>\n> second\n")
+            for page in printed("", source) { assert page.contains("Head") == page.contains("second") }
+        }
+    }
+}
+
+test "code that is longer than a page goes on, with each of its lines" {
+    provide { std.sys.Host } {
+        let source = "```\n"
+        for i in 0..150 { source.push("line$i;\n") }
+        source.push("```\n")
+        let pages = printed("", source)
+        assert pages.len() == 4
+        let whole = ""
+        for page in pages { whole.push(page) }
+        for i in 0..150 { assert whole.contains("line$i;") }
+    }
+}
+
+test "a picture that cannot be read leaves its name" {
+    provide { std.sys.Host } {
+        let page = printed("", "Before\n\n![[pic one.png]]\n\n![what it is](gone.png)\n\n![](data:image/jpeg;base64,/9j/4AAQ)\n\nAfter\n")[0].clone()
+        assert page.starts_with("Beforepicone.png")
+        assert page.contains("whatitis")
+        assert page.contains("After")
+    }
+}
+
+test "a picture is kept once, with what is transparent in it" {
+    provide { std.sys.Host } {
+        let clear = "![](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP4z8DQwMDw/z8ADX4DfpfxiD8AAAAASUVORK5CYII=)"
+        let full = "![](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP4zwAE/wEHAAH/PX2MSQAAAABJRU5ErkJggg==)"
+        let made = printed_bytes("", "$clear\n\n$clear and $full\n")
+        assert count_in(made, "/Subtype/Image") == 3
+        assert count_in(made, "/SMask") == 1
+    }
+}
+
+test "a drawing is lines and text, and one with a fault says so" {
+    provide { std.sys.Host } {
+        let drawn = printed("", "```mermaid\nflowchart LR\n  A[Start] --> B[Stop]\n```\n")[0].clone()
+        assert drawn.contains("Diagramflowchart")
+        assert drawn.contains("Start")
+        assert drawn.contains("Stop")
+        assert !drawn.contains("-->")
+        assert printed("", "```mermaid\nflowchart LR\n  A[Start\n```\n")[0].contains("A[Start")
+        let as_code = printed("", "```mermaid\nflowchart LR\n  subgraph\n```\n")[0].clone()
+        assert as_code.contains("subgraph")
+    }
+}
+
+priv const EACH_KIND: [(str, str, str); 8] = [
+    ("sequenceDiagram\n  Ada->>Bob: Hello\n", "Hello", "->>")
+    ("stateDiagram-v2\n  Draft --> Done : sent\n", "sent", "-->")
+    ("classDiagram\n  class Animal { +eat() }\n  Animal <|-- Dog\n", "+eat()", "<|--")
+    ("erDiagram\n  CLIENT ||--o{ ORDER : places\n", "places", "||--")
+    ("gantt\n  Sketches : 2024-03-04, 5d\n", "Sketches", "5d")
+    ("pie\n  \"Writing\" : 38\n", "100%", ":38")
+    ("mindmap\n  root((Garden))\n    Flowers\n", "Flowers", "root((Garden))")
+    ("timeline\n  1989 : Proposal\n", "Proposal", "1989:")
+]
+
+test "each kind of drawing is drawn, or is code when the reader wants it" {
+    provide { std.sys.Host } {
+        for (source, words, code) in EACH_KIND {
+            let note = "```mermaid\n$source```\n"
+            let shown = printed("", note)[0].clone()
+            assert if shown.contains(words) && !shown.contains(code) { "" } else { shown } == ""
+            let made = try paper_options("")
+            let .Ok(options) = made else { return assert false }
+            options.drawings = .AsCode
+            let bytes = provide { Nearby.InTests } { to_pdf(NoteFile { path: "Note.md", text: note }, options)? }
+            assert text_of_pages(bytes)?[0].contains(code)
+        }
+    }
+}
+
+test "columns share the room, and keep what a word needs when they can" {
+    assert column_widths([10.0, 10.0], [50.0, 50.0], 200.0) == [100.0, 100.0]
+    assert column_widths([10.0, 40.0], [50.0, 250.0], 100.0) == [18.0, 82.0]
+    assert column_widths([10.0, 300.0], [10.0, 300.0], 110.0) == [10.0, 100.0]
+}
+
+test "no note stops the writer, and each file can be read back" {
+    provide { std.sys.Host } {
+        let pieces: [str; 28] = [
+            "# Head\n\n", "text and more ", "\n\n", "- item\n", "  - inner\n", "1. one\n", "> quote\n", "> [!note] T\n> in\n\n", "```rust\nlet a = 1;\n```\n\n", "```\n"
+            "| a | b |\n|--|--|\n| c | d |\n", "| ", "\u{645}\u{631}\u{62d}\u{628}\u{627} ", "\u{1f642}\u{200d}", "\u{301}", "[^1]", "\n[^1]: under\n", "$$x$$ ", "**", "==", "`", "![[Known]]\n", "![](data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'></svg>)"
+            "<details><summary>s</summary>\n\nin\n\n</details>\n", "---\n", "\t", "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww", "\u{0}\u{b}"
+        ]
+        verify.property(verify.TrialOptions { trials: 120, seed: 11 }) { tape =>
+            let source = ""
+            for _ in 0..tape.pick(40) { source.push(pieces[tape.pick(28)]) }
+            tape.show("note", source)
+            let pages = printed("T", source)
+            pages.len() > 0 && !pages[0].starts_with("no")
+        }
+    }
+}

@@ -1,0 +1,163 @@
+namespace focus.tex
+
+@derive(Copy)
+priv struct Source {
+    priv tex: view str
+    priv labels: view Labels
+    priv closings: view Vec<u32>
+}
+
+priv fn closing_of(s: Source, at: u64, end: u64) -> Option<u64> {
+    let there = s.closings[at].to_u64()
+    if there == 0 || there >= end { .None } else { .Some(there) }
+}
+
+@derive(Copy, Eq)
+priv enum Opener { Group, Fence, Place }
+
+priv struct Pairing {
+    priv open: Vec<(Opener, u64)> = []
+    priv groups: u64 = 0
+    priv closings: Vec<u32>
+}
+
+priv fn closings_in(tex: view str) -> Vec<u32> {
+    let bytes: [u8] = tex
+    let pairing = Pairing { closings: [0 for _ in 0..bytes.len()] }
+    let at: u64 = 0
+    while at < bytes.len() {
+        match bytes[at] {
+            '{' => {
+                pairing.open.push((.Group, at))
+                pairing.groups += 1
+            }
+            '}' => pairing.close_group(at)
+            '\\' => match word_at(tex, at) {
+                "left" => pairing.open.push((.Fence, at))
+                "begin" => pairing.open.push((.Place, at))
+                "right" => pairing.close_last(.Fence, at)
+                "end" => pairing.close_last(.Place, at)
+                _ => {}
+            }
+            _ => {}
+        }
+        at = piece_end(tex, at)
+    }
+    move pairing.closings
+}
+
+priv fn Pairing.close_group(mut p: Pairing, at: u64) {
+    if p.groups == 0 { return }
+    while (try p.open.pop()).ok() is .Some((kind, start)) {
+        if kind != .Group { continue }
+        p.closings[start] = at.to_u32()
+        p.groups -= 1
+        return
+    }
+}
+
+priv fn Pairing.close_last(mut p: Pairing, kind: Opener, at: u64) {
+    if p.open.is_empty() || p.open[p.open.len() - 1].0 != kind { return }
+    let start = p.open[p.open.len() - 1].1
+    p.open.truncate(p.open.len() - 1)
+    p.closings[start] = at.to_u32()
+}
+
+priv fn piece_end(tex: view str, at: u64) -> u64 {
+    let bytes: [u8] = tex
+    match bytes[at] {
+        '\\' => word_end(tex, at)
+        '%' => line_end_in(bytes, at)
+        _ => letter_end(tex, at)
+    }
+}
+
+priv fn line_end_in(bytes: [u8], at: u64) -> u64 {
+    let end = at
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    end
+}
+
+priv fn letter_end(tex: view str, at: u64) -> u64 {
+    let end = at + 1
+    while end < tex.len() && !tex.is_char_boundary(end) { end += 1 }
+    std.num.min(end, tex.len())
+}
+
+priv fn past_spaces(bytes: [u8], at: u64, end: u64) -> u64 {
+    let here = at
+    while here < end && (bytes[here] == ' ' || bytes[here] == '\n' || bytes[here] == '\t' || bytes[here] == '\r') { here += 1 }
+    here
+}
+
+priv fn word_end(tex: view str, at: u64) -> u64 {
+    let bytes: [u8] = tex
+    let end = at + 1
+    while end < bytes.len() && std.text.is_ascii_alpha(bytes[end]) { end += 1 }
+    if end == at + 1 && end < bytes.len() { letter_end(tex, end) } else { end }
+}
+
+priv fn word_at(tex: view str, at: u64) -> view str { tex[at + 1..word_end(tex, at)] }
+
+@derive(Copy)
+priv struct Argument { priv from: u64, priv to: u64, priv after: u64 }
+
+priv fn argument_at(s: Source, at: u64, end: u64) -> Option<Argument> {
+    let bytes: [u8] = s.tex
+    let here = past_spaces(bytes, at, end)
+    if here >= end { return .None }
+    match bytes[here] {
+        '{' => {
+            let close = closing_of(s, here, end)?
+            .Some(Argument { from: here + 1, to: close, after: close + 1 })
+        }
+        '}' | '&' | '%' | '^' | '_' => .None
+        _ => {
+            let after = std.num.min(piece_end(s.tex, here), end)
+            .Some(Argument { from: here, to: after, after })
+        }
+    }
+}
+
+priv fn group_at(s: Source, at: u64, end: u64) -> Option<Argument> {
+    let bytes: [u8] = s.tex
+    let here = past_spaces(bytes, at, end)
+    if here < end && bytes[here] == '{' { argument_at(s, here, end) } else { .None }
+}
+
+priv fn option_at(s: Source, at: u64, end: u64) -> Option<Argument> {
+    let bytes: [u8] = s.tex
+    let open = past_spaces(bytes, at, end)
+    if open >= end || bytes[open] != '[' { return .None }
+    let close = next_letter(s, ']', open + 1, end)?
+    .Some(Argument { from: open + 1, to: close, after: close + 1 })
+}
+
+priv fn past_piece(s: Source, at: u64, end: u64) -> u64 {
+    let bytes: [u8] = s.tex
+    let after = match bytes[at] {
+        '{' => (closing_of(s, at, end) ?? at) + 1
+        '\\' => match closing_of(s, at, end) {
+            .Some(close) if word_at(s.tex, close) == "right" => past_delimiter(s, word_end(s.tex, close), end)
+            .Some(close) => word_end(s.tex, close)
+            .None => word_end(s.tex, at)
+        }
+        _ => piece_end(s.tex, at)
+    }
+    std.num.min(after, end)
+}
+
+priv fn past_delimiter(s: Source, at: u64, end: u64) -> u64 {
+    let here = past_spaces(s.tex, at, end)
+    if here < end { piece_end(s.tex, here) } else { end }
+}
+
+priv fn next_letter(s: Source, letter: u8, at: u64, end: u64) -> Option<u64> {
+    let bytes: [u8] = s.tex
+    let here = at
+    while here < end {
+        if bytes[here] == letter { return .Some(here) }
+        here = past_piece(s, here, end)
+    }
+    .None
+}

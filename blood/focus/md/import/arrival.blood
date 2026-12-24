@@ -1,0 +1,157 @@
+namespace focus.md
+
+pub struct Arrival {
+    pub kind: ArrivalKind
+    pub name: str
+    pub files: Vec<ArrivingFile>
+    pub refused: Vec<Refused> = []
+    priv archives: Vec<zip.Archive> = []
+    priv folder: str = ""
+    priv text: str = ""
+    priv pages: Option<NotionPages> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArrivalKind { Page, Text, Folder, Archive, Notion }
+
+@derive(Copy, Eq, Show)
+pub enum ArrivingKind { Note, Other }
+
+pub struct ArrivingFile {
+    pub place: str
+    pub kind: ArrivingKind
+    pub size: u64
+    priv packed: PackedPlace
+}
+
+priv struct PackedPlace { priv archive: u64 = 0, priv entry: u64 = 0, priv name: str = "" }
+
+@derive(Eq, Show)
+pub struct Refused { pub path: str, pub why: RefusedWhy }
+
+@derive(Copy, Eq, Show)
+pub enum RefusedWhy {
+    Hidden
+    Outside
+    Link
+    Special
+    TooLarge
+    TooDeep
+    NameTooLong
+    Twice
+    Damaged
+    Unread
+    NoName
+}
+
+@derive(Eq, Show)
+pub enum ArrivalError {
+    Unread(std.sys.IoError)
+    NotAFile
+    UnknownKind
+    NotText
+    TooLarge
+    TooManyFiles
+    Archive(zip.Error)
+}
+
+priv const MOST_FILES: u64 = 20_000
+priv const MOST_FILE_BYTES: u64 = 256 << 20
+priv const MOST_IN_ALL: u64 = 2 << 30
+priv const MOST_FOLDERS: u64 = 64
+priv const MOST_NAME_BYTES: u64 = 255
+
+pub fn Arrival.read(path: str) -> Arrival needs { std.sys.Fs, std.sys.Random } fails { ArrivalError } {
+    let name = std.path.file_name(path) ?? ""
+    let (stem, extension) = parted_name(name)
+    let real = unread(try std.sys.Fs.resolve(path))?
+    let stat = unread(try std.sys.Fs.stat(real))?
+    if stat.kind is .Dir { return folder_arrival(real, std.path.file_name(real) ?? "")? }
+    if !(stat.kind is .File) { fail ArrivalError.NotAFile }
+    let is_archive = extension.eq_ignore_ascii_case(".zip")
+    let form = text_form(extension)
+    if !is_archive && form is .None { fail ArrivalError.UnknownKind }
+    if stat.len > (if is_archive { MOST_IN_ALL } else { MOST_FILE_BYTES }) { fail ArrivalError.TooLarge }
+    let bytes = unread(try std.sys.Fs.read(real))?
+    if is_archive { return unpacked(stem, bytes)? }
+    let text = text_of_file(bytes) ?? fail ArrivalError.NotText
+    let kind: ArrivalKind = if form == .Some(.Page) { .Page } else { .Text }
+    let note = if kind == .Page { html_to_markdown(text) } else { move text }
+    let file = ArrivingFile { place: if stem.is_empty() { "note.md" } else { "$stem.md" }, kind: .Note, size: note.len(), packed: PackedPlace {} }
+    Arrival { kind, name: "", files: [file], text: move note }
+}
+
+priv fn unread<T>(move result: Result<T, std.sys.IoError>) -> T fails { ArrivalError } {
+    match move result {
+        .Ok(value) => value
+        .Err(why) => fail ArrivalError.Unread(why)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TextForm { Page, Text }
+
+priv fn text_form(extension: view str) -> Option<TextForm> {
+    match std.text.lower(extension) {
+        ".html" | ".htm" | ".xhtml" => .Some(.Page)
+        ".md" | ".markdown" | ".txt" => .Some(.Text)
+        _ => .None
+    }
+}
+
+priv fn parted_name(name: view str) -> (view str, view str) from { name } {
+    let dot = name.rskip_bytes(name.len()) { b => b != '.' }
+    if dot < 2 { (name, name[name.len()..]) } else { (name[..dot - 1], name[dot - 1..]) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArrivalProgress { pub files: u64, pub bytes: u64 }
+
+pub fn Arrival.write(mut a: Arrival, into: str, go_on: ArrivalProgress -> bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(into, 0o700)?
+    let root = std.path.join(into, a.name)
+    if !a.name.is_empty() { std.sys.Fs.create_dir_mode(root, 0o700)? }
+    let folder = ""
+    let done = ArrivalProgress { files: 0, bytes: 0 }
+    for i in 0..a.files.len() {
+        if !go_on(done) { return .None }
+        let read = a.bytes_of(i)
+        let bytes = match move read {
+            .Ok(bytes) => bytes
+            .Err(why) => {
+                a.refused.push(Refused { path: a.files[i].place.clone(), why })
+                continue
+            }
+        }
+        let place = std.path.join(root, a.files[i].place)
+        let parent = std.path.parent(place) ?? root.clone()
+        if parent != folder {
+            std.sys.Fs.make_dir_all(parent)?
+            folder = move parent
+        }
+        done = ArrivalProgress { files: done.files + 1, bytes: done.bytes + bytes.len() }
+        write_new(place, bytes)?
+    }
+    .Some(if a.name.is_empty() { std.path.join(into, a.files[0].place) } else { move root })
+}
+
+priv fn write_new(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    let result = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    result?
+}
+
+priv fn Arrival.bytes_of(a: Arrival, i: u64) -> Result<Vec<u8>, RefusedWhy> needs { std.sys.Fs } {
+    let packed = a.files[i].packed
+    let bytes: Vec<u8> = if !a.folder.is_empty() {
+        let read = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(a.folder, packed.name), MOST_FILE_BYTES) ?? return .Err(.Unread)
+        std.bytes.Bytes.into_vec(move read)
+    } else if a.archives.is_empty() {
+        return .Ok(std.bytes.of_str(a.text))
+    } else {
+        (try a.archives[packed.archive].bytes_at(packed.entry, PACKED_OPTIONS)).ok() ?? return .Err(.Damaged)
+    }
+    if a.pages is .Some(pages) && pages.note_of(a.files, i, bytes) is .Some(note) { return .Ok(std.bytes.of_str(note)) }
+    .Ok(move bytes)
+}

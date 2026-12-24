@@ -1,0 +1,137 @@
+namespace focus.system
+
+priv const NOTICES: str = "org.freedesktop.Notifications"
+priv const NOTICES_OBJECT: str = "/org/freedesktop/Notifications"
+priv const NOTICE_ANSWERS: str = "type='signal',sender='org.freedesktop.Notifications',interface='org.freedesktop.Notifications'"
+priv const ITSELF: str = "default"
+
+pub struct Notice {
+    pub title: str
+    pub text: str = ""
+    pub buttons: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv enum Reading {
+    Unknown
+    Asked
+    Plain
+    Markup
+}
+
+priv struct Notices {
+    priv reading: Reading = .Unknown
+    priv held: Vec<(Ask, Notice)> = []
+    priv shown: Vec<Shown> = []
+}
+
+priv struct Shown {
+    priv ask: Ask
+    priv buttons: u64
+    priv id: Option<u32> = .None
+    priv server: Option<str> = .None
+    priv token: Option<str> = .None
+}
+
+pub fn Desktop.notify(mut d: Desktop, notice: Notice) -> Ask
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let ask = next_ask(mut d)
+    match d.notices.reading {
+        .Plain | .Markup => post(mut d, ask, notice)?
+        .Asked => d.notices.held.push((ask, notice.clone()))
+        .Unknown => {
+            ask_service(mut d, call_notices("GetCapabilities", []), .Abilities, .NoNotices)?
+            d.notices.reading = .Asked
+            d.notices.held.push((ask, notice.clone()))
+        }
+    }
+    ask
+}
+
+pub fn Desktop.withdraw(mut d: Desktop, ask: Ask) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    d.notices.held.retain { held => held.0 != ask }
+    let at = d.notices.shown.find_index { s => s.ask == ask } ?? return
+    let id = d.notices.shown[at].id
+    d.notices.shown.retain { s => s.ask != ask }
+    if id is .Some(id) { take_down(mut d, id) }
+}
+
+priv fn call_notices(member: str, body: Vec<focus.dbus.Value>) -> focus.dbus.Call {
+    focus.dbus.Call { to: NOTICES, path: NOTICES_OBJECT, interface: NOTICES, member: member.clone(), body: body.clone() }
+}
+
+priv fn take_down(mut d: Desktop, id: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let asked = try call_service(mut d, call_notices("CloseNotification", [.U32(id)]), .NoNotices)
+    if asked is .Err(_) { d.notices.reading = .Unknown }
+}
+
+priv fn post(mut d: Desktop, ask: Ask, notice: Notice)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let actions: Vec<str> = [ITSELF.clone(), ""]
+    for at in 0..notice.buttons.len() {
+        actions.push("$at")
+        actions.push(notice.buttons[at].clone())
+    }
+    let text = if d.notices.reading is .Markup { without_tags(notice.text) } else { notice.text.clone() }
+    let hints = focus.dbus.Value.options([("desktop-entry", .Text("focus"))])
+    ask_service(mut d, call_notices("Notify", [
+        .Text("Focus"), .U32(0), .Text("focus"), .Text(notice.title.clone()), .Text(text)
+        focus.dbus.Value.texts(actions), hints, .I32(-1)
+    ]), .Notice(ask), .NoNotices)?
+    d.notices.shown.push(Shown { ask, buttons: notice.buttons.len() })
+}
+
+priv fn without_tags(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+priv fn send_held(mut d: Desktop, m: focus.dbus.Message) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let abilities = if m.body.get_view(0) is .Some(names) { names.as_strs() } else { [] }
+    d.notices.reading = if abilities.contains("body-markup") { .Markup } else { .Plain }
+    for (ask, notice) in std.mem.take(mut d.notices.held) {
+        if (try post(mut d, ask, notice)) is .Err(error) { d.news.push(.Failed { ask, error: error.clone() }) }
+    }
+}
+
+priv fn fail_held(mut d: Desktop, error: Error) {
+    d.notices.reading = .Unknown
+    for (ask, _) in std.mem.take(mut d.notices.held) { d.news.push(.Failed { ask, error: error.clone() }) }
+}
+
+priv fn fail_notice(mut d: Desktop, ask: Ask, error: Error) {
+    d.notices.reading = .Unknown
+    if !d.notices.shown.any({ s => s.ask == ask }) { return }
+    d.notices.shown.retain { s => s.ask != ask }
+    d.news.push(.Failed { ask, error: error.clone() })
+}
+
+priv fn name_notice(mut d: Desktop, ask: Ask, m: focus.dbus.Message) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let id = number_at(m, 0)
+    let place = d.notices.shown.find_index { s => s.ask == ask }
+    if place is .Some(at) {
+        d.notices.shown[at].id = id
+        d.notices.shown[at].server = m.sender.clone()
+    } else if id is .Some(id) {
+        take_down(mut d, id)
+    }
+}
+
+priv fn hear_notice(mut d: Desktop, m: focus.dbus.Message) {
+    let .Signal { member, .. } = m.purpose else { return }
+    let id = number_at(m, 0) ?? return
+    let at = d.notices.shown.find_index { s => s.id == .Some(id) && s.server == m.sender } ?? return
+    let Shown { ask, buttons, .. } = d.notices.shown[at]
+    if member == "ActivationToken" {
+        d.notices.shown[at].token = text_at(m, 1)
+    } else if member == "NotificationClosed" {
+        d.notices.shown.retain { s => s.ask != ask }
+        d.news.push(.Closed { ask })
+    } else if member == "ActionInvoked" {
+        let key = text_at(m, 1) ?? ""
+        let button = (try std.text.parse_u64(key)).ok()
+        let is_one = if button is .Some(n) { n < buttons } else { key == ITSELF }
+        if !is_one { return }
+        let token = std.mem.take(mut d.notices.shown[at].token)
+        d.news.push(.Pressed { ask, button, token })
+    }
+}

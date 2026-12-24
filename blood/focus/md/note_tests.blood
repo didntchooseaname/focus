@@ -1,0 +1,198 @@
+namespace focus.md
+
+priv struct Checker { priv source: str, priv wrong: Vec<str> = [] }
+
+priv fn Checker.expect(mut c: Checker, part: Part, what: str, at: Place, whole: Place) {
+    let span = part.span(at)
+    let fits = span.start <= span.end && c.source.get_view(span.start, span.end) is .Some(_)
+    let inside = whole.start <= at.start && at.end <= whole.end || at.is_empty()
+    if !fits || !inside { c.wrong.push("$what at ${at.start}..${at.end} of the part at ${part.start}, not in ${whole.start}..${whole.end}") }
+}
+
+priv fn Checker.words(mut c: Checker, part: Part, words: Words, whole: Place) { if words is .Source(at) { c.expect(part, "a text", at, whole) } }
+
+priv fn Checker.inlines(mut c: Checker, part: Part, list: Inlines, whole: Place) {
+    for inline in part.inlines(list) {
+        c.expect(part, "an inline", inline.place, whole)
+        match inline.kind {
+            .Text(words) | .Code(words) | .Tag(words) | .Math { tex: words, .. } | .FootnoteRef { label: words, .. } | .BlockId(words) | .Html(words) => c.words(part, words, inline.place)
+            .Strong(inside) | .Emphasis(inside) | .Strike(inside) | .Highlight(inside) => c.inlines(part, inside, inline.place)
+            .Link { target, inside, .. } => {
+                c.words(part, target, inline.place)
+                c.inlines(part, inside, inline.place)
+            }
+            .Image(image) => c.words(part, image.target, inline.place)
+            .SoftBreak | .HardBreak => {}
+        }
+    }
+}
+
+priv fn Checker.blocks(mut c: Checker, part: Part, blocks: [Block], whole: Place) {
+    for block in blocks {
+        let here = block.place
+        c.expect(part, "a block", here, whole)
+        match block.kind {
+            .Heading { marker, words, .. } => {
+                c.expect(part, "a mark", marker, here)
+                c.inlines(part, words, here)
+            }
+            .Item { marker, .. } => c.expect(part, "a mark", marker, here)
+            .Callout { family, marker, title, .. } => {
+                c.words(part, family, here)
+                c.expect(part, "a mark", marker, here)
+                c.inlines(part, title, here)
+            }
+            .Code { language, code, inside } => {
+                c.words(part, language, here)
+                c.words(part, code, here)
+                c.expect(part, "the code", inside, here)
+            }
+            .Paragraph(words) | .Cell { words, .. } | .Image { caption: words, .. } | .Details { summary: words, .. } => c.inlines(part, words, here)
+            .Math(words) | .Embed { target: words } | .Html(words) | .Tab { title: words, .. } | .Directive { text: words, .. } | .Footnote { label: words, .. } => c.words(part, words, here)
+            _ => {}
+        }
+        if inside_of(block) is .Some(inside) { c.blocks(part, part.blocks(inside), here) }
+    }
+}
+
+priv fn misplaced(note: Note, source: str) -> Vec<str> {
+    let c = Checker { source: source.clone() }
+    let from = if note.properties() is .Some(p) { p.whole.end } else { 0 }
+    for i in 0..note.len() {
+        let part = note.part(source, i)
+        if part.start < from { c.wrong.push("the part at ${part.start} starts before $from") }
+        from = part.start + part.text.len()
+        c.blocks(part, part.roots(), place(0, part.text.len()))
+    }
+    c.wrong
+}
+
+priv const PIECES: [str; 34] = [
+    "plain words", "**bold _it_**", "`co`de`", "``a`b``", "[[Note]]", "[[Note#Part|alias]]", "![[img.png|30]]", "![[Other note]]",
+    "[md](a.md)", "<https://x.y>", "see https://a.example/p.", "#tag/sub", "\\#not", "==high== ", "\\==no==", "~~gone~~", "$$x^2$$", "[^n]",
+    "a \\* b", "AT&amp;T &#35;x", "%%comment%%", "%%multi\nline%%", "<b>html</b>", "<kbd>K</kbd>", "<ip>", "^block-1", "{{#ref}}x.md{{#endref}}",
+    "عربي **غامق** نص", "中文 [[链接]]", "emoji 😀 text", "$$$$a$$$$", "{{#ref [a](b)}}", "cr\rand\r- more",
+    "[^n]:[^n]:",
+]
+
+priv const STARTS: [str; 13] = [
+    "# ", "- ", "- [ ] ", "- [/] ", "1. ", "> ", "> [!note] ", "> [!tip]- ", "| ", "", "", "    ", "[^n]: ",
+]
+
+priv const WHOLES: [str; 7] = [
+    "```\ncode %%c%%\n```\n", "<details><summary>S</summary>\n\nin *d*\n</details>\n\n", "````tabs\ntab: T\nin `tab`\n````\n",
+    "{{#tabs}}\n{{#tab name=\"A\"}}\nmd **b**\n{{#endtab}}\n{{#endtabs}}\n", "| x \\| y | z |\n|---|---|\n| c |  |\n",
+    "<table>\n<tr><td>a</td><td><i>b</i></td></tr>\n</table>\n\n", "---\n",
+]
+
+priv const ENDS: [str; 4] = ["\n", "\n\n", "\n> ", "\n  "]
+
+priv fn any_note(mut tape: std.Tape) -> str {
+    let out: str = if tape.pick(5) == 0 { "---\ntags: [a]\n---\n" } else { "" }
+    for _ in 0..1 + tape.pick(6) {
+        out.push(STARTS[tape.pick(STARTS.len())])
+        for _ in 0..1 + tape.pick(4) {
+            out.push(PIECES[tape.pick(PIECES.len())])
+            out.push(" ")
+        }
+        out.push(ENDS[tape.pick(ENDS.len())])
+        if tape.pick(3) == 0 { out.push(WHOLES[tape.pick(WHOLES.len())]) }
+    }
+    if tape.pick(3) == 0 { out = out.replace("\n", "\r\n") }
+    if tape.pick(6) == 0 { "\u{feff}$out" } else { out }
+}
+
+test "every place in a tree is a place of the note, inside what holds it" {
+    verify.property(verify.TrialOptions { trials: 400 }) { tape =>
+        let source = any_note(mut tape)
+        tape.show("note", source.clone())
+        let wrong = misplaced(parse(source, .Kept), source)
+        for w in wrong { tape.show("wrong", w.clone()) }
+        wrong.is_empty()
+    }
+}
+
+test "any text is a note" {
+    verify.property(verify.TrialOptions { trials: 400 }) { tape =>
+        let source = tape.utf8(200)
+        tape.show("note", source.clone())
+        misplaced(parse(source, .Kept), source).is_empty()
+    }
+}
+
+test "the start of a mark that never ends is text" {
+    for source in ["", "\n", "%%", "%% %% %%", "---\n---\n", "[[", "![[", "[[]]", "![[]]", "== ==", "====", "> [!", "> [!]", "#", "^", "^id", "$$$$", "$$$$$$$$", "[^1]: ", "|a|\n|-|\n", "- [", "- [/]", "é==é==é", "日本語 #標籤 ==強調==", "```", "~~~mermaid", "http://", "(https://a))"] {
+        assert misplaced(parse(source, .Kept), source).is_empty()
+    }
+}
+
+test "a thousand quotes in one another are a tree that can be drawn" {
+    let source = "${"> ".repeat(1000)}deep\n${"- ".repeat(1000)}deep\n\n${"**a _b ".repeat(1000)}\n"
+    let part = parse(source, .Kept).part(source, 0)
+    let depth: u64 = 0
+    let list = part.roots()
+    while list.len() > 0 && list[0].kind is .Quote(inside) {
+        depth += 1
+        list = part.blocks(inside)
+    }
+    assert depth > 10
+    assert depth <= DEEPEST
+}
+
+test "a line end inside a paragraph is kept, or joins the two lines" {
+    assert tree_text(parse("a\nb", .Kept), "a\nb").contains("hard break")
+    assert tree_text(parse("a\nb", .Joined), "a\nb").contains("soft break")
+}
+
+test "the part at a byte is the one that covers it" {
+    let note = parse("# T\n\n> - one\n> - two\n\nend\n", .Kept)
+    assert note.part_at(4) == .Some(0)
+    assert note.part_at(6) == .Some(1)
+}
+
+test "the name of a heading is its words on one line, without its marks" {
+    let source: str = "# My  **bold** [[Note|link]] `code` #tag ^anchor"
+    let part = parse(source, .Kept).part(source, 0)
+    let .Heading { words, .. } = part.roots()[0].kind else { assert false }
+    assert part.heading_name(words) == "My bold link code #tag"
+}
+
+test "a link in the properties has a key, a target and a name" {
+    let yaml: str = "status: ready\nrelated: \"[[Note A]]\"\nsee:\n  - \"[[Note B#Part|the B note]]\"\ntags: [x, \"[[C]]\"]\n"
+    let said = ["${yaml[l.key.start..l.key.end]} ${yaml[l.target.start..l.target.end]} ${yaml[l.shown.start..l.shown.end]}" for l in property_links(yaml)]
+    assert said == ["related Note A Note A", "see Note B#Part the B note", "tags C C"]
+}
+
+test "the anchor of a link starts at its first sign" {
+    let there = split_target("a/b#c#^d")
+    assert there.note == "a/b"
+    assert there.anchor == .Some("c#^d")
+    assert split_target("a/b").anchor is .None
+}
+
+test "a callout has the color of its family and its own name" {
+    assert callout_kind("tip") == CalloutKind { family: "tip", label: "Tip" }
+    assert callout_kind("cite").family == "quote"
+    assert callout_kind("WARNING").family == "warning"
+    assert callout_kind("Unknown") == CalloutKind { family: "note", label: "Unknown" }
+}
+
+test "an address opens a page or a mail, and never a program" {
+    for safe in ["https://e.org", "HTTP://e.org", "mailto:a@b.c", "note.md", "#part", "a/b:c", ""] { assert is_safe_url(safe, .Link) }
+    for unsafe in ["javascript:alert(1)", " java\nscript:x", "vbscript:x", "file:///etc/passwd", "data:text/html,x", "ms-word:x"] { assert !is_safe_url(unsafe, .Link) }
+    assert is_safe_url("data:image/png;base64,AA", .Image)
+    assert !is_safe_url("data:image/png;base64,AA", .Link)
+    assert local_url("a:b.md") == "./a:b.md"
+    assert local_url("a/b:c.md") == "a/b:c.md"
+}
+
+priv fn comments_said(source: str) -> Vec<str> { [source[c.start..c.end].clone() for c in parse(source, .Kept).comments(source)] }
+
+test "a note gives its comments, those in its tabs too" {
+    assert comments_said("a %%one%% b\n\n%%\ntwo\n%%\n\n%%open") == ["%%one%%", "%%\ntwo\n%%"]
+    assert comments_said("`%%a%%` b\n\n```\n%%c%%\n```\n\n    %%four spaces%%\n") == ["%%four spaces%%"]
+    let tabs = "%%x%%\n\n````tabs\ntab: One\n\na %%y%%\n\n```\n%%code%%\n```\n\ntab: Two\n\n%%z%%\n````\n\n> %%quoted%%\n"
+    assert comments_said(tabs) == ["%%x%%", "%%y%%", "%%z%%", "%%quoted%%"]
+    assert comments_said("> ````tabs\n> tab: One\n>\n> a %%q%%\n> ````\n") == ["%%q%%"]
+    assert comments_said("no comment").is_empty()
+}

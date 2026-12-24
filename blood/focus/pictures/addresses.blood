@@ -1,0 +1,63 @@
+namespace focus.pictures
+
+priv const MOST_SENT: u64 = 33_554_432
+
+priv const MOST_LEADS: u64 = 5
+
+priv const SILENCE: std.time.Duration = std.time.seconds(15)
+priv const WHOLE: std.time.Duration = std.time.seconds(120)
+
+priv const SENT: Stamp = Stamp { len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+
+priv fn fetch_addresses(g: Gallery) needs { std.os.Libc, std.sys.Dns, std.sys.Fs, focus.http.Http } {
+    while has_turn(g.fetches) {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let next = g.desk.with { mut desk => next_fetch(mut desk, stop) }
+        let .Some((ask, room)) = next else { continue }
+        if (try fetch(g, ask, room, stop)) is .Err(why) { tell(g, ask, .Refused(why.clone())) }
+        end_download(g, ask)
+    }
+}
+
+priv fn fetch(g: Gallery, ask: Ask, room: Option<Room>, stop: std.tasks.CancelSource) needs { std.os.Libc, std.sys.Dns, std.sys.Fs, focus.http.Http } fails { Refusal } {
+    let .Address(url) = ask.source else { return }
+    if room is .Some(shown) && paint_again(g, ask, shown, SENT)? { return }
+    let known = g.shelf.with { mut shelf => fetched_bytes(shelf, ask.source) }
+    let bytes = if move known is .Some(kept) { kept } else { download(url, stop)? }
+    let look = look_at(bytes)?
+    tell(g, ask, .Size(look.w, look.h))
+    if room is .Some(shown) { paint(g, ask, shown, SENT, bytes)? }
+    g.shelf.with { mut shelf => put_bytes(mut shelf, ask.source, bytes) }
+}
+
+priv fn download(url: str, stop: std.tasks.CancelSource) -> Vec<u8> needs { std.sys.Dns, focus.http.Http } fails { Refusal } {
+    let place = public_address(url)?
+    for _ in 0..=MOST_LEADS {
+        let request = focus.http.Request {
+            url: place.text.clone(), schemes: [.Https], redirects: .Refused([])
+            headers: [focus.http.Header.new("Accept", "image/*")], silence: SILENCE, whole: .Some(WHOLE), limit: MOST_SENT
+        }
+        let answer = request.send(stop) catch { problem => fail http_refusal(problem) }
+        defer focus.http.Answer.close(move answer)
+        if answer.status >= 200 && answer.status < 300 {
+            let body = answer.read_all(stop) catch { problem => fail http_refusal(problem) }
+            return body.into_vec()
+        }
+        let lead: Option<str> = if answer.status is 301 | 302 | 303 | 307 | 308 { answer.field("location") } else { .None }
+        let .Some(next) = lead else { fail Refusal.Status(answer.status) }
+        let to = place.resolve(next) catch { std.Malformed { .. } => fail Refusal.Status(answer.status) }
+        place = public_address(to.text)?
+    }
+    fail Refusal.TooManyLeads
+}
+
+priv fn http_refusal(problem: focus.http.Failure) -> Refusal {
+    if problem is .TooLarge { limit } { .TooLarge { most: limit } } else { .Unreached(problem.clone()) }
+}
+
+priv fn end_download(g: Gallery, ask: Ask) {
+    let over = g.desk.with { mut desk => take_download(mut desk, ask) }
+    for download in move over { download.stop.close() }
+    let _ = g.fetches.try_send(0)
+}

@@ -1,0 +1,222 @@
+namespace focus.md
+
+priv const HEAD_LONG: f32 = 10.0
+
+priv const HEAD_HALF: f32 = 4.8
+
+priv const LABEL_PLACES: [f32; 7] = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+
+priv const LABEL_SIDES: [f32; 3] = [0.0, -0.45, 0.45]
+
+priv fn part_inside(from: mermaid.Pt, to: mermaid.Pt, at: mermaid.Rect) -> Option<(f32, f32)> {
+    let (first, last): (f32, f32) = (0.0, 1.0)
+    for (start, way, low, high) in [(from.x, to.x - from.x, at.x, at.x + at.w), (from.y, to.y - from.y, at.y, at.y + at.h)] {
+        if std.f32.abs(way) < 0.001 {
+            if start <= low || start >= high { return .None }
+            continue
+        }
+        let (a, b) = ((low - start) / way, (high - start) / way)
+        first = std.f32.max(first, std.f32.min(a, b))
+        last = std.f32.min(last, std.f32.max(a, b))
+    }
+    if last > first { .Some((first, last)) } else { .None }
+}
+
+priv fn parts_outside(from: mermaid.Pt, to: mermaid.Pt, holes: Vec<mermaid.Rect>) -> Vec<(mermaid.Pt, mermaid.Pt)> {
+    let cuts: Vec<(f32, f32)> = []
+    for hole in holes { if part_inside(from, to, hole) is .Some(cut) { cuts.push(cut) } }
+    if cuts.is_empty() { return [(from, to)] }
+    cuts.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(mermaid.Pt, mermaid.Pt)> = []
+    let at: f32 = 0.0
+    for (first, last) in cuts {
+        if first > at { out.push((point_between(from, to, at), point_between(from, to, first))) }
+        at = std.f32.max(at, last)
+    }
+    if at < 1.0 { out.push((point_between(from, to, at), to)) }
+    out
+}
+
+priv fn point_between(a: mermaid.Pt, b: mermaid.Pt, part: f32) -> mermaid.Pt { mermaid.Pt { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part } }
+
+priv fn words_rect<M: mermaid.TextMeasure>(m: M, label: mermaid.Label) -> mermaid.Rect {
+    let w = m.measure_line(label.text, label.font).w
+    let x = match label.align { .Left => label.x, .Center => label.x + (label.w - w) / 2.0, .Right => label.x + label.w - w }
+    mermaid.Rect { x, y: label.y, w, h: label.h }
+}
+
+priv fn is_around(a: mermaid.Rect, b: mermaid.Rect) -> bool { b.x >= a.x && b.y >= a.y && b.right() <= a.right() && b.bottom() <= a.bottom() }
+
+priv fn clear_words<M: mermaid.TextMeasure>(mut scene: mermaid.Scene, m: M, ground: color.Rgba) {
+    let holes = [mermaid.Rect.expand(words_rect(m, label), 3.0, 0.0) for label in scene.labels]
+    let fills: Vec<mermaid.Fill> = []
+    for fill in scene.fills {
+        fills.push(match fill {
+            .Rect { x, y, w, h, radius, corners: .Sharp, color, layer: 0 } => {
+                holes.push(mermaid.Rect { x, y, w, h })
+                .Rect { x, y, w, h, radius, corners: .Sharp, color, layer: 2 }
+            }
+            _ => fill
+        })
+    }
+    for label in scene.labels {
+        let words = words_rect(m, label)
+        let is_crossed = false
+        for fill in fills {
+            let .Rect { x, y, w, h, layer, .. } = fill else { continue }
+            let box = mermaid.Rect { x, y, w, h }
+            if layer == 0 || !box.overlaps(words, 0.0) { continue }
+            is_crossed = !is_around(box, mermaid.Rect.expand(words, -1.0, -2.0))
+        }
+        if !is_crossed { continue }
+        let patch = mermaid.Rect.expand(words, 3.0, 0.0)
+        fills.push(.Rect { x: patch.x, y: patch.y, w: patch.w, h: patch.h, radius: 3.0, corners: .Rounded, color: ground, layer: 2 })
+    }
+    scene.fills = move fills
+    let boxes: Vec<(u8, mermaid.Rect)> = []
+    for fill in scene.fills { if fill is .Rect { x, y, w, h, layer, .. } { boxes.push((layer, mermaid.Rect { x, y, w, h })) } }
+    let strokes: Vec<mermaid.Stroke> = []
+    for one in scene.strokes {
+        let is_upright = one.kind == .Line && one.layer < 2 && std.f32.abs(one.p0.x - one.p1.x) < 0.01
+        if !is_upright {
+            strokes.push(one)
+            continue
+        }
+        let (x, crossed) = (one.p0.x, [hole for hole in holes if hole.x < one.p0.x && hole.x + hole.w > one.p0.x])
+        for (layer, box) in boxes { if layer > one.layer && box.x < x && box.x + box.w > x { crossed.push(box) } }
+        for (from, to) in parts_outside(one.p0, one.p1, crossed) { strokes.push(mermaid.Stroke { p0: from, p1: to, ..one }) }
+    }
+    scene.strokes = move strokes
+}
+
+priv fn is_inside(at: mermaid.Rect, p: mermaid.Pt) -> bool { p.x > at.x && p.x < at.x + at.w && p.y > at.y && p.y < at.y + at.h }
+
+priv fn up_to_group(points: Vec<mermaid.Pt>, group: mermaid.Rect) -> Vec<mermaid.Pt> {
+    let out = [points[0]]
+    for i in 1..points.len() {
+        if is_inside(group, points[i]) {
+            let end = if part_inside(points[i - 1], points[i], group) is .Some(cut) { point_between(points[i - 1], points[i], cut.0) } else { points[i] }
+            out.push(end)
+            return out
+        }
+        out.push(points[i])
+    }
+    out
+}
+
+priv fn stop_at_groups(mut scene: mermaid.Scene, style: mermaid.Style) {
+    let first = scene.subgraphs.len() + scene.nodes.len()
+    let taken = [label_rect(label) for label in scene.labels if !label.is_edge_label]
+    let fresh: Vec<(Vec<mermaid.Pt>, mermaid.Stroke)> = []
+    for i in 0..scene.edges.len() {
+        let edge = scene.edges[i].clone()
+        if edge.self_loop || edge.waypoints.len() < 3 { continue }
+        let points = edge.waypoints.clone()
+        if edge.to_subgraph is .Some(id) { points = up_to_group(points, scene.subgraphs[id.index()].rect) }
+        points.reverse()
+        if edge.from_subgraph is .Some(id) { points = up_to_group(points, scene.subgraphs[id.index()].rect) }
+        points.reverse()
+        let is_same = points.len() == edge.waypoints.len() || points.len() < 2
+        if is_same { continue }
+        let group = (first + i).to_u32()
+        let had = scene.strokes.find_index { one => one.group == group && one.layer == 1 } ?? continue
+        let pen = scene.strokes[had]
+        let ends = [edge.waypoints[0], edge.waypoints[edge.waypoints.len() - 1]]
+        let heads: Vec<mermaid.Fill> = []
+        for fill in scene.fills {
+            let is_old = match fill {
+                .Tris { from, len: 1, layer: 1, .. } => scene.tris[from.to_u64()].a == ends[0] || scene.tris[from.to_u64()].a == ends[1]
+                .Rect { x, y, w, layer: 1, .. } => edge.label_rect is .Some(at) && at.x == x && at.y == y && at.w == w
+                _ => false
+            }
+            if !is_old { heads.push(fill) }
+        }
+        scene.fills = move heads
+        scene.strokes.retain { one => one.group != group || one.layer != 1 }
+        if edge.label_rect is .Some(old) {
+            let others = taken.clone()
+            for one in scene.edges { if one.id != edge.id && one.label_rect is .Some(rect) { others.push(rect) } }
+            for node in scene.nodes { others.push(node.rect) }
+            let ways = [one.waypoints.clone() for one in scene.edges if one.id != edge.id]
+            let place = label_place(points, old, others, ways)
+            for label in mut scene.labels {
+                if label.group != group || !label.is_edge_label { continue }
+                label.x += place.x - old.x
+                label.y += place.y - old.y
+            }
+            scene.fills.push(.Rect { x: place.x, y: place.y, w: place.w, h: place.h, radius: 3.0, corners: .Rounded, color: style.label_bg, layer: 1 })
+            scene.edges[i].label_rect = .Some(place)
+        }
+        let last = points.len() - 1
+        if edge.head_to == .Normal { points[last] = draw_head(mut scene, points[last], points[last - 1], pen.color) }
+        if edge.head_from == .Normal { points[0] = draw_head(mut scene, points[0], points[1], pen.color) }
+        fresh.push((points.clone(), pen))
+        scene.edges[i].waypoints = move points
+    }
+    if fresh.is_empty() { return }
+    let holes = [mermaid.Rect.expand(at, 2.0, 0.0) for edge in scene.edges if edge.label_rect is .Some(at)]
+    let strokes: Vec<mermaid.Stroke> = []
+    for one in scene.strokes {
+        let is_of_edge = one.kind == .Line && one.layer == 1 && one.group.to_u64() >= first
+        if is_of_edge { for (from, to) in parts_outside(one.p0, one.p1, holes) { strokes.push(mermaid.Stroke { p0: from, p1: to, ..one }) } } else { strokes.push(one) }
+    }
+    for (points, pen) in fresh {
+        for k in 1..points.len() { for (from, to) in parts_outside(points[k - 1], points[k], holes) { strokes.push(mermaid.Stroke { p0: from, p1: to, kind: .Line, ctrl: mermaid.Pt {}, ..pen }) } }
+    }
+    scene.strokes = move strokes
+}
+
+priv fn clear_frames(mut scene: mermaid.Scene) {
+    let holes = [mermaid.Rect.expand(at, 2.0, 0.0) for edge in scene.edges if edge.label_rect is .Some(at)]
+    if holes.is_empty() { return }
+    let strokes: Vec<mermaid.Stroke> = []
+    for one in scene.strokes {
+        if one.kind == .Line && one.layer == 0 { for (from, to) in parts_outside(one.p0, one.p1, holes) { strokes.push(mermaid.Stroke { p0: from, p1: to, ..one }) } } else { strokes.push(one) }
+    }
+    scene.strokes = move strokes
+}
+
+priv fn is_passed(place: mermaid.Rect, ways: Vec<Vec<mermaid.Pt>>) -> bool {
+    for points in ways { for k in 1..points.len() { if part_inside(points[k - 1], points[k], place) is .Some(_) { return true } } }
+    false
+}
+
+priv fn label_place(points: Vec<mermaid.Pt>, old: mermaid.Rect, others: Vec<mermaid.Rect>, ways: Vec<Vec<mermaid.Pt>>) -> mermaid.Rect {
+    let whole: f32 = 0.0
+    for i in 1..points.len() { whole += std.f32.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y) }
+    let free: Option<mermaid.Rect> = .None
+    for aside in LABEL_SIDES {
+        for part in LABEL_PLACES {
+            let place = rect_on(points, whole * part, old)
+            place.x += old.w * aside
+            if others.any({ one => place.overlaps(one, 0.0) }) { continue }
+            if !is_passed(place, ways) { return place }
+            if free is .None { free = .Some(place) }
+        }
+    }
+    free ?? rect_on(points, whole * LABEL_PLACES[0], old)
+}
+
+priv fn rect_on(points: Vec<mermaid.Pt>, far: f32, old: mermaid.Rect) -> mermaid.Rect {
+    let left = far
+    let middle = points[points.len() - 1]
+    for i in 1..points.len() {
+        let long = std.f32.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        if left <= long {
+            middle = point_between(points[i - 1], points[i], left / std.f32.max(long, 0.001))
+            break
+        }
+        left -= long
+    }
+    mermaid.Rect { x: middle.x - old.w / 2.0, y: middle.y - old.h / 2.0, w: old.w, h: old.h }
+}
+
+priv fn draw_head(mut scene: mermaid.Scene, tip: mermaid.Pt, from: mermaid.Pt, color: color.Rgba) -> mermaid.Pt {
+    let long = std.f32.max(std.f32.hypot(from.x - tip.x, from.y - tip.y), 0.001)
+    let (ux, uy) = ((from.x - tip.x) / long, (from.y - tip.y) / long)
+    let base = mermaid.Pt { x: tip.x + ux * HEAD_LONG, y: tip.y + uy * HEAD_LONG }
+    let at = scene.tris.len().to_u32()
+    scene.tris.push(mermaid.SceneTri { a: tip, b: mermaid.Pt { x: base.x + uy * HEAD_HALF, y: base.y - ux * HEAD_HALF }, c: mermaid.Pt { x: base.x - uy * HEAD_HALF, y: base.y + ux * HEAD_HALF }, sharp_bits: 0 })
+    scene.fills.push(.Tris { from: at, len: 1, color, layer: 1 })
+    if long > HEAD_LONG { base } else { tip }
+}

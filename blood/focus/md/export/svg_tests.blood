@@ -1,0 +1,98 @@
+namespace focus.md
+
+priv fn svg_fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fonts = Fonts {}
+    for (name, family) in [("Inter-Regular", "Inter"), ("Inter-SemiBold", "Inter"), ("NotoSansArabic-Regular", "Noto Sans Arabic")] {
+        let weight: u16 = if name.ends_with("Bold") { 600 } else { 400 }
+        fonts.files.push(FontFile { family: family.clone(), weight, bytes: std.sys.Fs.read("../assets/fonts/$name.ttf")? })
+    }
+    fonts
+}
+
+priv fn worded(body: view str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(svg_with_words("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">$body</svg>", svg_fonts()?))
+}
+
+@derive(Copy)
+priv struct InkBox { priv left: u64, priv right: u64, priv top: u64, priv bottom: u64 }
+
+priv fn ink_of(body: view str) -> InkBox needs { std.sys.Fs } fails { std.sys.IoError, svg.Error } {
+    let drawn = svg.render(worded(body)?, 200, 100)?
+    let found: Option<InkBox> = .None
+    for i in 0..drawn.pixels.len() / 4 {
+        if drawn.pixels[i * 4 + 3] < 64 { continue }
+        let (x, y) = (i % 200, i / 200)
+        let old = found ?? InkBox { left: x, right: x, top: y, bottom: y }
+        found = .Some(InkBox { left: std.num.min(old.left, x), right: std.num.max(old.right, x), top: std.num.min(old.top, y), bottom: std.num.max(old.bottom, y) })
+    }
+    found ?? fail svg.Error.InvalidDimension
+}
+
+priv fn near_side(a: u64, b: u64) -> bool { std.num.max(a, b) - std.num.min(a, b) <= 2 }
+
+test "the words of a drawing are drawn where its anchors, its places and its sizes say" {
+    provide { std.sys.Host } {
+        let start = ink_of("<text x=\"100\" y=\"50\" font-size=\"20\">HHH</text>")?
+        let wide = start.right - start.left
+        assert near_side(start.left, 102) && near_side(start.bottom, 49) && start.bottom - start.top >= 12 && start.bottom - start.top <= 16
+        let middle = ink_of("<g text-anchor=\"middle\" style=\"font-size: 20px\"><text x=\"50%\" y=\"50\">HHH</text></g>")?
+        assert near_side((middle.left + middle.right) / 2, 100) && near_side(middle.right - middle.left, wide)
+        let end = ink_of("<text x=\"100\" y=\"50\" font-size=\"15pt\" text-anchor=\"end\">\n  HHH\n</text>")?
+        assert near_side(end.right, 97) && near_side(end.right - end.left, wide)
+        let moved = ink_of("<text x=\"0\" y=\"50\" font-size=\"20\">H<tspan dx=\"60\" dy=\"30\">H</tspan></text>")?
+        assert moved.right > start.right - 100 + 25 && near_side(moved.bottom, 79)
+        let apart = ink_of("<text x=\"10 60 110\" y=\"20 40 60\" font-size=\"20\">HHH</text>")?
+        assert near_side(apart.left, 12) && apart.right > 110 && near_side(apart.bottom, 59)
+        let long = ink_of("<text x=\"10\" y=\"50\" font-size=\"20\" textLength=\"150\">HHH</text>")?
+        assert near_side(long.right, 158)
+        let centered = ink_of("<text x=\"10\" y=\"50\" font-size=\"40\" dominant-baseline=\"central\">H</text>")?
+        assert near_side((centered.top + centered.bottom) / 2, 50) || centered.top < 50 && centered.bottom > 50
+        let turned = ink_of("<text transform=\"translate(100 50) rotate(90)\" font-size=\"20\">HHH</text>")?
+        assert near_side(turned.bottom - turned.top, wide)
+    }
+}
+
+test "only the words of a drawing are written another way" {
+    provide { std.sys.Host } {
+        let same = "<rect width=\"4\" a='>'/><!-- <text>a</text> --><title>text</title><style><![CDATA[text{fill:red}]]></style>"
+        assert worded(same)?.contains(same)
+        let made = worded("<text x=\"1\" fill=\"red\"><title>no</title>A &amp; <tspan font-weight='bold'>&#66;</tspan><a href='#'>C</a><textPath>d</textPath></text>")?
+        assert made.contains("<g x=\"1\" fill=\"red\"><title></title><path d=\"M") && made.contains("<g font-weight='bold'><path d=\"M") && made.contains("<a href='#'><path d=\"M")
+        assert made.contains("<textPath></textPath></g></svg>") && !made.contains("text ") && !made.contains("tspan")
+        assert worded("<text>  </text>")?.contains("<g></g>")
+        assert worded("<text text-decoration=\"underline\" font-size=\"10\">H</text>")?.split("Z").len() > worded("<text font-size=\"10\">H</text>")?.split("Z").len()
+        assert svg_with_words("no drawing text", svg_fonts()?) == std.slice.to_vec(std.bytes.of_str("no drawing text"))
+    }
+}
+
+test "numbers are short, and right to a thousandth of the letters" {
+    for (value, digits, words) in [(1.0f64, 3u64, "1"), (-1.5, 3, "-1.5"), (0.0004, 3, "0"), (-0.0004, 3, "0"), (12.0305, 3, "12.031"), (12.007, 3, "12.007"), (0.25, 0, "0"), (99.999_9, 3, "100")] {
+        let out = ""
+        push_decimal(mut out, value, digits)
+        assert out == words
+    }
+    assert digits_for(16.0) == 2 && digits_for(0.1) == 4 && digits_for(2_000.0) == 0 && digits_for(0.0) == 8
+}
+
+test "no drawing stops the words, or makes them grow without end" {
+    provide { std.sys.Host } {
+        let fonts = svg_fonts()?
+        let pieces = ["<text>", "</text>", "<text x=\"1 2 3\" dy='1e30'>", "<tspan font-size=\"200%\">", "</tspan>", "<tspan x='9'/>", "<g font-size=\"1e300\">", "</g>", "a", "سلام", " ", "&#x41;", "&amp;", "&", "<", ">", "\"", "<!--", "-->", "<![CDATA[", "]]>", "<a>", "</a>", "<text font=\"italic 3em x\" textLength=\"5\">", "<text style=\"font-size:0;letter-spacing:-9em\">", "é", "\n", "<text", "/>", "<?", "x=", "<style>", "</style>"]
+        let seed: u64 = 5
+        let read = book_with(fonts)
+        let .Some(book) = move read else { return assert false }
+        for round in 0..4_000 {
+            let body = "<svg viewBox=\"0 0 9 9\">"
+            for _ in 0..12 {
+                seed = std.hash.mix64(seed)
+                std.text.push(mut body, pieces[seed % pieces.len()])
+            }
+            let made = with_words(body, mut book)
+            if round % 50 == 0 { let _ = try svg.render(made, 9, 9) }
+        }
+        let deep = "<svg viewBox=\"0 0 9 9\">${"<text font-size='2em'>a".repeat(3_000)}${"</text>".repeat(3_000)}"
+        assert with_words(deep, mut book).len() < 40_000_000
+        let long = "<svg viewBox=\"0 0 9 9\"><text x=\"${"1 ".repeat(50_000)}\">${"@&#x2126;".repeat(60_000)}</text></svg>"
+        assert with_words(long, mut book).len() < MOST_SVG_OUTLINES + 2_000_000
+    }
+}

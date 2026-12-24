@@ -1,0 +1,264 @@
+namespace focus.md
+
+@derive(Copy)
+pub enum Frame.Kind {
+    Root
+    Quote
+    Footnote { label: Words }
+    List { first: Option<u32> }
+    Item
+    Paragraph
+    Heading { level: u8 }
+    Code { language: Words }
+    HtmlBlock
+    Metadata
+    Table(Columns)
+    Row
+    Cell
+    Strong
+    Emphasis
+    Strike
+    Link(LinkTo)
+    Image(LinkTo)
+    Html(OpenTag)
+    DeepBlock
+    DeepInline
+}
+
+@derive(Copy, Eq)
+priv enum TagMark { Emphasis, Strong, Highlight, Strike, Code, Link }
+
+@derive(Copy)
+priv struct OpenTag { priv mark: TagMark, priv raw: Words, priv target: Words }
+
+pub fn Frame.Kind.holds_blocks(kind: Frame.Kind) -> bool { kind is .Root | .Quote | .Footnote(_) | .Item | .DeepBlock }
+
+@derive(Copy)
+pub struct Frame {
+    priv kind: Frame.Kind
+    priv place: Place
+    priv blocks: u32
+    priv inlines: u32
+    priv spaced: bool = false
+    priv task: Option<Place> = .None
+}
+
+pub fn Frame.new(kind: Frame.Kind, span: Span, blocks: u64, inlines: u64) -> Frame {
+    Frame { kind, place: place(span.start, span.end), blocks: blocks.to_u32(), inlines: inlines.to_u32() }
+}
+
+pub fn Frame.span(f: Frame) -> Span { f.place.span() }
+
+pub fn Frame.blocks(f: Frame) -> u64 { f.blocks.to_u64() }
+
+pub fn Frame.inlines(f: Frame) -> u64 { f.inlines.to_u64() }
+
+pub struct Gathered {
+    priv span: Option<Span>
+    priv text: str
+    priv is_made: bool
+}
+
+pub fn Gathered.new() -> Gathered { Gathered { span: .None, text: "", is_made: false } }
+
+priv const DEEPEST: u64 = 100
+
+pub struct Builder {
+    priv store: Store
+    priv breaks: LineBreaks
+    priv again: u64
+    priv frames: Vec<Frame>
+    priv blocks: Vec<Block>
+    priv inlines: Vec<Inline>
+    priv spare: Vec<Inline>
+    priv gathered: Gathered
+    priv cuts: Origin
+    priv base: u64
+    priv properties: Option<Properties>
+}
+
+priv const NESTED_READS: u64 = 12
+
+pub fn Builder.new(breaks: LineBreaks) -> Builder {
+    Builder {
+        store: Store.new()
+        breaks
+        again: NESTED_READS
+        frames: []
+        blocks: []
+        inlines: []
+        spare: []
+        gathered: Gathered.new()
+        cuts: Origin.same()
+        base: 0
+        properties: .None
+    }
+}
+
+pub fn Builder.open_root(mut b: Builder) {
+    b.frames.clear()
+    b.blocks.clear()
+    b.inlines.clear()
+    b.frames.push(Frame.new(.Root, Span { start: 0, end: 0 }, 0, 0))
+}
+
+pub fn Builder.close_root(mut b: Builder, text: view str) {
+    b.unwrap_html()
+    b.flush_loose(text)
+    b.group_details(text, 0)
+}
+
+pub fn Builder.top(b: Builder) -> u64 { b.frames.len() - 1 }
+
+pub fn Builder.taken(mut b: Builder, mut reader: Reader, words: Words) -> Words {
+    match words {
+        .Source(at) => {
+            let base = b.base.to_u32()
+            .Source(Place { start: at.start - base, end: at.end - base })
+        }
+        .Made(id) => b.store.keep(std.mem.take(mut reader.first.made[std.arena.Ordinal.index(id)]))
+        .Defined(id) => .Defined(id)
+    }
+}
+
+pub fn Builder.take(mut b: Builder, mut reader: Reader, text: view str, found: Found) {
+    let span = Span { start: found.start - b.base, end: found.end - b.base }
+    match found.event {
+        .Text => b.add_source(text, span)
+        .Open(tag) => b.open(mut reader, text, tag, span)
+        .Close => b.close(reader, text)
+        .SoftBreak => b.add(if b.breaks is .Kept { .HardBreak } else { .SoftBreak }, span)
+        .HardBreak => b.add(.HardBreak, span)
+        .Code(words) => {
+            let code = b.taken(mut reader, words)
+            b.add(.Code(code), span)
+        }
+        .Made(id) => b.add_made(text, std.mem.take(mut reader.first.made[std.arena.Ordinal.index(id)]), span)
+        .Math { tex, display } => {
+            let words = b.taken(mut reader, tex)
+            b.add(.Math { tex: if display { b.trimmed_words(text, words) } else { words }, display }, span)
+        }
+        .Html => { if b.frames[b.top()].kind is .HtmlBlock { b.gathered.add(text, span) } else { b.add(.Html(.Source(place(span.start, span.end))), span) } }
+        .InlineHtml(words) => {
+            let tag = b.taken(mut reader, words)
+            b.add_tag(text, tag, span)
+        }
+        .FootnoteRef(words) => {
+            let label = b.taken(mut reader, words)
+            b.store.noted = true
+            b.add(.FootnoteRef { label, number: 0, occurrence: 0 }, span)
+        }
+        .Task => {
+            let top = b.top()
+            if b.frames[top].kind is .Item { b.frames[top].task = .Some(place(span.start, span.end)) }
+        }
+        .Rule => {
+            b.flush_loose(text)
+            b.add_block(block_place(text, span), .Rule)
+        }
+        .Region(at) => b.add_region(text, std.mem.take(mut reader.first.regions[at].tabs), span)
+    }
+}
+
+pub fn Builder.add_source(mut b: Builder, text: view str, span: Span) {
+    let top = b.top()
+    if b.frames[top].kind is .Code(_) | .Metadata {
+        b.gathered.add(text, span)
+        return
+    }
+    let from = span.start
+    while from < span.end {
+        let to = b.cuts.next_break(b.base + from, b.base + span.end) - b.base
+        b.push_text(place(from, to))
+        from = to
+    }
+}
+
+priv fn Builder.is_cut_at(b: Builder, at: u64) -> bool {
+    let there = b.base + at
+    there > 0 && b.cuts.next_break(there - 1, there + 1) == there
+}
+
+priv fn Builder.push_text(mut b: Builder, at: Place) {
+    let count = b.inlines.len()
+    if count > b.frames[b.top()].inlines() {
+        let last = b.inlines[count - 1]
+        if last.kind is .Text(.Source(before)) && before.end == at.start && !b.is_cut_at(at.start.to_u64()) {
+            let whole = Place { start: before.start, end: at.end }
+            b.inlines[count - 1] = Inline { place: whole, kind: .Text(.Source(whole)) }
+            return
+        }
+    }
+    b.inlines.push(Inline { place: at, kind: .Text(.Source(at)) })
+}
+
+pub fn Builder.add_made(mut b: Builder, text: view str, move made: str, span: Span) {
+    if text[span.start..span.end] == made {
+        b.add_source(text, span)
+        return
+    }
+    let kind = b.frames[b.top()].kind
+    if kind is .Code(_) | .Metadata {
+        b.gathered.add_made(text, made, span)
+    } else if !(kind is .HtmlBlock) {
+        let words = b.store.keep(move made)
+        b.add(.Text(words), span)
+    }
+}
+
+pub fn Builder.add(mut b: Builder, kind: Inline.Kind, span: Span) { b.inlines.push(Inline { place: place(span.start, span.end), kind }) }
+
+pub fn Builder.add_block(mut b: Builder, at: Place, kind: Block.Kind) { b.blocks.push(Block { place: at, kind }) }
+
+pub fn Gathered.add(mut g: Gathered, text: view str, span: Span) {
+    if !g.is_made {
+        let Some(before) = g.span else {
+            g.span = .Some(span)
+            return
+        }
+        if before.end == span.start {
+            g.span = .Some(Span { start: before.start, end: span.end })
+            return
+        }
+    }
+    g.add_made(text, text[span.start..span.end], span)
+}
+
+pub fn Gathered.add_made(mut g: Gathered, text: view str, more: view str, span: Span) {
+    let before = g.span ?? Span { start: span.start, end: span.start }
+    if !g.is_made { g.text = text[before.start..before.end].clone() }
+    g.is_made = true
+    g.text.push(more)
+    g.span = .Some(Span { start: before.start, end: span.end })
+}
+
+priv fn block_place(text: str, span: Span) -> Place {
+    let end = std.num.max(std.num.min(span.end, text.len()), span.start)
+    let kept = span.start + tail(text[span.start..end])
+    if kept == span.start { return place(kept, kept) }
+    let line_end = text.skip_bytes(kept) { b => b != '\n' && b != '\r' }
+    place(span.start, std.num.min(line_end, end))
+}
+
+pub fn Store.cut(mut s: Store, words: Words, from: u64, to: u64) -> Words {
+    match words {
+        .Source(at) => {
+            let start = at.start.to_u64()
+            .Source(place(start + from, start + to))
+        }
+        .Made(id) => {
+            let whole: view str = s.nodes.made[s.start.made + std.arena.Ordinal.index(id)]
+            if from == 0 && to == whole.len() { return words }
+            let part = whole[from..to].clone()
+            s.keep(move part)
+        }
+        .Defined(id) => .Defined(id)
+    }
+}
+
+pub fn Builder.trimmed_words(mut b: Builder, text: view str, words: Words) -> Words {
+    let written: view str = b.store.part(text).words(words)
+    let from = lead(written)
+    let to = std.num.max(tail(written), from)
+    b.store.cut(words, from, to)
+}

@@ -1,0 +1,334 @@
+namespace focus.md
+
+pub struct WebReader {
+    priv from: WebSource = .Page
+    priv has_more: bool = false
+    priv out: str = ""
+    priv most: u64
+    priv spare: u64
+    priv words: std.text.Builder = std.text.Builder.new()
+    priv margin: str = ""
+    priv lead: str = ""
+    priv gap: WebGap = .None
+    priv shared: u64 = 0
+    priv around: Vec<Enclosure> = []
+    priv marks: Vec<OpenMark> = []
+    priv line: WebLine = .Words
+    priv box: str = ""
+    priv table: WebTable = WebTable {}
+    priv verbatim: Verbatim = Verbatim {}
+}
+
+@derive(Copy, Eq)
+priv enum WebSource {
+    Page
+    Clip
+}
+
+@derive(Copy, Eq)
+priv enum WebGap { None, Blank }
+
+@derive(Copy, Eq)
+priv enum WebLine { Words, Heading { level: u64 }, Term }
+
+@derive(Copy, Eq)
+priv enum EnclosureKind {
+    Quote
+    List { ordered: bool }
+    Item
+}
+
+@derive(Copy)
+priv struct Enclosure {
+    priv kind: EnclosureKind
+    priv width: u64
+    priv next: u64
+    priv items: u64
+}
+
+priv struct OpenMark {
+    priv mark: WebMark
+    priv from: u64
+    priv again: u64
+    priv address: str
+    priv label: str
+    priv bare: str
+}
+
+@derive(Default)
+priv struct Verbatim {
+    priv kind: VerbatimKind = .None
+    priv text: str = ""
+    priv language: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum VerbatimKind { None, Inline, Block }
+
+priv const MOST_ENCLOSURES: u64 = 24
+priv const ENDS_LOOK: u64 = 256
+priv const MOST_NUMBER: u64 = 999_999_999
+
+pub fn WebReader.new(most: u64) -> WebReader { WebReader { most, spare: most } }
+
+pub fn WebReader.finish(mut w: WebReader) -> str {
+    w.end_verbatim()
+    w.end_table()
+    w.end_words()
+    while w.around.len() > 0 { w.close_last() }
+    let text = trimmed(w.out)
+    if text.is_empty() { "" } else { "$text\n" }
+}
+
+pub fn WebReader.read(mut w: WebReader, html: str, piece: HtmlPiece) {
+    if w.verbatim.kind != .None && w.read_verbatim(html, piece) { return }
+    match piece.token {
+        .Text => w.add_text(text_said(html[piece.span.start..piece.span.end]))
+        .Open { name, .. } => w.open(html, name, web_element(tag_name(html, name)))
+        .Close { name } => w.close(web_element(tag_name(html, name)))
+        .Comment => {}
+    }
+}
+
+priv fn WebReader.read_verbatim(mut w: WebReader, html: str, piece: HtmlPiece) -> bool {
+    let kind = w.verbatim.kind
+    match piece.token {
+        .Text => w.verbatim.text.push(text_said(html[piece.span.start..piece.span.end]))
+        .Comment => {}
+        .Open { name, .. } => {
+            let element = web_element(tag_name(html, name))
+            if element is .Break { w.verbatim.text.push("\n") }
+            if element is .Code && w.verbatim.language.is_empty() { w.verbatim.language = web_language(html, name) }
+            if kind == .Inline && is_block(element) {
+                w.end_verbatim()
+                return false
+            }
+        }
+        .Close { name } => {
+            let element = web_element(tag_name(html, name))
+            let is_line = element is .Paragraph | .Item && !w.verbatim.text.is_empty() && !w.verbatim.text.ends_with("\n")
+            if kind == .Block && is_line { w.verbatim.text.push("\n") }
+            let ends = if kind == .Block { element is .Preformatted } else { element is .Code || is_block(element) }
+            if ends {
+                w.end_verbatim()
+                return element is .Preformatted | .Code
+            }
+        }
+    }
+    true
+}
+
+priv fn is_block(e: WebElement) -> bool { !(e is .Mark(_) | .Code | .Other | .Break | .Picture | .Input) }
+
+priv fn web_language(html: str, tag: Place) -> str {
+    let class = web_attribute(html, tag, "class") ?? ""
+    (language_of(class) ?? "").to_owned()
+}
+
+priv fn web_attribute(html: str, tag: Place, name: str) -> Option<str> {
+    let span = attribute(html, tag, name)?.span()
+    .Some(value_said(html[span.start..span.end]))
+}
+
+priv fn WebReader.end_verbatim(mut w: WebReader) {
+    let code = std.mem.take(mut w.verbatim)
+    if code.kind == .None { return }
+    if code.kind == .Inline || w.is_in_cell() {
+        let text = code.text.replace("\n", " ")
+        if is_blank(text) { return }
+        w.has_more = true
+        let fence = "`".repeat(longest_ticks(text) + 1)
+        let pad = if text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+        if w.is_in_cell() { text = text.replace("|", "\\|") }
+        w.words.push_str("$fence$pad$text$pad$fence")
+        return
+    }
+    let text = code.text
+    let from: u64 = if text.starts_with("\n") { 1 } else { 0 }
+    let end = text.rskip_bytes(text.len()) { b => b is '\n' | '\r' }
+    if end <= from { return }
+    if w.from == .Clip && text.find_byte_in(from, end, '\n') == end && code.language.is_empty() {
+        w.words.push_str(escaped_words(text[from..end], .Text))
+        return w.end_words()
+    }
+    w.has_more = true
+    let fence = "`".repeat(std.num.max(longest_ticks(code.text) + 1, 3))
+    w.start_block()
+    w.push_line("$fence${code.language}")
+    let at = from
+    while at < end {
+        let stop = text.find_byte_in(at, end, '\n')
+        w.push_line(text[at..stop])
+        at = stop + 1
+    }
+    w.push_line(fence)
+}
+
+priv fn longest_ticks(text: str) -> u64 {
+    let most: u64 = 0
+    let row: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        row = if b == '`' { row + 1 } else { 0 }
+        most = std.num.max(most, row)
+    }
+    most
+}
+
+pub fn WebReader.is_in_words(w: WebReader) -> bool { w.line == .Words && w.verbatim.kind == .None }
+
+pub fn WebReader.is_in_cell(w: WebReader) -> bool { w.table.is_in_cell() }
+
+pub fn WebReader.last_byte(w: WebReader) -> u8 { if w.words.is_empty() { 0 } else { w.words.byte(w.words.len() - 1) } }
+
+pub fn WebReader.add_text(mut w: WebReader, text: str) {
+    let bare = std.text.with_capacity(text.len())
+    let ends_in_space = w.words.is_empty() || w.last_byte() is ' ' | '\n'
+    for c in text.chars() {
+        if !is_space(c) {
+            bare.push_scalar(c)
+            ends_in_space = false
+        } else if !ends_in_space {
+            bare.push(" ")
+            ends_in_space = true
+        }
+    }
+    w.words.push_str(escaped_words(bare, w.surroundings()))
+}
+
+priv fn WebReader.surroundings(w: WebReader) -> Around { if w.is_in_cell() { .Cell } else { .Text } }
+
+pub fn WebReader.start_block(mut w: WebReader) {
+    if w.gap == .Blank {
+        let blank = trimmed_end(w.margin[..std.num.min(w.shared, w.margin.len())]).to_owned()
+        w.out.push("$blank\n")
+    }
+    w.has_more = w.has_more || !w.around.is_empty()
+    w.gap = .Blank
+    w.shared = w.margin.len()
+}
+
+pub fn WebReader.push_line(mut w: WebReader, line: view str) {
+    if w.out.len() < w.most {
+        if is_blank(line) { w.out.push(trimmed_end(w.lead)) } else { w.out.push(w.lead) }
+    }
+    w.lead = w.margin.clone()
+    w.out.push(line)
+    w.out.push("\n")
+}
+
+pub fn WebReader.end_words(mut w: WebReader) {
+    if w.is_in_cell() {
+        while w.last_byte() == ' ' { w.words.truncate(w.words.len() - 1) }
+        if !w.words.is_empty() && !w.words.view_of().ends_with(std.bytes.of_str("<br>")) { w.words.push_str("<br>") }
+        return
+    }
+    w.end_marks(0)
+    let words = std.mem.take(mut w.words).finish()
+    for mark in mut w.marks { mark.from = 0 }
+    let line = w.line
+    w.line = .Words
+    if is_blank(words) { return }
+    let (start, end) = match line {
+        .Heading { level } => ("${"#".repeat(level)} ", "")
+        .Term => ("**", "**")
+        .Words => ("", "")
+    }
+    let box = std.mem.take(mut w.box)
+    w.start_block()
+    if line != .Words {
+        w.has_more = true
+        let text = squeeze(words.replace("**", if line is .Term { "" } else { "**" }))
+        w.push_line("$start$box$text$end")
+        return
+    }
+    for part in words.split("\n") {
+        let text = trimmed(part)
+        if text.is_empty() { continue }
+        let mark = block_mark(text, 0) ?? text.len()
+        let slash = if mark < text.len() && !(text.byte(mark) == '\\') { "\\" } else { "" }
+        w.push_line("${std.mem.take(mut box)}${text[..mark]}$slash${text[mark..]}")
+    }
+}
+
+pub fn WebReader.end_marks(mut w: WebReader, first: u64) {
+    let i = w.marks.len()
+    while i > first {
+        i -= 1
+        w.wrap(i)
+    }
+    for k in first..w.marks.len() { w.marks[k].from = w.words.len() }
+}
+
+priv fn WebReader.wrap(mut w: WebReader, i: u64) {
+    let from = w.marks[i].from
+    let mark = w.marks[i].mark
+    let inside = std.bytes.to_str(w.words.view_of()[from..]) ?? return
+    let (start, end) = (lead(inside), tail(inside))
+    if mark == .Link && start >= end && !w.marks[i].label.is_empty() {
+        w.words.truncate(from)
+        let label = std.mem.take(mut w.marks[i].label)
+        w.words.push_str("[${escaped_words(label, w.surroundings())}](${w.marks[i].address})")
+        return
+    }
+    if start >= end || (mark == .Link && w.marks[i].address.is_empty()) { return }
+    if w.from == .Clip && w.wrap_clipped(i, start, end) { return }
+    w.has_more = true
+    w.marks[i].label = ""
+    let address = if mark == .Link { "(${w.marks[i].address})" } else { "" }
+    w.words.truncate(from)
+    w.words.push_str("${inside[..start]}${mark.opens()}${inside[start..end]}${mark.closes()}$address${inside[end..]}")
+}
+
+priv fn WebReader.wrap_clipped(mut w: WebReader, i: u64, start: u64, end: u64) -> bool {
+    let from = w.marks[i].from
+    let mark = w.marks[i].mark
+    let inside = (std.bytes.to_str(w.words.view_of()[from..]) ?? return false).clone()
+    let words: view str = inside[start..end]
+    let other = match mark {
+        .Link if w.marks[i].bare == words => w.marks[i].address.clone()
+        .Above | .Below => digits_moved(words, mark) ?? return true
+        _ => return false
+    }
+    w.has_more = w.has_more || mark != .Link
+    w.words.truncate(from)
+    w.words.push_str("${inside[..start]}$other${inside[end..]}")
+    true
+}
+
+priv fn digits_moved(words: view str, to: WebMark) -> Option<str> {
+    let out = ""
+    for c in words.chars() {
+        if c < '0' || c > '9' { return .None }
+        out.push((if to == .Below { LOWERED } else { RAISED })[(c - '0').to_u64()])
+    }
+    .Some(out)
+}
+
+priv const RAISED: [str; 10] = ["\u{2070}", "\u{B9}", "\u{B2}", "\u{B3}", "\u{2074}", "\u{2075}", "\u{2076}", "\u{2077}", "\u{2078}", "\u{2079}"]
+priv const LOWERED: [str; 10] = ["\u{2080}", "\u{2081}", "\u{2082}", "\u{2083}", "\u{2084}", "\u{2085}", "\u{2086}", "\u{2087}", "\u{2088}", "\u{2089}"]
+
+pub fn WebReader.open_mark(mut w: WebReader, mark: WebMark, move address: str, move label: str) {
+    for open in mut w.marks {
+        if open.mark == mark && mark != .Link {
+            open.again += 1
+            return
+        }
+    }
+    if mark == .Link { w.close_mark(.Link) }
+    let bare = if w.from == .Clip && !address.is_empty() { escaped_words(address, w.surroundings()) } else { "" }
+    w.marks.push(OpenMark { mark, from: w.words.len(), again: 0, address: move address, label: move label, bare })
+}
+
+pub fn WebReader.close_mark(mut w: WebReader, mark: WebMark) {
+    for i in 0..w.marks.len() {
+        if w.marks[i].mark != mark { continue }
+        if w.marks[i].again > 0 {
+            w.marks[i].again -= 1
+            return
+        }
+        w.end_marks(i)
+        let _ = w.marks.try_remove(i)
+        return
+    }
+}

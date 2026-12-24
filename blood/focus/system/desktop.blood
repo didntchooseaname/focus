@@ -1,0 +1,184 @@
+namespace focus.system
+
+@derive(Copy, Eq, Show)
+pub struct Ask { priv number: u64 }
+
+@derive(Eq, Show)
+pub enum News {
+    Chosen { ask: Ask, paths: Vec<str> }
+    Cancelled { ask: Ask }
+    Failed { ask: Ask, error: Error }
+    NotOpened { target: str, error: Error }
+    Pressed { ask: Ask, button: Option<u64>, token: Option<str> }
+    Closed { ask: Ask }
+    Theme(Option<Shade>)
+    Motion(Motion)
+}
+
+pub linear struct Desktop {
+    priv bus: Vec<focus.dbus.Bus>
+    priv lost: Vec<focus.dbus.Bus>
+    priv next: u64 = 0
+    priv waiting: Vec<Waiting> = []
+    priv dialogs: Vec<Dialog> = []
+    priv notices: Notices = Notices {}
+    priv theme: Following = .No
+    priv motion: Option<Motion> = .None
+    priv programs: Vec<Program>
+    priv news: Vec<News> = []
+    priv opener: str = "xdg-open"
+}
+
+priv struct Waiting {
+    priv serial: focus.dbus.Serial
+    priv about: About
+}
+
+priv enum About {
+    Dialog(Subject)
+    Abilities
+    Notice(Ask)
+    Shown { path: str }
+    Theme(Reader)
+    Motion(MotionQuestion)
+}
+
+pub fn Desktop.open(bus: Option<str>) -> Desktop
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    if bus is .Some(socket) && move (try desktop_at(socket)).ok() is .Some(d) { return move d }
+    Desktop { bus: Vec.new_linear(), lost: Vec.new_linear(), programs: Vec.new_linear() }
+}
+
+priv fn desktop_at(socket: str) -> Desktop
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    desktop_on(move focus.dbus.Bus.open(socket)?)?
+}
+
+priv fn desktop_on(move bus: focus.dbus.Bus) -> Desktop needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    errdefer focus.dbus.Bus.close(move bus)
+    for rule in [PORTAL_ANSWERS, NOTICE_ANSWERS] { let _ = bus.listen(rule)? }
+    let d = Desktop { bus: Vec.new_linear(), lost: Vec.new_linear(), programs: Vec.new_linear() }
+    d.bus.push(move bus)
+    d
+}
+
+pub fn Desktop.close(move d: Desktop) needs { std.sys.Net, std.sys.Process } {
+    let Desktop { bus, lost, programs, .. } = move d
+    for bus in move bus { focus.dbus.Bus.close(move bus) }
+    for bus in move lost { focus.dbus.Bus.close(move bus) }
+    for program in move programs {
+        let Program { child, .. } = move program
+        let_go(move child)
+    }
+}
+
+pub fn Desktop.descriptor(d: Desktop) -> Option<i32> { if d.bus.is_empty() { .None } else { .Some(d.bus[0].descriptor()) } }
+
+pub fn Desktop.news(mut d: Desktop) -> Vec<News>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+{
+    for message in receive(mut d) { take_message(mut d, message) }
+    part_with_programs(mut d)
+    std.mem.take(mut d.news)
+}
+
+priv fn next_ask(mut d: Desktop) -> Ask {
+    d.next += 1
+    Ask { number: d.next }
+}
+
+priv fn call_service(mut d: Desktop, call: focus.dbus.Call, missing: Error) -> focus.dbus.Serial
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    if d.bus.is_empty() { fail missing.clone() }
+    match (try d.bus[0].call(call)) {
+        .Ok(serial) => serial
+        .Err(why) => fail error_of(why, missing)
+    }
+}
+
+priv fn ask_service(mut d: Desktop, call: focus.dbus.Call, about: About, missing: Error)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let serial = call_service(mut d, call, missing)?
+    d.waiting.push(Waiting { serial, about: about.clone() })
+}
+
+priv fn receive(mut d: Desktop) -> Vec<focus.dbus.Message> needs { std.sys.Net, std.sys.Process } {
+    if d.bus.is_empty() { return [] }
+    match move (try d.bus[0].receive()) {
+        .Ok(came) => came
+        .Err(_) => {
+            std.mem.swap(mut d.bus, mut d.lost)
+            give_up(mut d)
+            []
+        }
+    }
+}
+
+priv fn take_message(mut d: Desktop, m: focus.dbus.Message)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+{
+    match m.purpose {
+        .Reply(to) | .Refusal { to, .. } => {
+            let place = d.waiting.find_index { w => w.serial == to }
+            if place is .Some(at) && move (try d.waiting.remove(at)).ok() is .Some(waited) { hear_answer(mut d, waited.about, m) }
+        }
+        .Signal { interface, .. } => {
+            if interface == PORTAL_REQUEST { end_dialog(mut d, m) } else if interface == NOTICES { hear_notice(mut d, m) } else if interface == SETTINGS {
+                hear_change(mut d, m)
+                hear_motion_change(mut d, m)
+            }
+        }
+        .Call { .. } => ()
+    }
+}
+
+priv fn hear_answer(mut d: Desktop, about: About, m: focus.dbus.Message)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+{
+    let refused = refusal_in(m)
+    match about {
+        .Dialog(subject) => match refused {
+            .Some(why) => fail_dialog(mut d, subject, error_of(why, missing_for(subject)))
+            .None => begin_dialog(mut d, subject, m)
+        }
+        .Abilities => match refused {
+            .Some(why) => fail_held(mut d, error_of(why, .NoNotices))
+            .None => send_held(mut d, m)
+        }
+        .Notice(ask) => match refused {
+            .Some(why) => fail_notice(mut d, ask, error_of(why, .NoNotices))
+            .None => name_notice(mut d, ask, m)
+        }
+        .Shown { path } => if refused is .Some(_) { open_folder_of(mut d, path) }
+        .Theme(reader) => hear_theme(mut d, reader, refused, m)
+        .Motion(question) => hear_motion(mut d, question, refused, m)
+    }
+}
+
+priv fn refusal_in(m: focus.dbus.Message) -> Option<focus.dbus.Error> {
+    let .Refusal { name, .. } = m.purpose else { return .None }
+    .Some(.Refused { name: name.clone(), reason: m.reason() })
+}
+
+priv fn number_at(m: focus.dbus.Message, at: u64) -> Option<u32> { (m.body.get_view(at)?).as_u32() }
+
+priv fn text_at(m: focus.dbus.Message, at: u64) -> Option<str> { .Some(((m.body.get_view(at)?).as_str()?).to_owned()) }
+
+priv fn give_up(mut d: Desktop) needs { std.sys.Process } {
+    for waited in std.mem.take(mut d.waiting) {
+        match waited.about {
+            .Dialog(subject) => fail_dialog(mut d, subject, missing_for(subject))
+            .Notice(_) | .Abilities => ()
+            .Shown { path } => open_folder_of(mut d, path)
+            .Theme(_) => if d.theme is .Asked { tell_theme(mut d, .None) }
+            .Motion(_) => {}
+        }
+    }
+    for dialog in std.mem.take(mut d.dialogs) { fail_dialog(mut d, dialog.subject, missing_for(dialog.subject)) }
+    fail_held(mut d, .NoNotices)
+    for shown in std.mem.take(mut d.notices.shown) { d.news.push(.Closed { ask: shown.ask }) }
+}

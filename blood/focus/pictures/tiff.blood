@@ -1,0 +1,337 @@
+namespace focus.pictures
+
+priv const MOST_TAGS: u64 = 4096
+priv const MOST_SEGMENT: u64 = 268_435_456
+
+@derive(Copy, Eq, Show)
+priv enum Packing { Plain, Lzw, Deflate, PackBits }
+
+@derive(Copy, Eq, Show)
+priv enum Inks { WhiteIsZero, BlackIsZero, Rgb, Palette, Cmyk }
+
+@derive(Copy, Eq, Show)
+priv enum Glass { Opaque, Plain, Multiplied }
+
+@derive(Copy, Eq, Show)
+priv struct Tag { priv kind: u16, priv count: u64, priv at: u64 }
+
+@derive(Eq, Show)
+priv struct Sheet {
+    priv w: u64
+    priv h: u64
+    priv turn: Turn
+    priv bits: u64
+    priv samples: u64
+    priv packing: Packing
+    priv inks: Inks
+    priv glass: Glass
+    priv is_apart: bool
+    priv is_chained: bool
+    priv is_mirrored: bool
+    priv across: u64
+    priv down: u64
+    priv starts: Tag
+    priv sizes: Option<Tag>
+    priv colors: Option<Tag>
+}
+
+priv fn is_tiff(bytes: [u8]) -> bool { bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") }
+
+priv fn is_little(bytes: [u8]) -> bool { bytes[0] == 'I' }
+
+priv fn long_at(bytes: [u8], at: u64) -> u64 { (if is_little(bytes) { std.bytes.load_u32_le(bytes, at) } else { std.bytes.load_u32_be(bytes, at) }).to_u64() }
+
+priv fn number_in(bytes: [u8], tag: Tag, i: u64) -> Option<u64> {
+    if i >= tag.count { return .None }
+    match tag.kind {
+        1 => .Some(bytes[tag.at + i].to_u64())
+        3 => .Some(short_at(bytes, tag.at + i * 2).to_u64())
+        4 => .Some(long_at(bytes, tag.at + i * 4))
+        _ => .None
+    }
+}
+
+priv fn tag_at(bytes: [u8], at: u64) -> Option<Tag> {
+    let kind = short_at(bytes, at + 2)
+    let count = long_at(bytes, at + 4)
+    let size: u64 = match kind { 1 => 1, 3 => 2, 4 => 4, _ => return .None }
+    let place = if count * size <= 4 { at + 8 } else { long_at(bytes, at + 8) }
+    if place > bytes.len() || count * size > bytes.len() - place { return .None }
+    .Some(Tag { kind, count, at: place })
+}
+
+priv fn tags_of(bytes: [u8]) -> Option<std.BTreeMap<u16, Tag>> {
+    if !is_tiff(bytes) || bytes.len() < 8 { return .None }
+    let first = long_at(bytes, 4)
+    if first < 8 || first + 2 > bytes.len() { return .None }
+    let count = short_at(bytes, first).to_u64()
+    if count > MOST_TAGS || first + 2 + count * 12 > bytes.len() { return .None }
+    let tags: std.BTreeMap<u16, Tag> = std.BTreeMap.new()
+    for i in 0..count {
+        let at = first + 2 + i * 12
+        if tag_at(bytes, at) is .Some(tag) { tags.insert(short_at(bytes, at), tag) }
+    }
+    .Some(tags)
+}
+
+priv fn first_of(bytes: [u8], tags: std.BTreeMap<u16, Tag>, kind: u16) -> Option<u64> { number_in(bytes, tags.get_cloned(kind)?, 0) }
+
+priv fn sheet_of(bytes: [u8]) -> Sheet fails { image.Error } {
+    let .Some(tags) = tags_of(bytes) else { fail image.Error.Malformed }
+    let (w, h) = (first_of(bytes, tags, 256) ?? 0, first_of(bytes, tags, 257) ?? 0)
+    if w == 0 || h == 0 { fail image.Error.Malformed }
+    if w * h > MOST_PIXELS { fail image.Error.PixelLimit { w: w.to_u32(), h: h.to_u32() } }
+    let samples = first_of(bytes, tags, 277) ?? 1
+    if samples == 0 || samples > 8 { fail image.Error.Unsupported }
+    let bits = first_of(bytes, tags, 258) ?? 1
+    if tags.get_cloned(258) is .Some(tag) { for i in 1..tag.count { if number_in(bytes, tag, i) != .Some(bits) { fail image.Error.Unsupported } } }
+    if !(bits is 1 | 2 | 4 | 8 | 16) || !((first_of(bytes, tags, 339) ?? 1) is 1 | 4) { fail image.Error.Unsupported }
+    let packing: Packing = match first_of(bytes, tags, 259) ?? 1 { 1 => .Plain, 5 => .Lzw, 8 | 32946 => .Deflate, 32773 => .PackBits, _ => fail image.Error.Unsupported }
+    let inks: Inks = match first_of(bytes, tags, 262) ?? (if samples >= 3 { 2 } else { 1 }) { 0 => .WhiteIsZero, 1 => .BlackIsZero, 2 => .Rgb, 3 => .Palette, 5 => .Cmyk, _ => fail image.Error.Unsupported }
+    let least = inks_count(inks)
+    if samples < least || inks == .Palette && bits == 16 { fail image.Error.Malformed }
+    let glass: Glass = if samples == least || inks is .Palette | .Cmyk { .Opaque } else { match first_of(bytes, tags, 338) ?? 0 { 1 => .Multiplied, 2 => .Plain, _ => .Opaque } }
+    let is_apart = samples > 1 && first_of(bytes, tags, 284) == .Some(2)
+    if is_apart && inks is .Palette | .Cmyk { fail image.Error.Unsupported }
+    let chain = first_of(bytes, tags, 317) ?? 1
+    if chain > 2 || chain == 2 && bits < 8 { fail image.Error.Unsupported }
+    let turn = first_of(bytes, tags, 274) ?? 1
+    let has_tiles = tags.contains(324)
+    let across = if has_tiles { first_of(bytes, tags, 322) ?? 0 } else { w }
+    let down = if has_tiles { first_of(bytes, tags, 323) ?? 0 } else { std.num.min(first_of(bytes, tags, 278) ?? h, h) }
+    if !has_tiles && down == 0 { down = h }
+    if across == 0 || down == 0 || across > MOST_PIXELS || down > MOST_PIXELS { fail image.Error.Malformed }
+    let .Some(starts) = tags.get_cloned(if has_tiles { 324u16 } else { 273u16 }) else { fail image.Error.Malformed }
+    let sizes = tags.get_cloned(if has_tiles { 325u16 } else { 279u16 })
+    Sheet {
+        w, h, bits, samples, packing, inks, glass, is_apart, across, down, starts, sizes
+        turn: if turn >= 1 && turn <= TURNS.len { TURNS[turn - 1] } else { .Upright }
+        is_chained: chain == 2, is_mirrored: first_of(bytes, tags, 266) == .Some(2), colors: tags.get_cloned(320)
+    }
+}
+
+priv fn inks_count(inks: Inks) -> u64 { match inks { .Rgb => 3, .Cmyk => 4, .WhiteIsZero | .BlackIsZero | .Palette => 1 } }
+
+priv fn tiff_look(bytes: [u8]) -> Look fails { image.Error } {
+    let sheet = sheet_of(bytes)?
+    let (w, h) = upright(sheet.w.to_u32(), sheet.h.to_u32(), sheet.turn)
+    Look { kind: .Photo, w, h }
+}
+
+priv fn tiff_decode(bytes: [u8]) -> Decoded fails { image.Error } {
+    let s = sheet_of(bytes)?
+    let inner = if s.is_apart { 1 } else { s.samples }
+    let row = (s.across * inner * s.bits + 7) / 8
+    if row * s.down > MOST_SEGMENT { fail image.Error.PixelLimit { w: s.w.to_u32(), h: s.h.to_u32() } }
+    let (columns, rows) = ((s.w + s.across - 1) / s.across, (s.h + s.down - 1) / s.down)
+    let planes = if s.is_apart { s.samples } else { 1 }
+    if columns * rows * planes > s.starts.count { fail image.Error.Malformed }
+    let colors = if s.inks == .Palette { palette_of(bytes, s)? } else { [] }
+    let pixels: Vec<u8> = Vec.filled(s.w * s.h * 4, 255u8)
+    let spent: u64 = 0
+    for plane in 0..planes {
+        for i in 0..columns * rows {
+            let number = plane * columns * rows + i
+            let start = number_in(bytes, s.starts, number) ?? bytes.len()
+            if start >= bytes.len() { fail image.Error.Malformed }
+            let size = std.num.min(if s.sizes is .Some(sizes) { number_in(bytes, sizes, number) ?? 0 } else { bytes.len() }, bytes.len() - start)
+            spent += size
+            if spent > bytes.len() * 2 { fail image.Error.Malformed }
+            let lines = if s.across == s.w { std.num.min(s.down, s.h - i / columns * s.down) } else { s.down }
+            let data = unpacked(bytes[start..start + size], s, row * lines)?
+            if s.is_chained { unchain(mut data, s, row, inner, is_little(bytes)) }
+            let place = Patch { x: i % columns * s.across, y: i / columns * s.down, w: row, h: lines }
+            if s.is_apart { lay_plane(mut pixels, data, s, place, plane, is_little(bytes)) } else { lay_sheet(mut pixels, data, s, place, colors, is_little(bytes)) }
+        }
+    }
+    if s.glass == .Multiplied { divide(mut pixels) }
+    Decoded { image: image.Image { w: s.w.to_u32(), h: s.h.to_u32(), pixels }, w: s.w.to_u32(), h: s.h.to_u32(), turn: s.turn }
+}
+
+priv fn palette_of(bytes: [u8], s: Sheet) -> Vec<[u8; 3]> fails { image.Error } {
+    let .Some(tag) = s.colors else { fail image.Error.Malformed }
+    let count = 1u64 << s.bits.to_u32()
+    if tag.kind != 3 || tag.count < count * 3 { fail image.Error.Malformed }
+    let all: Vec<u64> = [number_in(bytes, tag, i) ?? 0 for i in 0..count * 3]
+    let shift: u32 = if all.any({ level => level > 255 }) { 8 } else { 0 }
+    [[(all[i] >> shift).to_u8(), (all[i + count] >> shift).to_u8(), (all[i + count * 2] >> shift).to_u8()] for i in 0..count]
+}
+
+priv fn unpacked(piece: [u8], s: Sheet, most: u64) -> Vec<u8> fails { image.Error } {
+    let given = std.slice.to_vec(piece)
+    if s.is_mirrored { for byte in mut given { byte = std.u8.reverse_bits(byte) } }
+    if s.packing == .Deflate {
+        let out: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: most, max_blocks: given.len() + 1 }
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(given, options, mut out) catch { problem => fail damage_of(problem) }
+        Vec.resize_u8(mut out, most, 0u8)
+        return out
+    }
+    if s.packing == .Plain {
+        Vec.resize_u8(mut given, most, 0u8)
+        return given
+    }
+    let out: Vec<u8> = Vec.filled(most, 0u8)
+    if s.packing == .Lzw { unpack_lzw(given, mut out)? } else { unpack_bits(given, mut out) }
+    out
+}
+
+priv fn damage_of(problem: std.compress.deflate.Error) -> image.Error {
+    match problem { .Malformed | .Truncated | .OutputTooLarge | .ChecksumMismatch | .BlockLimit | .UnsupportedDictionary => .Malformed }
+}
+
+priv fn unpack_bits(given: Vec<u8>, mut out: Vec<u8>) {
+    let (at, to): (u64, u64) = (0, 0)
+    while at < given.len() && to < out.len() {
+        let head = given[at].to_u64()
+        at += 1
+        if head == 128 { continue }
+        let count = std.num.min(if head < 128 { head + 1 } else { 257 - head }, out.len() - to)
+        if head < 128 {
+            let there = std.num.min(count, given.len() - at)
+            let _ = std.slice.copy_bytes(mut out[to..to + there], given[at..at + there])
+            at += there
+        } else {
+            if at == given.len() { return }
+            std.slice.fill(mut out[to..to + count], given[at])
+            at += 1
+        }
+        to += count
+    }
+}
+
+priv const LZW_NONE: u64 = 4096
+
+priv fn unpack_lzw(given: Vec<u8>, mut out: Vec<u8>) fails { image.Error } {
+    if given.len() > 1 && given[0] == 0 && given[1] & 1 == 1 { fail image.Error.Unsupported }
+    let before: Vec<u64> = Vec.filled(4096, 0u64)
+    let long: Vec<u64> = Vec.filled(4096, 1u64)
+    let last: Vec<u8> = [(i & 255).to_u8() for i in 0u64..4096]
+    let first = last.clone()
+    let (next, width, prior): (u64, u32, u64) = (258, 9, LZW_NONE)
+    let (held, have, at, to): (u64, u32, u64, u64) = (0, 0, 0, 0)
+    while to < out.len() {
+        while have < width {
+            if at == given.len() { return }
+            held = (held << 8 | given[at].to_u64()) & 0xffff_ffff
+            at += 1
+            have += 8
+        }
+        have -= width
+        let code = held >> have & ((1u64 << width) - 1)
+        if code == 257 { return }
+        if code == 256 {
+            next = 258
+            width = 9
+            prior = LZW_NONE
+            continue
+        }
+        if prior == LZW_NONE {
+            if code > 255 { fail image.Error.Malformed }
+            out[to] = code.to_u8()
+            to += 1
+            prior = code
+            continue
+        }
+        if code > next || code == next && next == 4096 { fail image.Error.Malformed }
+        let known = if code < next { code } else { prior }
+        let walk = known
+        for back in 1..=long[known] {
+            let place = to + long[known] - back
+            if place < out.len() { out[place] = last[walk] }
+            walk = before[walk]
+        }
+        to += long[known]
+        if code == next {
+            if to < out.len() { out[to] = first[known] }
+            to += 1
+        }
+        if next < 4096 {
+            before[next] = prior
+            last[next] = first[known]
+            first[next] = first[prior]
+            long[next] = long[prior] + 1
+            next += 1
+            if next >= (1u64 << width) - 1 && width < 12 { width += 1 }
+        }
+        prior = code
+    }
+}
+
+priv fn unchain(mut data: Vec<u8>, s: Sheet, row: u64, inner: u64, little: bool) {
+    let step = inner * s.bits / 8
+    for line in 0..data.len() / row {
+        let start = line * row
+        if s.bits == 8 {
+            for i in start + step..start + row { data[i] = data[i].wrapping_add(data[i - step]) }
+            continue
+        }
+        for pair in step / 2..row / 2 {
+            let i = start + pair * 2
+            let sum = wide_at(data, i, little).wrapping_add(wide_at(data, i - step, little))
+            let (low, high) = ((sum & 255).to_u8(), (sum >> 8).to_u8())
+            data[i] = if little { low } else { high }
+            data[i + 1] = if little { high } else { low }
+        }
+    }
+}
+
+priv fn wide_at(data: Vec<u8>, at: u64, little: bool) -> u16 { if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) } }
+
+priv fn raw_at(data: Vec<u8>, start: u64, i: u64, bits: u64, little: bool) -> u64 {
+    if bits == 8 { return data[start + i].to_u64() }
+    if bits == 16 { return data[start + i * 2 + (if little { 1 } else { 0 })].to_u64() }
+    data[start + i * bits / 8].to_u64() >> (8 - bits - i * bits % 8).to_u32() & ((1u64 << bits.to_u32()) - 1)
+}
+
+priv fn level(raw: u64, bits: u64) -> u8 { if bits >= 8 { raw.to_u8() } else { (raw * 255 / ((1u64 << bits.to_u32()) - 1)).to_u8() } }
+
+priv fn lay_sheet(mut pixels: Vec<u8>, data: Vec<u8>, s: Sheet, place: Patch, colors: Vec<[u8; 3]>, little: bool) {
+    let wide = std.num.min(s.across, s.w - place.x)
+    for line in 0..std.num.min(place.h, s.h - place.y) {
+        let (from, to) = (line * place.w, ((place.y + line) * s.w + place.x) * 4)
+        for x in 0..wide {
+            let i = x * s.samples
+            let raw = raw_at(data, from, i, s.bits, little)
+            let color: [u8; 3] = match s.inks {
+                .Rgb => [level(raw, s.bits), level(raw_at(data, from, i + 1, s.bits, little), s.bits), level(raw_at(data, from, i + 2, s.bits, little), s.bits)]
+                .Palette => colors[raw]
+                .BlackIsZero => [level(raw, s.bits), level(raw, s.bits), level(raw, s.bits)]
+                .WhiteIsZero => [255 - level(raw, s.bits), 255 - level(raw, s.bits), 255 - level(raw, s.bits)]
+                .Cmyk => {
+                    let light = 255 - level(raw_at(data, from, i + 3, s.bits, little), s.bits).to_u32()
+                    [printed(raw, s, light), printed(raw_at(data, from, i + 1, s.bits, little), s, light), printed(raw_at(data, from, i + 2, s.bits, little), s, light)]
+                }
+            }
+            pixels[to + x * 4] = color[0]
+            pixels[to + x * 4 + 1] = color[1]
+            pixels[to + x * 4 + 2] = color[2]
+            if s.glass != .Opaque { pixels[to + x * 4 + 3] = level(raw_at(data, from, i + inks_count(s.inks), s.bits, little), s.bits) }
+        }
+    }
+}
+
+priv fn printed(raw: u64, s: Sheet, light: u32) -> u8 { ((255 - level(raw, s.bits).to_u32()) * light / 255).to_u8() }
+
+priv fn lay_plane(mut pixels: Vec<u8>, data: Vec<u8>, s: Sheet, place: Patch, plane: u64, little: bool) {
+    let colors = inks_count(s.inks)
+    if plane > colors || plane == colors && s.glass == .Opaque { return }
+    let wide = std.num.min(s.across, s.w - place.x)
+    for line in 0..std.num.min(place.h, s.h - place.y) {
+        let to = ((place.y + line) * s.w + place.x) * 4
+        for x in 0..wide {
+            let value = level(raw_at(data, line * place.w, x, s.bits, little), s.bits)
+            if plane == colors { pixels[to + x * 4 + 3] = value }
+            else if colors == 3 { pixels[to + x * 4 + plane] = value }
+            else { for channel in 0u64..3 { pixels[to + x * 4 + channel] = if s.inks == .WhiteIsZero { 255 - value } else { value } } }
+        }
+    }
+}
+
+priv fn divide(mut pixels: Vec<u8>) {
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3].to_u32()
+        if alpha == 0 || alpha == 255 { continue }
+        for channel in 0u64..3 { pixels[i * 4 + channel] = std.num.min(pixels[i * 4 + channel].to_u32() * 255 / alpha, 255).to_u8() }
+    }
+}

@@ -1,0 +1,162 @@
+namespace focus.pictures
+
+priv const FILMS_ROOM: u64 = 134_217_728
+priv const LATE: u64 = 100_000_000
+priv const MILLISECOND: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Motion { Full, Still }
+
+priv struct Film {
+    priv ask: Ask
+    priv stamp: Stamp
+    priv reel: Reel
+    priv weight: u64
+    priv due: Option<u64>
+}
+
+priv struct Screening {
+    priv films: Vec<Film> = []
+    priv barred: Vec<Ask> = []
+    priv programme: u64 = 0
+}
+
+priv struct Orders { priv plays: Vec<Ask>, priv programme: u64, priv again: Vec<Ask>, priv motion: Motion }
+
+priv fn take_orders(mut d: Desk) -> Orders {
+    Orders { plays: [ask.clone() for ask in d.plays], programme: d.programme, again: std.mem.take(mut d.again), motion: d.motion }
+}
+
+priv fn set_plays(mut d: Desk, wants: Vec<Want>, seat: u32) {
+    d.plays.retain { ask => ask.seat != seat }
+    for want in wants {
+        let ask = Ask { source: want.source.clone(), seat }
+        if held_as(d, ask).room is .None { d.held.insert(ask.clone(), Held { room: .Some(Room { w: want.w, h: want.h, quarter: want.quarter }), ..held_as(d, ask) }) }
+        d.plays.push(ask)
+    }
+    d.programme += 1
+}
+
+priv fn ask_film(mut d: Desk, want: Want) -> bool {
+    let ask = Ask { source: want.source.clone(), seat: want.seat }
+    if !d.playing.contains(ask) { return false }
+    let held = held_as(d, ask)
+    d.held.insert(ask.clone(), Held { room: .Some(Room { w: want.w, h: want.h, quarter: want.quarter }), told: .None, ..held })
+    if !d.again.contains(ask) { d.again.push(ask) }
+    true
+}
+
+priv fn play_films(g: Gallery) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let s = Screening {}
+    loop {
+        let orders = g.desk.with { mut desk => take_orders(mut desk) }
+        obey(g, mut s, orders)
+        let next: Option<u64> = if orders.motion == .Full { show_due(g, mut s) } else { .None }
+        let .Some(at) = next else {
+            if has_turn(g.cues) { continue }
+            return
+        }
+        if g.cues.recv_timeout(at.saturating_sub(std.sys.Clock.now())) is .Err(.Closed) { return }
+    }
+}
+
+priv fn obey(g: Gallery, mut s: Screening, orders: Orders) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    s.films.retain { film => orders.plays.contains(film.ask) }
+    if s.programme != orders.programme { s.barred.clear() }
+    s.programme = orders.programme
+    for ask in orders.again { show_again(g, mut s, ask) }
+    if orders.motion == .Full {
+        for ask in orders.plays {
+            if s.barred.contains(ask) || s.films.any({ film => film.ask == ask }) { continue }
+            let taken: u64 = 0
+            for film in s.films { taken += film.weight }
+            if move (try open_film(g, ask, FILMS_ROOM - taken)).ok() is .Some(film) { s.films.push(film) } else { s.barred.push(ask.clone()) }
+        }
+    }
+    let playing: Vec<Ask> = [film.ask.clone() for film in s.films]
+    g.desk.with { mut desk => desk.playing = playing.clone() }
+}
+
+priv fn open_film(g: Gallery, ask: Ask, room: u64) -> Film needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    let (stamp, bytes) = film_bytes(g, ask.source)?
+    let .Some(look) = look_at_start(bytes) else { fail Refusal.UnknownFormat }
+    let weight = reel_weight(bytes.len(), look.w, look.h)
+    if weight > room { fail Refusal.TooLarge { most: room } }
+    let tape = tape_of(bytes) catch { problem => fail refusal_of(problem) }
+    let reel = Reel { bytes, tape }
+    let .Some(delay) = step(mut reel) else { fail Refusal.Damaged }
+    Film { ask: ask.clone(), stamp, reel, weight, due: .Some(std.sys.Clock.now() + delay * MILLISECOND) }
+}
+
+priv fn film_bytes(g: Gallery, source: Source) -> (Stamp, Vec<u8>) needs { std.sys.Fs } fails { Refusal } {
+    let .File { root, path } = source else {
+        let known = g.shelf.with { mut shelf => fetched_bytes(shelf, source) }
+        let .Some(bytes) = move known else { fail Refusal.NotFound }
+        return (SENT, bytes)
+    }
+    let file = open_file(root, path)?
+    defer std.sys.Fs.close_quiet(move file.end)
+    if file.stamp.len > MOST_REEL_BYTES { fail Refusal.TooLarge { most: MOST_REEL_BYTES } }
+    (file.stamp, read_start(file, MOST_REEL_BYTES)?)
+}
+
+priv fn show_again(g: Gallery, mut s: Screening, ask: Ask) needs { std.os.Libc, std.sys.Fs } {
+    if s.films.find_index({ film => film.ask == ask }) is .Some(at) {
+        if is_as_written(s.films[at]) {
+            let canvas = canvas_of(s.films[at].reel.tape)
+            tell(g, ask, .Size(canvas.w, canvas.h))
+            return give_image(g, s.films[at])
+        }
+        let _ = s.films.try_remove(at)
+    }
+    let room = g.desk.with { mut desk => ask_paint(mut desk, ask) }
+    if room { let _ = if ask.source is .File { .. } { g.paints.try_send(0) } else { g.fetches.try_send(0) } }
+}
+
+priv fn ask_paint(mut d: Desk, ask: Ask) -> bool {
+    let .Some(room) = held_as(d, ask).room else { return false }
+    ask_pixels(mut d, Want { source: ask.source.clone(), w: room.w, h: room.h, quarter: room.quarter, seat: ask.seat })
+}
+
+priv fn is_as_written(film: Film) -> bool needs { std.sys.Fs } {
+    let .File { root, path } = film.ask.source else { return true }
+    (try stamp_of(root, path)).ok() == .Some(film.stamp)
+}
+
+priv fn stamp_of(root: str, path: str) -> Stamp needs { std.sys.Fs } fails { Refusal } {
+    let file = open_file(root, path)?
+    defer std.sys.Fs.close_quiet(move file.end)
+    file.stamp
+}
+
+priv fn show_due(g: Gallery, mut s: Screening) -> Option<u64> needs { std.os.Libc, std.sys.Clock } {
+    let next: Option<u64> = .None
+    for i in 0..s.films.len() {
+        let .Some(due) = s.films[i].due else { continue }
+        let start = std.sys.Clock.now()
+        if due <= start { s.films[i].due = show_next(g, mut s.films[i], due, start) }
+        if s.films[i].due is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
+    }
+    next
+}
+
+priv fn show_next(g: Gallery, mut film: Film, due: u64, start: u64) -> Option<u64> needs { std.os.Libc, std.sys.Clock } {
+    if g.desk.with({ mut desk => desk.unheard.contains(film.ask) }) { return .Some(start + LATE) }
+    let delay = step(mut film.reel)?
+    give_image(g, film)
+    let end = std.sys.Clock.now()
+    .Some(std.num.max(due + delay * MILLISECOND, end + (end - start)))
+}
+
+priv fn give_image(g: Gallery, film: Film) needs { std.os.Libc } {
+    let .Some(room) = g.desk.with({ mut desk => room_for(mut desk, film.ask) }) else { return }
+    let canvas = canvas_of(film.reel.tape)
+    let (across, down) = fit(Look { kind: .Photo, w: canvas.w, h: canvas.h }, before_turn(room))
+    if move (try image.resize_with_cap(canvas, across, down, MOST_PIXELS)).ok() is .Some(shown) { give_pixels(g, film.ask, room, .Moving, move shown) }
+}
+
+priv fn room_for(mut d: Desk, ask: Ask) -> Option<Room> {
+    let room = held_as(d, ask).room?
+    if !d.unheard.contains(ask) { d.unheard.push(ask.clone()) }
+    .Some(room)
+}

@@ -1,0 +1,98 @@
+namespace focus.pictures
+
+priv fn has_turn(turns: std.sync.Channel<u8>) -> bool { (try turns.recv()) is .Ok(_) }
+
+priv fn measure_files(g: Gallery) needs { std.os.Libc, std.sys.Fs } {
+    while has_turn(g.measures) {
+        let next = g.desk.with { mut desk => next_size(mut desk) }
+        let .Some(ask) = next else { continue }
+        let .File { root, path } = ask.source else { continue }
+        let looked = try look_in(root, path)
+        tell(g, ask, match looked { .Ok(look) => .Size(look.w, look.h), .Err(why) => .Refused(why.clone()) })
+    }
+}
+
+priv fn paint_files(g: Gallery) needs { std.os.Libc, std.sys.Fs } {
+    while has_turn(g.paints) {
+        let asked = g.desk.with { mut desk => desk.copies.try_remove(0) }
+        if asked is .Some(one) {
+            let png: Result<Vec<u8>, Refusal> = try png_of(g, one)
+            send(g, .Copied { source: one.clone(), png: move png })
+            continue
+        }
+        let next = g.desk.with { mut desk => next_pixels(mut desk) }
+        let .Some((ask, room)) = next else { continue }
+        if (try paint_file(g, ask, room)) is .Err(why) { tell(g, ask, .Refused(why.clone())) }
+    }
+}
+
+priv fn paint_file(g: Gallery, ask: Ask, room: Room) needs { std.os.Libc, std.sys.Fs } fails { Refusal } {
+    let .File { root, path } = ask.source else { return }
+    let file = open_file(root, path)?
+    defer std.sys.Fs.close_quiet(move file.end)
+    if paint_again(g, ask, room, file.stamp)? { return }
+    let bytes = read_start(file, MOST_BYTES)?
+    if is_wanted(g, ask, room) { paint(g, ask, room, file.stamp, bytes)? }
+}
+
+priv fn paint_again(g: Gallery, ask: Ask, room: Room, stamp: Stamp) -> bool needs { std.os.Libc } fails { Refusal } {
+    let kept = g.shelf.with { mut shelf => take_picture(mut shelf, ask.source, stamp) }
+    let .Some((decoded, nature)) = move kept else { return false }
+    let (w, h) = upright(decoded.w, decoded.h, decoded.turn)
+    let (across, down) = fit(Look { kind: .Photo, w, h }, before_turn(room))
+    if !covers(decoded, across, down) { return false }
+    give(g, ask, room, Kept { source: ask.source.clone(), stamp, decoded, nature })?
+    true
+}
+
+priv fn paint(g: Gallery, ask: Ask, room: Room, stamp: Stamp, bytes: [u8]) needs { std.os.Libc, std.sys.Fs } fails { Refusal } {
+    let look = look_at(bytes)?
+    tell(g, ask, .Size(look.w, look.h))
+    let (across, down) = fit(look, before_turn(room))
+    if look.kind == .Drawing {
+        if bytes.len() > MOST_SVG_BYTES { fail Refusal.TooLarge { most: MOST_SVG_BYTES } }
+        let drawn = draw(bytes, across, down, g.faces) catch { problem => fail drawing_refusal(problem) }
+        return give_pixels(g, ask, room, .Still, move drawn)
+    }
+    let is_large = look.w.to_u64() * look.h.to_u64() > LARGE_PIXELS
+    let outcome = if is_large { g.large.with { mut _ => try decode(bytes, across, down) } } else { try decode(bytes, across, down) }
+    let decoded = match move outcome {
+        .Ok(read) => read
+        .Err(problem) => fail refusal_of(problem)
+    }
+    give(g, ask, room, Kept { source: ask.source.clone(), stamp, decoded, nature: if is_moving(bytes) { .Moving } else { .Still } })?
+}
+
+priv fn give(g: Gallery, ask: Ask, room: Room, move one: Kept) needs { std.os.Libc } fails { Refusal } {
+    let (w, h) = upright(one.decoded.w, one.decoded.h, one.decoded.turn)
+    tell(g, ask, .Size(w, h))
+    let (across, down) = fit(Look { kind: .Photo, w, h }, before_turn(room))
+    let shown = pixels_of(one.decoded, across, down) catch { problem => fail refusal_of(problem) }
+    give_pixels(g, ask, room, one.nature, move shown)
+    g.shelf.with { mut shelf => put_picture(mut shelf, one) }
+}
+
+priv fn give_pixels(g: Gallery, ask: Ask, room: Room, nature: Nature, move shown: image.Image) needs { std.os.Libc } {
+    let turn: Turn = match room.quarter { .Upright => .Upright, .Right => .Right, .UpsideDown => .UpsideDown, .Left => .Left }
+    let image.Image { w, h, pixels } = turned(shown, turn)
+    if is_wanted(g, ask, room) { send(g, .Pixels { source: ask.source.clone(), w, h, rgba: move pixels, quarter: room.quarter, seat: ask.seat, nature }) }
+}
+
+priv fn png_of(g: Gallery, source: Source) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let .File { root, path } = source else { fail Refusal.NotAFile }
+    let file = open_file(root, path)?
+    defer std.sys.Fs.close_quiet(move file.end)
+    let bytes = read_start(file, MOST_BYTES)?
+    let look = look_at(bytes)?
+    if look.kind == .Drawing {
+        if bytes.len() > MOST_SVG_BYTES { fail Refusal.TooLarge { most: MOST_SVG_BYTES } }
+        let (across, down) = fit(look, Room { w: 0, h: 0 })
+        let drawn = draw(bytes, across, down, g.faces) catch { problem => fail drawing_refusal(problem) }
+        return image.png_encode(drawn) catch { problem => fail refusal_of(problem) }
+    }
+    if std.bytes.starts_with(bytes, b"\x89PNG") { return bytes }
+    let made = g.large.with { mut _ => try full_png(bytes, look) }
+    match move made { .Ok(png) => png, .Err(problem) => fail refusal_of(problem) }
+}
+
+priv fn full_png(bytes: [u8], look: Look) -> Vec<u8> fails { image.Error } { image.png_encode(pixels_of(decode(bytes, look.w, look.h)?, look.w, look.h)?)? }

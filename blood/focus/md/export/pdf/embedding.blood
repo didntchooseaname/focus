@@ -1,0 +1,171 @@
+namespace focus.md
+
+pub struct UsedFont {
+    priv id: u64
+    priv used: Vec<bool>
+    priv says: Vec<Option<Span>>
+}
+
+priv const PART_WORDS: u64 = 1
+priv const PART_SCALE: u64 = 8
+priv const PART_MORE: u64 = 32
+priv const PART_TWO_SCALES: u64 = 64
+priv const PART_MATRIX: u64 = 128
+
+pub fn PdfFont.mark_parts(f: PdfFont, mut used: Vec<bool>) {
+    let open: Vec<u64> = [glyph for glyph in 0..used.len() if used[glyph]]
+    while open.try_pop() is .Some(glyph) {
+        let outline = f.outline_of(glyph)
+        if outline.is_empty() || i16_at(f.data, outline.start) >= 0 { continue }
+        let at = outline.start + 10
+        while at + 4 <= outline.end {
+            let flags = u16_at(f.data, at)
+            let part = u16_at(f.data, at + 2)
+            if part < used.len() && !used[part] {
+                used[part] = true
+                open.push(part)
+            }
+            if flags & PART_MORE == 0 { break }
+            at += 4 + if flags & PART_WORDS != 0 { 4 } else { 2 }
+            at += if flags & PART_SCALE != 0 { 2 } else if flags & PART_TWO_SCALES != 0 { 4 } else if flags & PART_MATRIX != 0 { 8 } else { 0 }
+        }
+    }
+}
+
+priv fn push_u16(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 8 & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, value: u64) {
+    push_u16(mut out, value >> 16)
+    push_u16(mut out, value & 0xffff)
+}
+
+pub fn PdfFont.cut_to(f: PdfFont, mut used: Vec<bool>) -> Vec<u8> {
+    f.mark_parts(mut used)
+    used[0] = true
+    let outlines: Vec<u8> = []
+    let places: Vec<u8> = []
+    for glyph in 0..used.len() {
+        push_u32(mut places, outlines.len())
+        if !used[glyph] { continue }
+        let at = f.outline_of(glyph)
+        outlines.push_bytes(f.data[at.start..at.end])
+        while outlines.len() % 4 != 0 { outlines.push(0) }
+    }
+    push_u32(mut places, outlines.len())
+    let tables: Vec<(str, Vec<u8>)> = []
+    for tag in ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"] {
+        if tag == "glyf" { tables.push((tag.clone(), outlines.clone())) } else if tag == "loca" { tables.push((tag.clone(), places.clone())) } else if table_in(f.data, f.start, tag) is .Some(at) {
+            let bytes = f.data[at.start..at.end].to_vec()
+            if tag == "head" && bytes.len() > 51 {
+                for i in 8..12 { bytes[i] = 0 }
+                bytes[51] = 1
+            }
+            tables.push((tag.clone(), move bytes))
+        }
+    }
+    font_file_of(tables)
+}
+
+priv fn font_file_of(tables: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count = tables.len()
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= count {
+        power *= 2
+        log += 1
+    }
+    push_u32(mut out, 0x10000)
+    push_u16(mut out, count)
+    push_u16(mut out, power * 16)
+    push_u16(mut out, log)
+    push_u16(mut out, count * 16 - power * 16)
+    let at = 12 + count * 16
+    for (tag, bytes) in tables {
+        out.push_bytes(tag)
+        push_u32(mut out, table_sum(bytes))
+        push_u32(mut out, at)
+        push_u32(mut out, bytes.len())
+        at += (bytes.len() + 3) / 4 * 4
+    }
+    for (_, bytes) in tables {
+        out.push_bytes(bytes)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+priv fn table_sum(bytes: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..(bytes.len() + 3) / 4 {
+        let word: u64 = 0
+        for k in 0..4 { word = word << 8 | if i * 4 + k < bytes.len() { bytes[i * 4 + k].to_u64() } else { 0 } }
+        sum += word
+        sum &= 0xffff_ffff
+    }
+    sum
+}
+
+pub fn PdfFile.add_font(mut file: PdfFile, font: PdfFont, mut used: UsedFont, text: str) {
+    let units = font.units
+    let cut = file.add_packed("", font.cut_to(mut used.used))
+    let name = "FOCUSM+"
+    let family: [u8] = font.family
+    for b in family { if std.text.is_ascii_alnum(b) { name.push_scalar(b.to_u32()) } }
+    name.push("-${font.weight}${if font.slant == .Italic { "Italic" } else { "" }}")
+    let box = ""
+    for i in 0..4 { push_number(mut box, i16_at(font.data, font.head + 36 + i * 2).to_f32() * 1_000.0 / units) }
+    let describing = "<</Type/FontDescriptor/FontName/$name/Flags 4/FontBBox[$box]/ItalicAngle ${if font.slant == .Italic { "-10" } else { "0" }}/Ascent "
+    push_number(mut describing, font.ascent * 1_000.0)
+    describing.push("/Descent ")
+    push_number(mut describing, -font.descent * 1_000.0)
+    describing.push("/CapHeight ")
+    push_number(mut describing, font.ascent * 750.0)
+    describing.push("/StemV 80/FontFile2 $cut 0 R>>")
+    let descriptor = file.add(describing)
+    let widths = ""
+    let is_open = false
+    for glyph in 0..used.used.len() {
+        let is_used = used.used[glyph]
+        if is_used {
+            if !is_open { widths.push("$glyph[") }
+            push_number(mut widths, font.width_of(glyph.to_u32()))
+        } else if is_open {
+            widths.push("]")
+        }
+        is_open = is_used
+    }
+    if is_open { widths.push("]") }
+    let inside = file.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/$name/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor $descriptor 0 R/CIDToGIDMap/Identity/W[$widths]>>")
+    let map = file.add_packed("", letters_map(used, text))
+    file.write(used.id, "<</Type/Font/Subtype/Type0/BaseFont/$name/Encoding/Identity-H/DescendantFonts[$inside 0 R]/ToUnicode $map 0 R>>")
+}
+
+pub fn PdfFont.width_of(f: PdfFont, glyph: u32) -> f32 { std.f32.round(f.advance_of(glyph).to_f32() * 1_000.0 / f.units) }
+
+priv const MOST_LISTED: u64 = 100
+
+priv fn letters_map(used: UsedFont, text: str) -> str {
+    let map = "/CIDInit/ProcSet findresource begin 12 dict begin begincmap/CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def/CMapName/Focus def/CMapType 2 def 1 begincodespacerange<0000><FFFF>endcodespacerange\n"
+    let known: Vec<u64> = [glyph for glyph in 0..used.says.len() if used.says[glyph] is .Some(_)]
+    let from: u64 = 0
+    while from < known.len() {
+        let end = std.num.min(from + MOST_LISTED, known.len())
+        map.push("${end - from} beginbfchar\n")
+        for glyph in known[from..end] {
+            let .Some(place) = used.says[glyph] else { continue }
+            map.push("<")
+            std.text.push_hex_u64(mut map, glyph, 4)
+            map.push("><")
+            push_utf16(mut map, text[place.start..place.end])
+            map.push(">\n")
+        }
+        map.push("endbfchar\n")
+        from = end
+    }
+    map.push("endcmap CMapName currentdict/CMap defineresource pop end end")
+    map
+}

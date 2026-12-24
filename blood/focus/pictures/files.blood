@@ -1,0 +1,48 @@
+namespace focus.pictures
+
+priv const MOST_BYTES: u64 = 134_217_728
+priv const MOST_SVG_BYTES: u64 = 16_777_216
+priv const START: u64 = 131_072
+
+priv struct OpenFile { priv end: std.os.Fd, priv stamp: Stamp }
+
+priv fn open_file(root: str, path: str) -> OpenFile needs { std.sys.Fs } fails { Refusal } {
+    let leaves = path.is_empty() || path.starts_with("/") || path.contains("\0") || path.split("/").any({ part => part == ".." })
+    if leaves { fail Refusal.Outside }
+    let base = std.sys.Fs.resolve(root) catch { problem => fail io_refusal(problem) }
+    let real = std.sys.Fs.resolve(std.path.join(base, path)) catch { problem => fail io_refusal(problem) }
+    if !real.starts_with(if base == "/" { "/" } else { "$base/" }) { fail Refusal.Outside }
+    let end = std.sys.Fs.open(real, .ReadNonBlockNoFollow) catch { problem => fail io_refusal(problem) }
+    errdefer std.sys.Fs.close_quiet(move end)
+    let stat = std.sys.Fs.stat_fd(end) catch { problem => fail io_refusal(problem) }
+    if !(stat.kind is .File) { fail Refusal.NotAFile }
+    if stat.len > MOST_BYTES { fail Refusal.TooLarge { most: MOST_BYTES } }
+    OpenFile { end, stamp: Stamp { len: stat.len, modified: stat.modified, inode: stat.inode } }
+}
+
+priv fn io_refusal(problem: std.sys.IoError) -> Refusal {
+    match problem.kind {
+        .NotFound | .NotDir => .NotFound
+        .IsDir => .NotAFile
+        _ => .System(problem.clone())
+    }
+}
+
+priv fn read_start(f: OpenFile, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    std.sys.Fs.read_exact_at(f.end, 0, std.num.min(f.stamp.len, most)) catch { problem => fail io_refusal(problem) }
+}
+
+priv fn look_in(root: str, path: str) -> Look needs { std.sys.Fs } fails { Refusal } {
+    let file = open_file(root, path)?
+    defer std.sys.Fs.close_quiet(move file.end)
+    let start = read_start(file, START)?
+    if look_at_start(start) is .Some(look) {
+        if look.w.to_u64() * look.h.to_u64() > MOST_PIXELS { fail Refusal.TooManyPixels { w: look.w, h: look.h } }
+        return look
+    }
+    if is_drawing(start) {
+        if file.stamp.len > MOST_SVG_BYTES { fail Refusal.TooLarge { most: MOST_SVG_BYTES } }
+        return look_at(start)?
+    }
+    look_at(if file.stamp.len > START { read_start(file, MOST_BYTES)? } else { start })?
+}

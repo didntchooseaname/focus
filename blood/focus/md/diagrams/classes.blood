@@ -1,0 +1,310 @@
+namespace focus.md
+
+pub struct ClassChart { priv title: Named, priv plan: BoxPlan, priv all: Vec<ClassBox>, priv ties: Vec<Tie>, priv notes: Vec<ClassNote> }
+
+pub struct ClassBox { priv key: str, priv name: Named, priv kind: str = "", priv has: Vec<Named> = [], priv does: Vec<Named> = [], priv group: Option<u64> = .None }
+
+pub struct ClassNote { priv words: Named, priv about: Option<u64> }
+
+pub struct ClassReader { priv chart: ClassChart, priv places: std.BTreeMap<str, u64>, priv most: u64, priv groups: Vec<u64> }
+
+pub struct ClassWords { priv kind: Wording, priv name: Wording, priv parts: Vec<Vec<Wording>> }
+
+priv const CLASS_LINES: u64 = 40
+
+priv const CLASS_PART_HIGHEST: f32 = 680.0
+
+priv const CLASS_QUIET: [str; 4] = ["callback", "click", "linkStyle", "%%"]
+
+priv const CLASS_X: f32 = 12.0
+
+priv const CLASS_Y: f32 = 8.0
+
+priv const CLASS_ROOM: f32 = 340.0
+
+priv fn read_classes(u: Unlinked, rows: Rows, limits: mermaid.Limits) -> ClassChart fails { mermaid.Error } {
+    let chart = ClassChart { title: u.name(rows.title)?, plan: BoxPlan { way: "TD", groups: [], dress: undressed() }, all: [], ties: [], notes: [] }
+    let r = ClassReader { chart: move chart, places: std.BTreeMap.new(), most: limits.max_nodes.to_u64(), groups: [] }
+    let inside: Option<u64> = .None
+    let opened = rows.first
+    for row in rows.all {
+        let words: view str = row.words
+        if inside is .Some(at) {
+            let end = words.find_byte_in(0, words.len(), '}')
+            r.take_members(u, at, words[..end])?
+            if end < words.len() { inside = .None }
+            continue
+        }
+        if words == "}" {
+            r.groups.truncate(r.groups.len().saturating_sub(1))
+            continue
+        }
+        if after_word(words, "class") is .Some(rest) {
+            let open = rest.find_byte_in(0, rest.len(), '{')
+            let at = r.class_at(u, rest[..open], row)?
+            if open == rest.len() { continue }
+            let end = rest.find_byte_in(open, rest.len(), '}')
+            r.take_members(u, at, rest[open + 1..end])?
+            if end < rest.len() { continue }
+            inside = .Some(at)
+            opened = row.number
+            continue
+        }
+        if after_word(words, "namespace") is .Some(rest) {
+            if r.chart.plan.groups.len() >= limits.max_subgraphs.to_u64() { fail too_many(.Subgraphs, limits.max_subgraphs.to_u64(), row) }
+            r.groups.push(r.chart.plan.groups.len())
+            r.chart.plan.groups.push(u.name(rest[..rest.find_byte_in(0, rest.len(), '{')])?)
+            opened = row.number
+            continue
+        }
+        r.take_row(u, words, row, limits.max_edges.to_u64())?
+    }
+    if inside is .Some(_) || !r.groups.is_empty() { fail mermaid.Error.Syntax { line: opened, col: 1, message: "unclosed class" } }
+    if r.chart.all.is_empty() && r.chart.notes.is_empty() { fail wrong_start(rows, "no nodes: there is no class") }
+    for i in 0..r.chart.all.len() {
+        let clicked = u.clicked(r.chart.all[i].key)
+        if !clicked.target.is_empty() { r.chart.all[i].name.lead = move clicked }
+    }
+    let out = move r
+    out.chart
+}
+
+priv fn ClassReader.take_row(mut r: ClassReader, u: Unlinked, words: view str, row: ChartRow, most_ties: u64) fails { mermaid.Error } {
+    if after_word(words, "direction") is .Some(rest) {
+        if !DIRECTIONS.any({ one => one == rest }) { fail wrong_row(row, "expected direction (TB, TD, BT, LR, or RL)") }
+        r.chart.plan.way = rest.to_owned()
+        return
+    }
+    if after_word(words, "title") is .Some(rest) {
+        r.chart.title = u.name(rest)?
+        return
+    }
+    if after_word(words, "note") is .Some(rest) { return r.take_note(u, rest, row)? }
+    if words.starts_with("<<") {
+        let .Some(end) = words.find_sub_in(0, words.len(), ">>") else { fail wrong_row(row, "what a class is has >> at its end") }
+        let at = r.class_at(u, words[end + 2..], row)?
+        r.chart.all[at].kind = trimmed(words[2..end]).to_owned()
+        return
+    }
+    if after_word(words, "link") is .Some(rest) {
+        let click = click_on("click $rest", 0) ?? return
+        let at = r.class_at(u, click.name, row)?
+        r.chart.all[at].name.lead = Lead { target: click.target.clone() }
+        return
+    }
+    if after_word(words, "classDef") is .Some(rest) { return r.chart.plan.dress.take_kind(rest) }
+    if after_word(words, "cssClass") is .Some(rest) { return r.wear(u, rest, row)? }
+    if after_word(words, "style") is .Some(rest) {
+        let end = rest.skip_bytes(0) { b => !is_space_or_tab(b) }
+        let at = r.class_at(u, rest[..end], row)?
+        return r.chart.plan.dress.wear_own(at, rest[end..])
+    }
+    if CLASS_QUIET.any({ word => after_word(words, word) is .Some(_) }) { return }
+    if tie_in(words, .Classes) is .Some(found) {
+        if r.chart.ties.len() >= most_ties { fail too_many(.Edges, most_ties, row) }
+        let from = r.class_at(u, found.from, row)?
+        let to = r.class_at(u, found.to, row)?
+        r.chart.ties.push(Tie { from, to, words: u.name(found.words)?, is_dotted: found.is_dotted, ends: found.ends, counts: (found.counts.0.clone(), found.counts.1.clone()) })
+        return
+    }
+    let colon = words.find_byte_in(0, words.len(), ':')
+    if colon == words.len() || words.matches_at(colon, ":::") {
+        let _ = r.class_at(u, words, row)?
+        return
+    }
+    let at = r.class_at(u, words[..colon], row)?
+    r.take_member(u, at, words[colon + 1..])?
+}
+
+priv fn ClassReader.wear(mut r: ClassReader, u: Unlinked, rest: view str, row: ChartRow) fails { mermaid.Error } {
+    let look = rest.rfind(" ") catch { NotFound => return }
+    let names: view str = rest[..look]
+    for name in names.to_owned().replace("\"", " ").replace(",", " ").split_whitespace() {
+        let at = r.class_at(u, name, row)?
+        r.chart.plan.dress.wear(at, trimmed(rest[look..]))
+    }
+}
+
+priv fn ClassReader.take_note(mut r: ClassReader, u: Unlinked, rest: view str, row: ChartRow) fails { mermaid.Error } {
+    if r.chart.notes.len() >= r.most { fail too_many(.Nodes, r.most, row) }
+    if after_word(rest, "for") is .Some(more) {
+        let end = more.find_byte_in(0, more.len(), '"')
+        let at = r.class_at(u, more[..end], row)?
+        r.chart.notes.push(ClassNote { words: u.name(more[end..])?, about: .Some(at) })
+        return
+    }
+    r.chart.notes.push(ClassNote { words: u.name(rest)?, about: .None })
+}
+
+priv fn ClassReader.class_at(mut r: ClassReader, u: Unlinked, raw: view str, row: ChartRow) -> u64 fails { mermaid.Error } {
+    let words = trimmed(raw)
+    let look = words.find_sub_in(0, words.len(), ":::") ?? words.len()
+    let worn: view str = words[std.num.min(look + 3, words.len())..]
+    let whole = trimmed(words[..look])
+    let mark = whole.find_sub_in(0, whole.len(), "<<") ?? whole.len()
+    let kind: view str = if whole.ends_with(">>") && mark > 0 { trimmed(whole[std.num.min(mark + 2, whole.len() - 2)..whole.len() - 2]) } else { whole[..0] }
+    let named: view str = if kind.is_empty() { whole } else { trimmed(whole[..mark]) }
+    let open = named.find_byte_in(0, named.len(), '[')
+    let said: view str = if open < named.len() && named.ends_with("]") { named[open + 1..named.len() - 1] } else { named[..0] }
+    let key = trimmed(named[..open]).to_owned().replace("`", "")
+    if key.is_empty() || key.contains(" ") { fail wrong_row(row, "expected the name of a class") }
+    let bare = key[..key.find_byte_in(0, key.len(), '~')].clone()
+    let at = r.places.get_cloned(bare) ?? r.chart.all.len()
+    if at == r.chart.all.len() {
+        if at >= r.most { fail too_many(.Nodes, r.most, row) }
+        let shown = if key.starts_with("$MARK_START") { key.clone() } else { with_generics(key) }
+        r.places.insert(bare.clone(), at)
+        r.chart.all.push(ClassBox { key: bare, name: u.name(shown)? })
+    }
+    if !said.is_empty() { r.chart.all[at].name = u.name(said)? }
+    if !kind.is_empty() { r.chart.all[at].kind = kind.to_owned() }
+    if !r.groups.is_empty() { r.chart.all[at].group = .Some(r.groups[r.groups.len() - 1]) }
+    r.chart.plan.dress.wear(at, trimmed(worn))
+    at
+}
+
+priv fn with_generics(words: view str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let is_open = false
+    while words.find_byte_in(from, words.len(), '~') < words.len() {
+        let at = words.find_byte_in(from, words.len(), '~')
+        let is_sign = !is_open && (at == 0 || words.find_byte_in(at + 1, words.len(), '~') == words.len())
+        out.push(words[from..at])
+        out.push(if is_sign { "~" } else if is_open { ">" } else { "<" })
+        if !is_sign { is_open = !is_open }
+        from = at + 1
+    }
+    out.push(words[from..])
+    out
+}
+
+priv fn ClassReader.take_members(mut r: ClassReader, u: Unlinked, at: u64, words: view str) fails { mermaid.Error } { for part in words.to_owned().split(";") { r.take_member(u, at, part)? } }
+
+priv fn ClassReader.take_member(mut r: ClassReader, u: Unlinked, at: u64, raw: view str) fails { mermaid.Error } {
+    let words = trimmed(raw)
+    if words.is_empty() { return }
+    if words.starts_with("<<") && words.ends_with(">>") && words.len() >= 4 {
+        r.chart.all[at].kind = trimmed(words[2..words.len() - 2]).to_owned()
+        return
+    }
+    let has_sign = words.ends_with("*") || words.ends_with("$$")
+    let shown: view str = if has_sign { words[..words.len() - 1] } else { words }
+    let name = u.name(with_generics(shown))?
+    if words.contains("(") { r.chart.all[at].does.push(move name) } else { r.chart.all[at].has.push(move name) }
+}
+
+pub fn ClassChart.texts(c: ClassChart, style: mermaid.Style) -> Vec<SketchText> {
+    let (strong, small) = (strong_font(style), small_font(style))
+    let out = [SketchText { text: c.title.text.clone(), font: title_font(style) }]
+    for one in c.all {
+        out.push(SketchText { text: one.name.text.clone(), font: strong })
+        out.push(SketchText { text: kind_shown(one.kind), font: small })
+        for line in one.has { out.push(SketchText { text: line.text.clone(), font: small }) }
+        for line in one.does { out.push(SketchText { text: line.text.clone(), font: small }) }
+    }
+    for one in c.notes { out.push(SketchText { text: one.words.text.clone(), font: small }) }
+    for one in c.plan.groups { out.push(SketchText { text: one.text.clone(), font: small_strong_font(style) }) }
+    add_tie_texts(mut out, c.ties, small)
+    out
+}
+
+priv fn add_tie_texts(mut out: Vec<SketchText>, ties: Vec<Tie>, font: mermaid.FontSpec) {
+    for one in ties {
+        out.push(SketchText { text: one.words.text.clone(), font })
+        out.push(SketchText { text: one.counts.0.clone(), font })
+        out.push(SketchText { text: one.counts.1.clone(), font })
+    }
+}
+
+priv fn kind_shown(kind: str) -> str { if kind.is_empty() { "" } else { "\u{ab}$kind\u{bb}" } }
+
+pub fn ClassWords.h(w: ClassWords) -> f32 {
+    let high = w.name.h() + 2.0 * CLASS_Y
+    if w.kind.w > 0.0 { high += w.kind.h() }
+    for part in w.parts {
+        if !part.is_empty() { high += 2.0 * CLASS_Y }
+        for line in part { high += line.h() }
+    }
+    high
+}
+
+pub fn ClassWords.w(w: ClassWords) -> f32 {
+    let wide = std.f32.max(w.kind.w, w.name.w)
+    for part in w.parts { for line in part { wide = std.f32.max(wide, line.w) } }
+    std.f32.max(wide + 2.0 * CLASS_X, 90.0)
+}
+
+priv fn class_part<M: mermaid.TextMeasure>(lines: Vec<Named>, m: M, font: mermaid.FontSpec) -> Vec<Wording> {
+    let out: Vec<Wording> = []
+    let high: f32 = 0.0
+    for line in lines {
+        if out.len() >= CLASS_LINES || high > CLASS_PART_HIGHEST {
+            out.push(cut_words(m, "+ ${lines.len() - out.len()}", font, CLASS_ROOM))
+            break
+        }
+        let own = cut_words(m, line.text, font, CLASS_ROOM)
+        high += own.h()
+        out.push(move own)
+    }
+    out
+}
+
+priv fn class_words<M: mermaid.TextMeasure>(one: ClassBox, m: M, style: mermaid.Style) -> ClassWords {
+    let small = small_font(style)
+    ClassWords { kind: cut_words(m, kind_shown(one.kind), small, CLASS_ROOM), name: cut_words(m, one.name.text, strong_font(style), CLASS_ROOM), parts: [class_part(one.has, m, small), class_part(one.does, m, small)] }
+}
+
+pub fn ClassChart.lay<M: mermaid.TextMeasure + Copy>(c: ClassChart, style: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let b = new_board(style)
+    let words = [class_words(one, m, style) for one in c.all]
+    let notes = [cut_words(m, one.words.text, small_font(style), 200.0) for one in c.notes]
+    let rooms = [BoxRoom { w: words[i].w(), h: words[i].h(), group: c.all[i].group } for i in 0..words.len()]
+    let ties = [one.clone() for one in c.ties]
+    for i in 0..notes.len() {
+        let group: Option<u64> = .None
+        if c.notes[i].about is .Some(k) {
+            group = c.all[k].group
+            ties.push(Tie { from: k, to: c.all.len() + i, words: unnamed(), is_dotted: true, ends: (.Plain, .Plain), counts: ("", "") })
+        }
+        rooms.push(BoxRoom { w: notes[i].w + 2.0 * CLASS_X, h: notes[i].h() + 2.0 * CLASS_Y, group })
+    }
+    let places = b.tie(m, c.plan, rooms, ties, 64.0)?
+    for i in 0..words.len() { b.class_box(c.all[i], words[i], places[i]) }
+    for i in 0..notes.len() {
+        let at = places[words.len() + i].at
+        b.box(at, BoxLook { fill: style.cluster_fill, line: .Some(style.cluster_border), radius: 3.0 })
+        b.write(notes[i], at.x, at.y + (at.h - notes[i].h()) / 2.0, at.w, .Center, style.text)
+        b.link(c.notes[i].words.lead, at)
+    }
+    under_its_title(move b, c.title, m)?
+}
+
+pub fn Board.class_box(mut b: Board, one: ClassBox, words: ClassWords, place: PlacedBox) {
+    let at = place.at
+    b.box(at, place.look)
+    let spare = if words.parts.all({ part => part.is_empty() }) { std.f32.max((at.h - words.h()) / 2.0, 0.0) } else { 0.0 }
+    let y = at.y + CLASS_Y + spare
+    if words.kind.w > 0.0 {
+        b.write(words.kind, at.x, y, at.w, .Center, place.soft)
+        y += words.kind.h()
+    }
+    b.write(words.name, at.x, y, at.w, .Center, place.ink)
+    y += words.name.h() + CLASS_Y
+    b.link(one.name.lead, mermaid.Rect { x: at.x, y: at.y, w: at.w, h: y + spare - at.y })
+    let line = place.look.line ?? place.ink
+    for k in 0..words.parts.len() {
+        if words.parts[k].is_empty() { continue }
+        b.line(mermaid.Pt { x: at.x, y }, mermaid.Pt { x: at.x + at.w, y }, Pen { color: line, width: 1.0, layer: 2 })
+        y += CLASS_Y
+        for i in 0..words.parts[k].len() {
+            let own: view Wording = words.parts[k][i]
+            b.write(own, at.x + CLASS_X, y, at.w - 2.0 * CLASS_X, .Left, place.ink)
+            let room = mermaid.Rect { x: at.x + CLASS_X, y, w: own.w, h: own.h() }
+            if k == 0 && i < one.has.len() { b.link(one.has[i].lead, room) }
+            if k == 1 && i < one.does.len() { b.link(one.does[i].lead, room) }
+            y += own.h()
+        }
+        y += CLASS_Y
+    }
+}

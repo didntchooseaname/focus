@@ -1,0 +1,154 @@
+namespace focus.md
+
+pub struct LookupTable {
+    priv at: u64
+    priv lookups: Vec<Lookup>
+}
+
+pub struct Lookup {
+    priv kind: u8
+    priv flags: u64
+    priv marks: u64
+    priv tables: Vec<u32>
+    priv starts: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum LookupUse { Substitution, Position }
+
+priv const MOST_LOOKUPS: u64 = 4_096
+
+priv const MOST_TABLES: u64 = 8_192
+
+priv fn lookup_table(data: [u8], place: Option<Span>, used_for: LookupUse, glyphs: u64) -> LookupTable {
+    let .Some(table) = place else { return LookupTable { at: 0, lookups: [] } }
+    let list = table.start + u16_at(data, table.start + 8)
+    let count = std.num.min(count_at(data, list, 2), MOST_LOOKUPS)
+    let spare = MOST_TABLES
+    let lookups: Vec<Lookup> = Vec.with_capacity(count)
+    for i in 0..count { lookups.push(lookup_at(data, list + u16_at(data, list + 2 + i * 2), used_for, glyphs, mut spare)) }
+    LookupTable { at: table.start, lookups }
+}
+
+priv fn lookup_at(data: [u8], at: u64, used_for: LookupUse, glyphs: u64, mut spare: u64) -> Lookup {
+    let count = std.num.min(count_at(data, at + 4, 2), spare)
+    spare -= count
+    let kind = u16_at(data, at)
+    let flags = u16_at(data, at + 2)
+    let is_extension = kind == if used_for == .Substitution { 7 } else { 9 }
+    let lookup = Lookup { kind: (kind & 0xff).to_u8(), flags, marks: if flags & 16 == 0 { 0 } else { u16_at(data, at + 6 + count * 2) }, tables: [], starts: Vec.filled(glyphs / 64 + 1, 0) }
+    for i in 0..count {
+        let table = at + u16_at(data, at + 6 + i * 2)
+        if is_extension {
+            lookup.kind = (u16_at(data, table + 2) & 0xff).to_u8()
+            table += u32_at(data, table + 4)
+        }
+        if table >= data.len() { break }
+        lookup.tables.push(table.to_u32())
+        let covered = if used_for == .Substitution && u16_at(data, table) == 3 {
+            table + u16_at(data, table + if lookup.kind == 6 { 6 + u16_at(data, table + 2) * 2 } else { 6 })
+        } else {
+            table + u16_at(data, table + 2)
+        }
+        mark_covered(data, covered, mut lookup.starts)
+    }
+    lookup
+}
+
+priv fn mark_covered(data: [u8], at: u64, mut bits: Vec<u64>) {
+    let is_list = u16_at(data, at) == 1
+    let step: u64 = if is_list { 2 } else { 6 }
+    let from: u64 = 0
+    for i in 0..count_at(data, at + 2, step) {
+        let entry = at + 4 + i * step
+        let first = u16_at(data, entry)
+        let last = u16_at(data, if is_list { entry } else { entry + 2 })
+        if first < from { break }
+        from = last + 1
+        for id in first..std.num.min(last + 1, bits.len() * 64) { bits[id / 64] |= 1 << (id % 64) }
+    }
+}
+
+pub fn Lookup.can_start(l: Lookup, glyph: u32) -> bool {
+    let word = glyph.to_u64() / 64
+    word < l.starts.len() && l.starts[word] >> (glyph.to_u64() % 64) & 1 == 1
+}
+
+@derive(Copy, Eq)
+priv enum Script { Latin, Greek, Cyrillic, Arabic }
+
+priv const SCRIPTS: [Script; 4] = [.Latin, .Greek, .Cyrillic, .Arabic]
+
+priv fn script_of(c: std.text.Char) -> Option<Script> {
+    if c < 0x370 { return if std.text.is_alphabetic(c) { .Some(.Latin) } else { .None } }
+    if c < 0x400 { return .Some(.Greek) }
+    if c < 0x530 { return .Some(.Cyrillic) }
+    if is_arabic(c) { .Some(.Arabic) } else { .None }
+}
+
+priv fn is_arabic(c: u32) -> bool { c >= 0x600 && c <= 0x6ff || c >= 0x750 && c <= 0x77f || c >= 0x8a0 && c <= 0x8ff || c >= 0xfb50 && c <= 0xfdff || c >= 0xfe70 && c <= 0xfefc }
+
+pub struct ScriptPlan {
+    priv substitutions: Vec<PlannedLookup>
+    priv positions: Vec<u32>
+}
+
+@derive(Copy)
+pub struct PlannedLookup { priv lookup: u32, priv form: Option<JoinForm> }
+
+@derive(Copy, Eq)
+priv enum JoinForm { Alone, First, Middle, Last }
+
+priv fn script_plan(f: PdfFont, script: Script) -> ScriptPlan {
+    let data: [u8] = f.data
+    let plan = ScriptPlan { substitutions: [], positions: [] }
+    let all: [JoinForm; 4] = [.Alone, .Last, .Middle, .First]
+    push_stage(data, f.substitutions, script, ["ccmp"], .None, mut plan.substitutions)
+    if script == .Arabic {
+        for form in all {
+            let tag = match form { .Alone => "isol", .Last => "fina", .Middle => "medi", .First => "init" }
+            push_stage(data, f.substitutions, script, [tag], .Some(form), mut plan.substitutions)
+        }
+        push_stage(data, f.substitutions, script, ["rlig"], .None, mut plan.substitutions)
+    }
+    push_stage(data, f.substitutions, script, f.features, .None, mut plan.substitutions)
+    let placed: Vec<PlannedLookup> = []
+    let moving: Vec<str> = ["mark", "mkmk"]
+    if f.features.any({ tag => tag == "kern" }) { moving.push("kern") }
+    push_stage(data, f.positions, script, moving, .None, mut placed)
+    plan.positions = [planned.lookup for planned in placed]
+    plan
+}
+
+priv fn push_stage(data: [u8], table: LookupTable, script: Script, tags: [str], form: Option<JoinForm>, mut out: Vec<PlannedLookup>) {
+    if table.at == 0 { return }
+    let features = table.at + u16_at(data, table.at + 6)
+    let language = script_rules(data, table.at + u16_at(data, table.at + 4), script)
+    let found: Vec<u64> = []
+    for i in 0..count_at(data, language + 4, 2) {
+        let entry = features + 2 + u16_at(data, language + 6 + i * 2) * 6
+        if !tags.any({ tag => tag_is(data, entry, tag) }) { continue }
+        let feature = features + u16_at(data, entry + 4)
+        for k in 0..count_at(data, feature + 2, 2) {
+            let lookup = u16_at(data, feature + 4 + k * 2)
+            if lookup < table.lookups.len() { found.push(lookup) }
+        }
+    }
+    found.sort()
+    found.dedup()
+    for lookup in found { out.push(PlannedLookup { lookup: lookup.to_u32(), form }) }
+}
+
+priv fn script_rules(data: [u8], list: u64, script: Script) -> u64 {
+    let wanted = match script { .Latin => "latn", .Greek => "grek", .Cyrillic => "cyrl", .Arabic => "arab" }
+    let found = data.len()
+    for i in 0..count_at(data, list, 6) {
+        let entry = list + 2 + i * 6
+        let at = list + u16_at(data, entry + 4)
+        let rules = u16_at(data, at)
+        if rules == 0 { continue }
+        if tag_is(data, entry, wanted) { return at + rules }
+        if tag_is(data, entry, "DFLT") { found = at + rules }
+    }
+    found
+}

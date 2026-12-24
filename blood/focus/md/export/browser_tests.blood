@@ -1,0 +1,68 @@
+namespace focus.md
+
+test "a printer is the browser only when it is wanted and there" {
+    let there: Option<Browser> = .Some(Browser { program: "chromium", environment: [] })
+    let gone: Option<Browser> = .None
+    let cases: [(PdfEngine, Option<PdfPrinter>, Option<PdfPrinter>); 3] = [
+        (.Auto, .Some(.Browser), .Some(.Native)), (.Browser, .Some(.Browser), .None), (.Native, .Some(.Native), .Some(.Native))
+    ]
+    for (engine, with, without) in cases { assert choose_printer(engine, there) == with && choose_printer(engine, gone) == without }
+}
+
+test "the policy comes before all that a page loads or runs" {
+    let page = with_print_policy("<!doctype html><HTML><HEAD lang=x><script>1</script></HEAD><body></body></HTML>")
+    assert page.starts_with("<!doctype html><HTML><HEAD lang=x><meta http-equiv=\"Content-Security-Policy\"")
+    assert with_print_policy("<header>a</header>").starts_with("<meta")
+    assert with_print_policy("<html lang=en><p>x</p>").starts_with("<html lang=en><meta")
+}
+
+priv fn played(folder: str, script: str) -> Browser needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let program = std.path.join(folder, "browser")
+    std.sys.write_text(program, "#!/bin/sh\nfor a in \"$$@\"; do case \"$$a\" in --print-to-pdf=*) out=\"$${a#*=}\";; esac; done\n$script")?
+    let command = std.sys.command("chmod")
+    command.args = ["+x", program.clone()]
+    let _ = std.sys.Process.run(command)?
+    Browser { program, environment: ["ONLY=this", "PATH=${std.sys.Env.var("PATH") ?? ""}"] }
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [entry.name.clone() for entry in std.sys.Fs.list(folder)?] }
+
+test "a browser works in a private folder that is gone after it, and knows little" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("focus print")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place: str = temp.path().clone()
+        let browser = played(place, "{ echo \"$$@\"; env; ls -ld \"$$(dirname \"$$out\")\"; cat \"$$(dirname \"$$out\")/page.html\"; } > '$place/seen'\nprintf made > \"$$out\"\n")?
+        let made = print_page(browser, "<head><title>T</title>", place)?
+        assert made == [109u8, 97, 100, 101]
+        let seen = std.sys.Fs.read_text(std.path.join(place, "seen"))?
+        assert seen.contains("ONLY=this")
+        assert !seen.contains("HOME=")
+        assert seen.contains("drwx------")
+        assert seen.contains(" file:///")
+        assert seen.contains("focus%20print")
+        assert seen.contains("/page.html\n")
+        assert !seen.contains("--no-sandbox")
+        assert seen.contains("<head><meta http-equiv")
+        assert !names_in(place)?.any({ name => name.starts_with(".focus-print") })
+    }
+}
+
+test "a browser that prints nothing leaves the note to Focus, unless nothing else is wanted" {
+    provide { std.sys.Host, Nearby.Nothing } {
+        let temp = std.r#test.TempDir.with_prefix("focus-print")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place: str = temp.path().clone()
+        let browser: Option<Browser> = .Some(played(place, "echo first >&2\necho 'no usable sandbox' >&2\nexit 1\n")?)
+        let file = NoteFile { path: "Note.md", text: "words" }
+        let options = paper_options("")?
+        let printed = print_note(file, options, .Auto, browser, place)?
+        assert printed.by == .Native
+        assert printed.bytes.len() > 500
+        assert printed.refused == .Some(PrintError.NoFile { said: "no usable sandbox" })
+        assert (try print_page(browser ?? return, "<p>", place)) == .Err(PrintError.NoFile { said: "no usable sandbox" })
+        let gone: Option<Browser> = .Some(Browser { program: std.path.join(place, "gone"), environment: [] })
+        assert print_note(file, options, .Auto, gone, place)?.refused is .Some(.System(_))
+        assert names_in(place)?.len() == 1
+    }
+}

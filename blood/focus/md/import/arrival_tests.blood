@@ -1,0 +1,262 @@
+namespace focus.md
+
+priv const HOME: str = "0123456789abcdef0123456789abcdef"
+priv const SUB: str = "fedcba9876543210fedcba9876543210"
+priv const TASKS: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn packed(files: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (path, text) in files { archive.put(path, std.bytes.of_str(text), .Deflated)? }
+    archive.to_bytes()
+}
+
+priv fn arrived(name: str, bytes: Vec<u8>) -> Arrival needs { std.sys.Fs, std.sys.Random } fails { ArrivalError } {
+    unread(try std.sys.Fs.write("/$name", bytes))?
+    Arrival.read("/$name")?
+}
+
+priv fn written(mut a: Arrival) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root = a.write("/new", { _ => true })?
+    defer std.sys.Fs.remove_tree("/new") ?? ()
+    let out: Vec<(str, str)> = []
+    for file in a.files { if std.sys.Fs.exists(std.path.join("/new/${a.name}", file.place))? { out.push((file.place.clone(), std.sys.Fs.read_text(std.path.join("/new/${a.name}", file.place))?)) } }
+    assert root == .Some(std.path.join("/new", if a.name.is_empty() { a.files[0].place.clone() } else { a.name.clone() }))
+    out
+}
+
+priv fn refusals(a: Arrival) -> Vec<(str, RefusedWhy)> { [(one.path.clone(), one.why) for one in a.refused] }
+
+test "a page and a text come as a note" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for (name, text, place, note) in [
+            ("a.txt", "plain text", "a.md", "plain text"), ("b.html", "<h2>Hi</h2><p>there</p>", "b.md", "## Hi\n\nthere\n"), ("c.MD", "# c", "c.md", "# c"), ("d.e.markdown", "x", "d.e.md", "x")
+        ] {
+            let a = arrived(name, std.bytes.of_str(text))?
+            assert written(mut a)? == [(place.clone(), note.clone())]
+        }
+        for (bytes, note) in [([0x63u8, 0x61, 0x66, 0xe9].to_vec(), "caf\u{E9}"), ([0xffu8, 0xfe, 0xe9, 0x00].to_vec(), "\u{E9}")] {
+            let a = arrived("old.txt", bytes)?
+            assert written(mut a)? == [("old.md", note.clone())]
+        }
+    }
+}
+
+test "what cannot come has its reason" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert (try Arrival.read("/missing.zip")).err() is .Some(.Unread(_))
+        assert (try arrived(".html", [1])).err() == .Some(ArrivalError.UnknownKind)
+        assert (try arrived("a.bin", [1])).err() == .Some(ArrivalError.UnknownKind)
+        assert (try arrived("a.md", [0, 1, 2])).err() == .Some(ArrivalError.NotText)
+        let broken = (try arrived("a.zip", [1, 2, 3])).err()
+        assert broken is .Some(.Archive(_))
+    }
+}
+
+test "no file of an archive leaves its folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let outside = ["../one.md", "a/../../two.md", "a/b/../../../three.md", "/abs/four.md", "..\\five.md", "a\\..\\..\\six.md", "C:\\seven.md", "C:/eight.md", "\\\\server\\share\\nine.md"]
+        let files = [(path.clone(), "x") for path in outside]
+        files.push(("ok.md", "# ok"))
+        files.push(("././/ten.md", "x"))
+        files.push(("__MACOSX/._a.md", "x"))
+        files.push(("n/.git/config", "x"))
+        files.push(("n/pic.png", "png"))
+        let a = arrived("in.zip", packed(files)?)?
+        assert a.kind == .Archive && a.name == "in"
+        let expected = [(path.clone(), RefusedWhy.Outside) for path in outside]
+        expected.push(("__MACOSX/._a.md", .Hidden))
+        expected.push(("n/.git/config", .Hidden))
+        assert refusals(a) == expected
+        assert written(mut a)? == [("ok.md", "# ok"), ("ten.md", "x"), ("n/pic.png", "png")]
+        assert [file.kind for file in a.files] == [ArrivingKind.Note, .Note, .Other]
+    }
+}
+
+priv fn in_cp437(move bytes: Vec<u8>) -> Vec<u8> {
+    for at in 0..bytes.len() - 10 {
+        let flags = match std.bytes.load_u32_le(bytes, at) {
+            0x0403_4b50 => at + 6
+            0x0201_4b50 => at + 8
+            _ => continue
+        }
+        bytes[flags + 1] = 0
+    }
+    [if b == '~' { 0x82u8 } else { b } for b in bytes]
+}
+
+test "a name that is not in Unicode comes as the archive says, and does not leave the folder either" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = arrived("in.zip", in_cp437(packed([("caf~/r~sum~.md", "x"), ("..\\~.md", "x"), ("caf~/../../~.md", "x")])?))?
+        assert refusals(a) == [("..\\é.md", .Outside), ("café/../../é.md", .Outside)]
+        assert a.name == "café" && written(mut a)? == [("résumé.md", "x")]
+    }
+}
+
+test "an archive of one folder is that folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let one = arrived("Trip v2.zip", packed([("Trip/a.md", "x"), ("Trip/b/Trip/c.md", "y"), ("__MACOSX/Trip/a.md", "")])?)?
+        assert one.name == "Trip" && [file.place.clone() for file in one.files] == ["a.md", "b/Trip/c.md"]
+        for other in ["Trips/b.md", "b.md", "Tri\u{e9}/b.md"] { assert arrived("in.zip", packed([("Trip/a.md", "x"), (other.clone(), "y")])?)?.name == "in" }
+    }
+}
+
+test "a folder comes with what a vault can have" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for path in ["a.md", "b/c.md", "b/pic.png", "b/x.html", ".git/config", "b/.hidden.md", "z/deep/er.md"] {
+            std.sys.Fs.make_dir_all(std.path.parent("/in/$path") ?? "/")?
+            std.sys.Fs.write("/in/$path", std.bytes.of_str(path))?
+        }
+        std.sys.Fs.write("/secret", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("/secret", "/in/link.md")?
+        std.sys.Fs.symlink("/", "/in/all")?
+        let a = Arrival.read("/in")?
+        assert a.kind == .Folder && a.name == "in"
+        assert refusals(a) == [(".git", RefusedWhy.Hidden), ("all", .Link), ("link.md", .Link), ("b/.hidden.md", .Hidden)]
+        std.sys.Fs.remove("/in/b/c.md")?
+        std.sys.Fs.symlink("/secret", "/in/b/c.md")?
+        assert written(mut a)? == [("a.md", "a.md"), ("b/pic.png", "b/pic.png"), ("b/x.html", "b/x.html"), ("z/deep/er.md", "z/deep/er.md")]
+        assert a.refused[4] == Refused { path: "b/c.md", why: .Unread }
+    }
+}
+
+test "an export of Notion that was unpacked is known too, and a picture with a long number is not one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/scan $SUB.png", std.bytes.of_str("png"))?
+        std.sys.Fs.write("/in/a.md", std.bytes.of_str("# a"))?
+        assert [file.place.clone() for file in Arrival.read("/in")?.files] == ["a.md", "scan $SUB.png"]
+        std.sys.Fs.write("/in/Home $HOME.md", std.bytes.of_str("# Home\n\n[a](https://www.notion.so/Home-$HOME)\n"))?
+        let a = Arrival.read("/in")?
+        assert a.kind == .Notion && [file.place.clone() for file in a.files] == ["Home.md", "a.md", "scan.png"]
+        assert written(mut a)?[0] == ("Home.md", "# Home\n\n[a](Home.md)\n")
+    }
+}
+
+test "links and special files of an archive do not come" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let archive = zip.Archive.new()
+        archive.put("real.md", std.bytes.of_str("# real"), .Stored)?
+        for (path, mode) in [("link.md", 0o120777u32), ("pipe", 0o010644), ("plain.md", 0o100644)] {
+            archive.put_entry(zip.Entry { path: path.clone(), method: .Stored, crc32: std.hash.crc32(std.bytes.of_str("/etc/passwd")), uncompressed_size: 11, raw_compressed: std.bytes.of_str("/etc/passwd"), version_made_by: 3 << 8, external_attrs: mode << 16 })?
+        }
+        let a = arrived("in.zip", archive.to_bytes())?
+        assert refusals(a) == [("link.md", .Link), ("pipe", .Special)] && a.files.len() == 2
+    }
+}
+
+test "names that a disk takes for the same are numbered" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = arrived("in.zip", packed([("a.md", "1"), ("A.md", "2"), ("a 1.md", "3"), ("a.MD", "4"), ("b", "5"), ("b/c.md", "6"), ("B/c.md", "7")])?)?
+        assert [file.place.clone() for file in a.files] == ["a.md", "A 1.md", "a 1 1.md", "a 2.MD", "b 1", "b/c.md", "B/c 1.md"]
+        assert written(mut a)?.len() == 7
+    }
+}
+
+test "a file that is damaged is told and the others come" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bytes = packed([("a.md", "first"), ("b.md", "second")])?
+        let archive = zip.Archive.new()
+        archive.put("a.md", std.bytes.of_str("first"), .Stored)?
+        archive.put_entry(zip.Entry { path: "b.md", method: .Stored, crc32: 1, uncompressed_size: 6, raw_compressed: std.bytes.of_str("second") })?
+        let a = arrived("in.zip", archive.to_bytes())?
+        assert written(mut a)? == [("a.md", "first")] && refusals(a) == [("b.md", .Damaged)]
+        for cut in 0..bytes.len() { assert (try arrived("cut.zip", bytes[..cut].to_vec())) is .Err(_) }
+    }
+}
+
+test "a stopped import and one that has a folder there already write nothing over it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = arrived("in.zip", packed([("a.md", "1"), ("b.md", "2")])?)?
+        assert a.write("/stopped", { done => done.files < 1 })? == .None && std.sys.Fs.exists("/stopped/in/a.md")? && !std.sys.Fs.exists("/stopped/in/b.md")?
+        assert (try a.write("/stopped", { _ => true })) is .Err(_)
+    }
+}
+
+test "pages of Notion get their names, their links and their tables" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let home = "# Home\n\nSee [Sub page](Home%20$HOME/Sub%20page%20$SUB.md#top) and [site](https://e.org) and [db](Tasks%20$TASKS.csv).\n[there](https://www.notion.so/Sub-page-$SUB?pvs=21) `[Sub](Home%20$HOME/Sub%20page%20$SUB.md)`\n"
+        let sub = "# Sub\n\n![shot](shot%20one.png)\n\n[up](../Home%20$HOME.md)\n\n<aside>\n\u{1F4A1} Mind this.\n\nTwice.\n\n</aside>\n\nEnd\n"
+        let csv = "\u{FEFF}Name,Notes\nA,\"x, y\"\n\"Box: one\",\"two\r\nlines | \"\n"
+        let files: Vec<(str, str)> = [
+            ("Home $HOME.md", home), ("Home $HOME/Sub page $SUB.md", sub), ("Home $HOME/shot one.png", "png"), ("Tasks $TASKS.csv", "Name\nA\n"), ("Tasks ${TASKS}_all.csv", csv)
+            ("Tasks $TASKS/Box one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.md", "# Box: one\n"), ("Tasks $TASKS/data.csv", "1,2\n")
+        ]
+        let expected = [
+            ("Home.md", "# Home\n\nSee [Sub page](Home/Sub%20page.md#top) and [site](https://e.org) and [db](Tasks.md).\n[there](Home/Sub%20page.md) `[Sub](Home%20$HOME/Sub%20page%20$SUB.md)`\n")
+            ("Home/Sub page.md", "# Sub\n\n![shot](shot%20one.png)\n\n[up](../Home.md)\n\n> [!note]\n> \u{1F4A1} Mind this.\n>\n> Twice.\n>\n\n\nEnd\n"), ("Home/shot one.png", "png")
+            ("Tasks.md", "| Name | Notes |\n| --- | --- |\n| A | x, y |\n| [Box: one](Tasks/Box%20one.md) | two<br>lines \\| |\n"), ("Tasks/Box one.md", "# Box: one\n"), ("Tasks/data.csv", "1,2\n")
+        ]
+        let part = packed(files)?
+        let outer = zip.Archive.new()
+        outer.put("Export-Part-1.zip", part, .Stored)?
+        for (file, name, bytes) in [("Export-1.zip", "Export-1", part.clone()), ("0123_Export-0123-4567-89ab-cdef-0123456789ab.zip", "Notion", outer.to_bytes())] {
+            let a = arrived(file, bytes)?
+            assert a.kind == .Notion && a.name == name && refusals(a) == [("Tasks $TASKS.csv", .Twice)]
+            assert written(mut a)? == expected
+        }
+    }
+}
+
+test "an export of Notion in HTML comes as notes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = arrived("Export.zip", packed([("Home $HOME.html", "<title>Home</title><h1>Home</h1><p><a href=\"Home%20$HOME/Sub%20$SUB.html\">Sub</a></p>"), ("Home $HOME/Sub $SUB.html", "<p>x</p>"), ("Home $HOME/saved.html", "<p>kept</p>")])?)?
+        assert written(mut a)? == [("Home.md", "# Home\n\n[Sub](Home/Sub.md)\n"), ("Home/Sub.md", "x\n"), ("Home/saved.html", "<p>kept</p>")]
+    }
+}
+
+test "an archive of archives stays one when it is not from Notion" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let outer = zip.Archive.new()
+        let part = packed([("a.md", "a")])?
+        outer.put("one.zip", part, .Stored)?
+        let a = arrived("all.zip", outer.to_bytes())?
+        assert a.kind == .Archive && [file.place.clone() for file in a.files] == ["one.zip"]
+    }
+}
+
+priv fn arrived_of_size(size: u64) -> Arrival needs { std.sys.Fs, std.sys.Random } fails { ArrivalError } {
+    let archive = zip.Archive.new()
+    let _ = try archive.put_entry(zip.Entry { path: "big.bin", method: .Deflated, crc32: 0, uncompressed_size: size, raw_compressed: Vec.filled(size / 1032 + 1, 0u8) })
+    let _ = try archive.put("a.md", std.bytes.of_str("a"), .Stored)
+    arrived("big.zip", archive.to_bytes())?
+}
+
+test "an archive that says it is larger than a disk is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = arrived_of_size(MOST_FILE_BYTES + 1)?
+        assert refusals(a) == [("big.bin", .TooLarge)] && a.files.len() == 1
+        assert (try arrived_of_size(MOST_IN_ALL + 1)).err() == .Some(ArrivalError.TooLarge)
+    }
+}
+
+test "no archive stops the application, and every file of it stays inside" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let pieces = ["a", " ", HOME, SUB, "/", "\\", "..", ".", "_all", ".csv", ".md", ".html", ".zip", "\u{E9}", ":", "C:", "%20", "#", "\"", "Export-"]
+        let texts = ["", "Name,B\na,b\n", "\"", "[a](a%20$HOME.md) ![b](../../x)", "<a href=\"../%2e%2e/a\">x</a>", "<aside>\nx", "[n](https://notion.so/$HOME)", "\0", "[n](https://notion.so/\u{E9}${HOME[1..]})", "<aside>\n</aside>\n<aside>"]
+        let seed: u64 = 11
+        for _ in 0..400 {
+            let archive = zip.Archive.new()
+            for _ in 0..8 {
+                let name = ""
+                for _ in 0..6 {
+                    seed = std.hash.mix64(seed)
+                    name.push(pieces[seed % pieces.len()])
+                }
+                let _ = try archive.put(name, std.bytes.of_str(texts[(seed >> 32) % texts.len()]), .Stored)
+            }
+            let a = arrived("any.zip", archive.to_bytes())?
+            let files = written(mut a)?
+            assert files.len() + a.refused.len() <= 16
+            for (place, _) in files { assert !place.starts_with("/") && !("/$place/").contains("/../") }
+        }
+    }
+}
+
+test "a link is followed to the file that was given" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/real.md", std.bytes.of_str("# real"))?
+        std.sys.Fs.symlink("/real.md", "/link.md")?
+        let a = Arrival.read("/link.md")?
+        assert written(mut a)? == [("link.md", "# real")]
+    }
+}

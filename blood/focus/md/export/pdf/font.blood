@@ -1,0 +1,232 @@
+namespace focus.md
+
+pub struct PdfFont {
+    priv data: Vec<u8>
+    priv family: str
+    priv weight: u16
+    priv slant: Slant
+    priv features: Vec<str>
+    priv start: u64
+    priv head: u64
+    priv outlines: Span
+    priv places: Span
+    priv advances: Span
+    priv form: PlaceForm
+    priv glyphs: u64
+    priv widths: u64
+    priv units: f32
+    priv ascent: f32
+    priv descent: f32
+    priv letters: Vec<LetterRange>
+    priv classes: GlyphClasses
+    priv substitutions: LookupTable
+    priv positions: LookupTable
+    priv plans: Vec<ScriptPlan>
+}
+
+@derive(Copy, Eq)
+priv enum PlaceForm { Halves, Bytes }
+
+@derive(Copy)
+priv struct LetterRange {
+    priv first: u32
+    priv last: u32
+    priv glyph: u32
+    priv list: u32
+}
+
+@derive(Copy)
+priv struct GlyphClasses { priv kinds: u64, priv attachments: u64, priv sets: u64 }
+
+priv const MARK_CLASS: u8 = 3
+
+priv fn u16_at(data: [u8], at: u64) -> u64 { if at + 2 <= data.len() { data[at].to_u64() << 8 | data[at + 1].to_u64() } else { 0 } }
+
+priv fn i16_at(data: [u8], at: u64) -> i32 {
+    let value = u16_at(data, at).to_i32()
+    if value >= 0x8000 { value - 0x10000 } else { value }
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u64 { u16_at(data, at) << 16 | u16_at(data, at + 2) }
+
+priv fn count_at(data: [u8], at: u64, step: u64) -> u64 { std.num.min(u16_at(data, at), (data.len() - std.num.min(at, data.len())) / step) }
+
+priv fn pdf_font(file: FontFile) -> Option<PdfFont> {
+    let data: [u8] = file.bytes.view_of()
+    let start = if tag_is(data, 0, "ttcf") { u32_at(data, 12) } else { 0 }
+    let head = table_in(data, start, "head")?
+    let lines = table_in(data, start, "hhea")?
+    let most = table_in(data, start, "maxp")?
+    let units = u16_at(data, head.start + 18)
+    let widths = u16_at(data, lines.start + 34)
+    if units == 0 || widths == 0 { return .None }
+    let glyphs = u16_at(data, most.start + 4)
+    let classes = table_in(data, start, "GDEF")
+    let font = PdfFont {
+        data: file.bytes.clone()
+        family: file.family.clone()
+        weight: file.weight
+        slant: file.slant
+        features: file.features.clone()
+        start
+        head: head.start
+        outlines: table_in(data, start, "glyf")?
+        places: table_in(data, start, "loca")?
+        advances: table_in(data, start, "hmtx")?
+        form: if u16_at(data, head.start + 50) == 0 { .Halves } else { .Bytes }
+        glyphs
+        widths
+        units: units.to_f32()
+        ascent: i16_at(data, lines.start + 4).to_f32() / units.to_f32()
+        descent: -i16_at(data, lines.start + 6).to_f32() / units.to_f32()
+        letters: letters_in(data, table_in(data, start, "cmap")?)
+        classes: if classes is .Some(at) { glyph_classes(data, at.start) } else { GlyphClasses { kinds: 0, attachments: 0, sets: 0 } }
+        substitutions: lookup_table(data, table_in(data, start, "GSUB"), .Substitution, glyphs)
+        positions: lookup_table(data, table_in(data, start, "GPOS"), .Position, glyphs)
+        plans: []
+    }
+    let plans: Vec<ScriptPlan> = [script_plan(font, script) for script in SCRIPTS]
+    font.plans = move plans
+    .Some(font)
+}
+
+priv fn tag_is(data: [u8], at: u64, tag: str) -> bool {
+    let bytes: [u8] = tag
+    at + 4 <= data.len() && data[at..at + 4] == bytes
+}
+
+priv fn table_in(data: [u8], start: u64, tag: str) -> Option<Span> {
+    for i in 0..count_at(data, start + 4, 16) {
+        let entry = start + 12 + i * 16
+        if !tag_is(data, entry, tag) { continue }
+        let from = u32_at(data, entry + 8)
+        if from == 0 || from >= data.len() { return .None }
+        return .Some(Span { start: from, end: std.num.min(from + u32_at(data, entry + 12), data.len()) })
+    }
+    .None
+}
+
+priv fn glyph_classes(data: [u8], at: u64) -> GlyphClasses {
+    let kinds = u16_at(data, at + 4)
+    let attachments = u16_at(data, at + 10)
+    let sets = if u16_at(data, at + 2) >= 2 { u16_at(data, at + 12) } else { 0 }
+    GlyphClasses {
+        kinds: if kinds == 0 { 0 } else { at + kinds }
+        attachments: if attachments == 0 { 0 } else { at + attachments }
+        sets: if sets == 0 { 0 } else { at + sets }
+    }
+}
+
+priv fn letters_in(data: [u8], table: Span) -> Vec<LetterRange> {
+    let best: u64 = 0
+    let rank: u64 = 0
+    for i in 0..count_at(data, table.start + 2, 8) {
+        let entry = table.start + 4 + i * 8
+        let at = table.start + u32_at(data, entry + 4)
+        let is_unicode = u16_at(data, entry) == 0 || (u16_at(data, entry) == 3 && u16_at(data, entry + 2) is 1 | 10)
+        let found: u64 = match u16_at(data, at) { 12 => 2, 4 => 1, _ => 0 }
+        if is_unicode && found > rank {
+            rank = found
+            best = at
+        }
+    }
+    match rank { 2 => wide_letters(data, best, table.end), 1 => narrow_letters(data, best), _ => [] }
+}
+
+priv fn wide_letters(data: [u8], at: u64, end: u64) -> Vec<LetterRange> {
+    let ranges: Vec<LetterRange> = []
+    let count = std.num.min(u32_at(data, at + 12), (end - std.num.min(at, end)) / 12)
+    for i in 0..count {
+        let entry = at + 16 + i * 12
+        let range = LetterRange { first: u32_at(data, entry).to_u32(), last: u32_at(data, entry + 4).to_u32(), glyph: u32_at(data, entry + 8).to_u32(), list: 0 }
+        if range.first <= range.last { ranges.push(range) }
+    }
+    ranges
+}
+
+priv fn narrow_letters(data: [u8], at: u64) -> Vec<LetterRange> {
+    let ranges: Vec<LetterRange> = []
+    let double = u16_at(data, at + 6)
+    let ends = at + 14
+    for i in 0..double / 2 {
+        let last = u16_at(data, ends + i * 2)
+        let first = u16_at(data, ends + double + 2 + i * 2)
+        let delta = u16_at(data, ends + double * 2 + 2 + i * 2)
+        let offset = ends + double * 3 + 2 + i * 2
+        let list = u16_at(data, offset)
+        if first > last || first == 0xffff { continue }
+        ranges.push(if list == 0 {
+            LetterRange { first: first.to_u32(), last: last.to_u32(), glyph: (first + delta & 0xffff).to_u32(), list: 0 }
+        } else {
+            LetterRange { first: first.to_u32(), last: last.to_u32(), glyph: delta.to_u32(), list: (offset + list).to_u32() }
+        })
+    }
+    ranges
+}
+
+pub fn PdfFont.glyph_of(f: PdfFont, code: u32) -> u32 {
+    let i = std.slice.partition_point(f.letters.view_of()) { range => range.last < code }
+    if i == f.letters.len() { return 0 }
+    let range = f.letters[i]
+    if code < range.first { return 0 }
+    let after = code - range.first
+    let glyph = if range.list == 0 { range.glyph + after } else {
+        let listed = u16_at(f.data, range.list.to_u64() + after.to_u64() * 2)
+        if listed == 0 { 0 } else { listed.to_u32() + range.glyph & 0xffff }
+    }
+    if glyph.to_u64() < f.glyphs { glyph } else { 0 }
+}
+
+pub fn PdfFont.advance_of(f: PdfFont, glyph: u32) -> i32 {
+    u16_at(f.data, f.advances.start + std.num.min(glyph.to_u64(), f.widths - 1) * 4).to_i32()
+}
+
+pub fn PdfFont.outline_of(f: PdfFont, glyph: u64) -> Span {
+    let (start, end) = if f.form == .Halves {
+        (u16_at(f.data, f.places.start + glyph * 2) * 2, u16_at(f.data, f.places.start + glyph * 2 + 2) * 2)
+    } else {
+        (u32_at(f.data, f.places.start + glyph * 4), u32_at(f.data, f.places.start + glyph * 4 + 4))
+    }
+    let from = f.outlines.start + start
+    let to = f.outlines.start + end
+    if glyph >= f.glyphs || from >= to || to > f.outlines.end { Span { start: 0, end: 0 } } else { Span { start: from, end: to } }
+}
+
+pub fn PdfFont.class_of(f: PdfFont, glyph: u32) -> u8 { if f.classes.kinds == 0 { 0 } else { class_in(f.data, f.classes.kinds, glyph).to_u8() } }
+
+priv fn class_in(data: [u8], at: u64, glyph: u32) -> u64 {
+    let id = glyph.to_u64()
+    if u16_at(data, at) == 1 {
+        let first = u16_at(data, at + 2)
+        return if id >= first && id - first < u16_at(data, at + 4) { u16_at(data, at + 6 + (id - first) * 2) } else { 0 }
+    }
+    let i = range_with(data, at + 4, u16_at(data, at + 2), id)
+    if i is .Some(entry) { u16_at(data, entry + 4) } else { 0 }
+}
+
+priv fn rank_in(data: [u8], at: u64, glyph: u32) -> Option<u64> {
+    let id = glyph.to_u64()
+    let count = u16_at(data, at + 2)
+    if u16_at(data, at) == 1 {
+        let (low, high) = (0u64, count)
+        while low < high {
+            let middle = (low + high) / 2
+            let found = u16_at(data, at + 4 + middle * 2)
+            if found == id { return .Some(middle) }
+            if found < id { low = middle + 1 } else { high = middle }
+        }
+        return .None
+    }
+    let entry = range_with(data, at + 4, count, id)?
+    .Some(u16_at(data, entry + 4) + id - u16_at(data, entry))
+}
+
+priv fn range_with(data: [u8], from: u64, count: u64, id: u64) -> Option<u64> {
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = from + middle * 6
+        if id < u16_at(data, entry) { high = middle } else if id > u16_at(data, entry + 2) { low = middle + 1 } else { return .Some(entry) }
+    }
+    .None
+}

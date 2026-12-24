@@ -1,0 +1,294 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum HtmlForm { Page, Piece }
+
+pub struct HtmlWriter {
+    priv out: str
+    priv form: HtmlForm
+    priv side: Direction
+    priv showing: Showing
+    priv tab_groups: u64
+    priv most_tabs: u64
+    priv copies: bool
+    priv labels: focus.tex.Labels
+}
+
+priv fn html_writer(form: HtmlForm, language: str) -> HtmlWriter {
+    HtmlWriter { out: "", form, side: language_direction(language), showing: nothing_shown(), tab_groups: 0, most_tabs: 0, copies: false, labels: focus.tex.Labels.new() }
+}
+
+priv fn write_note(mut w: HtmlWriter, options: view HtmlOptions, move shown: Shown) needs { Nearby } {
+    let note = w.showing.enter(options, move shown)
+    let around = std.mem.replace(mut w.labels, focus.tex.Labels.from_note(note.shown.file.text))
+    let used: Vec<bool> = [false for _ in note.shown.note.footnotes()]
+    for item in note.shown.blocks {
+        let part = note.shown.note.part(note.shown.file.text, item.part.to_u64())
+        write_block(mut w, note, part, item.block)
+        mark_footnotes(part, [item.block], mut used)
+    }
+    write_footnotes(mut w, note, mut used)
+    w.labels = around
+    w.showing.leave()
+}
+
+priv fn write_blocks(mut w: HtmlWriter, note: PageNote, part: Part, list: Blocks) needs { Nearby } {
+    for block in part.blocks(list) { write_block(mut w, note, part, block) }
+}
+
+priv fn write_block(mut w: HtmlWriter, note: PageNote, part: Part, block: Block) needs { Nearby } {
+    match block.kind {
+        .Heading { level, words, .. } => {
+            w.out.push("<h$level")
+            push_attribute(mut w.out, "id", note.anchors.id_at(part.span(block.place).start))
+            w.out.push(" dir=\"auto\">")
+            write_inlines(mut w, note, part, words)
+            w.out.push("</h$level>\n")
+        }
+        .Paragraph(words) => {
+            w.out.push("<p dir=\"auto\">")
+            write_inlines(mut w, note, part, words)
+            w.out.push("</p>\n")
+        }
+        .List { first, tight, items } => write_list(mut w, note, part, block, first, tight, items)
+        .Item { inside, .. } | .Row(inside) | .Tab { inside, .. } => write_blocks(mut w, note, part, inside)
+        .Quote(inside) => {
+            w.out.push("<blockquote")
+            w.side_of(part.blocks_direction(part.blocks(inside)))
+            w.out.push(">\n")
+            write_blocks(mut w, note, part, inside)
+            w.out.push("</blockquote>\n")
+        }
+        .Callout { family, fold, title, inside, .. } => write_callout(mut w, note, part, part.words(family), fold, title, inside)
+        .Code { language, code, .. } => write_code(mut w, note, part.words(language), part.words(code))
+        .Math(tex) => {
+            w.out.push("<div class=\"math-block\">")
+            if !push_formula(mut w.out, part.words(tex), .Display, w.labels) {
+                w.out.push("<pre>")
+                push_escaped(mut w.out, part.words(tex))
+                w.out.push("</pre>")
+            }
+            w.out.push("</div>\n")
+        }
+        .Table(rows) => write_table(mut w, note, part, block, rows)
+        .Cell { words, .. } => write_inlines(mut w, note, part, words)
+        .Embed(target) => write_embed(mut w, note, part.words(target))
+        .Image { image, caption } => write_figure(mut w, note, part, image, caption)
+        .Rule => w.out.push("<hr>\n")
+        .Html(raw) => write_html_block(mut w, note, part.words(raw))
+        .Details { open, summary, inside } => {
+            w.out.push("<details class=\"fold\"${if open { " open" } else { "" }}><summary dir=\"auto\">$CHEVRON<span class=\"label\">")
+            write_inlines(mut w, note, part, summary)
+            w.out.push("</span></summary>\n<div class=\"content\">\n")
+            write_blocks(mut w, note, part, inside)
+            w.out.push("</div></details>\n")
+        }
+        .Tabs { tabs, .. } => write_tabs(mut w, note, part, tabs)
+        .Directive { kind, text } => write_directive(mut w, note, part, kind, part.words(text))
+        .Footnote { .. } => {}
+    }
+}
+
+priv fn write_figure(mut w: HtmlWriter, note: PageNote, part: Part, image: Image, caption: Inlines) needs { Nearby } {
+    w.out.push("<figure class=\"image\">")
+    write_image(mut w, note, part, image, "")
+    if !caption.is_empty() {
+        w.out.push("<figcaption dir=\"auto\">")
+        write_inlines(mut w, note, part, caption)
+        w.out.push("</figcaption>")
+    }
+    w.out.push("</figure>\n")
+}
+
+pub fn HtmlWriter.side_of(mut w: HtmlWriter, side: Option<Direction>) {
+    if side is .Some(found) { if found == .Rtl || w.side == .Rtl { push_attribute(mut w.out, "dir", direction_name(found)) } }
+}
+
+priv fn write_list(mut w: HtmlWriter, note: PageNote, part: Part, list: Block, first: Option<u32>, tight: bool, items: Blocks) needs { Nearby } {
+    w.out.push(if first is .Some(_) { "<ol" } else { "<ul" })
+    if first is .Some(number) { if number != 1 { w.out.push(" start=\"$number\"") } }
+    w.side_of(part.blocks_direction([list]))
+    w.out.push(">\n")
+    for item in part.blocks(items) {
+        let .Item { task, inside, .. } = item.kind else { continue }
+        if task is .Some(at) { push_task(mut w.out, part.words(.Source(at))) } else { w.out.push("<li dir=\"auto\">") }
+        for block in part.blocks(inside) {
+            if tight && block.kind is .Paragraph(words) { write_inlines(mut w, note, part, words) } else { write_block(mut w, note, part, block) }
+        }
+        w.out.push(if task is .Some(_) { "</div></li>\n" } else { "</li>\n" })
+    }
+    w.out.push(if first is .Some(_) { "</ol>\n" } else { "</ul>\n" })
+}
+
+priv fn push_task(mut out: str, state: view str) {
+    let is_done = state == "x" || state == "X"
+    out.push("<li class=\"task\"")
+    push_attribute(mut out, "data-state", if is_done { "x" } else { state.to_owned() })
+    out.push("><span class=\"box\" aria-hidden=\"true\">")
+    if is_done { out.push(TICK) } else if state != " " { push_escaped(mut out, state) }
+    out.push("</span><div class=\"body\" dir=\"auto\">")
+}
+
+priv fn write_table(mut w: HtmlWriter, note: PageNote, part: Part, table: Block, rows: Blocks) needs { Nearby } {
+    let side = part.blocks_direction([table])
+    w.out.push("<div class=\"table-wrap\"")
+    w.side_of(side)
+    w.out.push("><table")
+    w.side_of(side)
+    w.out.push(">\n<thead>")
+    let cell = "th"
+    for row in part.blocks(rows) {
+        let .Row(cells) = row.kind else { continue }
+        w.out.push("<tr>")
+        for held in part.blocks(cells) {
+            let .Cell { align, words } = held.kind else { continue }
+            w.out.push("<$cell dir=\"auto\"")
+            w.out.push(match align {
+                .None => ""
+                .Left => " style=\"text-align:left\""
+                .Center => " style=\"text-align:center\""
+                .Right => " style=\"text-align:right\""
+            })
+            w.out.push(">")
+            write_inlines(mut w, note, part, words)
+            w.out.push("</$cell>")
+        }
+        w.out.push(if cell == "th" { "</tr></thead>\n<tbody>\n" } else { "</tr>\n" })
+        cell = "td"
+    }
+    w.out.push("</tbody></table></div>\n")
+}
+
+priv fn write_callout(mut w: HtmlWriter, note: PageNote, part: Part, kind: view str, fold: Fold, title: Inlines, inside: Blocks) needs { Nearby } {
+    if w.form == .Piece {
+        w.out.push("<blockquote>\n<p><strong>")
+        write_callout_title(mut w, note, part, kind, title)
+        w.out.push("</strong></p>\n")
+        write_blocks(mut w, note, part, inside)
+        w.out.push("</blockquote>\n")
+        return
+    }
+    let family = callout_kind(kind.to_owned()).family
+    w.out.push(if fold == .Fixed { "<div class=\"callout\"" } else { "<details class=\"callout\"" })
+    push_attribute(mut w.out, "data-family", family)
+    push_attribute(mut w.out, "data-kind", small(trimmed(kind)))
+    w.side_of(if title.is_empty() { part.blocks_direction(part.blocks(inside)) } else { part.words_direction(title) })
+    w.out.push(match fold {
+        .Fixed => "><div class=\"title\" dir=\"auto\">"
+        .Open => " open><summary dir=\"auto\">"
+        .Closed => "><summary dir=\"auto\">"
+    })
+    w.out.push("<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\">${icon(family)}</svg><span class=\"label\">")
+    write_callout_title(mut w, note, part, kind, title)
+    w.out.push("</span>")
+    w.out.push(if fold == .Fixed { "</div>" } else { "$CHEVRON</summary>" })
+    w.out.push("\n<div class=\"content\">\n")
+    write_blocks(mut w, note, part, inside)
+    w.out.push(if fold == .Fixed { "</div></div>\n" } else { "</div></details>\n" })
+}
+
+priv fn write_callout_title(mut w: HtmlWriter, note: PageNote, part: Part, kind: view str, title: Inlines) needs { Nearby } {
+    if title.is_empty() { push_escaped(mut w.out, callout_title(note.options.labels, kind)) } else { write_inlines(mut w, note, part, title) }
+}
+
+priv fn write_tabs(mut w: HtmlWriter, note: PageNote, part: Part, tabs: Blocks) needs { Nearby } {
+    if w.form == .Piece {
+        for tab in part.blocks(tabs) {
+            let .Tab { title, inside } = tab.kind else { continue }
+            push_element(mut w.out, "h4 dir=\"auto\"", "h4", part.words(title))
+            w.out.push("\n")
+            write_blocks(mut w, note, part, inside)
+        }
+        return
+    }
+    w.tab_groups += 1
+    w.most_tabs = std.num.max(w.most_tabs, tabs.len())
+    let group = "tabs.${w.tab_groups}"
+    w.out.push("<div class=\"tabs\">\n")
+    let all = part.blocks(tabs)
+    for i in 0..all.len() {
+        let .Tab { title, .. } = all[i].kind else { continue }
+        w.out.push("<input type=\"radio\" name=\"$group\" id=\"$group.$i\"")
+        push_attribute(mut w.out, "aria-label", part.words(title))
+        w.out.push(if i == 0 { " checked>\n" } else { ">\n" })
+    }
+    w.out.push("<div class=\"tab-bar\">")
+    for i in 0..all.len() {
+        let .Tab { title, .. } = all[i].kind else { continue }
+        push_element(mut w.out, "label for=\"$group.$i\" dir=\"auto\"", "label", part.words(title))
+    }
+    w.out.push("</div>\n<div class=\"tab-panels\">\n")
+    for tab in part.blocks(tabs) {
+        let .Tab { title, inside } = tab.kind else { continue }
+        w.out.push("<section class=\"tab-panel\">")
+        push_element(mut w.out, "h4 class=\"tab-title\" dir=\"auto\"", "h4", part.words(title))
+        w.out.push("\n")
+        write_blocks(mut w, note, part, inside)
+        w.out.push("</section>\n")
+    }
+    w.out.push("</div>\n</div>\n")
+}
+
+priv fn push_element(mut out: str, open: str, name: str, text: view str) {
+    out.push("<$open>")
+    push_escaped(mut out, text)
+    out.push("</$name>")
+}
+
+priv fn mark_footnotes(part: Part, blocks: [Block], mut used: Vec<bool>) {
+    for block in blocks {
+        if block.kind is .Footnote { .. } { continue }
+        let words: Option<Inlines> = match block.kind {
+            .Heading { words, .. } | .Paragraph(words) | .Cell { words, .. } | .Image { caption: words, .. } | .Callout { title: words, .. }
+            | .Details { summary: words, .. } => .Some(words)
+            _ => .None
+        }
+        if words is .Some(list) { mark_footnotes_in(part, list, mut used) }
+        if inside_of(block) is .Some(inside) { mark_footnotes(part, part.blocks(inside), mut used) }
+    }
+}
+
+priv fn mark_footnotes_in(part: Part, list: Inlines, mut used: Vec<bool>) {
+    for inline in part.inlines(list) {
+        match inline.kind {
+            .FootnoteRef { number, .. } => if number > 0 && number.to_u64() <= used.len() { used[number.to_u64() - 1] = true }
+            .Strong(inside) | .Emphasis(inside) | .Strike(inside) | .Highlight(inside) | .Link { inside, .. } => mark_footnotes_in(part, inside, mut used)
+            _ => {}
+        }
+    }
+}
+
+priv fn write_footnotes(mut w: HtmlWriter, note: PageNote, mut used: Vec<bool>) needs { Nearby } {
+    if !used.any({ is_used => is_used }) { return }
+    w.out.push("<section class=\"footnotes\"")
+    push_attribute(mut w.out, "aria-label", note.options.labels.footnotes)
+    w.out.push("><ol>\n")
+    let last: u32 = 0
+    for id in note.shown.note.footnotes() {
+        let part = note.shown.note.part(note.shown.file.text, id.part.to_u64())
+        let .Footnote { number, inside, .. } = part.block(id).kind else { continue }
+        if number == last || !used[number.to_u64() - 1] { continue }
+        mark_footnotes(part, part.blocks(inside), mut used)
+        w.out.push("<li id=\"${note.mark}fn.$number\"")
+        if number != last + 1 { w.out.push(" value=\"$number\"") }
+        w.out.push(">")
+        last = number
+        let blocks = part.blocks(inside)
+        let before = if blocks.is_empty() { 0 } else { blocks.len() - 1 }
+        for block in blocks[..before] { write_block(mut w, note, part, block) }
+        w.out.push("<p dir=\"auto\">")
+        for block in blocks[before..] {
+            if block.kind is .Paragraph(words) {
+                write_inlines(mut w, note, part, words)
+            } else {
+                w.out.push("</p>\n")
+                write_block(mut w, note, part, block)
+                w.out.push("<p>")
+            }
+        }
+        w.out.push(" <a href=\"#${note.mark}fnref.$number\">")
+        push_escaped(mut w.out, note.options.labels.back_to_text)
+        w.out.push("</a></p></li>\n")
+    }
+    w.out.push("</ol></section>\n")
+}

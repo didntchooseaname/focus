@@ -1,0 +1,249 @@
+namespace focus.md
+
+priv fn push_formula(mut out: str, tex: view str, mode: math.tex.DisplayMode, labels: focus.tex.Labels) -> bool {
+    let doc = focus.tex.read(tex, labels) catch { focus.tex.Error { .. } => { return false } }
+    out.push(if mode == .Display { "<math display=\"block\"><semantics>" } else { "<math><semantics>" })
+    push_node(mut out, doc, doc.root)
+    push_element(mut out, "annotation encoding=\"application/x-tex\"", "annotation", tex)
+    out.push("</semantics></math>")
+    true
+}
+
+priv fn push_node(mut out: str, doc: math.tex.MathDoc, id: math.tex.NodeId) {
+    match doc.nodes[id.raw.to_u64()] {
+        .Empty | .SetStyle { .. } | .SetColor { .. } => out.push("<mrow></mrow>")
+        .Glyph { codepoint, kind, is_big_op, .. } => push_sign(mut out, codepoint, kind, is_big_op)
+        .Space { mu } | .StyleSpace { other_mu: mu, .. } => out.push("<mspace width=\"${mu.to_f64() / 18.0}em\"></mspace>")
+        .Row { items } | .Group { items, .. } => push_row(mut out, doc, items)
+        .TextRun { span } => push_element(mut out, "mtext", "mtext", doc.text[span.start.to_u64()..(span.start + span.len).to_u64()])
+        .Scripts { base, sub, sup, limits } => push_scripts(mut out, doc, base, sub, sup, stacks(doc, base, limits))
+        .Frac { num, den } => push_all(mut out, doc, "mfrac", "mfrac", [num, den])
+        .ContinuedFrac { num, den, .. } => push_all(mut out, doc, "mfrac displaystyle=\"true\"", "mfrac", [num, den])
+        .Binom { num, den } => {
+            out.push("<mrow>")
+            push_fence(mut out, '(')
+            push_all(mut out, doc, "mfrac linethickness=\"0\"", "mfrac", [num, den])
+            push_fence(mut out, ')')
+            out.push("</mrow>")
+        }
+        .Stack { base, annotation, position, .. } => {
+            let tag = match position { .Over => "mover", .Under => "munder" }
+            push_all(mut out, doc, tag, tag, [base, annotation])
+        }
+        .Negate { body } => push_all(mut out, doc, "mrow class=\"cancel-up\"", "mrow", [body])
+        .Sqrt { degree: .Some(degree), body } => push_all(mut out, doc, "mroot", "mroot", [body, degree])
+        .Sqrt { body, .. } => push_all(mut out, doc, "msqrt", "msqrt", [body])
+        .Delimited { left, right, body } => {
+            out.push("<mrow>")
+            push_fence(mut out, left)
+            push_node(mut out, doc, body)
+            push_fence(mut out, right)
+            out.push("</mrow>")
+        }
+        .Middle { codepoint } => push_fence(mut out, codepoint)
+        .SizedDelimiter { codepoint, size, .. } => {
+            let height = match size { .Big => "1.2em", .Large => "1.8em", .Larger => "2.4em", .Largest => "3em" }
+            push_signs(mut out, "mo stretchy=\"true\" symmetric=\"true\" minsize=\"$height\" maxsize=\"$height\"", codepoint)
+        }
+        .Accent { kind, body } => push_accent(mut out, doc, kind, body)
+        .ExtensibleArrow { direction, above, below } => push_labelled(mut out, doc, match direction { .Left => 0x2190, .Right => 0x2192 }, above, below)
+        .Phantom { kind, body } => {
+            out.push(match kind { .Full => "<mpadded>", .Horizontal => "<mpadded height=\"0\" depth=\"0\">", .Vertical => "<mpadded width=\"0\">" })
+            push_all(mut out, doc, "mphantom", "mphantom", [body])
+            out.push("</mpadded>")
+        }
+        .Boxed { body } => push_all(mut out, doc, "mrow class=\"boxed\"", "mrow", [body])
+        .Cancel { kind, body } => {
+            let class = match kind { .Up => "cancel-up", .Down => "cancel-down", .Cross => "cancel-up cancel-down" }
+            push_all(mut out, doc, "mrow class=\"$class\"", "mrow", [body])
+        }
+        .Color { color, body } => match focus.tex.arrow_of(color) {
+            .Some(arrow) => push_arrow(mut out, doc, arrow, body)
+            .None => push_all(mut out, doc, "mrow mathcolor=\"${name_of_color(color)}\"", "mrow", [body])
+        }
+        .Matrix { kind, cols, cells, table, .. } => push_matrix(mut out, doc, kind, cols, cells, if table is .Some(at) { doc.tables[at.to_u64()] } else { math.tex.MathDoc.TableLayout {} })
+    }
+}
+
+priv fn push_all(mut out: str, doc: math.tex.MathDoc, opening: str, tag: str, nodes: [math.tex.NodeId]) {
+    out.push("<$opening>")
+    for node in nodes { push_node(mut out, doc, node) }
+    out.push("</$tag>")
+}
+
+priv fn push_arrow(mut out: str, doc: math.tex.MathDoc, arrow: focus.tex.Arrow, body: math.tex.NodeId) {
+    if arrow.place != .Along {
+        let tag = if arrow.place == .Over { "mover" } else { "munder" }
+        out.push(if arrow.place == .Over { "<mover accent=\"true\">" } else { "<munder accentunder=\"true\">" })
+        push_node(mut out, doc, body)
+        push_signs(mut out, "mo stretchy=\"true\"", arrow.sign)
+        out.push("</$tag>")
+        return
+    }
+    let .Group { items, .. } = doc.nodes[body.raw.to_u64()] else { return push_node(mut out, doc, body) }
+    for i in items.start..items.start + items.len {
+        let child = doc.children[i.to_u64()]
+        if doc.nodes[child.raw.to_u64()] is .ExtensibleArrow { above, below, .. } { push_labelled(mut out, doc, arrow.sign, above, below) } else { push_node(mut out, doc, child) }
+    }
+}
+
+priv fn push_labelled(mut out: str, doc: math.tex.MathDoc, sign: u32, above: math.tex.NodeId, below: Option<math.tex.NodeId>) {
+    let tag = if below is .Some(_) { "munderover" } else { "mover" }
+    out.push("<$tag>")
+    push_signs(mut out, "mo stretchy=\"true\"", sign)
+    if below is .Some(under) { push_node(mut out, doc, under) }
+    push_node(mut out, doc, above)
+    out.push("</$tag>")
+}
+
+priv fn push_signs(mut out: str, opening: str, c: u32) {
+    let sign = ""
+    sign.push_scalar(c)
+    push_element(mut out, opening, "mo", sign)
+}
+
+priv fn push_accent(mut out: str, doc: math.tex.MathDoc, kind: math.tex.AccentKind, body: math.tex.NodeId) {
+    let (sign, is_wide): (u32, bool) = match kind {
+        .Hat => ('^', false), .WideHat => ('^', true), .Tilde => ('~', false), .WideTilde => ('~', true), .Vec => (0x2192, false)
+        .Dot => (0x2D9, false), .Ddot => (0xA8, false), .Acute => (0xB4, false), .Grave => ('`', false), .Breve => (0x2D8, false)
+        .Check => (0x2C7, false), .Ring => (0x2DA, false), .Bar => (0xAF, true), .Underline => (0x5F, true), .Overbrace => (0x23DE, true), .Underbrace => (0x23DF, true)
+    }
+    let is_under = kind is .Underline | .Underbrace
+    let tag = if is_under { "munder" } else { "mover" }
+    out.push(if is_under { "<munder accentunder=\"true\">" } else { "<mover accent=\"true\">" })
+    push_node(mut out, doc, body)
+    push_signs(mut out, if is_wide { "mo stretchy=\"true\"" } else { "mo stretchy=\"false\"" }, sign)
+    out.push("</$tag>")
+}
+
+priv fn name_of_color(c: math.tex.Color) -> str {
+    let name = "#"
+    std.enc.push_hex(mut name, [c.r, c.g, c.b, c.a], 4)
+    name
+}
+
+priv fn push_row(mut out: str, doc: math.tex.MathDoc, items: math.tex.NodeRange) {
+    out.push("<mrow>")
+    let styles: u64 = 0
+    for i in items.start..items.start + items.len {
+        let id = doc.children[i.to_u64()]
+        if doc.nodes[id.raw.to_u64()] is .SetStyle { style } {
+            out.push(match style {
+                .Display => "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
+                .Text => "<mstyle displaystyle=\"false\" scriptlevel=\"0\">"
+                .Script => "<mstyle displaystyle=\"false\" scriptlevel=\"1\">"
+                .ScriptScript => "<mstyle displaystyle=\"false\" scriptlevel=\"2\">"
+            })
+            styles += 1
+        } else if doc.nodes[id.raw.to_u64()] is .SetColor { color } {
+            out.push("<mstyle mathcolor=\"${name_of_color(color)}\">")
+            styles += 1
+        } else {
+            push_node(mut out, doc, id)
+        }
+    }
+    for _ in 0..styles { out.push("</mstyle>") }
+    out.push("</mrow>")
+}
+
+priv fn push_sign(mut out: str, c: u32, kind: math.tex.AtomKind, is_big: bool) {
+    let sign = ""
+    sign.push_scalar(c)
+    if c >= '0' && c <= '9' {
+        push_element(mut out, "mn", "mn", sign)
+    } else if kind == .Ord && std.text.is_alphabetic(std.text.Char(c)) {
+        push_element(mut out, if c < 0x80 { "mi mathvariant=\"normal\"" } else { "mi" }, "mi", sign)
+    } else if is_big {
+        push_element(mut out, "mo movablelimits=\"true\"", "mo", sign)
+    } else {
+        push_element(mut out, "mo stretchy=\"false\"", "mo", sign)
+    }
+}
+
+priv fn push_fence(mut out: str, c: u32) {
+    if c == 0 { return }
+    let sign = ""
+    sign.push_scalar(c)
+    push_element(mut out, "mo stretchy=\"true\" fence=\"true\"", "mo", sign)
+}
+
+priv fn stacks(doc: math.tex.MathDoc, base: math.tex.NodeId, limits: math.tex.LimitMode) -> bool {
+    match limits {
+        .Limits => true
+        .NoLimits => false
+        .Auto => if doc.nodes[base.raw.to_u64()] is .Glyph { limits: own, .. } { own != .NoLimits } else { false }
+    }
+}
+
+priv fn push_scripts(mut out: str, doc: math.tex.MathDoc, base: math.tex.NodeId, sub: Option<math.tex.NodeId>, sup: Option<math.tex.NodeId>, is_stack: bool) {
+    let tag = match (sub is .Some(_), sup is .Some(_)) {
+        (true, true) => if is_stack { "munderover" } else { "msubsup" }
+        (true, false) => if is_stack { "munder" } else { "msub" }
+        (false, true) => if is_stack { "mover" } else { "msup" }
+        (false, false) => "mrow"
+    }
+    out.push("<$tag>")
+    push_node(mut out, doc, base)
+    if sub is .Some(under) { push_node(mut out, doc, under) }
+    if sup is .Some(over) { push_node(mut out, doc, over) }
+    out.push("</$tag>")
+}
+
+priv fn push_matrix(mut out: str, doc: math.tex.MathDoc, kind: math.tex.MatrixKind, cols: u32, cells: math.tex.NodeRange, table: math.tex.MathDoc.TableLayout) {
+    let (left, right, open): (u32, u32, str) = match kind {
+        .Plain | .Array => (0, 0, "<mtable>")
+        .Paren => ('(', ')', "<mtable>")
+        .Bracket => ('[', ']', "<mtable>")
+        .Brace => ('{', '}', "<mtable>")
+        .SingleBar => ('|', '|', "<mtable>")
+        .DoubleBar => (0x2016, 0x2016, "<mtable>")
+        .Small | .Substack => (0, 0, "<mtable scriptlevel=\"1\">")
+        .Cases => ('{', 0, "<mtable class=\"cases\">")
+        .Aligned => (0, 0, "<mtable class=\"aligned\" displaystyle=\"true\">")
+        .Gathered => (0, 0, "<mtable displaystyle=\"true\">")
+    }
+    let columns = columns_of(doc, table, cols)
+    out.push("<mrow>")
+    push_fence(mut out, left)
+    out.push(open)
+    for i in 0..cells.len {
+        if i % cols == 0 {
+            if i > 0 { out.push("</mtr>") }
+            out.push(if has_rule(doc, table, i / cols) { "<mtr class=\"ruled\">" } else { "<mtr>" })
+        }
+        out.push(columns[(i % cols).to_u64()])
+        push_node(mut out, doc, doc.children[(cells.start + i).to_u64()])
+        out.push("</mtd>")
+    }
+    out.push(if cells.len == 0 { "</mtable>" } else { "</mtr></mtable>" })
+    push_fence(mut out, right)
+    out.push("</mrow>")
+}
+
+priv fn has_rule(doc: math.tex.MathDoc, table: math.tex.MathDoc.TableLayout, row: u32) -> bool {
+    row < table.row_rules.len && doc.row_rules[(table.row_rules.start + row).to_u64()] > 0
+}
+
+priv fn columns_of(doc: math.tex.MathDoc, table: math.tex.MathDoc.TableLayout, cols: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_barred = false
+    for i in table.columns.start..table.columns.start + table.columns.len {
+        match doc.columns[i.to_u64()] {
+            .Rule => is_barred = true
+            .Column { align } => { out.push(cell_of(align, is_barred)); is_barred = false }
+        }
+    }
+    while out.len() < cols.to_u64() { out.push(cell_of(table.align, false)) }
+    out
+}
+
+priv fn cell_of(align: math.tex.Node.Alignment, is_barred: bool) -> str {
+    match (align, is_barred) {
+        (.Center, false) => "<mtd>"
+        (.Center, true) => "<mtd class=\"barred\">"
+        (.Left, false) => "<mtd class=\"start\">"
+        (.Left, true) => "<mtd class=\"start barred\">"
+        (.Right, false) => "<mtd class=\"end\">"
+        (.Right, true) => "<mtd class=\"end barred\">"
+    }
+}

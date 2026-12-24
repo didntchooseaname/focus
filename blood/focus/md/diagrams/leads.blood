@@ -1,0 +1,138 @@
+namespace focus.md
+
+priv struct Owners { priv nodes: Vec<Lead>, priv groups: Vec<Lead>, priv edges: Vec<Lead> }
+
+priv struct NamedLead { priv letters: str, priv lead: Lead }
+
+pub fn Unlinked.clicked(u: Unlinked, name: str) -> Lead {
+    let at = std.slice.partition_point(u.clicks.view_of()) { c => c.name.cmp(name) is .Less }
+    Lead { target: if at < u.clicks.len() && u.clicks[at].name == name { u.clicks[at].target.clone() } else { "" } }
+}
+
+pub fn Unlinked.named(u: Unlinked, label: str) -> (Option<str>, Lead) fails { mermaid.Error } {
+    let out = ""
+    let lead = Lead { target: "" }
+    let from: u64 = 0
+    while label.find_sub_in(from, label.len(), MARK_START) is .Some(start) {
+        let first = start + MARK_START.len()
+        let .Some(end) = label.find_sub_in(first, label.len(), MARK_END) else { break }
+        let place = std.text.parse_u64(label[first..end]) catch { std.Malformed { .. } | std.Overflow { .. } => u.links.len() }
+        if place >= u.links.len() { break }
+        out.push(label[from..start])
+        out.push(u.links[place].shown)
+        if lead.target.is_empty() { lead.target = u.links[place].target.clone() }
+        from = end + MARK_END.len()
+    }
+    if from == 0 { return (.None, move lead) }
+    out.push(label[from..])
+    if out.len() > mermaid.MAX_LABEL_BYTES { fail mermaid.Error.LimitExceeded { kind: .Labels, limit: mermaid.MAX_LABEL_BYTES, line: 1, col: 1 } }
+    (.Some(move out), move lead)
+}
+
+pub fn Unlinked.name(u: Unlinked, raw: view str) -> Named fails { mermaid.Error } {
+    let words = plain_words(raw)
+    if words.len() > mermaid.MAX_LABEL_BYTES { fail mermaid.Error.LimitExceeded { kind: .Labels, limit: mermaid.MAX_LABEL_BYTES, line: 1, col: 1 } }
+    let (shown, lead) = u.named(words)?
+    Named { text: shown ?? words, lead: move lead }
+}
+
+pub fn Unlinked.shown(u: Unlinked, label: str, style: mermaid.Style, mut leads: Vec<NamedLead>) -> str fails { mermaid.Error } {
+    let (name, lead) = u.named(label)?
+    let shown = name ?? label.clone()
+    if !lead.target.is_empty() { leads.push(NamedLead { letters: letters_shown(shown), lead: move lead }) }
+    folded(shown, style.edge_font_pt, style.wrap_width, .Cut) ?? shown
+}
+
+priv fn name_shapes(u: Unlinked, mut chart: mermaid.Flowchart, style: mermaid.Style, long: LongWords) -> Owners fails { mermaid.Error } {
+    let owners = Owners { nodes: [], groups: [], edges: [] }
+    for id in chart.nodes.ids() {
+        let label = chart.nodes.at_view(id).label.clone()
+        let (name, lead) = u.named(label)?
+        let clicked = u.clicked(chart.nodes.at_view(id).key)
+        owners.nodes.push(if clicked.target.is_empty() { move lead } else { move clicked })
+        if new_label(label, name, style.font_pt, style.wrap_width, long) is .Some(shown) { chart.nodes.update_at(id) { node => node.label = shown.clone() } }
+    }
+    for id in chart.subgraphs.ids() {
+        let (name, lead) = u.named(chart.subgraphs.at_view(id).title)?
+        owners.groups.push(move lead)
+        if name is .Some(shown) { chart.subgraphs.update_at(id) { group => group.title = shown.clone() } }
+    }
+    for id in chart.edges.ids() {
+        let label = chart.edges.at_view(id).label ?? ""
+        let (name, lead) = u.named(label)?
+        owners.edges.push(move lead)
+        if new_label(label, name, style.edge_font_pt, style.wrap_width, long) is .Some(shown) { chart.edges.update_at(id) { edge => edge.label = .Some(shown.clone()) } }
+    }
+    if chart.title is .Some(title) {
+        let (name, _) = u.named(title)?
+        if name is .Some(shown) { chart.title = .Some(shown) }
+    }
+    owners
+}
+
+priv fn new_label(label: str, name: Option<str>, size: f32, room: f32, long: LongWords) -> Option<str> {
+    let shown = if name is .Some(own) { own.clone() } else { label.clone() }
+    if folded(shown, size, room, long) is .Some(cut) { return .Some(cut) }
+    name.clone()
+}
+
+priv fn name_words(u: Unlinked, mut s: mermaid.Sequence, style: mermaid.Style, said: Counting) -> Vec<NamedLead> fails { mermaid.Error } {
+    let count = said
+    let leads: Vec<NamedLead> = []
+    for i in 0..s.participants.len() { s.participants[i].label = u.shown(s.participants[i].label, style, mut leads)? }
+    if s.title is .Some(title) { s.title = .Some(u.shown(title, style, mut leads)?) }
+    let events: Vec<mermaid.SeqEvent> = []
+    for event in std.mem.take(mut s.events) {
+        events.push(match event {
+            .Message { from, to, dotted, head_from, head_to, label, activate_to, deactivate_from } => {
+                let had = leads.len()
+                let words = u.shown(label, style, mut leads)?
+                let shown = if !s.autonumber { move words } else if words.is_empty() { "${count.next}" } else { "${count.next}. $words" }
+                if leads.len() > had { leads[had].letters = letters_shown(shown) }
+                count.next += count.step
+                .Message { from, to, dotted, head_from, head_to, label: move shown, activate_to, deactivate_from }
+            }
+            .Note { pos, from, to, text } => .Note { pos, from, to, text: u.shown(text, style, mut leads)? }
+            .BlockStart { kind, label, fill } => {
+                let ground: Option<color.Rgba> = if fill is .Some(own) { .Some(readable_ground(own, style)) } else { .None }
+                .BlockStart { kind, label: u.shown(label, style, mut leads)?, fill: ground }
+            }
+            .BlockDivider { label } => .BlockDivider { label: u.shown(label, style, mut leads)? }
+            .Activate { who } => .Activate { who }
+            .Deactivate { who } => .Deactivate { who }
+            .BlockEnd => .BlockEnd
+        })
+    }
+    s.events = move events
+    s.autonumber = false
+    leads
+}
+
+priv fn letters_shown(words: str) -> str { std.text.join(words.split_whitespace(), "") }
+
+priv fn link_labels(labels: Vec<mermaid.Label>, leads: Vec<NamedLead>, mut links: Vec<DrawingLink>) {
+    if leads.is_empty() { return }
+    let letters = [letters_shown(label.text) for label in labels]
+    for i in 0..labels.len() {
+        for one in leads {
+            let (at, rect) = (i, label_rect(labels[i]))
+            let rest: view str = one.letters
+            while at < labels.len() && !letters[at].is_empty() && rest.starts_with(letters[at]) {
+                rect = rect_around(rect, label_rect(labels[at]))
+                rest = rest[letters[at].len()..]
+                at += 1
+            }
+            if at > i && rest.is_empty() {
+                add_link(mut links, one.lead, rect)
+                break
+            }
+        }
+    }
+}
+
+priv fn label_rect(label: mermaid.Label) -> mermaid.Rect { mermaid.Rect { x: label.x, y: label.y, w: label.w, h: label.h } }
+
+priv fn rect_around(a: mermaid.Rect, b: mermaid.Rect) -> mermaid.Rect {
+    let (x, y) = (std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+    mermaid.Rect { x, y, w: std.f32.max(a.x + a.w, b.x + b.w) - x, h: std.f32.max(a.y + a.h, b.y + b.h) - y }
+}

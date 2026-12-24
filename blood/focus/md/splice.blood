@@ -1,0 +1,125 @@
+namespace focus.md
+
+pub fn Note.put_parts(mut n: Note, mut p: Parser, change: Change, edit: Edit) {
+    let last = change.first + change.removed
+    for i in last..n.parts.len() { n.parts[i].start = edit.moved(n.parts[i].start) }
+    for i in 0..p.heads.len() {
+        let old = change.first + i
+        let part = p.heads[i]
+        let blocks = p.builder.store.nodes.blocks[part.blocks.span().start..part.blocks.span().end]
+        let inlines = p.builder.store.nodes.inlines[part.inlines.span().start..part.inlines.span().end]
+        let known = old < last
+        part.blocks = fill(mut n.nodes.blocks, blocks, if known { n.parts[old].blocks } else { Room.none() })
+        part.inlines = fill(mut n.nodes.inlines, inlines, if known { n.parts[old].inlines } else { Room.none() })
+        let texts = if known { n.parts[old].made } else { Room.none() }
+        if known { n.waste += n.parts[old].left_by(part) }
+        part.made = move_texts(mut n.nodes.made, mut p.builder.store.nodes.made, part.made, texts)
+        p.heads[i] = part
+    }
+    for i in change.first + p.heads.len()..last { n.waste += n.parts[i].places() }
+    n.replace_parts(change.first, last, p.heads)
+    if change.removed != change.added {
+        for id in mut n.footnotes { if id.part.to_u64() >= last { id.part = (id.part.to_u64() + change.added - change.removed).to_u32() } }
+    }
+    if n.waste > 4096 + n.nodes.inlines.len() / 2 { n.compact() }
+}
+
+pub fn Room.none() -> Room { Room { from: 0, count: 0, room: 0 } }
+
+pub fn Head.places(h: Head) -> u64 { (h.blocks.room + h.inlines.room + h.made.room).to_u64() }
+
+priv fn Head.left_by(h: Head, next: Head) -> u64 {
+    let left: u32 = 0
+    if next.blocks.from != h.blocks.from { left += h.blocks.room }
+    if next.inlines.from != h.inlines.from { left += h.inlines.room }
+    left.to_u64()
+}
+
+priv fn fill<T: Copy>(mut all: Vec<T>, items: [T], room: Room) -> Room {
+    let count = items.len()
+    if count <= room.room.to_u64() {
+        for i in 0..count { all[room.from.to_u64() + i] = items[i] }
+        return Room { from: room.from, count: count.to_u32(), room: room.room }
+    }
+    let from = all.len()
+    let spare = count / 2 + 4
+    all.reserve(count + spare)
+    for i in 0..count + spare {
+        let item = items[if i < count { i } else { 0 }]
+        all.push(move item)
+    }
+    Room { from: from.to_u32(), count: count.to_u32(), room: (count + spare).to_u32() }
+}
+
+priv fn move_texts(mut all: Vec<str>, mut from: Vec<str>, there: Room, room: Room) -> Room {
+    for i in 0..room.room.to_u64() { all[room.from.to_u64() + i] = "" }
+    let first = there.span().start
+    let count = there.span().len()
+    if count <= room.room.to_u64() {
+        for i in 0..count { all[room.from.to_u64() + i] = std.mem.take(mut from[first + i]) }
+        return Room { from: room.from, count: count.to_u32(), room: room.room }
+    }
+    let start = all.len()
+    for i in 0..count { all.push(std.mem.take(mut from[first + i])) }
+    room_between(start, all.len())
+}
+
+priv fn Note.replace_parts(mut n: Note, first: u64, last: u64, parts: Vec<Head>) {
+    let after = n.parts.len() - last
+    let end = first + parts.len()
+    if parts.len() > last - first {
+        for i in 0..parts.len() - (last - first) { n.parts.push(parts[i]) }
+        n.parts.copy_within(end, last, after)
+    } else {
+        n.parts.copy_within(end, last, after)
+        n.parts.truncate(end + after)
+    }
+    for i in 0..parts.len() { n.parts[first + i] = parts[i] }
+}
+
+priv fn Note.compact(mut n: Note) {
+    let old = std.mem.replace(mut n.nodes, Nodes.new())
+    n.nodes.blocks.reserve(old.blocks.len())
+    n.nodes.inlines.reserve(old.inlines.len())
+    for part in mut n.parts {
+        part.blocks = fill(mut n.nodes.blocks, old.blocks[part.blocks.span().start..part.blocks.span().end], Room.none())
+        part.inlines = fill(mut n.nodes.inlines, old.inlines[part.inlines.span().start..part.inlines.span().end], Room.none())
+        part.made = move_texts(mut n.nodes.made, mut old.made, part.made, Room.none())
+    }
+    n.waste = 0
+}
+
+pub fn Note.compared(n: Note, whole: Note, edit: Edit) -> Change {
+    let links = n.has_links_of(whole)
+    let most = std.num.min(n.parts.len(), whole.parts.len())
+    let first: u64 = 0
+    while first < most && n.parts[first].end() <= edit.at && n.parts[first].start == whole.parts[first].start && n.is_same(first, whole, first, links) { first += 1 }
+    let same: u64 = 0
+    while same < most - first {
+        let old = n.parts.len() - 1 - same
+        let new = whole.parts.len() - 1 - same
+        if n.parts[old].start < edit.at + edit.removed || edit.moved(n.parts[old].start) != whole.parts[new].start || !n.is_same(old, whole, new, links) { break }
+        same += 1
+    }
+    Change { first, removed: n.parts.len() - first - same, added: whole.parts.len() - first - same, renumbers: false }
+}
+
+priv fn Note.has_links_of(n: Note, other: Note) -> bool {
+    let count = n.names.definitions.len()
+    if count != other.names.definitions.len() { return false }
+    for i in 0..count { if n.names.definitions[i].target() != other.names.definitions[i].target() { return false } }
+    true
+}
+
+priv fn Note.is_same(n: Note, i: u64, other: Note, k: u64, links: bool) -> bool {
+    let a = n.parts[i]
+    let b = other.parts[k]
+    if a.size != b.size || a.roots != b.roots || a.blocks.count != b.blocks.count || a.inlines.count != b.inlines.count || a.made.count != b.made.count { return false }
+    for at in 0..a.blocks.count.to_u64() { if n.nodes.blocks[a.blocks.span().start + at] != other.nodes.blocks[b.blocks.span().start + at] { return false } }
+    for at in 0..a.made.count.to_u64() { if n.nodes.made[a.made.span().start + at] != other.nodes.made[b.made.span().start + at] { return false } }
+    for at in 0..a.inlines.count.to_u64() {
+        let inline = n.nodes.inlines[a.inlines.span().start + at]
+        if inline != other.nodes.inlines[b.inlines.span().start + at] || (!links && inline.kind is .Link { target: .Defined(_), .. } | .Image(Image { target: .Defined(_), .. })) { return false }
+    }
+    true
+}

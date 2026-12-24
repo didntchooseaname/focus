@@ -1,0 +1,112 @@
+namespace focus.system
+
+test "web, mail and telephone addresses go to the portal without a program, and no other address opens" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.opener = "focus-has-no-such-program"
+            for (url, opened) in [
+                ("https://example.org/a?b=c#d", "https://example.org/a?b=c#d"), (" HTTP://Example.org ", "http://example.org/")
+                ("mailto:a@b.c", "mailto:a@b.c"), ("tel:+33123456789", "tel:+33123456789")
+            ] {
+                d.open_address(url)?
+                let call = asked(mut services)?
+                assert is_call(call, "OpenURI")
+                assert says(call.body[1], opened)
+                services.reply(call, [.Path("/r")])?
+                end_request(mut services, "/r", 0, [])?
+                assert d.news().is_empty()
+            }
+            for url in [
+                "", "-x", "--help", "notes.md", "/etc/passwd", "C:\\Windows", "file:///home/me/a.desktop", "java\tscript:alert(1)"
+                "javascript:alert(1)", "data:text/html,x", "vscode://file/x", "ssh://root@host", "smb://host/share", "http", "//host/a"
+            ] {
+                assert (try d.open_address(url)) is .Err(.Unsafe)
+            }
+            assert services.receive()?.is_empty()
+        }?
+    }
+}
+
+test "an address of another application opens only when the reader lets it, and a script or a file never" {
+    for (url, opener) in [
+        ("https://a.b/", Opener.Desktop), ("mailto:a@b.c", .Desktop), ("zotero://select/items/1", .Application), ("VSCode://file/x", .Application)
+        ("ssh://root@host", .Application), ("java\tscript:alert(1)", .Nobody), ("javascript:alert(1)", .Nobody), ("data:text/html,x", .Nobody)
+        ("file:///home/me/a.desktop", .Nobody), ("C:\\Windows", .Nobody), ("--help", .Nobody), ("notes.md", .Nobody), ("", .Nobody)
+    ] {
+        assert opener_of(url) == opener
+    }
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.opener = "focus-has-no-such-program"
+            d.open_elsewhere("zotero://select/items/1")?
+            assert says(asked(mut services)?.body[1], "zotero://select/items/1")
+            assert (try d.open_elsewhere("file:///home/me/a.desktop")) is .Err(.Unsafe)
+        }?
+    }
+}
+
+test "an address that nothing opens is told, one that the reader gave up is not" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.opener = "focus-has-no-such-program"
+            for (code, told) in [(1u32, false), (2, true)] {
+                d.open_address("https://a.b/")?
+                services.reply(asked(mut services)?, [.Path("/r")])?
+                end_request(mut services, "/r", code, [])?
+                assert d.news().is_empty() != told
+            }
+            d.open_address("https://a.b/")?
+            let call = asked(mut services)?
+            refuse(mut services, call, "ServiceUnknown")?
+            assert d.news() == [News.NotOpened { target: "https://a.b/", error: .NoProgram }]
+        }?
+    }
+}
+
+test "a file that may be a program is shown in its folder and never opened" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            d.opener = "false"
+            for path in ["/v/evil.sh", "/v/run.desktop", "/v/tool.AppImage", "/v/noext", "/v/a.pdf.exe", "/v.png/b"] {
+                d.open_file(path)?
+                let call = asked(mut services)?
+                assert is_call(call, "ShowItems")
+                assert call.body[0].as_strs() == [uri_of(path)]
+                services.reply(call, [])?
+            }
+            assert d.news().is_empty()
+            assert d.programs.is_empty()
+            for path in ["a.png", "", "-a.png", "/a\0.png"] { assert (try d.open_file(path)) is .Err(.Unsafe) }
+        }?
+    }
+}
+
+test "a file opens with its program, by its whole path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let place = std.r#test.TempDir.with_prefix("focus-system")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path()
+        with_desktop() { mut d, mut services =>
+            d.opener = "mkdir"
+            let picture = std.path.join(folder, "a b.PNG")
+            d.open_file(picture)?
+            let shown = std.path.join(std.path.join(folder, "notes"), "a.md")
+            d.show_file(shown)?
+            let call = asked(mut services)?
+            refuse(mut services, call, "ServiceUnknown")?
+            assert d.news().is_empty()
+            while !d.programs.is_empty() {
+                let _ = d.programs[0].child.wait_within(SOON.ns.to_u64())?
+                assert d.news().is_empty()
+            }
+            assert std.sys.Fs.exists(picture)?
+            assert std.sys.Fs.exists(std.path.join(folder, "notes"))?
+            d.open_file(picture)?
+            assert await_news(mut d) == [News.NotOpened { target: picture, error: .Refused { reason: "" } }]
+        }?
+    }
+}
+
+test "the folder of a file is the one that has it" {
+    for (path, folder) in [("/a/b/c.md", "/a/b"), ("/a", "/"), ("/", "/"), ("/a/b/", "/a/b")] { assert folder_of(path) == folder }
+}

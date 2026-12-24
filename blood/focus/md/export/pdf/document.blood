@@ -1,0 +1,218 @@
+namespace focus.md
+
+priv struct PdfTitle { priv title: str, priv language: str }
+
+priv struct PdfObjects { priv pages: Vec<u64>, priv tree: u64, priv resources: u64 }
+
+priv fn write_pdf(mut book: Book, pages: Pages, paper: Paper, about: PdfTitle) -> Vec<u8> {
+    let file = pdf_file()
+    let ids = PdfObjects { pages: [file.reserve() for _ in pages.pages], tree: file.reserve(), resources: file.reserve() }
+    let spots = anchor_spots(book, pages)
+    let brush = painter(book.faces)
+    let footer = page_footer(mut book, about.title, paper)
+    for i in 0..ids.pages.len() {
+        brush.start(paper.height)
+        let page: view PageRows = pages.pages[i]
+        let content = file.reserve()
+        for part in page.panels { brush.panel(book.panels[part.panel.to_u64()], pages, i, part, paper) }
+        let leads: Vec<(Area, u32)> = []
+        for placed in page.strips {
+            let dy = paper.top + placed.y
+            let drawn = book.rows[placed.strip.to_u64()].drawn
+            for one in book.drawn[drawn.start..drawn.end] {
+                if one is .Lead { area, lead } { leads.push((Area { x: area.x + paper.side, y: area.y + dy, ..area }, lead)) } else { brush.paint(book, one, paper.side, dy) }
+            }
+        }
+        let from = book.drawn.len()
+        footer.draw_on(mut book, i + 1, pages.pages.len(), paper)
+        for one in book.drawn[from..] { brush.paint(book, one, paper.side, paper.height - paper.bottom / 2.0 - 8.0) }
+        file.write_packed(content, "", brush.out)
+        let links = ""
+        for (area, lead) in leads { if link_note(book.leads[lead.to_u64()], area, spots, ids, paper) is .Some(note) { links.push("${file.add(note)} 0 R ") } }
+        let notes = if links.is_empty() { "" } else { "/Annots[$links]" }
+        file.write(ids.pages[i], "<</Type/Page/Parent ${ids.tree} 0 R/Contents $content 0 R$notes>>")
+    }
+    let names = ""
+    let number: u64 = 0
+    for picture in book.pictures {
+        names.push("/P$number ${file.add_picture(picture)} 0 R")
+        number += 1
+    }
+    let fonts = ""
+    for i in 0..brush.fonts.len() {
+        if !brush.fonts[i].used.any({ is_used => is_used }) { continue }
+        brush.fonts[i].id = file.reserve()
+        fonts.push("/F$i ${brush.fonts[i].id} 0 R")
+        file.add_font(book.faces.fonts[i], mut brush.fonts[i], book.text)
+    }
+    file.write(ids.resources, "<</Font<<$fonts>>/XObject<<$names>>>>")
+    let kids = ""
+    for id in ids.pages { kids.push("$id 0 R ") }
+    let size = ""
+    push_number(mut size, paper.width)
+    push_number(mut size, paper.height)
+    file.write(ids.tree, "<</Type/Pages/Count ${ids.pages.len()}/Kids[$kids]/MediaBox[0 0 $size]/Resources ${ids.resources} 0 R>>")
+    let outline = file.add_outline(book.chapters, pages, ids, paper)
+    let root = "<</Type/Catalog/Pages ${ids.tree} 0 R/ViewerPreferences<</DisplayDocTitle true>>/Lang"
+    push_pdf_text(mut root, about.language)
+    if outline is .Some(id) { root.push("/Outlines $id 0 R/PageMode/UseOutlines") }
+    root.push(">>")
+    let info = "<</Creator(Focus)/Title"
+    push_pdf_text(mut info, about.title)
+    info.push(">>")
+    let root_id = file.add(root)
+    let info_id = file.add(info)
+    file.finish(root_id, info_id)
+}
+
+priv fn anchor_spots(book: Book, pages: Pages) -> Vec<(str, PageSpot)> {
+    let spots: Vec<(str, PageSpot)> = []
+    for (name, row) in book.anchors { if row < pages.spots.len() { spots.push((name.clone(), pages.spots[row])) } }
+    spots.sort_by { a, b => a.0.cmp(b.0) }
+    spots
+}
+
+priv fn link_note(lead: LinkWay, area: Area, spots: Vec<(str, PageSpot)>, ids: PdfObjects, paper: Paper) -> Option<str> {
+    let address = match lead {
+        .Near(address) | .Away(address) => address
+        .Nowhere => { return .None }
+    }
+    if address.is_empty() { return .None }
+    let note = "<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect["
+    push_number(mut note, area.x)
+    push_number(mut note, paper.height - area.y - area.h)
+    push_number(mut note, area.x + area.w)
+    push_number(mut note, paper.height - area.y)
+    note.push("]")
+    if address.starts_with("#") {
+        let name: view str = address[1..]
+        let i = std.slice.partition_point(spots.view_of()) { spot => spot.0.cmp(name) is .Less }
+        if i == spots.len() || spots[i].0 != name { return .None }
+        note.push("/Dest")
+        push_place(mut note, spots[i].1, ids, paper)
+    } else {
+        note.push("/A<</S/URI/URI")
+        push_pdf_address(mut note, address)
+        note.push(">>")
+    }
+    note.push(">>")
+    .Some(note)
+}
+
+priv fn push_place(mut out: str, spot: PageSpot, ids: PdfObjects, paper: Paper) {
+    out.push("[${ids.pages[spot.page.to_u64()]} 0 R/XYZ 0 ")
+    push_number(mut out, paper.height - paper.top - spot.y + 6.0)
+    out.push("0]")
+}
+
+priv struct ChapterLinks { priv parent: Option<u64>, priv before: Option<u64>, priv after: Option<u64>, priv first: Option<u64>, priv last: Option<u64>, priv count: u64 }
+
+pub fn PdfFile.add_outline(mut file: PdfFile, chapters: Vec<Chapter>, pages: Pages, ids: PdfObjects, paper: Paper) -> Option<u64> {
+    if chapters.is_empty() { return .None }
+    let links: Vec<ChapterLinks> = [ChapterLinks { parent: .None, before: .None, after: .None, first: .None, last: .None, count: 0 } for _ in chapters]
+    let open: Vec<u64> = []
+    let last_top: Option<u64> = .None
+    let tops: u64 = 0
+    for i in 0..chapters.len() {
+        while open.len() > 0 && chapters[open[open.len() - 1]].level >= chapters[i].level { open.truncate(open.len() - 1) }
+        let before = if open.is_empty() { last_top } else { links[open[open.len() - 1]].last }
+        links[i].before = before
+        if before is .Some(k) { links[k].after = .Some(i) }
+        if open.is_empty() {
+            last_top = .Some(i)
+            tops += 1
+        } else {
+            let parent = open[open.len() - 1]
+            links[i].parent = .Some(parent)
+            links[parent].last = .Some(i)
+            links[parent].count += 1
+            if links[parent].first is .None { links[parent].first = .Some(i) }
+        }
+        open.push(i)
+    }
+    let root = file.reserve()
+    let first = root + 1
+    for _ in chapters { let _ = file.reserve() }
+    for i in 0..chapters.len() {
+        let one = "<</Title"
+        push_pdf_text(mut one, chapters[i].title)
+        let parent = if links[i].parent is .Some(k) { first + k } else { root }
+        one.push("/Parent $parent 0 R/Dest")
+        push_place(mut one, pages.spots[chapters[i].row], ids, paper)
+        for (name, to) in [("Prev", links[i].before), ("Next", links[i].after), ("First", links[i].first), ("Last", links[i].last)] {
+            if to is .Some(k) { one.push("/$name ${first + k} 0 R") }
+        }
+        if links[i].count > 0 { one.push("/Count -${links[i].count}") }
+        one.push(">>")
+        file.write(first + i, one)
+    }
+    file.write(root, "<</Type/Outlines/First $first 0 R/Last ${first + (last_top ?? 0)} 0 R/Count $tops>>")
+    .Some(root)
+}
+
+pub fn PdfFile.add_picture(mut file: PdfFile, picture: PagePicture) -> u64 {
+    let size = "/Type/XObject/Subtype/Image/Width ${picture.width}/Height ${picture.height}/BitsPerComponent 8"
+    let id = file.reserve()
+    match picture.pixels {
+        .Jpeg { bytes, channels } => file.write_stream(id, "$size/ColorSpace/${if channels == 1 { "DeviceGray" } else { "DeviceRGB" }}/Filter/DCTDecode", bytes)
+        .Packed { colors, opacity } => {
+            let mask = ""
+            if opacity is .Some(bytes) {
+                let mask_id = file.reserve()
+                file.write_stream(mask_id, "$size/ColorSpace/DeviceGray/Filter/FlateDecode", bytes)
+                mask = "/SMask $mask_id 0 R"
+            }
+            file.write_stream(id, "$size$mask/ColorSpace/DeviceRGB/Filter/FlateDecode", colors)
+        }
+    }
+    id
+}
+
+pub struct PageFooter { priv style: TextStyle, priv title: SetPhrase }
+
+priv fn page_footer(mut book: Book, title: str, paper: Paper) -> PageFooter {
+    let style = TextStyle { size: 8.0, leading: 10.0, color: LIGHT.ink_3 }
+    let phrase = book.phrase()
+    book.say(mut phrase, title, style)
+    PageFooter { style, title: book.set(move phrase, .Ltr) }
+}
+
+pub fn PageFooter.draw_on(f: PageFooter, mut book: Book, number: u64, count: u64, paper: Paper) {
+    let phrase = book.phrase()
+    let words = "$number / $count"
+    book.say(mut phrase, words, f.style)
+    let numbers = book.set(move phrase, .Ltr)
+    let used = book.put_line(numbers, numbers.phrase.place, 0.0, paper.text_width(), 0.0, .End).width
+    if f.title.phrase.place.is_empty() { return }
+    let room = paper.text_width() - used - 24.0
+    let lines = book.cut_lines(f.title, room)
+    let align: LineAlign = if f.title.side == .Rtl { .End } else { .Start }
+    let _ = book.put_line(f.title, lines[0], 0.0, room, 0.0, align)
+}
+
+pub fn Painter.panel(mut p: Painter, panel: Panel, pages: Pages, page: u64, part: PanelPart, paper: Paper) {
+    let (left, right) = (panel.left + paper.side, panel.right + paper.side)
+    let (top, bottom) = (part.top + paper.top, part.bottom + paper.top)
+    match panel.form {
+        .Beside { line, side } => {
+            let x = if side == .Rtl { right - RULE } else { left + RULE }
+            p.stroke((x, top), (x, bottom), 1.5, line)
+        }
+        .Box { fill, line, bar, side } => {
+            if fill is .Some(color) {
+                p.fill_with(color)
+                p.area(Area { x: left, y: top, w: right - left, h: bottom - top })
+                p.out.push("f\n")
+            }
+            let half = RULE / 2.0
+            for x in [left + half, right - half] { p.stroke((x, top), (x, bottom), RULE, line) }
+            if pages.spots[panel.from].page.to_u64() == page { p.stroke((left, top + half), (right, top + half), RULE, line) }
+            if pages.spots[panel.to - 1].page.to_u64() == page { p.stroke((left, bottom - half), (right, bottom - half), RULE, line) }
+            if bar is .Some(color) {
+                p.fill_with(color)
+                p.area(Area { x: if side == .Rtl { right - 1.5 } else { left }, y: top, w: 1.5, h: bottom - top })
+                p.out.push("f\n")
+            }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace focus.md
+
+priv fn write_inlines(mut w: HtmlWriter, note: PageNote, part: Part, list: Inlines) needs { Nearby } {
+    for inline in part.inlines(list) {
+        match inline.kind {
+            .Text(words) => push_escaped(mut w.out, part.words(words))
+            .Code(words) => push_element(mut w.out, "code dir=\"ltr\"", "code", part.words(words))
+            .Strong(inside) => write_inside(mut w, note, part, "strong", inside)
+            .Emphasis(inside) => write_inside(mut w, note, part, "em", inside)
+            .Strike(inside) => write_inside(mut w, note, part, "del", inside)
+            .Highlight(inside) => write_inside(mut w, note, part, "mark", inside)
+            .Link { form, target, inside } => write_link(mut w, note, part, form, part.words(target), inside)
+            .Image(image) => write_image(mut w, note, part, image, "inline")
+            .Tag(words) => {
+                w.out.push("<span class=\"tag\" dir=\"auto\">#")
+                push_escaped(mut w.out, part.words(words))
+                w.out.push("</span>")
+            }
+            .Math { tex, display } => if !push_formula(mut w.out, part.words(tex), if display { .Display } else { .Inline }, w.labels) {
+                push_element(mut w.out, "span class=\"math\" dir=\"ltr\"", "span", part.words(tex))
+            }
+            .FootnoteRef { number, occurrence, .. } => {
+                let id = if occurrence == 0 { "$number" } else { "$number.$occurrence" }
+                w.out.push("<sup class=\"fn\" id=\"${note.mark}fnref.$id\"><a href=\"#${note.mark}fn.$number\">$number</a></sup>")
+            }
+            .BlockId(words) => {
+                w.out.push("<span")
+                push_attribute(mut w.out, "id", block_id(note.mark, part.words(words)))
+                w.out.push("></span>")
+            }
+            .SoftBreak => w.out.push("\n")
+            .HardBreak => w.out.push("<br>\n")
+            .Html(raw) => write_inline_html(mut w, note, part.words(raw))
+        }
+    }
+}
+
+priv fn write_inside(mut w: HtmlWriter, note: PageNote, part: Part, tag: str, inside: Inlines) needs { Nearby } {
+    w.out.push("<$tag>")
+    write_inlines(mut w, note, part, inside)
+    w.out.push("</$tag>")
+}
+
+priv enum LinkWay {
+    Near(str)
+    Away(str)
+    Nowhere
+}
+
+priv fn write_link(mut w: HtmlWriter, note: PageNote, part: Part, form: LinkForm, target: view str, inside: Inlines) needs { Nearby } {
+    let (address, close) = match lead_of(note, form, target) {
+        .Near(address) => (move address, ">")
+        .Away(address) => (move address, if w.form == .Page { " class=\"external\" target=\"_blank\" rel=\"noopener noreferrer\">" } else { ">" })
+        .Nowhere => {
+            w.out.push("<span class=\"unresolved\">")
+            write_inlines(mut w, note, part, inside)
+            w.out.push("</span>")
+            return
+        }
+    }
+    w.out.push("<a")
+    push_attribute(mut w.out, "href", address)
+    w.out.push(close)
+    write_inlines(mut w, note, part, inside)
+    w.out.push("</a>")
+}
+
+priv fn lead_of(note: PageNote, form: LinkForm, target: view str) -> LinkWay needs { Nearby } {
+    if form == .Auto || form == .Markdown && leads_out(target) {
+        if !is_safe_url(target, .Link) { return .Nowhere }
+        return if form == .Auto || target.starts_with("http") { .Away(target.to_owned()) } else { .Near(target.to_owned()) }
+    }
+    let to = split_target(target)
+    if to.note.is_empty() {
+        let .Some(anchor) = to.anchor else { return .Nowhere }
+        let name = if form == .Markdown { unescaped_path(anchor) } else { anchor.to_owned() }
+        if note.anchors.id_named(name) is .Some(id) { return .Near("#$id") }
+        return if note.shown.depth > 0 { near(Nearby.address(note.shown.file.path, to)) } else { .Nowhere }
+    }
+    if form != .Markdown { return near(Nearby.address(note.shown.file.path, to)) }
+    let path = unescaped_path(to.note)
+    let name: view str = if path.ends_with(".md") { path[..path.len() - 3] } else { path }
+    let place = if to.anchor is .Some(anchor) { unescaped_path(anchor) } else { "" }
+    let meant = Target { note: name, anchor: if to.anchor is .Some(_) { .Some(place) } else { .None } }
+    if Nearby.address(note.shown.file.path, meant) is .Some(address) { return .Near(local_url(address)) }
+    if path.ends_with(".md") || !path.contains(".") { return .Nowhere }
+    let address = ""
+    push_path(mut address, target)
+    .Near(local_url(address))
+}
+
+priv fn near(address: Option<str>) -> LinkWay { if address is .Some(to) { .Near(local_url(to)) } else { .Nowhere } }
+
+priv fn write_image(mut w: HtmlWriter, note: PageNote, part: Part, image: Image, class: str) needs { Nearby } {
+    w.out.push("<img")
+    if !class.is_empty() { push_attribute(mut w.out, "class", class) }
+    write_picture(mut w, note, part.words(image.target))
+    push_attribute(mut w.out, "alt", part.words(image.alt))
+    if image.width is .Some(width) { w.out.push(" width=\"$width\"") }
+    if image.height is .Some(height) { w.out.push(" height=\"$height\"") }
+    w.out.push(">")
+}
+
+priv fn write_picture(mut w: HtmlWriter, note: PageNote, target: view str) needs { Nearby } {
+    if leads_out(target) || target.starts_with("data:") {
+        push_attribute(mut w.out, "src", target[..if is_safe_url(target, .Image) { target.len() } else { 0 }])
+        w.out.push(" loading=\"lazy\"")
+        return
+    }
+    let path = unescaped_path(target)
+    let media = std.mime.from_path(path) ?? ""
+    if w.form == .Page && note.options.pictures == .Inside && media.starts_with("image/") {
+        let from: view str = note.shown.file.path
+        let bytes = Nearby.picture(from, path)
+        if bytes is .None { bytes = Nearby.picture(from, target) }
+        if !(bytes is .Some(_)) { leave_out(mut w.showing.left_out, .Picture { address: target.to_owned(), why: .NotFound }) }
+        if bytes is .Some(found) && found.len() > w.showing.spare_pictures { leave_out(mut w.showing.left_out, .Picture { address: target.to_owned(), why: .TooLarge }) }
+        if bytes is .Some(found) && found.len() <= w.showing.spare_pictures {
+            w.showing.spare_pictures -= found.len()
+            w.out.push(" src=\"data:$media;base64,")
+            std.enc.push_base64(mut w.out, found, found.len(), .Standard)
+            w.out.push("\"")
+            return
+        }
+    }
+    let address = Nearby.address(note.shown.file.path, Target { note: path, anchor: .None }) ?? {
+        if w.form == .Page && note.options.pictures == .Beside { leave_out(mut w.showing.left_out, .Picture { address: target.to_owned(), why: .NotFound }) }
+        let own = ""
+        push_path(mut own, path)
+        own
+    }
+    push_attribute(mut w.out, "src", local_url(address))
+}

@@ -1,0 +1,353 @@
+namespace focus.md
+
+pub fn to_standard_markdown(file: NoteFile) -> str needs { Nearby } { export_markdown(file).file }
+
+pub fn export_markdown(file: NoteFile) -> Exported<str> needs { Nearby } {
+    let .Some(shown) = shown_of_file(NoteFile { path: file.path.clone(), text: file.text.clone() }, .None, 0) else { return Exported { file: "", left_out: [] } }
+    let w = StandardWriter { showing: nothing_shown() }
+    let _ = w.showing.begin(shown)
+    let note = standard_note(move shown, "")
+    let c = copier_from(note, 0)
+    let above = Above { cut: .Whole, end: 0 }
+    for item in note.shown.blocks { above = rewrite(mut w, mut c, note, note.shown.note.part(file.text, item.part.to_u64()), item.block, above) }
+    c.copy_to(note, file.text.len())
+    let StandardWriter { showing } = move w
+    let Showing { left_out, .. } = move showing
+    Exported { file: c.out.clone(), left_out: move left_out }
+}
+
+pub struct StandardWriter {
+    priv showing: Showing
+}
+
+pub struct StandardNote {
+    priv shown: Shown
+    priv comments: Vec<Span>
+    priv mark: str
+}
+
+priv fn standard_note(move shown: Shown, move mark: str) -> StandardNote {
+    let comments = shown.note.comments(shown.file.text)
+    StandardNote { shown: move shown, comments: move comments, mark: move mark }
+}
+
+pub struct Copier {
+    priv out: str
+    priv next: u64
+    priv at: u64
+}
+
+priv fn copier_from(note: StandardNote, from: u64) -> Copier {
+    Copier { out: "", next: std.slice.partition_point(note.comments.view_of()) { c => c.end <= from }, at: from }
+}
+
+pub fn Copier.copy_to(mut c: Copier, note: StandardNote, to: u64) {
+    while c.next < note.comments.len() && note.comments[c.next].start < to {
+        let comment = note.comments[c.next]
+        if comment.start > c.at { c.out.push(note.shown.file.text[c.at..comment.start]) }
+        c.at = std.num.max(c.at, comment.end)
+        c.next += 1
+    }
+    if to > c.at {
+        c.out.push(note.shown.file.text[c.at..to])
+        c.at = to
+    }
+}
+
+pub fn Copier.put(mut c: Copier, note: StandardNote, span: Span, words: view str) {
+    c.copy_to(note, span.start)
+    c.out.push(words)
+    c.at = std.num.max(c.at, span.end)
+}
+
+pub fn StandardNote.line_prefix(note: StandardNote, at: u64) -> str {
+    let source: view str = note.shown.file.text
+    let from = line_start(source, at)
+    let next = std.slice.partition_point(note.comments.view_of()) { c => c.end <= from }
+    let out = ""
+    while from < at {
+        let hidden = if next < note.comments.len() { note.comments[next] } else { Span { start: at, end: at } }
+        for c in source[from..std.num.clamp(hidden.start, from, at)].chars() { out.push(if c == '>' { ">" } else if c == '\t' { "\t" } else { " " }) }
+        from = std.num.max(from, hidden.end)
+        next += 1
+    }
+    out
+}
+
+pub fn StandardNote.after(note: StandardNote, from: u64, is_passed: u8 -> bool) -> u64 {
+    let source: view str = note.shown.file.text
+    let at = source.skip_bytes(from) { b => is_passed(b) }
+    let next = std.slice.partition_point(note.comments.view_of()) { c => c.end <= at }
+    while next < note.comments.len() && note.comments[next].start <= at {
+        at = source.skip_bytes(note.comments[next].end) { b => is_passed(b) }
+        next += 1
+    }
+    at
+}
+
+priv fn with_prefix(text: view str, prefix: view str) -> str {
+    if prefix.is_empty() { return text.to_owned() }
+    let out = ""
+    let blank = trimmed_end(prefix)
+    let at: u64 = 0
+    while true {
+        let end = text.find_byte_in(at, text.len(), '\n')
+        out.push(text[at..end])
+        if end == text.len() { return out }
+        at = end + 1
+        out.push("\n")
+        out.push(if at == text.len() || text.byte(at) == '\n' { blank } else { prefix })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Cut {
+    Whole
+    Line
+    Shown
+}
+
+pub fn Copier.part_from(mut c: Copier, note: StandardNote, end: u64, start: u64, cut: Cut) {
+    let source: view str = note.shown.file.text
+    let line = line_start(source, start)
+    let below = source.find_byte_in(end, source.len(), '\n')
+    if below + 1 != line { return }
+    if cut == .Shown {
+        c.put(note, Span { start: line, end: line }, "${trimmed_end(note.line_prefix(start))}\n")
+        return
+    }
+    let at = if source.byte(below - 1) == '\r' { below - 1 } else { below }
+    let has_break = source.matches_at(at - 1, "\\") || source.matches_at(at - 2, "  ")
+    if !has_break { c.put(note, Span { start: at, end: at }, "  ") }
+}
+
+@derive(Copy)
+priv struct Above { priv cut: Cut, priv end: u64 }
+
+priv fn rewrite(mut w: StandardWriter, mut c: Copier, note: StandardNote, part: Part, block: Block, above: Above) -> Above needs { Nearby } {
+    let span = part.span(block.place)
+    let shown: Option<str> = match block.kind {
+        .Embed(target) => .Some(shown_words(mut w, note, part.words(target)))
+        .Directive { kind: .Include, text } => included_words(mut w, note, part.words(text))
+        _ => .None
+    }
+    let cut: Cut = if shown is .Some(_) { .Shown } else if block.kind is .Paragraph(_) | .Image { .. } { .Line } else { .Whole }
+    if above.cut != .Whole && cut != .Whole { c.part_from(note, above.end, span.start, if above.cut == cut { cut } else { .Shown }) }
+    if shown is .Some(words) { c.put(note, span, with_prefix(words, note.line_prefix(span.start))) }
+    match block.kind {
+        .Heading { words, .. } | .Paragraph(words) | .Details { summary: words, .. } => rewrite_words(mut c, note, part, words, .Text)
+        .Cell { words, .. } => rewrite_words(mut c, note, part, words, .Cell)
+        .Callout { family, marker, title, inside, .. } => {
+            rewrite_callout(mut c, note, part, part.words(family), part.span(marker), title, part.blocks(inside))
+        }
+        .Footnote { label, .. } => c.mark_label(note, part.span(source_place(label) ?? block.place))
+        .Image { image, .. } => rewrite_image(mut c, note, part, span, image, .Text)
+        .List { .. } | .Item { .. } | .Quote(_) | .Code { .. } | .Math(_) | .Table(_) | .Row(_) | .Rule | .Html(_) | .Tabs { .. } | .Tab { .. } | .Directive { .. } | .Embed(_) => {}
+    }
+    if inside_of(block) is .Some(inside) {
+        let last = Above { cut: .Whole, end: 0 }
+        for held in part.blocks(inside) { last = rewrite(mut w, mut c, note, part, held, last) }
+    }
+    Above { cut, end: span.end }
+}
+
+priv fn source_place(words: Words) -> Option<Place> { if words is .Source(at) { .Some(at) } else { .None } }
+
+pub fn Copier.mark_label(mut c: Copier, note: StandardNote, label: Span) {
+    if note.mark.is_empty() { return }
+    c.copy_to(note, label.end)
+    c.out.push(note.mark)
+}
+
+priv fn rewrite_words(mut c: Copier, note: StandardNote, part: Part, list: Inlines, around: Around) needs { Nearby } {
+    let source: view str = note.shown.file.text
+    for inline in part.inlines(list) {
+        let span = part.span(inline.place)
+        match inline.kind {
+            .Strong(inside) if around == .Title => {
+                c.put(note, Span { start: span.start, end: span.start + 2 }, "")
+                rewrite_words(mut c, note, part, inside, around)
+                c.put(note, Span { start: span.end - 2, end: span.end }, "")
+            }
+            .Strong(inside) | .Emphasis(inside) | .Strike(inside) => rewrite_words(mut c, note, part, inside, around)
+            .Highlight(inside) => {
+                let has_marks = source.matches_at(span.start, "==") && span.len() > 4
+                if has_marks { c.put(note, Span { start: span.start, end: span.start + 2 }, "<mark>") }
+                rewrite_words(mut c, note, part, inside, around)
+                if has_marks { c.put(note, Span { start: span.end - 2, end: span.end }, "</mark>") }
+            }
+            .Link { form: .Wiki, target, inside } | .Link { form: .Embed, target, inside } => {
+                let to = Nearby.address(note.shown.file.path, split_target(part.words(target)))
+                let way = if to is .Some(address) { "](${encoded_target(address, around)})" } else { "" }
+                if to is .Some(_) { c.put(note, Span { start: span.start, end: span.start }, "[") }
+                if marked_words(source, part, inside) is .Some(words) {
+                    c.put(note, Span { start: span.start, end: words.start }, "")
+                    rewrite_words(mut c, note, part, inside, around)
+                    c.put(note, Span { start: words.end, end: span.end }, way)
+                } else {
+                    let label = ""
+                    part.push_plain(inside, mut label)
+                    label = escaped_words(label, around)
+                    label.push(way)
+                    c.put(note, span, label)
+                }
+            }
+            .Link { form: .Markdown, target, inside } => {
+                rewrite_words(mut c, note, part, inside, around)
+                let to = new_address(note.shown.file.path, part.words(target))
+                if source_place(target) is .Some(at) {
+                    if to is .Some(address) { c.put(note, part.span(at), encoded_target(address, around)) }
+                } else if (to is .Some(_) || !note.mark.is_empty()) && last_place(part, inside) is .Some(last) {
+                    c.put(note, Span { start: part.span(last).end, end: span.end }, "](${encoded_target(to ?? part.words(target).to_owned(), around)})")
+                }
+            }
+            .Image(image) => rewrite_image(mut c, note, part, span, image, around)
+            .FootnoteRef { label, .. } => if source_place(label) is .Some(at) { c.mark_label(note, part.span(at)) }
+            .BlockId(_) => {
+                let from = source.rskip_bytes(span.start) { b => is_space_or_tab(b) }
+                c.put(note, Span { start: std.num.max(from, c.at), end: span.end }, "")
+            }
+            .HardBreak => if source.byte(span.start) is '\n' | '\r' { c.put(note, Span { start: span.start, end: span.start }, "  ") }
+            .Text(_) | .Code(_) | .Link { .. } | .Tag(_) | .Math { .. } | .SoftBreak | .Html(_) => {}
+        }
+    }
+}
+
+priv fn last_place(part: Part, list: Inlines) -> Option<Place> {
+    let inlines = part.inlines(list)
+    if inlines.is_empty() { .None } else { .Some(inlines[inlines.len() - 1].place) }
+}
+
+priv fn words_start(source: view str, part: Part, list: Inlines) -> Option<u64> {
+    let inlines = part.inlines(list)
+    if inlines.is_empty() { return .None }
+    let start = part.span(inlines[0].place).start
+    .Some(if start > 0 && source.byte(start - 1) == '\\' { start - 1 } else { start })
+}
+
+priv fn marked_words(source: view str, part: Part, inside: Inlines) -> Option<Span> {
+    let inlines = part.inlines(inside)
+    if inlines.all({ inline => inline.kind is .Text(_) }) { return .None }
+    let words = Span { start: words_start(source, part, inside)?, end: part.span(inlines[inlines.len() - 1].place).end }
+    let text: view str = source[words.start..words.end]
+    if text.contains("[") || text.contains("]") { .None } else { .Some(words) }
+}
+
+priv fn new_address(from: view str, target: view str) -> Option<str> needs { Nearby } {
+    if leads_out(target.to_owned()) || target.starts_with("data:") || target.starts_with("#") { return .None }
+    let to = split_target(target)
+    let path = unescaped_path(to.note.to_owned())
+    let name: view str = if path.ends_with(".md") { path[..path.len() - 3] } else { path }
+    let address = Nearby.address(from, Target { note: name, anchor: .None })?
+    let start: u64 = if path.starts_with("./") { 2 } else { 0 }
+    if unescaped_path(address) == path[start..] { return .None }
+    if to.anchor is .Some(anchor) { address.push("#$anchor") }
+    .Some(address)
+}
+
+priv fn rewrite_image(mut c: Copier, note: StandardNote, part: Part, span: Span, image: Image, around: Around) needs { Nearby } {
+    let target = part.words(image.target)
+    if !note.shown.file.text.matches_at(span.start, "![[") {
+        if source_place(image.target) is .Some(at) && new_address(note.shown.file.path, target) is .Some(address) { c.put(note, part.span(at), encoded_target(address, around)) }
+        return
+    }
+    let address = Nearby.address(note.shown.file.path, split_target(target)) ?? target.to_owned()
+    c.put(note, span, "![${escaped_words(part.words(image.alt).to_owned(), around)}](${encoded_target(address, around)})")
+}
+
+priv fn rewrite_callout(mut c: Copier, note: StandardNote, part: Part, kind: view str, marker: Span, title: Inlines, inside: [Block]) needs { Nearby } {
+    let from = if title.is_empty() { marker.end } else { note.after(marker.end, { b => is_space_or_tab(b) }) }
+    c.put(note, Span { start: marker.start, end: from }, "**")
+    if last_place(part, title) is .Some(last) {
+        rewrite_words(mut c, note, part, title, .Title)
+        let end = part.span(last).end
+        c.copy_to(note, end)
+    } else {
+        c.out.push(callout_kind(kind.to_owned()).label)
+    }
+    c.out.push("**")
+    if inside.is_empty() { return }
+    let source: view str = note.shown.file.text
+    let start = part.span(inside[0].place).start
+    let under = line_start(source, start)
+    let first = std.num.min(start, note.after(under, { b => b is ' ' | '\t' | '>' }))
+    if source.find_byte_in(c.at, source.len(), '\n') + 1 != under { return }
+    let prefix = note.line_prefix(marker.start)
+    c.put(note, Span { start: c.at, end: under }, "\n${trimmed_end(prefix)}\n")
+    let own = note.line_prefix(first)
+    if quotes_in(own) < quotes_in(prefix) || own.len() >= prefix.len() + CODE_INDENT { c.put(note, Span { start: under, end: first }, prefix) }
+    if part.starts_with_text(inside[0]) && block_mark(source, first) is .Some(mark) { c.put(note, Span { start: mark, end: mark }, "\\") }
+}
+
+priv const CODE_INDENT: u64 = 4
+
+pub fn Part.starts_with_text(part: Part, block: Block) -> bool {
+    let .Paragraph(words) = block.kind else { return false }
+    let inlines = part.inlines(words)
+    !inlines.is_empty() && inlines[0].kind is .Text(_)
+}
+
+priv fn quotes_in(prefix: view str) -> u64 {
+    let quotes: u64 = 0
+    for c in prefix.chars() { if c == '>' { quotes += 1 } }
+    quotes
+}
+
+priv fn shown_words(mut w: StandardWriter, note: StandardNote, target: view str) -> str needs { Nearby } {
+    let to = split_target(target)
+    let from: view str = note.shown.file.path
+    if w.showing.inside(note.shown.depth, target, Nearby.note(from, to.note), to.anchor) is .Some(shown) { return standard_piece(mut w, move shown) }
+    let name = escaped_words(to.note.to_owned(), .Text)
+    if Nearby.address(from, to) is .Some(address) { "[$name](${encoded_target(address, .Text)})" } else { name }
+}
+
+priv fn included_words(mut w: StandardWriter, note: StandardNote, path: view str) -> Option<str> needs { Nearby } {
+    let shown = w.showing.inside(note.shown.depth, path, Nearby.included(note.shown.file.path, path), .None)?
+    .Some(standard_piece(mut w, move shown))
+}
+
+priv fn standard_piece(mut w: StandardWriter, move shown: Shown) -> str needs { Nearby } {
+    let number = w.showing.begin(shown)
+    let inner = standard_note(move shown, "-$number")
+    let used: Vec<bool> = [false for _ in inner.shown.note.footnotes()]
+    let out = ""
+    for item in inner.shown.blocks {
+        let part = inner.shown.note.part(inner.shown.file.text, item.part.to_u64())
+        if item.block.kind is .Footnote { .. } { continue }
+        mark_footnotes(part, [item.block], mut used)
+        push_standard_block(mut w, inner, part, item.block, mut out)
+    }
+    let last: u32 = 0
+    for id in inner.shown.note.footnotes() {
+        let part = inner.shown.note.part(inner.shown.file.text, id.part.to_u64())
+        let .Footnote { number, inside, .. } = part.block(id).kind else { continue }
+        if number == last || !used[number.to_u64() - 1] { continue }
+        last = number
+        mark_footnotes(part, part.blocks(inside), mut used)
+        push_standard_block(mut w, inner, part, part.block(id), mut out)
+    }
+    w.showing.leave()
+    out
+}
+
+priv fn push_standard_block(mut w: StandardWriter, note: StandardNote, part: Part, block: Block, mut out: str) needs { Nearby } {
+    let span = part.span(block.place)
+    let source: view str = note.shown.file.text
+    let start = line_start(source, span.start)
+    let from = if is_blank(source[start..span.start]) { start } else { span.start }
+    let c = copier_from(note, from)
+    let _ = rewrite(mut w, mut c, note, part, block, Above { cut: .Whole, end: 0 })
+    c.copy_to(note, span.end)
+    let words = trimmed_end(c.out)
+    if words.is_empty() { return }
+    if !out.is_empty() { out.push("\n\n") }
+    let depth = from - start
+    let at: u64 = 0
+    while at < words.len() {
+        let end = std.num.min(words.find_byte_in(at, words.len(), '\n') + 1, words.len())
+        let bare = if at == 0 { 0 } else { std.num.min(words.skip_bytes(at) { b => b is ' ' | '\t' | '>' }, at + depth) }
+        out.push(words[bare..end])
+        at = end
+    }
+}

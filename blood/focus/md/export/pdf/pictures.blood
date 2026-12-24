@@ -1,0 +1,145 @@
+namespace focus.md
+
+priv const LARGEST_PICTURE: u64 = 67_108_864
+
+priv const SVG_SCALE: f32 = 3.0
+priv const MOST_SVG_PIXELS: f32 = 12_000_000.0
+
+priv const POINTS_OF_PIXEL: f32 = 0.75
+
+pub fn PdfWriter.picture_box(mut w: PdfWriter, note: PageNote, part: Part, image: Image, most: f32) -> Option<HeldBox> needs { Nearby } {
+    let number = w.picture(note, part.words(image.target))?
+    let picture: view PagePicture = w.book.pictures[number.to_u64()]
+    let (width, height) = picture.shown_size()
+    let (own_width, own_height) = match (image.width, image.height) {
+        (.Some(across), .Some(down)) => (across.to_f32() * POINTS_OF_PIXEL, down.to_f32() * POINTS_OF_PIXEL)
+        (.Some(across), .None) => (across.to_f32() * POINTS_OF_PIXEL, across.to_f32() * POINTS_OF_PIXEL * height / width)
+        (.None, .Some(down)) => (down.to_f32() * POINTS_OF_PIXEL * width / height, down.to_f32() * POINTS_OF_PIXEL)
+        (.None, .None) => (width * POINTS_OF_PIXEL, height * POINTS_OF_PIXEL)
+    }
+    let (across, down) = (std.f32.max(own_width, 1.0), std.f32.max(own_height, 1.0))
+    let scale = std.f32.min(std.f32.min(most / across, A4.text_height() * 0.9 / down), 1.0)
+    .Some(HeldBox { width: across * scale, above: down * scale, below: 0.0, picture: number })
+}
+
+pub fn PdfWriter.picture(mut w: PdfWriter, note: PageNote, target: view str) -> Option<u32> needs { Nearby } {
+    let from: view str = note.shown.file.path
+    let name = "$from\n$target"
+    for (known, number) in w.loaded { if known == name { return number } }
+    let read: Option<PagePicture> = .None
+    let why: PictureFault = if leads_out(target) { .Elsewhere } else { .NotFound }
+    let bytes: Option<Vec<u8>> = if target.starts_with("data:") { bytes_of_data(target) } else if why == .Elsewhere { .None } else {
+        let found = Nearby.picture(from, unescaped_path(target))
+        if found is .None { found = Nearby.picture(from, target) }
+        found
+    }
+    if bytes is .Some(found) {
+        let is_small = found.len() <= std.num.min(LARGEST_PICTURE, w.showing.spare_pictures)
+        why = if is_small { .Unreadable } else { .TooLarge }
+        if is_small {
+            w.showing.spare_pictures -= found.len()
+            read = page_picture(mut w.book, found)
+        }
+    }
+    if read is .None { leave_out(mut w.showing.left_out, .Picture { address: address_shown(target), why }) }
+    let number: Option<u32> = if read is .Some(_) { .Some(w.book.pictures.len().to_u32()) } else { .None }
+    if read is .Some(picture) { w.book.pictures.push(move picture) }
+    w.loaded.push((move name, number))
+    number
+}
+
+priv fn bytes_of_data(address: view str) -> Option<Vec<u8>> {
+    let comma = address.find_byte_in(0, address.len(), ',')
+    let head = small(address[..comma])
+    if comma == address.len() || !head.starts_with("data:image/") { return .None }
+    let body: view str = address[comma + 1..]
+    if head.ends_with(";base64") { .Some(std.enc.base64_decode_vec(trimmed(body), .Standard) ?? []) } else { .Some(std.slice.to_vec(unescaped_path(body))) }
+}
+
+priv const UPRIGHT: u8 = 1
+
+priv fn page_picture(mut book: Book, bytes: Vec<u8>) -> Option<PagePicture> {
+    let nothing: Option<PagePicture> = .None
+    if looks_like_svg(bytes) { return drawn_svg(if has_words(bytes) { with_words(bytes, mut book) } else { bytes.clone() }) ?? nothing }
+    let header = image.probe(bytes, image.Caps {})?
+    if header.w == 0 || header.h == 0 { return .None }
+    if header.format == .Jpeg && header.channels is 1 | 3 {
+        return .Some(PagePicture { width: header.w, height: header.h, turn: turn_of(bytes), pixels: .Jpeg { bytes: bytes.clone(), channels: header.channels } })
+    }
+    decoded_picture(bytes) ?? nothing
+}
+
+pub fn PagePicture.shown_size(p: PagePicture) -> (f32, f32) {
+    let (width, height) = (p.width.to_f32() / p.scale, p.height.to_f32() / p.scale)
+    if p.turn >= 5 { (height, width) } else { (width, height) }
+}
+
+priv fn looks_like_svg(bytes: [u8]) -> bool {
+    let at = std.num.min(bytes.len(), 3)
+    if at < 3 || bytes[..3] != [0xefu8, 0xbb, 0xbf] { at = 0 }
+    while at < bytes.len() && is_space_byte(bytes[at]) { at += 1 }
+    if at >= bytes.len() || bytes[at] != '<' { return false }
+    let end = std.num.min(bytes.len(), at + 2_048)
+    std.bytes.find(bytes, at, end, "<svg") < end
+}
+
+priv fn drawn_svg(bytes: [u8]) -> Option<PagePicture> fails { svg.Error } {
+    let own = svg.probe_svg_viewport(bytes, 0, 0)?
+    let (width, height) = (own.width.to_f32(), own.height.to_f32())
+    let scale = std.f32.min(SVG_SCALE, std.f32.sqrt(MOST_SVG_PIXELS / std.f32.max(width * height, 1.0)))
+    let read = svg.render(bytes, std.num.max((width * scale).to_u64(), 1), std.num.max((height * scale).to_u64(), 1))?
+    .Some(PagePicture { width: read.width.to_u32(), height: read.height.to_u32(), scale, turn: UPRIGHT, pixels: packed_pixels(read.pixels) })
+}
+
+priv fn decoded_picture(bytes: [u8]) -> Option<PagePicture> fails { image.Error } {
+    let read = image.decode(bytes, image.Caps {})?
+    .Some(PagePicture { width: read.w, height: read.h, turn: UPRIGHT, pixels: packed_pixels(read.pixels) })
+}
+
+priv fn packed_pixels(pixels: [u8]) -> PicturePixels {
+    let count = pixels.len() / 4
+    let colors: Vec<u8> = Vec.with_capacity(count * 3)
+    let opacity: Vec<u8> = Vec.with_capacity(count)
+    let is_opaque = true
+    for i in 0..count {
+        colors.push_bytes(pixels[i * 4..i * 4 + 3])
+        opacity.push(pixels[i * 4 + 3])
+        if pixels[i * 4 + 3] != 255 { is_opaque = false }
+    }
+    .Packed {
+        colors: std.compress.deflate.deflate_zlib_level(colors, 6)
+        opacity: if is_opaque { .None } else { .Some(std.compress.deflate.deflate_zlib_level(opacity, 6)) }
+    }
+}
+
+priv fn turn_of(bytes: [u8]) -> u8 {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 0xff && bytes[at + 1] != 0xda {
+        let end = at + 2 + u16_at(bytes, at + 2)
+        if bytes[at + 1] == 0xe1 && tag_is(bytes, at + 4, "Exif") { return turn_in(bytes[at + 10..std.num.min(std.num.max(end, at + 10), bytes.len())]) }
+        at = end
+    }
+    UPRIGHT
+}
+
+@derive(Copy, Eq)
+priv enum ByteOrder { Little, Big }
+
+priv fn number_in(data: [u8], at: u64, order: ByteOrder) -> u64 {
+    let number = u16_at(data, at)
+    if order == .Big { number } else { number >> 8 | (number & 0xff) << 8 }
+}
+
+priv fn turn_in(data: [u8]) -> u8 {
+    let order: ByteOrder = if data.len() > 0 && data[0] == 'I' { .Little } else { .Big }
+    let (first, second) = (number_in(data, 4, order), number_in(data, 6, order))
+    let start = if order == .Little { second << 16 | first } else { first << 16 | second }
+    for i in 0..number_in(data, start, order) {
+        let entry = start + 2 + i * 12
+        if entry >= data.len() { break }
+        if number_in(data, entry, order) != 0x112 { continue }
+        let turn = number_in(data, entry + 8, order)
+        return if turn >= 1 && turn <= 8 { turn.to_u8() } else { UPRIGHT }
+    }
+    UPRIGHT
+}

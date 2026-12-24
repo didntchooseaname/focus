@@ -1,0 +1,172 @@
+namespace focus.md
+
+priv fn mark_end(text: str, from: u64, name: str) -> Option<u64> {
+    if !text.matches_at(from, name) { return .None }
+    let end = space_end(text, from + name.len())
+    if text.matches_at(end, "}}") { .Some(end + 2) } else { .None }
+}
+
+priv fn path_of_line(line: str) -> Option<Span> {
+    let from = mark_end(line, 0, "{{#ref")?
+    let close = line.rfind("{{#endref") catch { NotFound { .. } => return .None }
+    if close < from || mark_end(line, close, "{{#endref") != .Some(line.len()) { return .None }
+    .Some(trimmed_span(line, Span { start: from, end: close }))
+}
+
+priv fn trimmed_span(text: str, span: Span) -> Span {
+    let from = span.start + lead(text[span.start..span.end])
+    Span { start: from, end: std.num.max(from, span.start + tail(text[span.start..span.end])) }
+}
+
+@derive(Copy)
+priv struct BookLine { priv span: Span, priv kind: BookLine.Kind }
+
+@derive(Copy)
+priv enum BookLine.Kind {
+    Text
+    Path(Span)
+    Directive(DirectiveLine)
+}
+
+priv fn book_lines(text: str, paragraph: Span) -> Vec<BookLine> {
+    let lines: Vec<BookLine> = []
+    let at = paragraph.start
+    while true {
+        let end = text.find_byte_in(at, paragraph.end, '\n')
+        let from = at + if lines.is_empty() { lead(text[at..end]) } else { bare(text[at..end]) }
+        let span = Span { start: std.num.min(from, end), end: std.num.max(from, at + tail(text[at..end])) }
+        let line: view str = text[span.start..span.end]
+        let kind: BookLine.Kind = if path_of_line(line) is .Some(path) {
+            .Path(path.down(span.start))
+        } else if directive_line(line) is .Some(found) {
+            .Directive(DirectiveLine { name: found.name.down(span.start), args: found.args.down(span.start) })
+        } else {
+            .Text
+        }
+        lines.push(BookLine { span, kind })
+        if end == paragraph.end { return lines }
+        at = end + 1
+    }
+    lines
+}
+
+pub fn Span.down(s: Span, by: u64) -> Span { Span { start: s.start + by, end: s.end + by } }
+
+priv fn line_ends(text: str, lines: Vec<BookLine>) -> Vec<Option<u64>> {
+    let ends: Vec<Option<u64>> = [.None for _ in lines]
+    let end_ref: Option<u64> = .None
+    let end_file: Option<u64> = .None
+    for back in 1..=lines.len() {
+        let i = lines.len() - back
+        let .Directive(found) = lines[i].kind else { continue }
+        if !found.args.is_empty() { continue }
+        match text[found.name.start..found.name.end] {
+            "ref" => ends[i] = end_ref
+            "file" => ends[i] = end_file
+            "endref" => end_ref = .Some(i)
+            "endfile" => end_file = .Some(i)
+            _ => {}
+        }
+    }
+    ends
+}
+
+pub fn Builder.add_directives(mut b: Builder, text: view str, from: u64, paragraph: Span) -> bool {
+    let lines = book_lines(text, paragraph)
+    if lines.all({ l => l.kind is .Text }) { return false }
+    b.inlines.truncate(from)
+    let ends = line_ends(text, lines)
+    let text_from: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let last = i
+        let found: Option<(Directive, Words)> = match lines[i].kind {
+            .Text => .None
+            .Path(path) => .Some((.Ref, .Source(place(path.start, path.end))))
+            .Directive(line) => {
+                last = ends[i] ?? i
+                let words: Words = if last > i { b.joined(text, lines, i + 1, last) } else { .Source(place(line.args.start, line.args.end)) }
+                .Some((match text[line.name.start..line.name.end] {
+                    "ref" if last > i => .Ref
+                    "include" => .Include
+                    _ => .Other(.Source(place(line.name.start, line.name.end)))
+                }, words))
+            }
+        }
+        if found is .Some((kind, words)) {
+            b.read_lines(text, lines, text_from, i)
+            b.add_block(place(lines[i].span.start, lines[last].span.end), .Directive { kind, text: words })
+            text_from = last + 1
+        }
+        i = last + 1
+    }
+    b.read_lines(text, lines, text_from, lines.len())
+    true
+}
+
+priv fn Builder.joined(mut b: Builder, text: view str, lines: Vec<BookLine>, from: u64, to: u64) -> Words {
+    let first: Option<Span> = .None
+    let out = ""
+    for line in lines[from..to] {
+        if line.span.is_empty() { continue }
+        if first is .Some(_) { out.push(" ") } else { first = .Some(line.span) }
+        out.push(text[line.span.start..line.span.end])
+    }
+    let only = first ?? Span { start: lines[to].span.start, end: lines[to].span.start }
+    if out.len() == only.len() { .Source(place(only.start, only.end)) } else { b.store.keep(move out) }
+}
+
+priv fn Builder.read_lines(mut b: Builder, text: view str, lines: Vec<BookLine>, from: u64, to: u64) {
+    if from >= to { return }
+    let origin = Origin { pieces: [] }
+    let out = ""
+    for line in lines[from..to] {
+        if !out.is_empty() { out.push("\n") }
+        origin.push(out.len(), line.span.start, true)
+        out.push(text[line.span.start..line.span.end])
+    }
+    b.read_inside(out, move origin)
+}
+
+pub fn Builder.link_refs(mut b: Builder, text: view str, from: u64) {
+    b.spare.clear()
+    for i in from..b.inlines.len() {
+        let inline = b.inlines[i]
+        if source_text(inline) is .Some(at) { b.split_refs(text, at.span()) } else { b.spare.push(inline) }
+    }
+    b.take_spare(from)
+}
+
+priv fn Builder.split_refs(mut b: Builder, text: view str, whole: Span) {
+    let within: view str = text[..whole.end]
+    let kept = whole.start
+    let at = whole.start
+    while text.find_sub_in(at, whole.end, "{{#ref") is .Some(open) {
+        at = open + 1
+        let .Some(from) = mark_end(within, open, "{{#ref") else { continue }
+        let close = from
+        let end: Option<u64> = .None
+        while text.find_sub_in(close, whole.end, "{{#endref") is .Some(mark) {
+            close = mark
+            end = mark_end(within, mark, "{{#endref")
+            if end is .Some(_) { break }
+            close += 1
+        }
+        let .Some(after) = end else { break }
+        if open > kept { b.spare.push(text_at(place(kept, open))) }
+        let path = trimmed_span(text, Span { start: from, end: close })
+        let target: Words = .Source(place(path.start, path.end))
+        let inside = b.store.one_text(note_name(text, path))
+        b.spare.push(Inline { place: place(open, after), kind: .Link { form: .Markdown, target, inside } })
+        kept = after
+        at = after
+    }
+    if kept < whole.end { b.spare.push(text_at(place(kept, whole.end))) }
+}
+
+priv fn note_name(text: str, path: Span) -> Place {
+    let end = text.find_byte_in(path.start, path.end, '#')
+    let from = std.num.max(text.rskip_bytes(end) { b => b != '/' }, path.start)
+    while end >= from + 3 && text.matches_at(end - 3, ".md") { end -= 3 }
+    place(from, end)
+}

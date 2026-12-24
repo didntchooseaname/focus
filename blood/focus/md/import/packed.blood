@@ -1,0 +1,170 @@
+namespace focus.md
+
+priv const PACKED_OPTIONS: zip.Options = zip.Options {
+    max_entries: 4 * MOST_FILES, max_archive_bytes: MOST_IN_ALL, max_entry_bytes: MOST_IN_ALL, max_inflated_bytes: MOST_IN_ALL, max_inflate_bytes: MOST_IN_ALL
+}
+
+@derive(Default)
+pub struct Unpacking {
+    priv archives: Vec<zip.Archive> = []
+    priv files: Vec<ArrivingFile> = []
+    priv refused: Vec<Refused> = []
+    priv seen: u64 = 0
+    priv bytes: u64 = 0
+}
+
+priv fn unpacked(stem: view str, bytes: Vec<u8>) -> Arrival needs { std.sys.Random } fails { ArrivalError } {
+    let outer = Unpacking {}
+    outer.add(archive_of(bytes)?)?
+    let is_of_archives = !outer.files.is_empty() && outer.files.all { file => is_archive_name(file.place) }
+    if is_of_archives {
+        let inner = Unpacking {}
+        for file in outer.files {
+            let packed = (try outer.archives[0].bytes_at(file.packed.entry, PACKED_OPTIONS)).ok() ?? []
+            let found = try archive_of(packed)
+            match move found {
+                .Ok(archive) => { inner.add(archive)? }
+                .Err(_) => { inner.refused.push(Refused { path: file.place.clone(), why: .Damaged }) }
+            }
+        }
+        if inner.is_from_notion() { return notion_arrival(stem, inner)? }
+    }
+    outer.arrival(stem, .Archive)?
+}
+
+pub fn Unpacking.arrival(move u: Unpacking, stem: view str, kind: ArrivalKind) -> Arrival needs { std.sys.Random } fails { ArrivalError } {
+    if u.is_from_notion() { return notion_arrival(stem, u)? }
+    let only = if kind == .Archive { common_folder(u.files) } else { "" }
+    if !only.is_empty() { for file in mut u.files { file.place = file.place[only.len() + 1..].clone() } }
+    let places = Places.of(u.files)?
+    for file in mut u.files { file.place = places.take(file.place) }
+    let Unpacking { archives, files, refused, .. } = move u
+    Arrival { kind, name: if only.is_empty() { folder_name(stem) } else { move only }, files, refused, archives }
+}
+
+priv fn common_folder(files: Vec<ArrivingFile>) -> str {
+    if files.is_empty() { return "" }
+    let first = files[0].place
+    let end = first.find_byte_in(0, first.len(), '/')
+    if end == first.len() { return "" }
+    let start = first[..end + 1].clone()
+    if files.all({ file => file.place.starts_with(start) }) { first[..end].clone() } else { "" }
+}
+
+pub fn Unpacking.is_from_notion(u: Unpacking) -> bool {
+    u.files.any { file => notion_id(file.place) is .Some(_) && std.text.lower(parted_name(file.place).1) is ".md" | ".html" | ".htm" | ".csv" }
+}
+
+priv fn folder_name(stem: view str) -> str { if stem.is_empty() || stem.starts_with(".") { "Import" } else { stem.to_owned() } }
+
+priv fn is_archive_name(place: str) -> bool { parted_name(place).1.eq_ignore_ascii_case(".zip") }
+
+priv fn archive_of(bytes: Vec<u8>) -> zip.Archive fails { ArrivalError } {
+    zip.Archive.from_bytes_with(bytes, PACKED_OPTIONS) catch {
+        zip.Error.TooManyEntries { .. } => fail ArrivalError.TooManyFiles
+        zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } => fail ArrivalError.TooLarge
+        why => fail ArrivalError.Archive(why)
+    }
+}
+
+pub fn Unpacking.add(mut u: Unpacking, move archive: zip.Archive) fails { ArrivalError } {
+    for i in 0..archive.entries().len() {
+        let entry = archive.entries()[i]
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") { continue }
+        let archives = u.archives.len()
+        match place_or_refusal(entry) {
+            .Ok(place) => u.take(place, entry.uncompressed_size, archives, i)?
+            .Err(why) => u.refuse(entry.path, why)?
+        }
+    }
+    u.archives.push(move archive)
+}
+
+pub fn Unpacking.take(mut u: Unpacking, place: str, size: u64, archive: u64, entry: u64) fails { ArrivalError } {
+    u.count()?
+    u.bytes = std.u64.saturating_add(u.bytes, size)
+    if u.bytes > MOST_IN_ALL { fail ArrivalError.TooLarge }
+    let kind: ArrivingKind = if parted_name(place).1.eq_ignore_ascii_case(".md") { .Note } else { .Other }
+    u.files.push(ArrivingFile { place: place.clone(), kind, size, packed: PackedPlace { archive, entry, name: place.clone() } })
+}
+
+pub fn Unpacking.refuse(mut u: Unpacking, path: str, why: RefusedWhy) fails { ArrivalError } {
+    u.count()?
+    u.refused.push(Refused { path: path.clone(), why })
+}
+
+pub fn Unpacking.count(mut u: Unpacking) fails { ArrivalError } {
+    u.seen += 1
+    if u.seen > MOST_FILES { fail ArrivalError.TooManyFiles }
+}
+
+priv fn place_or_refusal(entry: zip.Entry) -> Result<str, RefusedWhy> {
+    let kind = if entry.version_made_by >> 8 is 3 | 19 { (entry.external_attrs >> 16) & 0o170000 } else { 0 }
+    if kind == 0o120000 { return .Err(.Link) }
+    if kind != 0 && kind != 0o100000 { return .Err(.Special) }
+    let place = place_inside(entry.path) ?? return .Err(.Outside)
+    let folders: u64 = 0
+    for name in place.split("/") {
+        if is_hidden_name(name) { return .Err(.Hidden) }
+        if name.len() > MOST_NAME_BYTES { return .Err(.NameTooLong) }
+        folders += 1
+    }
+    if folders > MOST_FOLDERS { return .Err(.TooDeep) }
+    if entry.uncompressed_size > MOST_FILE_BYTES && !is_archive_name(place) { return .Err(.TooLarge) }
+    .Ok(place)
+}
+
+priv fn is_hidden_name(name: str) -> bool { name.starts_with(".") || name == "__MACOSX" }
+
+priv fn place_inside(path: str) -> Option<str> {
+    let text = path.replace("\\", "/")
+    if text.starts_with("/") || (std.path.host_flavor() == .Windows && text.contains(":")) { return .None }
+    let place = ""
+    for name in text.split("/") {
+        if name.is_empty() || name == "." { continue }
+        let is_drive = place.is_empty() && name.len() == 2 && name.ends_with(":") && std.text.is_ascii_alpha(name.byte(0))
+        if name == ".." || is_drive { return .None }
+        if !place.is_empty() { place.push("/") }
+        place.push(name)
+    }
+    if place.is_empty() { .None } else { .Some(place) }
+}
+
+pub struct Places {
+    priv next: std.SecureMap<str, u64>
+}
+
+pub fn Places.of(files: Vec<ArrivingFile>) -> Places needs { std.sys.Random } fails { ArrivalError } {
+    let places = Places { next: unread(try std.SecureMap.new())? }
+    let last = ""
+    for file in files {
+        let end = file.place.rskip_bytes(file.place.len()) { b => b != '/' }.saturating_sub(1)
+        if last == file.place[..end] { continue }
+        last = file.place[..end].clone()
+        let at: u64 = 0
+        while at < last.len() {
+            at = last.find_byte_in(at, last.len(), '/')
+            let _ = places.next.insert(std.text.lower(last[..at]), 1)
+            at += 1
+        }
+    }
+    places
+}
+
+pub fn Places.take(mut p: Places, place: str) -> str {
+    let key = std.text.lower(place)
+    let number = p.next.get_cloned(key) ?? {
+        let _ = p.next.insert(move key, 1)
+        return place.clone()
+    }
+    let (stem, extension) = parted_name(place)
+    loop {
+        let numbered = "$stem $number$extension"
+        number += 1
+        let small = std.text.lower(numbered)
+        if p.next.contains(small) { continue }
+        let _ = p.next.insert(move small, 1)
+        let _ = p.next.insert(move key, number)
+        return numbered
+    }
+}

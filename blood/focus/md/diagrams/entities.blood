@@ -1,0 +1,220 @@
+namespace focus.md
+
+pub struct EntityChart { priv title: Named, priv plan: BoxPlan, priv all: Vec<EntityBox>, priv ties: Vec<Tie> }
+
+pub struct EntityBox { priv key: str, priv name: Named, priv fields: Vec<EntityField> }
+
+pub struct EntityField { priv kind: Named, priv name: Named, priv keys: str, priv remark: Named }
+
+pub struct EntityReader { priv chart: EntityChart, priv places: std.BTreeMap<str, u64>, priv most: u64 }
+
+pub struct EntityWords { priv name: Wording, priv rows: Vec<Vec<Wording>>, priv wide: [f32; 4] }
+
+priv const FIELD_GAP: f32 = 12.0
+
+priv const FIELD_Y: f32 = 4.0
+
+priv const FIELDS_HIGHEST: f32 = 1300.0
+
+priv const FIELD_ROOMS: [f32; 4] = [160.0, 200.0, 90.0, 220.0]
+
+priv fn read_entities(u: Unlinked, rows: Rows, limits: mermaid.Limits) -> EntityChart fails { mermaid.Error } {
+    let chart = EntityChart { title: u.name(rows.title)?, plan: BoxPlan { way: "TD", groups: [], dress: undressed() }, all: [], ties: [] }
+    let r = EntityReader { chart: move chart, places: std.BTreeMap.new(), most: limits.max_nodes.to_u64() }
+    let inside: Option<u64> = .None
+    let opened = rows.first
+    for row in rows.all {
+        let words: view str = row.words
+        if inside is .Some(at) {
+            let end = words.find_byte_in(0, words.len(), '}')
+            let own = trimmed(words[..end])
+            if !own.is_empty() { r.take_field(u, at, own, row)? }
+            if end < words.len() { inside = .None }
+            continue
+        }
+        if r.take_setting(u, words, row)? == .Taken { continue }
+        let found = tie_in(words, .Entities)
+        if found is .None { found = tie_in_words(words) }
+        if found is .Some(tie) {
+            let most = limits.max_edges.to_u64()
+            if r.chart.ties.len() >= most { fail too_many(.Edges, most, row) }
+            let from = r.entity_at(u, tie.from, row)?
+            let to = r.entity_at(u, tie.to, row)?
+            r.chart.ties.push(Tie { from, to, words: u.name(tie.words)?, is_dotted: tie.is_dotted, ends: tie.ends, counts: ("", "") })
+            continue
+        }
+        let open = words.find_byte_in(0, words.len(), '{')
+        let at = r.entity_at(u, words[..open], row)?
+        if open == words.len() { continue }
+        let end = words.find_byte_in(open, words.len(), '}')
+        let own = trimmed(words[open + 1..end])
+        if !own.is_empty() { r.take_field(u, at, own, row)? }
+        if end < words.len() { continue }
+        inside = .Some(at)
+        opened = row.number
+    }
+    if inside is .Some(_) { fail mermaid.Error.Syntax { line: opened, col: 1, message: "unclosed entity" } }
+    if r.chart.all.is_empty() { fail wrong_start(rows, "no nodes: there is no entity") }
+    for i in 0..r.chart.all.len() {
+        let clicked = u.clicked(r.chart.all[i].key)
+        if !clicked.target.is_empty() { r.chart.all[i].name.lead = move clicked }
+    }
+    let out = move r
+    out.chart
+}
+
+@derive(Copy, Eq)
+priv enum Setting { Taken, Left }
+
+priv fn EntityReader.take_setting(mut r: EntityReader, u: Unlinked, words: view str, row: ChartRow) -> Setting fails { mermaid.Error } {
+    if after_word(words, "direction") is .Some(rest) {
+        if !DIRECTIONS.any({ one => one == rest }) { fail wrong_row(row, "expected direction (TB, TD, BT, LR, or RL)") }
+        r.chart.plan.way = rest.to_owned()
+        return .Taken
+    }
+    if after_word(words, "title") is .Some(rest) {
+        r.chart.title = u.name(rest)?
+        return .Taken
+    }
+    if after_word(words, "classDef") is .Some(rest) {
+        r.chart.plan.dress.take_kind(rest)
+        return .Taken
+    }
+    let is_worn = after_word(words, "class") is .Some(_)
+    let worn = after_word(words, "class") ?? after_word(words, "style") ?? return .Left
+    let end = worn.skip_bytes(0) { b => !is_space_or_tab(b) }
+    if end == worn.len() || worn[end..].contains("{") { return .Left }
+    let (names, looks): (view str, view str) = (worn[..end], worn[end..])
+    for name in names.to_owned().split(",") {
+        if name.is_empty() { continue }
+        let at = r.entity_at(u, name, row)?
+        if is_worn { for look in looks.to_owned().split(",") { r.chart.plan.dress.wear(at, trimmed(look)) } } else { r.chart.plan.dress.wear_own(at, looks) }
+    }
+    .Taken
+}
+
+priv fn EntityReader.entity_at(mut r: EntityReader, u: Unlinked, raw: view str, row: ChartRow) -> u64 fails { mermaid.Error } {
+    let words = trimmed(raw)
+    let look = words.find_sub_in(0, words.len(), ":::") ?? words.len()
+    let worn: view str = words[std.num.min(look + 3, words.len())..]
+    let named = trimmed(words[..look])
+    let is_quoted = named.starts_with("\"")
+    let open = if is_quoted { named.len() } else { named.find_byte_in(0, named.len(), '[') }
+    let said: view str = if open < named.len() && named.ends_with("]") { named[open + 1..named.len() - 1] } else { named[..0] }
+    let key = bare_words(named[..open]).to_owned()
+    if key.is_empty() || key.contains(" ") && !is_quoted { fail wrong_row(row, "expected the name of an entity") }
+    let at = r.places.get_cloned(key) ?? r.chart.all.len()
+    if at == r.chart.all.len() {
+        if at >= r.most { fail too_many(.Nodes, r.most, row) }
+        r.places.insert(key.clone(), at)
+        r.chart.all.push(EntityBox { key: key.clone(), name: u.name(key)?, fields: [] })
+    }
+    if !said.is_empty() { r.chart.all[at].name = u.name(said)? }
+    for one in worn.to_owned().split(",") { r.chart.plan.dress.wear(at, trimmed(one)) }
+    at
+}
+
+priv fn EntityReader.take_field(mut r: EntityReader, u: Unlinked, at: u64, words: view str, row: ChartRow) fails { mermaid.Error } {
+    let quote = words.find_byte_in(0, words.len(), '"')
+    let parts = words[..quote].split_whitespace()
+    if parts.len() < 2 { fail wrong_row(row, "what is known of an entity is a type and a name") }
+    let keys = ""
+    for i in 2..parts.len() {
+        if !keys.is_empty() && parts[i] != "," { keys.push(" ") }
+        keys.push(parts[i])
+    }
+    r.chart.all[at].fields.push(EntityField { kind: u.name(with_generics(parts[0]))?, name: u.name(parts[1])?, keys: move keys, remark: u.name(words[quote..])? })
+}
+
+pub fn EntityChart.texts(c: EntityChart, style: mermaid.Style) -> Vec<SketchText> {
+    let small = small_font(style)
+    let out = [SketchText { text: c.title.text.clone(), font: title_font(style) }]
+    for one in c.all {
+        out.push(SketchText { text: one.name.text.clone(), font: strong_font(style) })
+        for field in one.fields {
+            out.push(SketchText { text: field.kind.text.clone(), font: small })
+            out.push(SketchText { text: field.name.text.clone(), font: small })
+            out.push(SketchText { text: field.remark.text.clone(), font: small })
+            out.push(SketchText { text: field.keys.clone(), font: small_strong_font(style) })
+        }
+    }
+    add_tie_texts(mut out, c.ties, small)
+    out
+}
+
+pub fn EntityWords.w(w: EntityWords) -> f32 {
+    let wide: f32 = 2.0 * CLASS_X - FIELD_GAP
+    for one in w.wide { if one > 0.0 { wide += one + FIELD_GAP } }
+    std.f32.max(std.f32.max(wide, w.name.w + 2.0 * CLASS_X), 90.0)
+}
+
+priv fn field_h(row: Vec<Wording>) -> f32 {
+    let high: f32 = 0.0
+    for one in row { high = std.f32.max(high, one.h()) }
+    high + 2.0 * FIELD_Y
+}
+
+pub fn EntityWords.h(w: EntityWords) -> f32 {
+    let high = w.name.h() + 2.0 * CLASS_Y
+    for row in w.rows { high += field_h(row) }
+    high
+}
+
+priv fn entity_words<M: mermaid.TextMeasure>(one: EntityBox, m: M, style: mermaid.Style) -> EntityWords {
+    let small = small_font(style)
+    let out = EntityWords { name: cut_words(m, one.name.text, strong_font(style), CLASS_ROOM), rows: [], wide: [0.0; 4] }
+    let high: f32 = 0.0
+    for field in one.fields {
+        if out.rows.len() >= CLASS_LINES || high > FIELDS_HIGHEST {
+            let left = cut_words(m, "+ ${one.fields.len() - out.rows.len()}", small, FIELD_ROOMS[0])
+            out.wide[0] = std.f32.max(out.wide[0], left.w)
+            out.rows.push([move left])
+            break
+        }
+        let row: Vec<Wording> = [
+            cut_words(m, field.kind.text, small, FIELD_ROOMS[0]), cut_words(m, field.name.text, small, FIELD_ROOMS[1]),
+            cut_words(m, field.keys, small_strong_font(style), FIELD_ROOMS[2]), cut_words(m, field.remark.text, small, FIELD_ROOMS[3]),
+        ]
+        for k in 0..4u64 { out.wide[k] = std.f32.max(out.wide[k], row[k].w) }
+        high += field_h(row)
+        out.rows.push(move row)
+    }
+    out
+}
+
+pub fn EntityChart.lay<M: mermaid.TextMeasure + Copy>(c: EntityChart, style: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let b = new_board(style)
+    let words = [entity_words(one, m, style) for one in c.all]
+    let rooms = [BoxRoom { w: one.w(), h: one.h(), group: .None } for one in words]
+    let places = b.tie(m, c.plan, rooms, c.ties, 88.0)?
+    for i in 0..words.len() { b.entity_box(c.all[i], words[i], places[i]) }
+    under_its_title(move b, c.title, m)?
+}
+
+pub fn Board.entity_box(mut b: Board, one: EntityBox, words: EntityWords, place: PlacedBox) {
+    let at = place.at
+    b.box(at, place.look)
+    let spare = if words.rows.is_empty() { std.f32.max((at.h - words.h()) / 2.0, 0.0) } else { 0.0 }
+    b.write(words.name, at.x, at.y + CLASS_Y + spare, at.w, .Center, place.ink)
+    let y = at.y + words.name.h() + 2.0 * CLASS_Y
+    b.link(one.name.lead, mermaid.Rect { x: at.x, y: at.y, w: at.w, h: y - at.y })
+    let (line, between) = (place.look.line ?? place.ink, b.style.cluster_border)
+    let inks: [color.Rgba; 4] = [place.soft, place.ink, place.ink, place.soft]
+    for i in 0..words.rows.len() {
+        b.line(mermaid.Pt { x: at.x, y }, mermaid.Pt { x: at.x + at.w, y }, Pen { color: if i == 0 { line } else { between }, width: 1.0, layer: 2 })
+        let (x, high) = (at.x + CLASS_X, field_h(words.rows[i]))
+        for k in 0..words.rows[i].len() {
+            if words.wide[k] <= 0.0 { continue }
+            let own: view Wording = words.rows[i][k]
+            b.write(own, x, y + FIELD_Y, words.wide[k], .Left, inks[k])
+            let room = mermaid.Rect { x, y, w: own.w, h: high }
+            if words.rows[i].len() == 4 {
+                if k == 0 { b.link(one.fields[i].kind.lead, room) }
+                if k == 1 { b.link(one.fields[i].name.lead, room) }
+                if k == 3 { b.link(one.fields[i].remark.lead, room) }
+            }
+            x += words.wide[k] + FIELD_GAP
+        }
+        y += high
+    }
+}

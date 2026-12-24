@@ -1,0 +1,337 @@
+namespace focus.md
+
+@derive(Copy)
+priv struct PlacedGlyph {
+    priv glyph: u32
+    priv from: u32
+    priv to: u32
+    priv advance: f32
+    priv right: f32
+    priv up: f32
+}
+
+@derive(Copy)
+priv struct ShapingGlyph {
+    priv glyph: u32
+    priv at: u32
+    priv form: JoinForm
+    priv class: u8
+    priv letter: u8
+    priv is_hidden: bool
+    priv advance: i32
+    priv right: i32
+    priv up: i32
+    priv holder: Option<u32>
+}
+
+pub struct Shaper {
+    priv glyphs: Vec<ShapingGlyph>
+    priv spare: u64
+}
+
+priv const MOST_CALLS: u64 = 8
+
+priv const LONGEST_CONTEXT: u64 = 64
+
+priv fn shaped(font: PdfFont, text: str, span: Span, side: Direction) -> Vec<PlacedGlyph> {
+    let s = Shaper { glyphs: [], spare: span.len() * 64 + 1_024 }
+    let script: Option<Script> = .None
+    let blank = font.glyph_of(' ')
+    let at = span.start
+    let is_after_vowel = false
+    while at < span.end {
+        let c = text.decode_char(at)
+        if script is .None { script = script_of(c.c) }
+        let glyph = font.glyph_of(if side == .Rtl { mirrored(c.c) } else { c.c })
+        let is_hidden = has_no_form(c.c)
+        if is_hidden && glyph == 0 { glyph = blank }
+        s.glyphs.push(ShapingGlyph { glyph, at: at.to_u32(), form: .Alone, class: font.class_of(glyph), letter: 0, is_hidden, advance: 0, right: 0, up: 0, holder: .None })
+        let last = s.glyphs.len() - 1
+        if c.c == DOUBLING && last > 0 && is_after_vowel { s.glyphs.swap(last, last - 1) }
+        is_after_vowel = is_vowel_mark(c.c)
+        at += c.len
+    }
+    let known = script ?? .Latin
+    if known == .Arabic { s.join_letters(text) }
+    let plan = font.plans[match known { .Latin => 0, .Greek => 1, .Cyrillic => 2, .Arabic => 3 }]
+    for planned in plan.substitutions { s.substitute_all(font, planned) }
+    for g in mut s.glyphs { g.advance = if g.class == MARK_CLASS || g.is_hidden { 0 } else { font.advance_of(g.glyph) } }
+    for lookup in plan.positions { s.place_all(font, lookup.to_u64()) }
+    s.finish(font, span.end, side)
+}
+
+priv fn mirrored(c: u32) -> u32 {
+    match c {
+        '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{', '<' => '>', '>' => '<'
+        0xab => 0xbb, 0xbb => 0xab, 0x2039 => 0x203a, 0x203a => 0x2039, 0x2264 => 0x2265, 0x2265 => 0x2264, 0x27e8 => 0x27e9, 0x27e9 => 0x27e8
+        _ => c
+    }
+}
+
+priv const DOUBLING: u32 = 0x651
+
+priv fn is_vowel_mark(c: u32) -> bool { c >= 0x64b && c <= 0x650 }
+
+priv fn has_no_form(c: u32) -> bool {
+    c == 0xad || c == 0x34f || c == 0x61c || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c >= 0xfe00 && c <= 0xfe0f
+    || c == 0xfeff || c >= 0xe0000 && c <= 0xe0fff
+}
+
+pub fn Shaper.join_letters(mut s: Shaper, text: str) {
+    let before: Option<u64> = .None
+    let before_goes_on = false
+    for i in 0..s.glyphs.len() {
+        let joining = joining_of(text.decode_char(s.glyphs[i].at.to_u64()).c)
+        if joining == .Through { continue }
+        let meets = before_goes_on && joining is .Both | .Before | .Always
+        if meets {
+            s.glyphs[i].form = .Last
+            if before is .Some(last) { s.glyphs[last].form = if s.glyphs[last].form == .Last { .Middle } else { .First } }
+        }
+        before = .Some(i)
+        before_goes_on = joining is .Both | .Always
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Joining { Alone, Before, Both, Always, Through }
+
+priv const LETTERS_THAT_END: [(u32, u32); 24] = [
+    (0x622, 0x625), (0x627, 0x627), (0x629, 0x629), (0x62f, 0x632), (0x648, 0x648), (0x671, 0x673), (0x675, 0x677), (0x688, 0x699), (0x6c0, 0x6c0), (0x6c3, 0x6cb)
+    (0x6cd, 0x6cd), (0x6cf, 0x6cf), (0x6d2, 0x6d3), (0x6d5, 0x6d5), (0x6ee, 0x6ef), (0x759, 0x75b), (0x76b, 0x76c), (0x771, 0x771), (0x773, 0x774), (0x778, 0x779)
+    (0x8aa, 0x8ac), (0x8ae, 0x8ae), (0x8b1, 0x8b2), (0x8b9, 0x8b9)
+]
+
+priv fn joining_of(c: std.text.Char) -> Joining {
+    if c == 0x640 || c == 0x200d { return .Always }
+    if is_combining(c) || c >= 0xfe00 && c <= 0xfe0f { return .Through }
+    if !is_arabic(c) || c > 0x8ff || !std.text.is_alphabetic(c) || c is 0x621 | 0x674 | 0x6e5 | 0x6e6 | 0x8ad { return .Alone }
+    if LETTERS_THAT_END.any({ range => c >= range.0 && c <= range.1 }) { .Before } else { .Both }
+}
+
+priv fn is_combining(c: u32) -> bool {
+    c >= 0x300 && c <= 0x36f || c >= 0x610 && c <= 0x61a || c >= 0x64b && c <= 0x65f || c == 0x670 || c >= 0x6d6 && c <= 0x6ed && !(c is 0x6dd | 0x6de | 0x6e5 | 0x6e6 | 0x6e9)
+    || c >= 0x1ab0 && c <= 0x1aff || c >= 0x1dc0 && c <= 0x1dff || c >= 0x20d0 && c <= 0x20ff || c >= 0xfe20 && c <= 0xfe2f
+}
+
+pub fn Shaper.is_passed(s: Shaper, font: PdfFont, lookup: Lookup, i: u64) -> bool {
+    let g = s.glyphs[i]
+    match g.class {
+        1 => lookup.flags & 2 != 0
+        2 => lookup.flags & 4 != 0
+        MARK_CLASS => {
+            if lookup.flags & 8 != 0 { return true }
+            let data: [u8] = font.data
+            let classes = font.classes
+            if lookup.flags & 16 != 0 && classes.sets != 0 { return rank_in(data, classes.sets + u32_at(data, classes.sets + 4 + lookup.marks * 4), g.glyph) is .None }
+            lookup.flags >> 8 != 0 && classes.attachments != 0 && class_in(data, classes.attachments, g.glyph) != lookup.flags >> 8
+        }
+        _ => false
+    }
+}
+
+pub fn Shaper.seen_after(s: Shaper, font: PdfFont, lookup: Lookup, i: u64) -> Option<u64> {
+    let at = i + 1
+    while at < s.glyphs.len() && s.is_passed(font, lookup, at) { at += 1 }
+    if at < s.glyphs.len() { .Some(at) } else { .None }
+}
+
+pub fn Shaper.seen_before(s: Shaper, font: PdfFont, lookup: Lookup, i: u64) -> Option<u64> {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if !s.is_passed(font, lookup, at) { return .Some(at) }
+    }
+    .None
+}
+
+pub fn Shaper.substitute_all(mut s: Shaper, font: PdfFont, planned: PlannedLookup) {
+    let lookup = font.substitutions.lookups[planned.lookup.to_u64()]
+    let at: u64 = 0
+    while at < s.glyphs.len() {
+        let g = s.glyphs[at]
+        let is_meant = planned.form is .None || planned.form == .Some(g.form)
+        if is_meant && lookup.can_start(g.glyph) && !s.is_passed(font, lookup, at) && s.substitute(font, planned.lookup.to_u64(), at, 0) is .Some(next) { at = std.num.max(next, at + 1) } else { at += 1 }
+    }
+}
+
+pub fn Shaper.substitute(mut s: Shaper, font: PdfFont, rule: u64, at: u64, calls: u64) -> Option<u64> {
+    if rule >= font.substitutions.lookups.len() || calls == MOST_CALLS || at >= s.glyphs.len() || s.spare == 0 { return .None }
+    if calls > 0 { s.spare -= 1 }
+    let lookup = font.substitutions.lookups[rule]
+    let data: [u8] = font.data
+    let glyph = s.glyphs[at].glyph
+    for place in lookup.tables {
+        let table = place.to_u64()
+        if lookup.kind is 5 | 6 {
+            if s.substitute_in_context(font, lookup, table, at, calls) is .Some(next) { return .Some(next) }
+            continue
+        }
+        let .Some(rank) = rank_in(data, table + u16_at(data, table + 2), glyph) else { continue }
+        match lookup.kind {
+            1 => {
+                let other = if u16_at(data, table) == 1 { glyph.to_u64() + u16_at(data, table + 4) & 0xffff } else { u16_at(data, table + 6 + rank * 2) }
+                s.replace(font, at, other)
+                return .Some(at + 1)
+            }
+            2 => return .Some(s.part_glyph(font, at, table + u16_at(data, table + 6 + rank * 2)))
+            4 => if s.join_glyphs(font, lookup, at, table + u16_at(data, table + 6 + rank * 2)) { return .Some(at + 1) }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+pub fn Shaper.replace(mut s: Shaper, font: PdfFont, at: u64, glyph: u64) {
+    let id = glyph.to_u32()
+    s.glyphs[at].glyph = id
+    s.glyphs[at].class = font.class_of(id)
+}
+
+pub fn Shaper.part_glyph(mut s: Shaper, font: PdfFont, at: u64, list: u64) -> u64 {
+    let data: [u8] = font.data
+    let count = u16_at(data, list)
+    if count == 0 {
+        let _ = s.glyphs.try_remove(at)
+        return at
+    }
+    if count > s.spare { return at + 1 }
+    s.spare -= count
+    let whole = s.glyphs[at]
+    let old = s.glyphs.len()
+    for _ in 1..count { s.glyphs.push(whole) }
+    s.glyphs.copy_within(at + count, at + 1, old - at - 1)
+    for i in 1..count { s.glyphs[at + i] = whole }
+    for i in 0..count { s.replace(font, at + i, u16_at(data, list + 2 + i * 2)) }
+    at + count
+}
+
+pub fn Shaper.join_glyphs(mut s: Shaper, font: PdfFont, lookup: Lookup, at: u64, list: u64) -> bool {
+    let data: [u8] = font.data
+    for i in 0..count_at(data, list, 2) {
+        let joined = list + u16_at(data, list + 2 + i * 2)
+        let count = u16_at(data, joined + 2)
+        if count == 0 || count > LONGEST_CONTEXT { continue }
+        let ends: Vec<u64> = [at]
+        while ends.len() < count {
+            let .Some(next) = s.seen_after(font, lookup, ends[ends.len() - 1]) else { break }
+            if s.glyphs[next].glyph.to_u64() != u16_at(data, joined + 2 + ends.len() * 2) { break }
+            ends.push(next)
+        }
+        if ends.len() < count { continue }
+        let start = s.glyphs[at].at
+        let last = ends[count - 1]
+        let letter: u8 = 0
+        for k in at..=last {
+            if ends.any({ end => end == k }) { letter += 1 } else { s.glyphs[k].letter = letter }
+            s.glyphs[k].at = start
+        }
+        for k in 1..count { let _ = s.glyphs.try_remove(ends[count - k]) }
+        s.replace(font, at, u16_at(data, joined))
+        s.glyphs[at].is_hidden = false
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv enum ContextList { Glyphs, Classes(u64), Lists(u64) }
+
+pub fn Shaper.fits(s: Shaper, font: PdfFont, i: u64, list: ContextList, value: u64) -> bool {
+    let glyph = s.glyphs[i].glyph
+    match list {
+        .Glyphs => glyph.to_u64() == value
+        .Classes(at) => class_in(font.data, at, glyph) == value
+        .Lists(at) => rank_in(font.data, at + value, glyph) is .Some(_)
+    }
+}
+
+@derive(Copy)
+priv struct ContextRule {
+    priv before: u64
+    priv before_count: u64
+    priv inside: u64
+    priv inside_count: u64
+    priv after: u64
+    priv after_count: u64
+    priv actions: u64
+    priv action_count: u64
+}
+
+priv fn context_rule(data: [u8], at: u64, kind: u8, listed: u64) -> ContextRule {
+    if kind == 5 {
+        let inside_count = u16_at(data, at)
+        let more = std.num.max(inside_count, 1) - 1
+        return ContextRule { before: 0, before_count: 0, inside: at + 4 + listed * 2, inside_count: more, after: 0, after_count: 0, actions: at + 4 + (more + listed) * 2, action_count: u16_at(data, at + 2) }
+    }
+    let before_count = u16_at(data, at)
+    let inside = at + 2 + before_count * 2
+    let more = std.num.max(u16_at(data, inside), 1) - 1
+    let after = inside + 2 + (more + listed) * 2
+    let after_count = u16_at(data, after)
+    let actions = after + 2 + after_count * 2
+    ContextRule { before: at + 2, before_count, inside: inside + 2 + listed * 2, inside_count: more, after: after + 2, after_count, actions: actions + 2, action_count: u16_at(data, actions) }
+}
+
+pub fn Shaper.substitute_in_context(mut s: Shaper, font: PdfFont, lookup: Lookup, table: u64, at: u64, calls: u64) -> Option<u64> {
+    let data: [u8] = font.data
+    let form = u16_at(data, table)
+    if form == 3 {
+        let rule = context_rule(data, table + 2, lookup.kind, 1)
+        if !s.fits(font, at, .Lists(table), u16_at(data, rule.inside - 2)) { return .None }
+        return s.use_context(font, lookup, rule, .Lists(table), .Lists(table), .Lists(table), at, calls)
+    }
+    let glyph = s.glyphs[at].glyph
+    let rank = rank_in(data, table + u16_at(data, table + 2), glyph)?
+    let is_chain = lookup.kind == 6
+    let (before, inside, after): (ContextList, ContextList, ContextList) = if form == 1 { (.Glyphs, .Glyphs, .Glyphs) } else if is_chain {
+        (.Classes(table + u16_at(data, table + 4)), .Classes(table + u16_at(data, table + 6)), .Classes(table + u16_at(data, table + 8)))
+    } else {
+        let classes: ContextList = .Classes(table + u16_at(data, table + 4))
+        (classes, classes, classes)
+    }
+    let sets = table + if form == 1 { 6 } else if is_chain { 12 } else { 8 }
+    let row = if inside is .Classes(classes) { class_in(data, classes, glyph) } else { rank }
+    if row >= u16_at(data, sets - 2) { return .None }
+    let offset = u16_at(data, sets + row * 2)
+    if offset == 0 { return .None }
+    let set = table + offset
+    for i in 0..count_at(data, set, 2) {
+        let rule = context_rule(data, set + u16_at(data, set + 2 + i * 2), lookup.kind, 0)
+        if s.use_context(font, lookup, rule, before, inside, after, at, calls) is .Some(next) { return .Some(next) }
+    }
+    .None
+}
+
+pub fn Shaper.use_context(mut s: Shaper, font: PdfFont, lookup: Lookup, rule: ContextRule, before: ContextList, inside: ContextList, after: ContextList, at: u64, calls: u64) -> Option<u64> {
+    let data: [u8] = font.data
+    if rule.inside_count >= LONGEST_CONTEXT || rule.before_count > LONGEST_CONTEXT || rule.after_count > LONGEST_CONTEXT { return .None }
+    let places: Vec<u64> = [at]
+    let from = at
+    for i in 0..rule.inside_count {
+        from = s.seen_after(font, lookup, from)?
+        if !s.fits(font, from, inside, u16_at(data, rule.inside + i * 2)) { return .None }
+        places.push(from)
+    }
+    let last = from
+    for i in 0..rule.after_count {
+        from = s.seen_after(font, lookup, from)?
+        if !s.fits(font, from, after, u16_at(data, rule.after + i * 2)) { return .None }
+    }
+    from = at
+    for i in 0..rule.before_count {
+        from = s.seen_before(font, lookup, from)?
+        if !s.fits(font, from, before, u16_at(data, rule.before + i * 2)) { return .None }
+    }
+    let end = last + 1
+    for i in 0..rule.action_count {
+        let place = u16_at(data, rule.actions + i * 4)
+        if place >= places.len() { continue }
+        let count = s.glyphs.len()
+        let _ = s.substitute(font, u16_at(data, rule.actions + i * 4 + 2), places[place], calls + 1)
+        let grown = s.glyphs.len().to_i64() - count.to_i64()
+        for k in place + 1..places.len() { places[k] = std.num.max(places[k].to_i64() + grown, 0).to_u64() }
+        end = std.num.max(end.to_i64() + grown, 0).to_u64()
+    }
+    .Some(end)
+}

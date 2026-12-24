@@ -1,0 +1,144 @@
+namespace focus.pictures
+
+@derive(Eq)
+priv struct Ask { priv source: Source, priv seat: u32 }
+
+impl std.SipHash for Ask {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { x.source.sip_hash(key) ^ x.seat.to_u64() }
+}
+
+priv struct Desk {
+    priv key: std.crypto.SipKey
+    priv held: std.SecureMap<Ask, Held>
+    priv measures: Vec<Ask> = []
+    priv paints: Vec<Ask> = []
+    priv fetches: Vec<Ask> = []
+    priv copies: Vec<Source> = []
+    priv downloads: Vec<Download> = []
+    priv plays: Vec<Ask> = []
+    priv programme: u64 = 0
+    priv motion: Motion = .Full
+    priv playing: Vec<Ask> = []
+    priv again: Vec<Ask> = []
+    priv unheard: Vec<Ask> = []
+}
+
+priv struct Held {
+    priv room: Option<Room> = .None
+    priv told: Option<Told> = .None
+    priv waits_size: bool = false
+    priv waits_pixels: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct Room { priv w: u32, priv h: u32, priv quarter: Quarter = .Upright }
+
+priv fn before_turn(room: Room) -> Room { if room.quarter.is_sideways() { Room { w: room.h, h: room.w } } else { Room { w: room.w, h: room.h } } }
+
+@derive(Eq)
+priv enum Told { Size(u32, u32), Refused(Refusal) }
+
+priv struct Download { priv ask: Ask, priv stop: std.tasks.CancelSource }
+
+priv fn held_as(d: Desk, ask: Ask) -> Held { d.held.get_cloned(ask) ?? Held {} }
+
+priv fn ask_size(mut d: Desk, ask: Ask) -> bool {
+    let held = held_as(d, ask)
+    let is_file = ask.source is .File { .. }
+    let waits = if is_file { held.waits_size } else { held.waits_pixels }
+    if !waits { if is_file { d.measures.push(ask.clone()) } else { d.fetches.push(ask.clone()) } }
+    d.held.insert(ask.clone(), Held { room: held.room, told: .None, waits_size: is_file, waits_pixels: held.waits_pixels || !is_file })
+    !waits
+}
+
+priv fn ask_pixels(mut d: Desk, want: Want) -> bool {
+    let ask = Ask { source: want.source.clone(), seat: want.seat }
+    let held = held_as(d, ask)
+    if !held.waits_pixels { if ask.source is .File { .. } { d.paints.push(ask.clone()) } else { d.fetches.push(ask.clone()) } }
+    d.held.insert(ask, Held { room: .Some(Room { w: want.w, h: want.h, quarter: want.quarter }), told: .None, waits_size: held.waits_size, waits_pixels: true })
+    !held.waits_pixels
+}
+
+priv fn hold_only(mut d: Desk, sources: Vec<Source>, seat: u32) -> Vec<Download> {
+    let shown: std.SecureMap<Source, ()> = std.SecureMap.with_key(d.key)
+    for source in sources { shown.insert(source.clone(), ()) }
+    drop_asks(mut d) { ask => ask.seat != seat || shown.contains(ask.source) }
+}
+
+priv fn hold_nothing(mut d: Desk) -> Vec<Download> {
+    d.plays.clear()
+    drop_asks(mut d) { _ => false }
+}
+
+priv fn drop_asks(mut d: Desk, is_held: (Ask) -> bool) -> Vec<Download> {
+    d.held.retain { ask, _ => is_held(ask) }
+    d.measures.retain { ask => is_held(ask) }
+    d.paints.retain { ask => is_held(ask) }
+    d.fetches.retain { ask => is_held(ask) }
+    d.again.retain { ask => is_held(ask) }
+    let left: Vec<Download> = []
+    for download in move std.mem.take(mut d.downloads) {
+        if is_held(download.ask) { d.downloads.push(download) } else { left.push(download) }
+    }
+    move left
+}
+
+priv fn next_size(mut d: Desk) -> Option<Ask> {
+    let ask = d.measures.try_remove(0)?
+    d.held.insert(ask.clone(), Held { waits_size: false, ..held_as(d, ask) })
+    .Some(ask)
+}
+
+priv fn next_pixels(mut d: Desk) -> Option<(Ask, Room)> {
+    let ask = d.paints.try_remove(0)?
+    let held = held_as(d, ask)
+    d.held.insert(ask.clone(), Held { waits_pixels: false, ..held })
+    .Some((ask, held.room?))
+}
+
+priv fn next_fetch(mut d: Desk, stop: std.tasks.CancelSource) -> Option<(Ask, Option<Room>)> {
+    let at = d.fetches.find_index { ask => d.downloads.find_index { download => download.ask.source == ask.source } is .None }?
+    let ask = d.fetches.try_remove(at)?
+    let held = held_as(d, ask)
+    d.held.insert(ask.clone(), Held { waits_pixels: false, ..held })
+    d.downloads.push(Download { ask: ask.clone(), stop: stop.share() })
+    .Some((ask, held.room))
+}
+
+priv fn take_download(mut d: Desk, ask: Ask) -> Vec<Download> {
+    let over: Vec<Download> = []
+    for download in move std.mem.take(mut d.downloads) { if download.ask == ask { over.push(download) } else { d.downloads.push(download) } }
+    move over
+}
+
+priv fn end_wait(move stop: std.tasks.CancelSource) {
+    stop.cancel()
+    stop.close()
+}
+
+priv fn is_wanted(g: Gallery, ask: Ask, room: Room) -> bool {
+    g.desk.with { mut desk => desk.held.get_view(ask) is .Some(held) && held.room == .Some(room) }
+}
+
+priv fn ask_of(news: News) -> Option<Ask> {
+    match news {
+        .Size { source, seat, .. } | .Pixels { source, seat, .. } | .Refused { source, seat, .. } => .Some(Ask { source: source.clone(), seat })
+        .Copied { .. } => .None
+    }
+}
+
+priv fn tell(g: Gallery, ask: Ask, told: Told) needs { std.os.Libc } {
+    let is_new = g.desk.with { mut desk => note_told(mut desk, ask, told) }
+    if !is_new { return }
+    let (source, seat) = (ask.source.clone(), ask.seat)
+    send(g, match told { .Size(w, h) => .Size { source, w, h, seat }, .Refused(why) => .Refused { source, why: why.clone(), seat } })
+}
+
+priv fn note_told(mut d: Desk, ask: Ask, told: Told) -> bool {
+    let .Some(held) = d.held.get_cloned(ask) else { return false }
+    if held.told is .Some(last) && last == told { return false }
+    d.held.insert(ask.clone(), Held { told: .Some(told.clone()), ..held })
+    true
+}
+
+priv fn send(g: Gallery, move news: News) needs { std.os.Libc } { if g.news.try_send(news) is .Ok(_) { g.bell.ring() } }

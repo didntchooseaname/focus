@@ -1,0 +1,186 @@
+namespace focus.md
+
+pub struct Timeline { priv title: Named, priv eras: Vec<Era>, priv is_down: bool }
+
+pub struct Era { priv name: Named, priv periods: Vec<Period> }
+
+pub struct Period { priv name: Named, priv events: Vec<Named> }
+
+priv const EVENT_ROOM: f32 = 150.0
+
+priv const CARD_X: f32 = 10.0
+
+priv const CARD_Y: f32 = 7.0
+
+priv const CARD_GAP: f32 = 12.0
+
+priv fn read_timeline(u: Unlinked, rows: Rows, limits: mermaid.Limits) -> Timeline fails { mermaid.Error } {
+    let title = rows.title.clone()
+    let is_down = rows.head == "TD" || rows.head == "TB"
+    let eras: Vec<Era> = []
+    let (count, most): (u64, u64) = (0, limits.max_nodes.to_u64())
+    for row in rows.all {
+        if after_word(row.words, "title") is .Some(words) {
+            title = words.to_owned()
+            continue
+        }
+        if after_word(row.words, "section") is .Some(words) {
+            count += 1
+            if count > most { fail too_many(.Nodes, most, row) }
+            eras.push(Era { name: u.name(words)?, periods: [] })
+            continue
+        }
+        let parts = time_parts(row.words)
+        count += parts.len()
+        if count > most { fail too_many(.Nodes, most, row) }
+        let events: Vec<Named> = []
+        for i in 1..parts.len() { if !parts[i].is_empty() { events.push(u.name(parts[i])?) } }
+        if parts[0].is_empty() {
+            let last = if eras.is_empty() { 0 } else { eras[eras.len() - 1].periods.len() }
+            if last == 0 { fail wrong_row(row, "an event comes after its period") }
+            let era = eras.len() - 1
+            eras[era].periods[last - 1].events.append_move(move events)
+            continue
+        }
+        if eras.is_empty() { eras.push(Era { name: unnamed(), periods: [] }) }
+        let era = eras.len() - 1
+        eras[era].periods.push(Period { name: u.name(parts[0])?, events: move events })
+    }
+    if !eras.any({ era => !era.periods.is_empty() }) { fail wrong_start(rows, "no nodes: a timeline has at least one period") }
+    Timeline { title: u.name(title)?, eras: move eras, is_down }
+}
+
+priv fn time_parts(words: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for at in 0..words.len() {
+        if words.byte(at) != ':' { continue }
+        let is_apart = at == 0 || at + 1 == words.len() || is_space_or_tab(words.byte(at - 1)) || is_space_or_tab(words.byte(at + 1))
+        if !is_apart { continue }
+        out.push(trimmed(words[from..at]).to_owned())
+        from = at + 1
+    }
+    out.push(trimmed(words[from..]).to_owned())
+    out
+}
+
+pub fn Timeline.texts(t: Timeline, style: mermaid.Style) -> Vec<SketchText> {
+    let out = [SketchText { text: t.title.text.clone(), font: title_font(style) }]
+    for era in t.eras {
+        out.push(SketchText { text: era.name.text.clone(), font: strong_font(style) })
+        for period in era.periods {
+            out.push(SketchText { text: period.name.text.clone(), font: strong_font(style) })
+            for one in period.events { out.push(SketchText { text: one.text.clone(), font: small_font(style) }) }
+        }
+    }
+    out
+}
+
+priv fn columns_in(era: Era) -> f32 { std.num.max(era.periods.len(), 1).to_f32() }
+
+pub fn Timeline.lay<M: mermaid.TextMeasure>(t: Timeline, style: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let count: f32 = 0.0
+    for era in t.eras { count += columns_in(era) }
+    let room: f32 = if style.max_width > 0.0 { std.f32.max(style.max_width, 240.0) } else { 0.0 }
+    let least = count * (0.6 * EVENT_ROOM + 2.0 * CARD_X + CARD_GAP) + 2.0 * style.padding
+    let goes_down = t.is_down || room > 0.0 && least > room
+    if goes_down { lay_down(t, style, m, if room > 0.0 { room } else { 640.0 })? } else { lay_across(t, style, m, count, room)? }
+}
+
+priv fn lay_across<M: mermaid.TextMeasure>(t: Timeline, style: mermaid.Style, m: M, count: f32, room: f32) -> Drawing fails { mermaid.Error } {
+    let b = new_board(style)
+    let each: f32 = if room > 0.0 { (room - 2.0 * style.padding + CARD_GAP) / count - 2.0 * CARD_X - CARD_GAP } else { EVENT_ROOM }
+    let words = std.f32.clamp(each, 60.0, EVENT_ROOM)
+    let wide = words + 2.0 * CARD_X
+    let y = b.head(t.title, m, count * (wide + CARD_GAP) - CARD_GAP)
+    let has_names = t.eras.any { era => !era.name.text.is_empty() }
+    let (band, card): (f32, f32) = (0.0, 0.0)
+    for era in t.eras {
+        let across = columns_in(era) * (wide + CARD_GAP) - CARD_GAP
+        band = std.f32.max(band, cut_words(m, era.name.text, strong_font(style), across - 2.0 * CARD_X).h() + 2.0 * CARD_Y)
+        for one in era.periods { card = std.f32.max(card, cut_words(m, one.name.text, strong_font(style), words).h() + 2.0 * CARD_Y) }
+    }
+    let line = y + card + 14.0 + if has_names { band + 10.0 } else { 0.0 }
+    let x = style.padding
+    for era in t.eras {
+        let across = columns_in(era) * (wide + CARD_GAP) - CARD_GAP
+        if !era.name.text.is_empty() {
+            let own = cut_words(m, era.name.text, strong_font(style), across - 2.0 * CARD_X)
+            let at = mermaid.Rect { x, y, w: across, h: band }
+            b.box(at, BoxLook { fill: style.cluster_fill, line: .Some(style.cluster_border), layer: 0 })
+            b.write(own, x, y + (band - own.h()) / 2.0, across, .Center, style.text)
+            b.link(era.name.lead, at)
+        }
+        for i in 0..era.periods.len() { b.period(era.periods[i], m, x + i.to_f32() * (wide + CARD_GAP), line, words, card) }
+        x += columns_in(era) * (wide + CARD_GAP)
+    }
+    b.line(mermaid.Pt { x: style.padding, y: line }, mermaid.Pt { x: x - CARD_GAP, y: line }, Pen { color: style.line, width: 2.0 })
+    b.done(t.title.text)?
+}
+
+pub fn Board.period<M: mermaid.TextMeasure>(mut b: Board, period: Period, m: M, x: f32, line: f32, words: f32, card: f32) {
+    let style = b.style.clone()
+    let wide = words + 2.0 * CARD_X
+    let own = cut_words(m, period.name.text, strong_font(style), words)
+    let at = mermaid.Rect { x, y: line - 14.0 - card, w: wide, h: card }
+    b.box(at, card_look(style))
+    b.write(own, x, at.y + (card - own.h()) / 2.0, wide, .Center, style.text)
+    b.link(period.name.lead, at)
+    let (middle, low) = (x + wide / 2.0, line + 14.0)
+    for event in period.events {
+        let said = cut_words(m, event.text, small_font(style), words)
+        let place = mermaid.Rect { x, y: low, w: wide, h: said.h() + 2.0 * CARD_Y }
+        b.box(place, BoxLook { fill: style.surface, line: .Some(style.cluster_border), width: 1.0 })
+        b.write(said, x, low + CARD_Y, wide, .Center, style.text)
+        b.link(event.lead, place)
+        low += place.h + 8.0
+    }
+    let end = if period.events.is_empty() { line } else { line + 14.0 }
+    b.line(mermaid.Pt { x: middle, y: line - 14.0 }, mermaid.Pt { x: middle, y: end }, Pen { color: style.line })
+    b.dot(mermaid.Pt { x: middle, y: line })
+}
+
+priv fn lay_down<M: mermaid.TextMeasure>(t: Timeline, style: mermaid.Style, m: M, room: f32) -> Drawing fails { mermaid.Error } {
+    let b = new_board(style)
+    let whole = room - 2.0 * style.padding
+    let side: f32 = 0.0
+    for era in t.eras { for one in era.periods { side = std.f32.max(side, cut_words(m, one.name.text, strong_font(style), whole * 0.3).w) } }
+    let line = style.padding + side + 16.0
+    let left = line + 18.0
+    let words = std.f32.max(style.padding + whole - left, 60.0)
+    let y = b.head(t.title, m, whole)
+    for era in t.eras {
+        if !era.name.text.is_empty() {
+            let own = cut_words(m, era.name.text, strong_font(style), whole - 2.0 * CARD_X)
+            let at = mermaid.Rect { x: style.padding, y, w: whole, h: own.h() + 2.0 * CARD_Y }
+            b.box(at, BoxLook { fill: style.cluster_fill, line: .Some(style.cluster_border) })
+            b.write(own, at.x + CARD_X, y + CARD_Y, whole - 2.0 * CARD_X, .Left, style.text)
+            b.link(era.name.lead, at)
+            y += at.h + 10.0
+        }
+        let from: Option<f32> = .None
+        for period in era.periods {
+            let own = cut_words(m, period.name.text, strong_font(style), whole * 0.3)
+            b.write(own, style.padding, y, side, .Right, style.text)
+            b.link(period.name.lead, mermaid.Rect { x: style.padding, y, w: side, h: own.h() })
+            let middle = y + own.line / 2.0
+            if from is .Some(before) { b.line(mermaid.Pt { x: line, y: before }, mermaid.Pt { x: line, y: middle }, Pen { color: style.line, width: 2.0 }) }
+            b.dot(mermaid.Pt { x: line, y: middle })
+            from = .Some(middle)
+            let low = y + (own.line - style.edge_font_pt * SCENE_LEADING) / 2.0
+            for event in period.events {
+                let said = cut_words(m, event.text, small_font(style), words)
+                b.write(said, left, low, words, .Left, style.text)
+                b.link(event.lead, mermaid.Rect { x: left, y: low, w: said.w, h: said.h() })
+                low += said.h() + 4.0
+            }
+            y = std.f32.max(y + own.h(), low) + 12.0
+        }
+    }
+    b.done(t.title.text)?
+}
+
+pub fn Board.dot(mut b: Board, at: mermaid.Pt) {
+    let color = b.style.line
+    b.scene.fills.push(.Rect { x: at.x - 4.5, y: at.y - 4.5, w: 9.0, h: 9.0, radius: 4.5, corners: .Circle, color, layer: 3 })
+}

@@ -1,0 +1,196 @@
+namespace focus.md
+
+priv const ID_BYTES: u64 = 32
+priv const SEVERAL: u64 = MOST_FILES
+
+pub struct NotionPages {
+    priv by_name: std.SecureMap<str, u64>
+    priv by_id: std.SecureMap<str, u64>
+    priv by_title: std.SecureMap<str, u64>
+}
+
+priv fn notion_arrival(stem: view str, move u: Unpacking) -> Arrival needs { std.sys.Random } fails { ArrivalError } {
+    let Unpacking { archives, files: found, refused, .. } = move u
+    let pages = NotionPages { by_name: unread(try std.SecureMap.new())?, by_id: unread(try std.SecureMap.new())?, by_title: unread(try std.SecureMap.new())? }
+    for i in 0..found.len() { let _ = pages.by_name.insert(found[i].place.clone(), i) }
+    let files: Vec<ArrivingFile> = Vec.with_capacity(found.len())
+    let views: Vec<(str, str)> = []
+    for file in found {
+        let (start, extension) = parted_name(file.place)
+        if extension.eq_ignore_ascii_case(".csv") && !start.ends_with("_all") {
+            let whole = "${start}_all$extension"
+            if pages.by_name.contains(whole) {
+                refused.push(Refused { path: file.place.clone(), why: .Twice })
+                views.push((file.place.clone(), whole))
+                continue
+            }
+        }
+        let place = clean_place(file.place)
+        let kind: ArrivingKind = if parted_name(place).1.eq_ignore_ascii_case(".md") { .Note } else { .Other }
+        files.push(ArrivingFile { place, kind, ..file.clone() })
+    }
+    let places = Places.of(files)?
+    for i in 0..files.len() {
+        let file = files[i]
+        let _ = pages.by_name.insert(file.packed.name.clone(), i)
+        if file.kind == .Note {
+            if notion_id(file.packed.name) is .Some(id) { let _ = pages.by_id.insert(std.text.lower(id), i) }
+            let title = title_key(parted_name(file.place).0)
+            let _ = pages.by_title.insert(title.clone(), if pages.by_title.contains(title) { SEVERAL } else { i })
+        }
+    }
+    for (view_name, whole) in views { if pages.by_name.get_cloned(whole) is .Some(i) { let _ = pages.by_name.insert(view_name.clone(), i) } }
+    for file in mut files { file.place = places.take(file.place) }
+    let name = if stem.contains("Export-") && stem.len() > 36 { "Notion" } else { folder_name(clean_name(stem)) }
+    Arrival { kind: .Notion, name, files, refused, archives, pages: .Some(pages) }
+}
+
+priv fn notion_id(place: view str) -> Option<view str> from { place } {
+    let stem = parted_name(place).0
+    let end = if stem.ends_with("_all") { stem.len() - 4 } else { stem.len() }
+    let at = id_start(stem[..end])?
+    .Some(stem[at + 1..end])
+}
+
+priv fn id_start(stem: view str) -> Option<u64> {
+    if stem.len() < ID_BYTES + 2 { return .None }
+    let at = stem.len() - ID_BYTES - 1
+    if stem.byte(at) == ' ' && is_hex(stem[at + 1..]) && stem.byte(at - 1) != '/' { .Some(at) } else { .None }
+}
+
+priv fn is_hex(text: view str) -> bool { text.skip_bytes(0) { b => std.text.is_ascii_hexdigit(b) } == text.len() }
+
+priv fn clean_name(stem: view str) -> view str from { stem } { if id_start(stem) is .Some(at) { stem[..at] } else { stem } }
+
+priv fn clean_place(place: view str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let end = place.find_byte_in(at, place.len(), '/')
+        if end == place.len() { break }
+        out.push(clean_name(place[at..end]))
+        out.push("/")
+        at = end + 1
+    }
+    let (stem, extension) = parted_name(place[at..])
+    let whole: view str = stem[..if stem.ends_with("_all") { stem.len() - 4 } else { stem.len() }]
+    if id_start(whole) is .None { return "$out${place[at..]}" }
+    let is_page = std.text.lower(extension) is ".html" | ".htm" | ".csv"
+    let end: view str = if is_page { ".md" } else { extension }
+    "$out${clean_name(whole)}$end"
+}
+
+priv fn title_key(title: view str) -> str {
+    let out = std.text.with_capacity(title.len())
+    for c in std.text.lower(title).chars() { if is_word(c) || c == '/' { out.push_scalar(c) } }
+    out
+}
+
+pub fn NotionPages.note_of(p: NotionPages, files: Vec<ArrivingFile>, i: u64, bytes: Vec<u8>) -> Option<str> {
+    if files[i].kind == .Other { return .None }
+    let text = text_of_file(bytes)?
+    match std.text.lower(parted_name(files[i].packed.name).1) {
+        ".csv" => .Some(p.database(files, i, text))
+        ".html" | ".htm" => .Some(p.relinked(files, i, html_to_markdown(text)))
+        _ => .Some(p.relinked(files, i, with_callouts(text)))
+    }
+}
+
+priv fn NotionPages.database(p: NotionPages, files: Vec<ArrivingFile>, i: u64, text: str) -> str {
+    let rows: Vec<Vec<str>> = []
+    let cursor = csv.Cursor.new(csv.bom_len(text), 1)
+    let record = csv.OwnedRecord.new()
+    let options = csv.Options { track_lines: false }
+    let folder = parted_name(files[i].place).0
+    loop {
+        let row = try cursor.next_record(text, options, mut record)
+        match row {
+            .Ok(.None) => break
+            .Ok(.Some(_)) => {}
+            .Err(_) => return "```csv\n$text\n```\n"
+        }
+        let cells: Vec<str> = []
+        for k in 0..record.len() {
+            let cell = std.bytes.to_str(record.field(k)) ?? ""
+            let words = escaped_words(cell.replace("\r", "").trim().clone(), .Cell).replace("\n", "<br>")
+            let page: Option<u64> = if k == 0 && !rows.is_empty() && !words.is_empty() { p.by_title.get_cloned(title_key("$folder/${cell.replace("/", "")}")) } else { .None }
+            cells.push(if page is .Some(to) && to != SEVERAL { "[$words](${address_from(files[i].place, files[to].place)})" } else { move words })
+        }
+        rows.push(move cells)
+    }
+    let spare = 8 * text.len() + 65_536
+    let lines = table_lines(rows, mut spare)
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+priv fn NotionPages.relinked(p: NotionPages, files: Vec<ArrivingFile>, i: u64, markdown: str) -> str { retargeted(markdown) { target => p.address(files, i, target) } }
+
+priv fn NotionPages.address(p: NotionPages, files: Vec<ArrivingFile>, i: u64, target: view str) -> Option<str> {
+    let hash = target.find_byte_in(0, target.len(), '#')
+    let path: view str = target[..hash]
+    let page = if path.contains("://") { p.by_id.get_cloned(linked_id(path)?) } else { p.by_name.get_cloned(joined_place(files[i].packed.name, path)?) }
+    .Some("${address_from(files[i].place, files[page?].place)}${target[hash..]}")
+}
+
+priv fn linked_id(address: view str) -> Option<str> {
+    let after: view str = address[address.find_sub_in(0, address.len(), "://")? + 3..]
+    let host: view str = after[..after.find_byte_in(0, after.len(), '/')]
+    if !(host is "notion.so" | "www.notion.so" | "app.notion.com") && !host.ends_with(".notion.site") { return .None }
+    let end = after.find_byte_in(0, after.len(), '?')
+    if end < ID_BYTES { return .None }
+    let id = after.get_view(end - ID_BYTES, end)?
+    if is_hex(id) { .Some(std.text.lower(id)) } else { .None }
+}
+
+priv fn joined_place(from: str, target: str) -> Option<str> {
+    if target.is_empty() { return .None }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, target)
+    let names: Vec<str> = [name.clone() for name in from.split("/")]
+    let _ = names.try_pop()
+    for name in decoded.split("/") {
+        match name {
+            "" | "." => {}
+            ".." => if names.try_pop() is .None { return .None }
+            _ => names.push(name.clone())
+        }
+    }
+    .Some(std.text.join(names, "/"))
+}
+
+priv fn address_from(from: view str, to: view str) -> str {
+    let shared: u64 = 0
+    for i in 0..std.num.min(from.len(), to.len()) {
+        if from.byte(i) != to.byte(i) { break }
+        if from.byte(i) == '/' { shared = i + 1 }
+    }
+    let up: u64 = 0
+    for b in std.bytes.of_str(from)[shared..] { if b == '/' { up += 1 } }
+    "${"../".repeat(up)}${encoded_target(to[shared..], .Cell)}"
+}
+
+priv fn with_callouts(text: str) -> str {
+    let lines = [line.clone() for line in text.split("\n")]
+    let out = std.text.with_capacity(text.len())
+    let (in_code, in_callout) = (false, false)
+    let last = lines.len()
+    while last > 0 && trimmed(lines[last - 1]) != "</aside>" { last -= 1 }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let words = trimmed(line)
+        if words.starts_with("```") { in_code = !in_code }
+        if i > 0 { out.push("\n") }
+        if !in_callout && !in_code && words == "<aside>" && i + 1 < last {
+            in_callout = true
+            out.push("> [!note]")
+        } else if in_callout && words == "</aside>" {
+            in_callout = false
+        } else if in_callout {
+            out.push(if words.is_empty() { ">" } else { "> " })
+            out.push(line)
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}

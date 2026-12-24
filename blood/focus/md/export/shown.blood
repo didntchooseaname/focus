@@ -1,0 +1,149 @@
+namespace focus.md
+
+@derive(Copy)
+pub struct ShownBlock { pub part: u32, pub block: Block }
+
+pub struct Shown {
+    priv file: NoteFile
+    priv note: Note
+    priv blocks: Vec<ShownBlock>
+    priv hints: CodeHints
+    priv depth: u64
+}
+
+priv const MAX_DEPTH: u64 = 3
+
+priv const MOST_SHOWN: u64 = 16_777_216
+
+priv const LEAST_SHOWN: u64 = 1_024
+
+priv const MOST_PICTURES: u64 = 268_435_456
+
+pub struct PageNote {
+    priv options: view HtmlOptions
+    priv shown: Shown
+    priv anchors: Anchors
+    priv mark: str
+}
+
+pub struct Showing {
+    priv around: Vec<str>
+    priv ids: std.BTreeMap<str, u64>
+    priv spare: u64
+    priv spare_pictures: u64
+    priv notes: u64
+    priv left_out: Vec<LeftOut>
+}
+
+priv fn nothing_shown() -> Showing {
+    Showing { around: [], ids: std.BTreeMap.new<str, u64>(), spare: MOST_SHOWN, spare_pictures: MOST_PICTURES, notes: 0, left_out: [] }
+}
+
+pub fn Showing.begin(mut s: Showing, shown: Shown) -> u64 {
+    s.around.push(shown.file.path.clone())
+    s.notes += 1
+    s.notes - 1
+}
+
+pub fn Showing.enter(mut s: Showing, options: view HtmlOptions, move shown: Shown) -> PageNote from { options } {
+    let before = s.begin(shown)
+    let mark = if before == 0 { "" } else { "note$before." }
+    let anchors = anchors_of(shown.note, shown.file.text, shown.blocks, mark, mut s.ids)
+    PageNote { options, shown: move shown, anchors: move anchors, mark: move mark }
+}
+
+pub fn Showing.leave(mut s: Showing) { let _ = s.around.try_pop() }
+
+pub fn Showing.inside(mut s: Showing, depth: u64, name: view str, file: Option<NoteFile>, anchor: Option<view str>) -> Option<Shown> {
+    let why: NoteFault = .NotFound
+    if file is .Some(found) {
+        let size = found.text.len() + LEAST_SHOWN
+        if s.around.any({ path => path == found.path }) { why = .InItself } else if depth >= MAX_DEPTH { why = .TooDeep } else if size > s.spare { why = .TooLarge } else {
+            s.spare -= size
+            let shown = shown_of_file(NoteFile { path: found.path.clone(), text: found.text.clone() }, anchor, depth + 1)
+            if shown is .Some(_) { return shown }
+            why = .NoSuchPart
+        }
+    }
+    leave_out(mut s.left_out, .Note { name: name.to_owned(), why })
+    .None
+}
+
+priv fn shown_of_file(move file: NoteFile, anchor: Option<view str>, depth: u64) -> Option<Shown> {
+    let note = parse(file.text, .Kept)
+    let blocks = note.shown(file.text, anchor)
+    if blocks.is_empty() && anchor is .Some(_) { return .None }
+    let hints = CodeHints { languages: languages_of(note, file.text), path: file.path.clone() }
+    .Some(Shown { file: move file, note: move note, blocks: move blocks, hints: move hints, depth })
+}
+
+pub fn Note.shown(n: Note, source: view str, anchor: Option<view str>) -> Vec<ShownBlock> {
+    if anchor is .Some(name) { blocks_named(n, source, name) } else { all_blocks(n, source) }
+}
+
+priv fn all_blocks(note: Note, source: view str) -> Vec<ShownBlock> {
+    let out: Vec<ShownBlock> = []
+    for i in 0..note.len() { for block in note.part(source, i).roots() { out.push(ShownBlock { part: i.to_u32(), block }) } }
+    out
+}
+
+priv fn languages_of(note: Note, source: view str) -> Vec<Language> {
+    let out: Vec<Language> = []
+    for i in 0..note.len() {
+        let part = note.part(source, i)
+        for block in part.blocks { if block.kind is .Code { language, .. } && language_named(part.words(language).to_owned()) is .Some(known) { out.push(known) } }
+    }
+    out
+}
+
+priv fn blocks_named(note: Note, source: view str, anchor: view str) -> Vec<ShownBlock> {
+    let last: view str = anchor[(anchor.rfind("#") ?? 0)..]
+    let name = trimmed(if last.starts_with("#") { last[1..] } else { last })
+    let all = all_blocks(note, source)
+    if name.starts_with("^") {
+        let wanted: view str = name[1..]
+        for i in 0..all.len() {
+            let part = note.part(source, all[i].part.to_u64())
+            if part.block_named(all[i].block, wanted) is .Some(found) {
+                let is_mark = found.kind is .Paragraph(words) && part.inlines(words).all { inline => inline.kind is .BlockId(_) }
+                return [if is_mark && i > 0 { all[i - 1] } else { ShownBlock { part: all[i].part, block: found } }]
+            }
+        }
+        return []
+    }
+    let wanted = slug(name)
+    let from: Option<(u64, u8)> = .None
+    for i in 0..all.len() {
+        let .Heading { level, words, .. } = all[i].block.kind else { continue }
+        if from is .Some((start, above)) {
+            if level <= above { return all[start..i].to_vec() }
+        } else if slug(note.part(source, all[i].part.to_u64()).heading_name(words)) == wanted {
+            from = .Some((i, level))
+        }
+    }
+    if from is .Some((start, _)) { all[start..].to_vec() } else { [] }
+}
+
+pub fn Part.block_named(p: Part, block: Block, name: view str) -> Option<Block> {
+    match block.kind {
+        .Heading { words, .. } | .Paragraph(words) => if p.inlines(words).any({ inline => inline.kind is .BlockId(id) && p.words(id) == name }) { .Some(block) } else { .None }
+        .List { first, tight, items } => {
+            for i in 0..items.count {
+                let item = p.blocks[(items.from + i).to_u64()]
+                let .Item { inside, .. } = item.kind else { continue }
+                for held in p.blocks(inside) {
+                    let .Some(found) = p.block_named(held, name) else { continue }
+                    if !(found.kind is .Paragraph(_)) { return .Some(found) }
+                    let number: Option<u32> = if first is .Some(n) { .Some(n + i) } else { .None }
+                    return .Some(Block { place: item.place, kind: .List { first: number, tight, items: Blocks { from: items.from + i, count: 1 } } })
+                }
+            }
+            .None
+        }
+        _ => {
+            let .Some(inside) = inside_of(block) else { return .None }
+            for held in p.blocks(inside) { if p.block_named(held, name) is .Some(found) { return .Some(found) } }
+            .None
+        }
+    }
+}

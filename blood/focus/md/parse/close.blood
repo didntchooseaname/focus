@@ -1,0 +1,157 @@
+namespace focus.md
+
+pub fn Builder.close(mut b: Builder, reader: Reader, text: view str) {
+    b.unwrap_html()
+    b.flush_loose(text)
+    if b.frames.len() <= 1 { return }
+    let frame = b.frames[b.top()]
+    if frame.kind is .Link(to) {
+        b.close_link(text, to, frame)
+        return
+    }
+    b.frames.truncate(b.top())
+    match frame.kind {
+        .Strong => b.add(.Strong(b.close_words(text, frame.inlines())), frame.span())
+        .Emphasis => b.add(.Emphasis(b.close_words(text, frame.inlines())), frame.span())
+        .Strike => b.add(.Strike(b.close_words(text, frame.inlines())), frame.span())
+        .Image(to) => b.close_image(text, to, frame)
+        .Table(_) | .Row | .Cell => b.close_table(reader, text, frame)
+        .DeepBlock | .DeepInline | .Link(_) | .Root | .Html(_) => {}
+        _ => b.close_block(text, frame)
+    }
+}
+
+priv fn Builder.close_table(mut b: Builder, reader: Reader, text: view str, frame: Frame) {
+    let at = block_place(text, frame.span())
+    match frame.kind {
+        .Cell => {
+            let words = b.close_words(text, frame.inlines())
+            let align = b.column(reader)
+            b.add_block(cell_place(text, frame.span()), .Cell { align, words })
+        }
+        .Row => {
+            for i in frame.blocks()..b.blocks.len() {
+                if b.blocks[i].place.start > at.end { b.blocks[i].place = Place { start: at.end, end: at.end } }
+            }
+            let cells = b.store.close_blocks(mut b.blocks, frame.blocks())
+            b.add_block(at, .Row(cells))
+        }
+        _ => {
+            let rows = b.store.close_blocks(mut b.blocks, frame.blocks())
+            b.add_block(at, .Table(rows))
+        }
+    }
+}
+
+priv fn Builder.column(b: Builder, reader: Reader) -> Align {
+    let top = b.top()
+    if top == 0 { return .None }
+    let .Table(columns) = b.frames[top - 1].kind else { return .None }
+    let i = b.blocks.len() - b.frames[top].blocks()
+    if i < columns.count { reader.first.columns[columns.from + i] } else { .None }
+}
+
+priv fn cell_place(text: str, cell: Span) -> Place {
+    let inner: view str = text[cell.start..cell.end]
+    let from = inner.skip_bytes(0) { c => is_space_or_tab(c) }
+    if from == inner.len() {
+        let at = cell.start + std.num.min(from, 1)
+        return place(at, at)
+    }
+    place(cell.start + from, cell.start + inner.rskip_bytes(inner.len()) { c => is_space_or_tab(c) })
+}
+
+priv fn Builder.close_block(mut b: Builder, text: view str, frame: Frame) {
+    let at = block_place(text, frame.span())
+    match frame.kind {
+        .Paragraph => b.close_paragraph(text, frame.inlines(), frame.span())
+        .Heading { level } => {
+            b.read_marks(text, frame.inlines())
+            b.split_block_id(text, frame.inlines())
+            let words = b.store.close_inlines(mut b.inlines, frame.inlines())
+            b.add_block(at, .Heading { level, marker: heading_marker(text, at), words })
+        }
+        .Quote => b.close_quote(text, frame.blocks(), at)
+        .Footnote { label } => {
+            b.store.noted = true
+            let inside = b.close_level(text, frame.blocks())
+            b.add_block(at, .Footnote { label, number: 0, inside })
+        }
+        .List { first } => {
+            let items = b.store.close_blocks(mut b.blocks, frame.blocks())
+            b.add_block(at, .List { first, tight: !frame.spaced, items })
+        }
+        .Item => {
+            let task = b.task_of(text, frame)
+            let box_end: Option<u64> = if task is .Some(box) { .Some(box.end) } else { .None }
+            let marker = item_marker(text, frame.span().start, box_end)
+            let state: Option<Place> = if task is .Some(box) { .Some(place(box.start + 1, box.state_end)) } else { .None }
+            let inside = b.close_level(text, frame.blocks())
+            b.add_block(at, .Item { marker, task: state, inside })
+        }
+        .Code { language } => b.close_code(text, language, frame.span())
+        .HtmlBlock => b.close_html_block(text, at)
+        .Metadata => {
+            let whole = at.span(b.base)
+            let inside = b.gathered.span ?? Span { start: at.end.to_u64(), end: at.end.to_u64() }
+            let end = inside.start + text[inside.start..inside.end].rskip_bytes(inside.len()) { c => c == '\n' || c == '\r' }
+            b.properties = .Some(Properties { whole, inside: Span { start: b.base + inside.start, end: b.base + end } })
+        }
+        _ => {}
+    }
+}
+
+pub fn Builder.close_level(mut b: Builder, text: view str, from: u64) -> Blocks {
+    b.group_details(text, from)
+    b.store.close_blocks(mut b.blocks, from)
+}
+
+priv fn Builder.close_code(mut b: Builder, text: view str, language: Words, span: Span) {
+    let gathered = std.mem.replace(mut b.gathered, Gathered.new())
+    let at = block_place(text, span)
+    let inside = gathered.span ?? second_line(text, at)
+    let ends = if gathered.is_made { gathered.text.ends_with("\n") } else { text[inside.start..inside.end].ends_with("\n") }
+    if ends {
+        if inside.end > inside.start && text.byte(inside.end - 1) == '\n' { inside.end -= 1 }
+        if gathered.is_made && !gathered.text.ends_with("\r\n") && inside.end > inside.start && text.byte(inside.end - 1) == '\r' { inside.end -= 1 }
+    }
+    let code: Words = .Source(place(inside.start, inside.end))
+    if gathered.is_made {
+        let kept: view str = gathered.text[..gathered.text.len() - if ends { 1 } else { 0 }]
+        if text[inside.start..inside.end] != kept { code = b.store.keep(kept.to_owned()) }
+    }
+    let whole = Place { start: at.start, end: std.num.max(at.end, inside.end.to_u32()) }
+    if b.add_fenced_tabs(text, language, code, whole) { return }
+    b.add_block(whole, .Code { language, code, inside: place(inside.start, inside.end) })
+}
+
+priv fn second_line(text: str, at: Place) -> Span {
+    let span = at.span()
+    let next = std.num.min(text.find_byte_in(span.start, text.len(), '\n') + 1, text.len())
+    let from = std.num.min(std.num.max(next, span.start), std.num.max(span.end, span.start))
+    Span { start: from, end: from }
+}
+
+priv fn heading_marker(text: str, at: Place) -> Place {
+    let start = at.start.to_u64()
+    let whole: view str = text[start..at.end.to_u64()]
+    let from = whole.skip_bytes(0) { b => is_space_or_tab(b) }
+    let end = whole.skip_bytes(from) { b => b == '#' }
+    let next = if end < whole.len() { whole.byte(end) } else { '\n' }
+    if end > from && end - from <= 6 && (is_space_or_tab(next) || next == '\r' || next == '\n') {
+        return place(start + from, start + whole.skip_bytes(end) { b => is_space_or_tab(b) })
+    }
+    let last = tail(whole)
+    place(start + whole[..last].rskip_bytes(last) { b => b == '=' || b == '-' }, start + last)
+}
+
+priv fn item_marker(text: str, start: u64, box_end: Option<u64>) -> Place {
+    let line_end = text.find_byte_in(start, text.len(), '\n')
+    if line_end > start && text.byte(line_end - 1) == '\r' { line_end -= 1 }
+    let end = text.skip_bytes(start) { b => std.text.is_ascii_digit(b) }
+    let sign = if end < line_end { text.byte(end) } else { 0 }
+    let closes = if end > start { sign == '.' || sign == ')' } else { sign == '-' || sign == '*' || sign == '+' }
+    if closes { end += 1 }
+    end = std.num.max(end, std.num.min(box_end ?? start, line_end))
+    place(start, std.num.min(text.skip_bytes(end) { b => is_space_or_tab(b) }, line_end))
+}

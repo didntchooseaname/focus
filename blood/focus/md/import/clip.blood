@@ -1,0 +1,179 @@
+namespace focus.md
+
+pub fn pasted_markdown(html: str) -> Option<str> {
+    let pieces = html_pieces(html)
+    let c = ClipReader { page: WebReader { from: .Clip, ..WebReader.new(8 * html.len() + 65_536) } }
+    let (first, last) = fragment_of(html, pieces)
+    for i in 0..pieces.len() { if first <= i && i <= last || !(pieces[i].token is .Text) { c.read(html, pieces[i]) } }
+    let text = c.page.finish()
+    if !c.page.has_more || (c.has_only_style && is_one_mark(text)) { .None } else { .Some(text) }
+}
+
+priv fn fragment_of(html: str, pieces: [HtmlPiece]) -> (u64, u64) {
+    let (first, last) = (0u64, pieces.len())
+    for i in 0..pieces.len() {
+        if !(pieces[i].token is .Comment) { continue }
+        let span = pieces[i].span
+        if html[span.start..span.end] == "<!--StartFragment-->" { first = i }
+        if html[span.start..span.end] == "<!--EndFragment-->" { last = i }
+    }
+    if last < first { (0, pieces.len()) } else { (first, last) }
+}
+
+priv fn is_one_mark(text: str) -> bool {
+    let from = text.skip_bytes(0) { b => b is '*' | '~' }
+    let to = std.num.max(text.rskip_bytes(text.len()) { b => b is '*' | '~' | '\n' }, from)
+    text[from..to].skip_bytes(0) { b => !(b is '*' | '~' | '\n') } == to - from
+}
+
+priv struct ClipReader {
+    priv page: WebReader
+    priv has_only_style: bool = true
+    priv open: Vec<Dressed> = []
+    priv deeper: u64 = 0
+    priv hidden: Option<Hidden> = .None
+    priv lists: Vec<bool> = []
+    priv level: Option<u64> = .None
+    priv sign: str = ""
+    priv is_title: bool = false
+}
+
+@derive(Copy)
+priv struct Dressed {
+    priv name: u64
+    priv style: ClipStyle
+    priv is_undone: bool
+}
+
+@derive(Copy)
+priv struct Hidden {
+    priv name: u64
+    priv depth: u64 = 0
+    priv is_sign: bool = false
+}
+
+priv const MOST_OPEN: u64 = 1_024
+priv const STYLE_ENDS_LOOK: u64 = 32
+priv const MOST_LEVELS: u64 = 9
+
+priv fn ClipReader.read(mut c: ClipReader, html: str, piece: HtmlPiece) {
+    if c.hidden is .Some(hidden) && c.read_hidden(html, piece, hidden) { return }
+    match piece.token {
+        .Text => {
+            if !is_blank(html[piece.span.start..piece.span.end]) { c.start_item() }
+            c.page.read(html, piece)
+        }
+        .Open { name, closed } => c.open(html, piece, name, closed)
+        .Close { name } => c.close(html, piece, name)
+        .Comment => {}
+    }
+}
+
+priv fn ClipReader.read_hidden(mut c: ClipReader, html: str, piece: HtmlPiece, hidden: Hidden) -> bool {
+    match piece.token {
+        .Text => if hidden.is_sign && c.sign.len() < 16 { c.sign.push(squeeze(text_said(html[piece.span.start..piece.span.end]))) }
+        .Open { name, closed } => {
+            let word = tag_name(html, name)
+            if closed || std.hash.fnv1a(word) != hidden.name { return true }
+            if ends_itself(word) {
+                c.hidden = .None
+                return false
+            }
+            c.hidden = .Some(Hidden { depth: hidden.depth + 1, ..hidden })
+        }
+        .Close { name } => {
+            if std.hash.fnv1a(tag_name(html, name)) != hidden.name { return true }
+            c.hidden = if hidden.depth == 0 { .None } else { .Some(Hidden { depth: hidden.depth - 1, ..hidden }) }
+        }
+        .Comment => {}
+    }
+    true
+}
+
+priv fn ClipReader.open(mut c: ClipReader, html: str, piece: HtmlPiece, tag: Place, closed: bool) {
+    let word = tag_name(html, tag)
+    let name = std.hash.fnv1a(word)
+    let style = clip_style(web_attribute(html, tag, "style") ?? "")
+    if is_hidden(word) || word is "button" | "select" || style.shows != .Shown || attribute(html, tag, "hidden") is .Some(_) {
+        if !closed && !is_void(word) { c.hidden = .Some(Hidden { name, is_sign: style.shows == .Sign }) }
+        return
+    }
+    let element = web_element(word)
+    c.mind_items(word, element, style)
+    if word == "p" && web_attribute(html, tag, "class") is .Some("MsoTitle") {
+        c.is_title = true
+        return c.page.open(html, tag, .Heading { level: 1 })
+    }
+    let is_undone = (element is .Mark(.Strong) && style.weight == .Off) || (element is .Mark(.Emphasis) && style.slant == .Off)
+    if !is_undone {
+        c.page.read(html, piece)
+        if !(element is .Other | .Paragraph | .Break) { c.has_only_style = false }
+    }
+    if closed || is_void(word) || ends_itself(word) { return }
+    if c.open.len() == MOST_OPEN {
+        c.deeper += 1
+        return
+    }
+    let is_code = style.is_code || (c.open.len() > 0 && c.open[c.open.len() - 1].style.is_code)
+    let has_marks = element is .Other | .Mark(_) && !is_code && c.page.is_in_words()
+    let kept = Dressed { name, is_undone, style: if has_marks { style } else { ClipStyle { is_code } } }
+    for mark in style_marks(kept.style) { c.page.open_mark(mark, "", "") }
+    c.open.push(kept)
+}
+
+priv fn ClipReader.close(mut c: ClipReader, html: str, piece: HtmlPiece, tag: Place) {
+    let word = tag_name(html, tag)
+    if word == "p" {
+        c.level = .None
+        if std.mem.take(mut c.is_title) { return c.page.close(.Heading { level: 1 }) }
+    }
+    if !ends_itself(word) && !is_void(word) {
+        if c.deeper > 0 { c.deeper -= 1 } else if c.leave(std.hash.fnv1a(word)) == .Undone { return }
+    }
+    c.page.read(html, piece)
+}
+
+@derive(Copy, Eq)
+priv enum Ended { Undone, Done }
+
+priv fn ClipReader.leave(mut c: ClipReader, name: u64) -> Ended {
+    let count = c.open.len()
+    for back in 1..=std.num.min(count, STYLE_ENDS_LOOK) {
+        if c.open[count - back].name != name { continue }
+        let is_undone = c.open[count - back].is_undone
+        for i in 1..=back { for mark in style_marks(c.open[count - i].style) { c.page.close_mark(mark) } }
+        c.open.truncate(count - back)
+        return if is_undone { .Undone } else { .Done }
+    }
+    .Done
+}
+
+priv fn ClipReader.mind_items(mut c: ClipReader, word: str, element: WebElement, style: ClipStyle) {
+    if !is_block(element) { return if element is .Other | .Break { } else { c.start_item() } }
+    c.sign = ""
+    c.level = if word == "p" { style.level } else { .None }
+    if c.level is .None && (word == "p" || !(element is .Paragraph)) { while !c.lists.is_empty() { c.close_list() } }
+}
+
+priv fn ClipReader.close_list(mut c: ClipReader) {
+    let ordered = c.lists.try_pop() ?? return
+    if !c.page.is_in_cell() { c.page.close(.List { ordered }) }
+}
+
+priv fn ClipReader.start_item(mut c: ClipReader) {
+    let level = std.mem.take(mut c.level) ?? return
+    let ordered = c.sign.len() > 1 && std.text.is_ascii_alnum(c.sign.byte(0)) && c.sign.byte(c.sign.len() - 1) is '.' | ')'
+    if !c.page.is_in_cell() {
+        while c.lists.len() > level || (c.lists.len() == level && c.lists[level - 1] != ordered) { c.close_list() }
+        while c.lists.len() < level {
+            c.page.start_list(ordered, std.text.parse_u64(c.sign[..c.sign.skip_bytes(0) { b => std.text.is_ascii_digit(b) }]) ?? 1)
+            c.lists.push(ordered)
+        }
+    }
+    c.page.start_item()
+    c.has_only_style = false
+}
+
+priv fn is_void(name: str) -> bool { name is "br" | "img" | "hr" | "input" | "meta" | "link" | "col" | "wbr" | "area" | "base" | "embed" | "source" | "track" }
+
+priv fn ends_itself(name: str) -> bool { name is "p" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "option" | "tbody" | "thead" | "tfoot" | "colgroup" }

@@ -1,0 +1,185 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum LineAlign { Start, Center, End }
+
+@derive(Copy)
+priv struct LineBox { priv width: f32, priv height: f32, priv baseline: f32 }
+
+pub fn SetPhrase.natural_widths(s: SetPhrase) -> (f32, f32) {
+    let (word, line) = (0.0f32, 0.0f32)
+    let (word_start, line_start) = (0.0f32, 0.0f32)
+    for stop in s.stops {
+        word = std.f32.max(word, stop.width - word_start)
+        word_start = stop.through
+        if stop.is_needed {
+            line = std.f32.max(line, stop.width - line_start)
+            line_start = stop.through
+        }
+    }
+    (word, line)
+}
+
+priv const SLACK: f32 = 0.01
+
+pub fn Book.cut_lines(b: Book, s: SetPhrase, room: f32) -> Vec<Span> {
+    let lines: Vec<Span> = []
+    let start = s.phrase.place.start
+    let start_x: f32 = 0.0
+    let last: Option<LineStop> = .None
+    let letters: Vec<(u64, f32)> = []
+    for stop in s.stops {
+        while stop.width - start_x > room + SLACK {
+            if last is .Some(before) {
+                lines.push(Span { start, end: before.at })
+                start = before.at
+                start_x = before.through
+                last = .None
+                continue
+            }
+            if letters.is_empty() { letters = b.letters_of(s) }
+            let from = std.slice.partition_point(letters.view_of()) { letter => letter.0 <= start }
+            let fits = std.slice.partition_point(letters.view_of()) { letter => letter.1 <= start_x + room + SLACK }
+            let cut = std.num.max(from, std.num.max(fits, 1) - 1)
+            if cut >= letters.len() || letters[cut].0 >= stop.at { break }
+            lines.push(Span { start, end: letters[cut].0 })
+            start = letters[cut].0
+            start_x = letters[cut].1
+        }
+        if stop.is_needed {
+            lines.push(Span { start, end: stop.at })
+            start = stop.at
+            start_x = stop.through
+            last = .None
+        } else {
+            last = .Some(stop)
+        }
+    }
+    if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+pub fn Book.letters_of(b: Book, s: SetPhrase) -> Vec<(u64, f32)> {
+    let letters: Vec<(u64, f32)> = []
+    let x: f32 = 0.0
+    for run in s.runs {
+        let stretch = s.phrase.stretches[run.stretch.to_u64()]
+        let is_start = run.place.start == stretch_start(s.phrase, run.stretch.to_u64())
+        if stretch.held is .Some(held) {
+            letters.push((run.place.start, x))
+            x += b.held[held.to_u64()].width
+        }
+        for k in 0..run.glyphs.len() {
+            let g = b.glyphs[if run.level % 2 == 0 { run.glyphs.start + k } else { run.glyphs.end - 1 - k }]
+            let from = g.from.to_u64()
+            if letters.is_empty() || letters[letters.len() - 1].0 < from { letters.push((from, x)) }
+            if is_start && k == 0 { x += stretch.style.pad }
+            x += g.advance * stretch.style.size
+        }
+        if run.place.end == stretch.end { x += stretch.style.pad }
+    }
+    letters
+}
+
+@derive(Copy)
+priv struct LinePart { priv run: u64, priv glyphs: Span, priv before: f32, priv width: f32 }
+
+pub fn Book.put_line(mut b: Book, s: SetPhrase, line: Span, left: f32, room: f32, top: f32, align: LineAlign) -> LineBox {
+    let end = line.end
+    while end > line.start {
+        let before = b.text.char_start_before(end)
+        if !(break_class(b.text.decode_char(before).c) is .Space | .Newline) { break }
+        end = before
+    }
+    let parts: Vec<LinePart> = []
+    let levels: Vec<u8> = []
+    let first = std.slice.partition_point(s.runs.view_of()) { run => run.place.end <= line.start }
+    let width: f32 = 0.0
+    let first_style = s.phrase.stretches[std.num.min(std.slice.partition_point(s.phrase.stretches.view_of()) { stretch => stretch.end <= line.start }, s.phrase.stretches.len() - 1)].style
+    let (above, below) = b.faces.around_line(first_style)
+    for i in first..s.runs.len() {
+        let run = s.runs[i]
+        if run.place.start >= end { break }
+        let stretch = s.phrase.stretches[run.stretch.to_u64()]
+        let part = b.part_of(s, i, Span { start: line.start, end })
+        parts.push(part)
+        levels.push(run.level)
+        width += part.width
+        let (up, down) = b.faces.around_line(stretch.style)
+        above = std.f32.max(above, up)
+        below = std.f32.max(below, down)
+        if stretch.held is .Some(held) {
+            above = std.f32.max(above, b.held[held.to_u64()].above)
+            below = std.f32.max(below, b.held[held.to_u64()].below)
+        }
+    }
+    let spare = std.f32.max(room - width, 0.0)
+    let x = left + match (align, s.side) {
+        (.Center, _) => spare / 2.0
+        (.Start, .Ltr) | (.End, .Rtl) => 0.0
+        _ => spare
+    }
+    let baseline = top + above
+    for i in visual_order(levels) {
+        let part = parts[i]
+        b.put_part(s, part, x, baseline)
+        x += part.width
+    }
+    LineBox { width, height: above + below, baseline: above }
+}
+
+pub fn Book.part_of(b: Book, s: SetPhrase, i: u64, line: Span) -> LinePart {
+    let run = s.runs[i]
+    let stretch = s.phrase.stretches[run.stretch.to_u64()]
+    let from = std.num.max(run.place.start, line.start)
+    let to = std.num.min(run.place.end, line.end)
+    let starts = from == stretch_start(s.phrase, run.stretch.to_u64())
+    let ends = to == stretch.end
+    let is_ltr = run.level % 2 == 0
+    let before = if starts && is_ltr || ends && !is_ltr { stretch.style.pad } else { 0.0 }
+    let after = if ends && is_ltr || starts && !is_ltr { stretch.style.pad } else { 0.0 }
+    let glyphs = run.glyphs
+    let own = b.glyphs[glyphs.start..glyphs.end]
+    let inner: f32 = 0.0
+    if stretch.held is .Some(held) {
+        inner = b.held[held.to_u64()].width
+    } else {
+        let (low, high) = if is_ltr {
+            (std.slice.partition_point(own) { g => g.from.to_u64() < from }, std.slice.partition_point(own) { g => g.from.to_u64() < to })
+        } else {
+            (std.slice.partition_point(own) { g => g.from.to_u64() >= to }, std.slice.partition_point(own) { g => g.from.to_u64() >= from })
+        }
+        glyphs = Span { start: run.glyphs.start + low, end: run.glyphs.start + high }
+        for g in b.glyphs[glyphs.start..glyphs.end] { inner += g.advance * stretch.style.size }
+    }
+    LinePart { run: i, glyphs, before, width: before + inner + after }
+}
+
+pub fn Book.put_part(mut b: Book, s: SetPhrase, part: LinePart, x: f32, baseline: f32) {
+    let run = s.runs[part.run]
+    let stretch = s.phrase.stretches[run.stretch.to_u64()]
+    let style = stretch.style
+    let (ascent, descent) = b.faces.height_of(style)
+    if style.ground is .Some(color) {
+        b.drawn.push(.Fill { area: Area { x, y: baseline - ascent - 1.0, w: part.width, h: ascent + descent + 2.0 }, color })
+    }
+    if stretch.held is .Some(held) {
+        let box = b.held[held.to_u64()]
+        let area = Area { x: x + part.before, y: baseline - box.above, w: box.width, h: box.above + box.below }
+        b.drawn.push(.Picture { area, picture: box.picture })
+    } else if !part.glyphs.is_empty() {
+        b.drawn.push(.Glyphs {
+            x: x + part.before, baseline: baseline - style.rise, from: part.glyphs.start.to_u32(), to: part.glyphs.end.to_u32(), font: run.font, size: style.size
+            color: style.color
+        })
+    }
+    if style.underline is .Some(color) {
+        let y = baseline + style.size * 0.16
+        b.drawn.push(.Line { from: (x, y), to: (x + part.width, y), width: 0.6, color })
+    }
+    if style.strike == .Struck {
+        let y = baseline - style.size * 0.3
+        b.drawn.push(.Line { from: (x, y), to: (x + part.width, y), width: 0.7, color: style.color })
+    }
+    if style.lead is .Some(lead) { b.drawn.push(.Lead { area: Area { x, y: baseline - ascent, w: part.width, h: ascent + descent }, lead }) }
+}

@@ -1,0 +1,61 @@
+namespace focus.system
+
+priv const LESS_MOTION: str = "reduced-motion"
+priv const GNOME: str = "org.gnome.desktop.interface"
+priv const ANIMATIONS: str = "enable-animations"
+priv const GNOME_CHANGES: str = "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.gnome.desktop.interface'"
+
+@derive(Copy, Eq, Show)
+pub enum Motion { Full, Less }
+
+@derive(Copy, Eq)
+priv enum MotionQuestion { Standard, Gnome(Reader) }
+
+pub fn Desktop.follow_motion(mut d: Desktop) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if d.motion is .None && !d.bus.is_empty() { for rule in [SCHEME_CHANGES, GNOME_CHANGES] { let _ = (try d.bus[0].listen(rule)).ok() } }
+    if d.motion is .None { d.motion = .Some(.Full) }
+    ask_motion(mut d, .Standard)
+}
+
+priv fn ask_motion(mut d: Desktop, question: MotionQuestion) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let (space, key, reader): (str, str, Reader) = match question {
+        .Standard => (APPEARANCE, LESS_MOTION, .ReadOne)
+        .Gnome(reader) => (GNOME, ANIMATIONS, reader)
+    }
+    let _ = (try ask_service(mut d, focus.dbus.Call {
+        to: PORTAL, path: PORTAL_OBJECT, interface: SETTINGS, member: if reader == .ReadOne { "ReadOne" } else { "Read" }
+        body: [.Text(space), .Text(key)]
+    }, .Motion(question), .NoProgram)).ok()
+}
+
+priv fn hear_motion(mut d: Desktop, question: MotionQuestion, refused: Option<focus.dbus.Error>, m: focus.dbus.Message)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    if refused is .Some(.Refused { name, .. }) {
+        let is_older = name == UNKNOWN_METHOD
+        match question {
+            .Standard => ask_motion(mut d, .Gnome(if is_older { .Read } else { .ReadOne }))
+            .Gnome(.ReadOne) => if is_older { ask_motion(mut d, .Gnome(.Read)) }
+            .Gnome(.Read) => {}
+        }
+        return
+    }
+    let .Some(value) = m.body.get_view(0) else { return }
+    let less = match question {
+        .Standard => value.inside().inside().as_u32() == .Some(1)
+        .Gnome(_) => value.inside().inside().as_bool() == .Some(false)
+    }
+    tell_motion(mut d, if less { .Less } else { .Full })
+}
+
+priv fn hear_motion_change(mut d: Desktop, m: focus.dbus.Message) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if d.motion is .None { return }
+    let is_ours = text_at(m, 0) == .Some(APPEARANCE) && text_at(m, 1) == .Some(LESS_MOTION) || text_at(m, 0) == .Some(GNOME) && text_at(m, 1) == .Some(ANIMATIONS)
+    if is_ours { ask_motion(mut d, .Standard) }
+}
+
+priv fn tell_motion(mut d: Desktop, motion: Motion) {
+    if d.motion == .Some(motion) { return }
+    d.motion = .Some(motion)
+    d.news.push(.Motion(motion))
+}

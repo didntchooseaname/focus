@@ -1,0 +1,143 @@
+namespace focus.md
+
+pub struct SaidTask { priv row: ChartRow, priv start: str, priv end: str }
+
+pub enum TaskStart { Follow, After(Vec<u64>), At(i64) }
+
+pub enum TaskEnd { Before(Vec<u64>), Long(TimeStretch), At(i64) }
+
+pub struct DaysOff { priv weekdays: [bool; 7], priv days: Vec<i64>, priv steps: u64 }
+
+priv const WAITED_MOST: u64 = 2000
+
+priv const DAYS_OFF_MOST: u64 = 2000
+
+priv const DAYS_WALKED_MOST: u64 = 1_000_000
+
+priv const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+priv fn take_days_off(mut off: DaysOff, words: view str, form: view str, weekend: u64) {
+    for part in words.split_whitespace() {
+        for one in part.split(",") {
+            let name = std.text.ascii_lower_str(one)
+            if name == "weekends" {
+                off.weekdays[weekend] = true
+                off.weekdays[(weekend + 1) % 7] = true
+            }
+            for i in 0..7u64 { if name == WEEKDAYS[i] { off.weekdays[i] = true } }
+            if off.days.len() < DAYS_OFF_MOST && date_in(one, form) is .Some(time) { off.days.push(day_of(time)) }
+        }
+    }
+}
+
+pub fn DaysOff.has(o: DaysOff, day: i64) -> bool {
+    if o.weekdays[weekday_of(day)] { return true }
+    let at = std.slice.partition_point(o.days.view_of()) { one => one < day }
+    at < o.days.len() && o.days[at] == day
+}
+
+priv fn past_days_off(from: i64, to: i64, mut off: DaysOff) -> Option<i64> {
+    let is_open = off.days.is_empty() && off.weekdays.all { one => !one }
+    if is_open { return .Some(to) }
+    let (end, day) = (to, day_of(from))
+    while day * DAY < end {
+        off.steps += 1
+        if off.steps > DAYS_WALKED_MOST || day >= LAST_DAY { return .None }
+        if off.has(day) { end += DAY }
+        day += 1
+    }
+    held_time(end)
+}
+
+priv fn places_said(keys: view str, places: std.BTreeMap<str, u64>, row: ChartRow, mut left: u64) -> Vec<u64> fails { mermaid.Error } {
+    let out: Vec<u64> = []
+    for key in keys.split_whitespace() {
+        if left == 0 { fail too_many(.Edges, WAITED_MOST, row) }
+        left -= 1
+        let .Some(at) = places.get_cloned(key) else { fail wrong_row(row, "no task has the name that this one waits for") }
+        out.push(at)
+    }
+    out
+}
+
+priv fn start_said(own: SaidTask, places: std.BTreeMap<str, u64>, form: str, mut left: u64) -> TaskStart fails { mermaid.Error } {
+    if own.start.is_empty() { return .Follow }
+    if after_word(own.start, "after") is .Some(keys) { return .After(places_said(keys, places, own.row, mut left)?) }
+    let .Some(time) = date_in(own.start, form) else { fail wrong_row(own.row, "the start of a task is a date or `after` and a name") }
+    .At(time)
+}
+
+priv fn end_said(own: SaidTask, places: std.BTreeMap<str, u64>, form: str, mut left: u64) -> TaskEnd fails { mermaid.Error } {
+    if after_word(own.end, "until") is .Some(keys) { return .Before(places_said(keys, places, own.row, mut left)?) }
+    if stretch_in(own.end) is .Some(stretch) { return .Long(stretch) }
+    let .Some(time) = date_in(own.end, form) else { fail wrong_row(own.row, "the end of a task is a date or a length such as 3d") }
+    .At(time)
+}
+
+priv fn start_known(start: TaskStart, i: u64, tasks: Vec<Task>, known: Vec<bool>) -> Option<i64> {
+    match start {
+        .At(time) => .Some(time)
+        .Follow => if i == 0 { .Some(0) } else if known[i - 1] { .Some(tasks[i - 1].end) } else { .None }
+        .After(waited) => {
+            let last: Option<i64> = .None
+            for k in waited {
+                if !known[k] { return .None }
+                last = .Some(std.num.max(last ?? tasks[k].end, tasks[k].end))
+            }
+            .Some(last ?? 0)
+        }
+    }
+}
+
+priv fn first_start(waited: Vec<u64>, from: i64, tasks: Vec<Task>, known: Vec<bool>) -> Option<i64> {
+    let first: Option<i64> = .None
+    for k in waited {
+        if !known[k] { return .None }
+        first = .Some(std.num.min(first ?? tasks[k].start, tasks[k].start))
+    }
+    .Some(first ?? from)
+}
+
+priv fn is_task_name(words: str, form: str) -> bool {
+    if words.is_empty() || !std.text.is_ascii_alpha(words.byte(0)) || words.contains(" ") { return false }
+    date_in(words, form) is .None
+}
+
+priv fn set_times(mut tasks: Vec<Task>, mut said: Vec<SaidTask>, form: str, mut off: DaysOff, is_whole_end: bool) -> bool fails { mermaid.Error } {
+    for i in 0..said.len() { if tasks[i].key.is_empty() && is_task_name(said[i].start, form) { tasks[i].key = std.mem.take(mut said[i].start) } }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..tasks.len() { if !tasks[i].key.is_empty() { places.insert(tasks[i].key.clone(), i) } }
+    let left = WAITED_MOST
+    let starts = [start_said(one, places, form, mut left)? for one in said]
+    let ends = [end_said(one, places, form, mut left)? for one in said]
+    let is_dated = starts.any({ one => one is .At(_) }) || ends.any({ one => one is .At(_) })
+    off.days.sort_by { a, b => a.cmp(b) }
+    let known: Vec<bool> = [false for _ in tasks]
+    let unknown = tasks.len()
+    while unknown > 0 {
+        let before = unknown
+        for i in 0..tasks.len() {
+            if known[i] { continue }
+            let .Some(from) = start_known(starts[i], i, tasks, known) else { continue }
+            let to: i64 = match ends[i] {
+                .At(time) => if is_whole_end { time + DAY } else { time }
+                .Before(waited) => {
+                    let .Some(time) = first_start(waited, from, tasks, known) else { continue }
+                    time
+                }
+                .Long(stretch) => {
+                    let end: Option<i64> = if time_after(from, stretch) is .Some(time) { past_days_off(from, time, mut off) } else { .None }
+                    let .Some(time) = end else { fail wrong_row(said[i].row, "it ends after every calendar") }
+                    time
+                }
+            }
+            tasks[i].start = from
+            tasks[i].end = std.num.max(from, to)
+            known[i] = true
+            unknown -= 1
+        }
+        if unknown < before { continue }
+        for i in 0..tasks.len() { if !known[i] { fail wrong_row(said[i].row, "tasks wait for each other") } }
+    }
+    is_dated
+}

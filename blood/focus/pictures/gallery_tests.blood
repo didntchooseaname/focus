@@ -1,0 +1,294 @@
+namespace focus.pictures
+
+priv fn sample(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h { for x in 0..w { pixels.push_bytes([(x * 255 / w).to_u8(), (y * 255 / h).to_u8(), 40, 255]) } }
+    image.Image { w, h, pixels }
+}
+
+priv fn done(g: Gallery) -> Vec<News> needs { std.os.Libc, std.sys.Dns, std.sys.Fs, focus.http.Http } {
+    g.measures.close()
+    g.paints.close()
+    g.fetches.close()
+    measure_files(g)
+    paint_files(g)
+    fetch_addresses(g)
+    g.news()
+}
+
+priv fn file_in(root: str, path: str) -> Source { .File { root: root.clone(), path: path.clone() } }
+
+priv fn told(news: Vec<News>) -> str {
+    let out = ""
+    for one in news {
+        match one {
+            .Size { source, w, h, .. } => out.push("${name_of(source)} is $w x $h\n")
+            .Pixels { source, w, h, rgba, .. } => out.push("${name_of(source)} has $w x $h${if rgba.len() == w.to_u64() * h.to_u64() * 4 { "" } else { " and other pixels" }}\n")
+            .Copied { source, png } => {
+                let size = if png is .Ok(bytes) && (try image.inspect(bytes, CAPS)) is .Ok(header) { "${header.w} x ${header.h}" } else { "nothing" }
+                out.push("${name_of(source)} copied: $size\n")
+            }
+            .Refused { source, why, .. } => {
+                let reason = "$why"
+                out.push("${name_of(source)}: ${reason.replace("Refusal.", "")}\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn name_of(source: Source) -> str { match source { .File { path, .. } => path.clone(), .Address(url) => url.clone() } }
+
+test "sizes come first, and pixels fill their box without growing" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        std.sys.Fs.write("$root/wide.png", image.png_encode(sample(80, 40))?)?
+        std.sys.Fs.write("$root/photo.jpg", image.jpeg_encode(sample(160, 120), 90)?)?
+        std.sys.Fs.write("$root/one.gif", image.gif_encode(sample(9, 9))?)?
+        std.sys.Fs.write("$root/lossless.webp", image.webp_encode(sample(20, 30))?)?
+        std.sys.Fs.write("$root/old.bmp", image.bmp_encode(sample(12, 10))?)?
+        std.sys.Fs.write("$root/drawing.svg", std.bytes.of_str("<?xml version=\"1.0\"?>\n<!-- a mark --><svg viewBox=\"0 0 10 20\"><rect width=\"10\" height=\"20\" fill=\"red\"/></svg>"))?
+        let g = Gallery.new()?
+        defer g.release()
+        g.want(Want { source: file_in(root, "wide.png"), w: 40, h: 0 })
+        g.want(Want { source: file_in(root, "photo.jpg"), w: 50, h: 30 })
+        g.want(Want { source: file_in(root, "one.gif"), w: 400, h: 400 })
+        g.want(Want { source: file_in(root, "lossless.webp"), w: 0, h: 15 })
+        g.want(Want { source: file_in(root, "old.bmp"), w: 0, h: 0 })
+        g.want(Want { source: file_in(root, "drawing.svg"), w: 50, h: 0 })
+        assert told(done(g)) == """
+wide.png is 80 x 40
+photo.jpg is 160 x 120
+one.gif is 9 x 9
+lossless.webp is 20 x 30
+old.bmp is 12 x 10
+drawing.svg is 10 x 20
+wide.png has 40 x 20
+photo.jpg has 40 x 30
+one.gif has 9 x 9
+lossless.webp has 10 x 15
+old.bmp has 12 x 10
+drawing.svg has 50 x 100
+
+"""
+    }
+}
+
+test "a picture is turned as the reader asks, and copied as a whole" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let wide = sample(80, 40)
+        std.sys.Fs.write("$root/wide.bmp", image.bmp_encode(wide)?)?
+        std.sys.Fs.write("$root/drawing.svg", std.bytes.of_str(DRAWING))?
+        for (quarter, corner) in [(Quarter.Upright, wide.pixels[0..4]), (.Right, wide.pixels[80 * 39 * 4..80 * 39 * 4 + 4]), (.UpsideDown, wide.pixels[wide.pixels.len() - 4..]), (.Left, wide.pixels[79 * 4..80 * 4])] {
+            let g = Gallery.new()?
+            defer g.release()
+            let (w, h): (u32, u32) = if quarter.is_sideways() { (40, 0) } else { (80, 0) }
+            g.want(Want { source: file_in(root, "wide.bmp"), w, h, quarter })
+            let shown: u64 = 0
+            for one in done(g) { if one is .Pixels { w: across, rgba, quarter: told, .. } && across == w && told == quarter && rgba[0..4] == corner { shown += 1 } }
+            assert shown == 1
+        }
+        let g = Gallery.new()?
+        defer g.release()
+        for name in ["wide.bmp", "drawing.svg", "none.png"] { g.copy_png(file_in(root, name)) }
+        assert told(done(g)) == "wide.bmp copied: 80 x 40\ndrawing.svg copied: 30 x 10\nnone.png copied: nothing\n"
+        assert is_picture("a/b.PNG") && is_picture("x.jpeg") && !is_picture("a.pdf") && !is_picture(".png")
+        assert Quarter.Left.next() == .Upright && Quarter.Upright.previous() == .Left
+    }
+}
+
+test "nothing outside of the vault is read, and a refusal says why" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        std.sys.Fs.make_dir_all("$root/folder.png")?
+        let secret = temp.join("secret.png")?
+        std.sys.Fs.write(secret, image.png_encode(sample(4, 4))?)?
+        std.sys.Fs.write("$root/true.png", image.png_encode(sample(5, 4))?)?
+        std.sys.Fs.symlink(secret, "$root/out.png")?
+        std.sys.Fs.symlink("$root/true.png", "$root/in.png")?
+        std.sys.Fs.write("$root/note.png", std.bytes.of_str("# Not a picture"))?
+        std.sys.Fs.write("$root/empty.png", [])?
+        let g = Gallery.new()?
+        defer g.release()
+        for path in ["../secret.png", "folder.png/../../secret.png", secret, "", "out.png", "in.png", "folder.png", "true.png/more.png", "missing.png", "note.png", "empty.png"] {
+            g.want(Want { source: file_in(root, path), w: 9, h: 9 })
+        }
+        let words = told(done(g)).replace(temp.path(), "")
+        assert words == """
+../secret.png: Outside
+folder.png/../../secret.png: Outside
+/secret.png: Outside
+: Outside
+out.png: Outside
+in.png is 5 x 4
+folder.png: NotAFile
+true.png/more.png: NotFound
+missing.png: NotFound
+note.png: UnknownFormat
+empty.png: UnknownFormat
+in.png has 5 x 4
+
+"""
+    }
+}
+
+test "nothing is told of a picture that is not shown any more" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        for name in ["a", "b", "c"] { std.sys.Fs.write("$root/$name", image.png_encode(sample(8, 8))?)? }
+        let g = Gallery.new()?
+        defer g.release()
+        for name in ["a", "b", "c"] { g.want(Want { source: file_in(root, name), w: 4, h: 0 }) }
+        g.want(Want { source: file_in(root, "b"), w: 6, h: 0 })
+        g.keep([file_in(root, "b"), file_in(root, "c"), file_in(root, "never asked for")])
+        g.measures.close()
+        measure_files(g)
+        g.keep([file_in(root, "b")])
+        assert told(done(g)) == """
+b is 8 x 8
+b has 6 x 6
+
+"""
+        g.keep([])
+        assert g.news().is_empty()
+    }
+}
+
+test "two seats that show the same picture have each their box, and leave it each for itself" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        std.sys.Fs.write("$root/a", image.png_encode(sample(8, 8))?)?
+        let g = Gallery.new()?
+        defer g.release()
+        let a = file_in(root, "a")
+        g.want(Want { source: a.clone(), w: 4, h: 0 })
+        g.want(Want { source: a.clone(), w: 6, h: 0, seat: 1 })
+        g.want(Want { source: a, w: 2, h: 0, seat: 2 })
+        g.keep([], 2)
+        let boxes: Vec<(u32, u32)> = []
+        for news in done(g) { if news is .Pixels { w, seat, .. } { boxes.push((seat, w)) } }
+        assert boxes == [(0, 4), (1, 6)]
+        g.keep([])
+        assert g.desk.with { mut desk => desk.held.len() } == 1
+    }
+}
+
+priv fn hear(g: Gallery, count: u64) -> str needs { std.os.Libc, std.tasks.Tasks } {
+    let heard: Vec<News> = []
+    for _ in 0..5_000 {
+        for news in move g.news() { heard.push(news) }
+        if heard.len() >= count { break }
+        let _ = (try std.tasks.sleep(std.time.millis(2))).ok()
+    }
+    told(heard)
+}
+
+test "a file that changed is read again, and one that did not is not" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, focus.http.Http.Written([]) } {
+        let temp = std.test.TempDir.with_prefix("pictures")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let source = file_in(root, "one.png")
+        std.sys.Fs.write("$root/one.png", image.png_encode(sample(40, 20))?)?
+        let g = Gallery.new()?
+        defer g.release()
+        let heard = ["", "", ""]
+        let kept: u64 = 0
+        scope {
+            let work = fork { g.serve() }
+            g.want(Want { source: source.clone(), w: 10, h: 0 })
+            heard[0] = hear(g, 2)
+            g.want(Want { source: source.clone(), w: 20, h: 0 })
+            heard[1] = hear(g, 2)
+            kept = g.shelf.with { mut shelf => shelf.kept.len() }
+            let _ = try std.sys.Fs.write("$root/one.png", image.png_encode(sample(30, 30)) ?? [])
+            g.want(Want { source: source.clone(), w: 10, h: 0 })
+            heard[2] = hear(g, 2)
+            g.close()
+            work.join_ok()
+        }
+        assert heard == ["one.png is 40 x 20\none.png has 10 x 5\n", "one.png is 40 x 20\none.png has 20 x 10\n", "one.png is 30 x 30\none.png has 10 x 10\n"]
+        assert kept == 1
+    }
+}
+
+priv fn name_servers() needs { std.sys.DnsTable } {
+    std.sys.DnsTable.set("pictures.test", ["2001:4860::8", "8.8.4.4"])
+    std.sys.DnsTable.set("near.test", ["8.8.4.4", "192.168.1.1"])
+}
+
+priv const DRAWING: str = "<svg width=\"30\" height=\"10\"><rect width=\"30\" height=\"10\"/></svg>"
+
+test "an address is asked once, over https, and only for what is shown" {
+    let replies: Vec<focus.http.Reply> = [focus.http.Reply { pieces: [DRAWING] }, focus.http.Reply { status: 404 }, focus.http.Reply { cut: .Some(.TooLarge { limit: 9 }) }]
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written(replies) } { provide { std.sys.Dns.Memory } {
+        name_servers()
+        let g = Gallery.new()?
+        defer g.release()
+        g.measure(.Address("https://pictures.test/a.svg"))
+        g.want(Want { source: .Address("https://pictures.test/a.svg"), w: 60, h: 0 })
+        g.want(Want { source: .Address("https://pictures.test/none.png"), w: 60, h: 0 })
+        g.measure(.Address("https://pictures.test/large.png"))
+        g.measure(.Address("http://pictures.test/a.svg"))
+        g.want(Want { source: .Address("https://pictures.test/left.png"), w: 60, h: 0 })
+        g.keep([.Address("https://pictures.test/a.svg"), .Address("https://pictures.test/none.png"), .Address("https://pictures.test/large.png"), .Address("http://pictures.test/a.svg")])
+        assert told(done(g)) == """
+https://pictures.test/a.svg is 30 x 10
+https://pictures.test/a.svg has 60 x 20
+https://pictures.test/none.png: Status { 0: 404 }
+https://pictures.test/large.png: TooLarge { most: 9 }
+http://pictures.test/a.svg: NotHttps
+
+"""
+        assert [request.url.clone() for request in focus.http.Log.sent()] == ["https://pictures.test/a.svg", "https://pictures.test/none.png", "https://pictures.test/large.png"]
+    } }
+}
+
+priv fn lead(to: str) -> focus.http.Reply { focus.http.Reply { status: 302, fields: [("Location", to.clone())] } }
+
+test "no address leads to this machine or to the network around it" {
+    let replies: Vec<focus.http.Reply> = [lead("/b.svg"), focus.http.Reply { pieces: [DRAWING] }, lead("https://near.test/x"), lead("http://pictures.test/x"), lead("//127.1/x")]
+    for _ in 0..6 { replies.push(lead("https://pictures.test/again")) }
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, focus.http.Http.Written(replies) } { provide { std.sys.Dns.Memory } {
+        name_servers()
+        let g = Gallery.new()?
+        defer g.release()
+        for url in ["https://pictures.test/a", "https://pictures.test/near", "https://pictures.test/plain", "https://pictures.test/number", "https://pictures.test/round", "https://near.test/", "https://[::1]/a.png", "https://2130706433/", "https://nobody.test/", "https://"] {
+            g.measure(.Address(url.clone()))
+        }
+        assert told(done(g)).replace("https://pictures.test/", "") == """
+a is 30 x 10
+near: NotPublic
+plain: NotHttps
+number: NotPublic
+round: TooManyLeads
+https://near.test/: NotPublic
+https://[::1]/a.png: NotPublic
+https://2130706433/: NotPublic
+https://nobody.test/: NoServer
+https://: NotHttps
+
+"""
+        assert focus.http.Log.sent().len() == 11 && focus.http.Log.sent()[1].url == "https://pictures.test/b.svg"
+    } }
+}
+
+test "only the addresses of the internet are public" {
+    for text in ["127.0.0.1", "127.9.9.9", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.169.254", "100.64.0.1", "192.0.0.8", "198.19.1.1", "224.0.0.1", "255.255.255.255", "::", "::1", "::ffff:10.0.0.1", "::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:a00:1::1", "fc00::1", "fdff::1", "fe80::1", "febf::1", "fec0::1", "ff02::1"] {
+        assert !is_public(std.sys.IpAddr.parse(text)?)
+    }
+    for text in ["1.1.1.1", "172.32.0.1", "172.15.0.1", "100.128.0.1", "192.0.1.1", "198.20.0.1", "223.255.255.1", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "fe00::1"] {
+        assert is_public(std.sys.IpAddr.parse(text)?)
+    }
+}

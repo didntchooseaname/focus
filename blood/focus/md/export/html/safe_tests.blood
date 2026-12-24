@@ -1,0 +1,247 @@
+namespace focus.md
+
+pub layer Nearby.Hostile: Nearby {
+    fn address(_from: view str, to: Target) -> Option<str> { .Some("${to.note}.html") }
+    fn note(_from: view str, name: view str) -> Option<NoteFile> {
+        if name != "Hostile" { return .None }
+        .Some(NoteFile { path: "Hostile.md", text: "<script>alert('embed')</script>\n\n<img src=x onerror=alert(1)>\n" })
+    }
+    fn included(_from: view str, _path: view str) -> Option<NoteFile> { .None }
+    fn picture(_from: view str, _target: view str) -> Option<Vec<u8>> { .None }
+}
+
+priv fn hostile_page(source: str) -> str {
+    provide { Nearby.Hostile } { to_html(NoteFile { path: "Note.md", text: source.clone() }, HtmlOptions { title: "T" }) }
+}
+
+priv fn hostile_piece(source: str) -> str { provide { Nearby.Hostile } { to_html_piece(NoteFile { path: "Note.md", text: source.clone() }) } }
+
+priv struct PageTag { priv name: str, priv attributes: Vec<(str, str)> }
+
+priv fn page_tags(page: str) -> Vec<PageTag> {
+    let tags: Vec<PageTag> = []
+    let at: u64 = 0
+    while at < page.len() {
+        at = page.find_byte_in(at, page.len(), '<')
+        if page.matches_at(at, "<!--") {
+            at = page.find_sub_in(at + 2, page.len(), "-->") ?? page.len()
+        } else if at + 1 < page.len() && std.text.is_ascii_alpha(page.byte(at + 1)) {
+            let tag = PageTag { name: "", attributes: [] }
+            at = read_page_tag(page, at + 1, mut tag)
+            let is_raw = tag.name is "script" | "style"
+            if is_raw { at = page.find_sub_in(at, page.len(), "</${tag.name}") ?? page.len() }
+            tags.push(move tag)
+        } else {
+            at += 1
+        }
+    }
+    tags
+}
+
+priv fn read_page_tag(page: str, from: u64, mut tag: PageTag) -> u64 {
+    let at = page.skip_bytes(from) { b => !is_tag_space(b) && b != '/' && b != '>' }
+    tag.name = small(page[from..at])
+    while true {
+        at = page.skip_bytes(at) { b => is_tag_space(b) || b == '/' }
+        if at == page.len() || page.byte(at) == '>' { return at }
+        let end = page.skip_bytes(at) { b => !is_tag_space(b) && b != '/' && b != '>' && b != '=' }
+        let key = small(page[at..end])
+        at = page.skip_bytes(end) { b => is_tag_space(b) }
+        if at == page.len() || page.byte(at) != '=' {
+            at = std.num.max(at, from + 1)
+            tag.attributes.push((move key, ""))
+            continue
+        }
+        at = page.skip_bytes(at + 1) { b => is_tag_space(b) }
+        if at == page.len() { return at }
+        let quote = page.byte(at)
+        let (start, close) = if quote is '"' | '\'' {
+            (at + 1, page.find_byte_in(at + 1, page.len(), quote))
+        } else {
+            (at, page.skip_bytes(at) { b => !is_tag_space(b) && b != '>' })
+        }
+        tag.attributes.push((move key, value_said(page[start..close])))
+        at = if start > at { std.num.min(close + 1, page.len()) } else { close }
+    }
+    at
+}
+
+priv fn is_tag_space(b: u8) -> bool { b is ' ' | '\t' | '\n' | '\r' | '\x0c' }
+
+priv fn browser_url(url: str) -> str {
+    let out = ""
+    for c in url.chars() { if c > ' ' && c != '\u{7f}' && !is_space(c) { out.push_scalar(c) } }
+    std.text.ascii_lower_str(out)
+}
+
+priv fn dangers(page: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let scripts: u64 = 0
+    let styles: u64 = 0
+    for tag in page_tags(page) {
+        match tag.name {
+            "script" => scripts += 1
+            "style" => styles += 1
+            "iframe" | "frame" | "frameset" | "object" | "embed" | "applet" | "form" | "textarea" | "select" | "base" | "link" | "video" => found.push("<${tag.name}>")
+            "audio" | "source" | "track" | "foreignobject" | "animate" | "set" | "template" | "noscript" => found.push("<${tag.name}>")
+            "input" => if !tag.attributes.any({ a => a.0 == "type" && a.1 == "radio" }) { found.push("an input that is not of tabs") }
+            "meta" => if !tag.attributes.any({ a => a.0 == "charset" || (a.0 == "name" && a.1 is "viewport" | "referrer") || a.1 == "Content-Security-Policy" }) { found.push("<meta>") }
+            _ => {}
+        }
+        for (key, value) in tag.attributes { if is_danger(tag.name, key, value) { found.push("$key=\"$value\" of <${tag.name}>") } }
+    }
+    if scripts > 1 { found.push("$scripts scripts") }
+    if styles > 1 { found.push("$styles styles") }
+    found
+}
+
+priv fn is_danger(tag: str, key: str, value: str) -> bool {
+    if key.starts_with("on") { return true }
+    let url = browser_url(value)
+    match key {
+        "href" | "src" | "xlink:href" | "action" | "formaction" | "data" | "poster" | "srcset" | "background" => {
+            let colon = url.find(":") ?? return false
+            if url[..colon].contains("/") || url[..colon].contains("?") || url[..colon].contains("#") { return false }
+            !(url[..colon] is "http" | "https" | "mailto" | "tel" || (tag == "img" && url.starts_with("data:image/")))
+        }
+        "style" => ["url(", "@import", "expression", "javascript", "http"].any { part => url.contains(part) }
+        _ => false
+    }
+}
+
+priv const HOSTILE_HTML: [str; 39] = [
+    "<script>alert(1)</script>"
+    "<SCRIPT SRC=//evil/x.js></SCRIPT>"
+    "<iframe src=\"https://evil/\"></iframe>"
+    "<object data=\"x.swf\"></object>"
+    "<embed src=\"x.swf\">"
+    "<form action=\"https://evil/\"><input name=a><button>go</button></form>"
+    "<base href=\"https://evil/\">"
+    "<link rel=\"stylesheet\" href=\"https://evil/x.css\">"
+    "<meta http-equiv=\"refresh\" content=\"0;url=https://evil/\">"
+    "<style>@import url(https://evil/x.css); body{background:url(https://evil/b.png)}</style>"
+    "<svg onload=\"alert(1)\"><script>alert(2)</script></svg>"
+    "<math><mi xlink:href=\"javascript:alert(1)\">x</mi></math>"
+    "<video src=\"x.mp4\" onerror=\"alert(1)\"></video>"
+    "<div onclick=\"alert(1)\" onmouseover=alert(2)>text</div>"
+    "<div style=\"background:url(https://evil/b.png)\">text</div>"
+    "<p style=\"width:expression(alert(1))\">text</p>"
+    "<details open ontoggle=\"alert(1)\"><summary>s</summary>x</details>"
+    "<a href=\"javascript:alert(1)\">x</a>"
+    "<a href=\"JaVaScRiPt:alert(1)\">x</a>"
+    "<a href=\" javascript:alert(1)\">x</a>"
+    "<a href=\"java&#9;script:alert(1)\">x</a>"
+    "<a href=\"java&#x0A;script:alert(1)\">x</a>"
+    "<a href=\"&#1;javascript:alert(1)\">x</a>"
+    "<a href=\"&#106;avascript:alert(1)\">x</a>"
+    "<a href=\"vbscript:msgbox(1)\">x</a>"
+    "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>"
+    "<a href=\"data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+\">x</a>"
+    "<img src=\"x\" onerror=\"alert(1)\">"
+    "<img src=\"javascript:alert(1)\">"
+    "<img src=\"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\">"
+    "<img srcset=\"https://evil/x.png 1x\" src=\"x.png\">"
+    "<img src=\"x.png\"\nonerror=\"alert(1)\">"
+    "<img/src=x/onerror=alert(1)>"
+    "<a href=\"x\" target=\"_blank\">x</a>"
+    "<!--><script>alert(1)</script>-->"
+    "<![CDATA[<script>alert(1)</script>]]>"
+    "<noscript><p title=\"</noscript><script>alert(1)</script>\">"
+    "<template><script>alert(1)</script></template>"
+    "<table background=\"https://evil/b.png\"><tr><td background=\"https://evil/c.png\">x</td></tr></table>"
+]
+
+priv const HOSTILE_MARKDOWN: [str; 44] = [
+    "[x](javascript:alert(1))"
+    "[x](JAVASCRIPT:alert(1))"
+    "[x](<javascript:alert(1)>)"
+    "[x](javascript&#58;alert(1))"
+    "[x](java\tscript:alert(1))"
+    "[x](vbscript:msgbox(1))"
+    "[x](data:text/html,<script>alert(1)</script>)"
+    "[x](\"onmouseover=alert(1) x=\")"
+    "[x](a\" onmouseover=\"alert(1))"
+    "<javascript:alert(1)>"
+    "<https://evil/\"onmouseover=\"alert(1)>"
+    "![a\"onerror=\"alert(1)](p\"onerror=\"alert(2).png)"
+    "![x](javascript:alert(1))"
+    "![x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)"
+    "![x](file:///etc/passwd)"
+    "![[a\"onerror=\"alert(1).png]]"
+    "[[a\"onmouseover=\"alert(1)|<script>alert(2)</script>]]"
+    "[[Note#\"onmouseover=\"alert(1)]]"
+    "![[Hostile]]"
+    "![[Note\"><script>alert(1)</script>]]"
+    "# <script>alert(1)</script> \"><img src=x onerror=alert(1)>"
+    "## [x](javascript:alert(1))"
+    "text[^\"><script>alert(1)</script>]\n\n[^\"><script>alert(1)</script>]: note <img src=x onerror=alert(1)>"
+    "#\"onmouseover=\"alert(1) #tag\"><script>alert(1)</script>"
+    "---\ntitle: </title><script>alert(1)</script>\nkey: \"><img src=x onerror=alert(1)>\nlist: [\"><script>alert(1)</script>]\nlink: [[a\"onmouseover=\"alert(1)]]\n---\n\ntext"
+    "```\"><script>alert(1)</script>\ncode\n```"
+    "```js onmouseover=alert(1)\ncode\n```"
+    "```mermaid\nflowchart LR\n  A[\"<script>alert(1)</script>\"] --> B[\"<img src=x onerror=alert(2)>\"]\n  click A \"javascript:alert(3)\"\n  click B href \"javascript:alert(4)\"\n```"
+    "```mermaid\nsequenceDiagram\n  A->>B: <script>alert(1)</script>\n  Note over A: </text><script>alert(2)</script>\n```"
+    "```mermaid\nflowchart LR\n  A[[<script>alert(1)</script>]] --> B\n  link A \"javascript:alert(2)\"\n```"
+    "> [!\"><script>alert(1)</script>] <img src=x onerror=alert(2)>\n> body"
+    "$$$$<script>alert(1)</script>$$$$"
+    "$$x\"onmouseover=\"alert(1)$$"
+    "- [ ] <script>alert(1)</script>"
+    "| <script>alert(1)</script> |\n|---|\n| <img src=x onerror=alert(1)> |"
+    "<details><summary><script>alert(1)</script></summary></details>"
+    "term\n: <script>alert(1)</script>"
+    "[ref]: javascript:alert(1)\n\n[x][ref]"
+    "[x]: <javascript:alert(1)>\n\n[x]"
+    "%% <script>alert(1)</script> %%"
+    "````tabs\ntab: <script>alert(1)</script>\"><img src=x onerror=alert(2)>\n\n<script>alert(3)</script>\n\n[x](javascript:alert(4))\n\ntab: \"onmouseover=\"alert(5)\n\n<input type=text onfocus=alert(6)>\n````"
+    "{{#tabs}}\n{{#tab name=\"<img src=x onerror=alert(1)>\"}}\n<iframe src=x></iframe>\n{{#endtab}}\n{{#endtabs}}"
+    "{{#ref}}\njavascript:alert(1)\n{{#endref}}\n\n{{#include javascript:alert(2)}}\n\n{{#<script>alert(3)</script> x}}"
+    "^block <script>alert(1)</script> ^\"><script>"
+]
+
+test "the scanner of these tests sees what is hostile" {
+    let unseen = ""
+    for raw in HOSTILE_HTML { if dangers("<script></script><style></style>$raw").is_empty() { unseen.push("$raw\n") } }
+    assert unseen == """
+        <img srcset="https://evil/x.png 1x" src="x.png">
+        <img/src=x/onerror=alert(1)>
+        <a href="x" target="_blank">x</a>
+        <table background="https://evil/b.png"><tr><td background="https://evil/c.png">x</td></tr></table>
+
+        """
+}
+
+priv fn push_faults(source: str, mut faults: Vec<str>) {
+    for danger in dangers(hostile_page(source)) { faults.push("page of $source: $danger") }
+    for danger in dangers(hostile_piece(source)) { faults.push("piece of $source: $danger") }
+}
+
+test "HTML of a note runs nothing" {
+    let faults: Vec<str> = []
+    for raw in HOSTILE_HTML {
+        for source in [raw.clone(), "text $raw text", "> $raw", "- $raw", "| a |\n|---|\n| $raw |", "> [!note] $raw\n> $raw"] { push_faults(source, mut faults) }
+    }
+    assert faults == []
+}
+
+test "Markdown does not get out of its place" {
+    let faults: Vec<str> = []
+    for source in HOSTILE_MARKDOWN { push_faults(source, mut faults) }
+    assert faults == []
+    let titled = provide { Nearby.Hostile } { to_html(NoteFile { path: "x.md", text: "x" }, HtmlOptions { title: "</title><script>alert(1)</script>" }) }
+    assert dangers(titled) == []
+}
+
+test "a page allows its own script and nothing else" {
+    let plain = hostile_page("text")
+    assert plain.contains("http-equiv=\"Content-Security-Policy\"")
+    assert plain.contains("script-src 'none'")
+    assert plain.contains("name=\"referrer\" content=\"no-referrer\"")
+    let page = hostile_page("<script>alert(1)</script>\n\n```bash\necho 1\n```")
+    let from = (page.find("<script>") ?? 0) + "<script>".len()
+    let script = page[from..page.find_sub_in(from, page.len(), "</script>") ?? from].clone()
+    let hash = ""
+    std.enc.push_base64(mut hash, std.crypto.sha256(script), 32, .Standard)
+    assert script.contains("clipboard")
+    assert page.contains("script-src 'sha256-$hash'")
+    assert count_of(page, "<script>") == 1
+}

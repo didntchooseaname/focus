@@ -1,0 +1,215 @@
+namespace focus.md
+
+@derive(Copy, Eq, Show)
+pub struct Edit { pub at: u64, pub removed: u64, pub added: u64 }
+
+pub fn Edit.moved(e: Edit, at: u64) -> u64 { at + e.added - e.removed }
+
+priv fn Edit.before(e: Edit, at: u64) -> u64 { at + e.removed - e.added }
+
+priv fn Edit.old_end(e: Edit) -> u64 { e.at + e.removed }
+
+priv fn Edit.new_end(e: Edit) -> u64 { e.at + e.added }
+
+@derive(Copy, Eq, Show)
+pub struct Change {
+    pub first: u64
+    pub removed: u64
+    pub added: u64
+    pub renumbers: bool
+}
+
+pub fn Note.edit(mut n: Note, mut parser: Parser, source: view str, edit: Edit) -> Change {
+    if n.start_of(source, edit) is .Some(start) && n.edit_from(mut parser, source, edit, start) is .Some(change) { return change }
+    let whole = parser.read(source, n.breaks)
+    let change = n.compared(whole, edit)
+    n = move whole
+    change
+}
+
+@derive(Copy)
+priv struct Start { priv part: u64, priv at: u64 }
+
+priv fn Note.start_of(n: Note, source: view str, edit: Edit) -> Option<Start> {
+    let fits = n.size >= edit.old_end() && source.len() >= edit.new_end() && n.size - edit.old_end() == source.len() - edit.new_end()
+    if !fits || source.len() > MOST_BYTES || n.marks.is_odd || readable(source).start != n.from { return .None }
+    let top = n.from
+    if n.properties is .Some(p) {
+        if edit.at <= p.whole.end { return .None }
+        top = p.whole.end
+    } else if edit.at < top || opens_metadata(source, top) {
+        return .None
+    }
+    let part = n.part_at(edit.at) ?? 0
+    while part > 0 && !n.is_settled(source, edit, part) { part -= 1 }
+    if part > 0 { return .Some(Start { part, at: n.parts[part].start }) }
+    if n.marks.are_some() && n.from > 0 { .None } else { .Some(Start { part: 0, at: top }) }
+}
+
+priv fn Note.is_settled(n: Note, source: view str, edit: Edit, part: u64) -> bool {
+    let start = n.parts[part].start
+    if !is_line_start(source, start) { return false }
+    let second = source.find_byte_in(start, edit.at, '\n')
+    let is_far = second < edit.at && source.find_byte_in(second + 1, edit.at, '\n') < edit.at
+    if !is_blank_before(source, start) { return is_far && !n.follows_definition(part) }
+    if is_far { return true }
+    if !(n.parts[part - 1].ending is .Open) || start == source.len() { return true }
+    let first = source.byte(start)
+    !(is_space_byte(first) || first == '-' || first == '+' || first == '*' || std.text.is_ascii_digit(first))
+}
+
+priv fn is_line_start(text: str, at: u64) -> bool { at == 0 || text.byte(at - 1) == '\n' }
+
+priv fn line_above(text: str, at: u64) -> u64 { own_line(text, if at > 1 && text.byte(at - 2) == '\r' { at - 2 } else { at - 1 }) }
+
+priv fn is_blank_before(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let from = text.skip_bytes(line_above(text, at)) { b => is_space_or_tab(b) }
+    eol_at(text, from) is .Some(_)
+}
+
+@derive(Copy, Eq)
+priv enum Limit {
+    End
+    Comment
+    Region
+}
+
+@derive(Copy)
+priv struct Stop { priv at: u64, priv limit: Limit }
+
+priv fn Note.stop_after(n: Note, source: view str, edit: Edit, start: Start) -> Option<Stop> {
+    let stop = Stop { at: source.len(), limit: .End }
+    let next = std.slice.partition_point(n.comments.view_of()) { c => c.end <= start.at }
+    if next < n.comments.len() {
+        let comment = n.comments[next].start
+        if comment < edit.old_end() { return .None }
+        let line = line_start(source, edit.moved(comment))
+        if line < edit.new_end() || line < start.at { return .None }
+        stop = Stop { at: line, limit: .Comment }
+    }
+    if n.marks.tabs {
+        for part in n.parts[start.part..] {
+            if !(part.ending is .Region) { continue }
+            if part.start < edit.old_end() || edit.moved(part.start) < start.at { return .None }
+            if line_start(source, edit.moved(part.start)) < edit.new_end() { return .None }
+            if edit.moved(part.start) <= stop.at { stop = Stop { at: edit.moved(part.start), limit: .Region } }
+            break
+        }
+    }
+    .Some(stop)
+}
+
+@derive(Copy)
+priv struct Meeting { priv part: u64, priv at: u64, priv node: u64 }
+
+priv fn Note.kept_at(n: Note, first: FirstPass, source: view str, edit: Edit, at: u64, last: u64) -> Option<u64> {
+    if at < edit.new_end() || columns_at(source, at, 4) == 4 { return .None }
+    let part = n.first_from(edit.before(at))
+    if part == n.parts.len() || n.parts[part].start != edit.before(at) { return .None }
+    let was_blank = at > 0 && line_above(source, at) > edit.new_end() && is_blank_before(source, at)
+    if was_blank || !n.follows_definition(part) && !first.defines_after(last) { .Some(part) } else { .None }
+}
+
+priv fn Note.follows_definition(n: Note, part: u64) -> bool {
+    let above = if part == 0 { 0 } else { n.parts[part - 1].end() }
+    n.first_name_from(above) != n.first_name_from(n.parts[part].start)
+}
+
+priv fn FirstPass.defines_after(p: FirstPass, last: u64) -> bool {
+    let count = p.definitions.len()
+    count > 0 && (last == 0 || p.definitions[count - 1].at >= p.tree.nodes[last].end)
+}
+
+priv fn Note.first_from(n: Note, at: u64) -> u64 { std.slice.partition_point(n.parts.view_of()) { p => p.start < at } }
+
+priv fn Parser.read_on(mut p: Parser, n: Note, source: view str, edit: Edit, start: Start, stop: Stop) -> Option<Meeting> {
+    let text: view str = source[..stop.at]
+    p.reader.first.restart(0)
+    let at = start.at
+    while at < stop.at {
+        let last = p.reader.first.tree.top()
+        if p.reader.first.tree.path.is_empty() && is_line_start(source, at) {
+            if n.kept_at(p.reader.first, source, edit, at, last) is .Some(part) { return .Some(Meeting { part, at, node: 0 }) }
+        }
+        at = p.reader.first.block(text, at)
+        let node = p.reader.first.tree.top()
+        if node == last || node != (if last == 0 { 1 } else { p.reader.first.tree.nodes[last].next }) { continue }
+        let line = std.num.max(own_line(source, p.reader.first.tree.nodes[node].start), start.at)
+        if is_line_start(source, line) && n.kept_at(p.reader.first, source, edit, line, last) is .Some(part) { return .Some(Meeting { part, at: line, node }) }
+    }
+    if stop.limit is .End {
+        p.reader.first.close_all(at)
+        return .Some(Meeting { part: n.parts.len(), at: source.len(), node: 0 })
+    }
+    let part = n.first_from(edit.before(stop.at))
+    if stop.limit is .Comment {
+        let was_closed = part == 0 || (n.parts[part - 1].ending is .Closed && n.parts[part - 1].end() <= edit.before(stop.at))
+        if !was_closed || !p.reader.first.is_closed_before(stop.at) || !is_blank_before(source, stop.at) { return .None }
+    }
+    p.reader.first.close_all(stop.at)
+    .Some(Meeting { part, at: stop.at, node: 0 })
+}
+
+priv fn FirstPass.is_closed_before(p: FirstPass, at: u64) -> bool {
+    let last = p.tree.nodes[p.tree.top()]
+    p.tree.path.is_empty() && last.end < at && !(last.body is .Indented)
+}
+
+pub fn Tree.top(t: Tree) -> u64 { if t.path.is_empty() { t.cur } else { t.path[0] } }
+
+priv fn Note.edit_from(mut n: Note, mut p: Parser, source: view str, edit: Edit, start: Start) -> Option<Change> {
+    let stop = n.stop_after(source, edit, start)?
+    let end = p.read_on(n, source, edit, start, stop)?
+    let read = Span { start: start.at, end: end.at }
+    if source.find_sub_in(read.start, read.end, "%%") is .Some(_) || source.find_sub_in(read.start, read.end, TABS) is .Some(_) || source.find_sub_in(read.start, read.end, TABS_END) is .Some(_) { return .None }
+    let noted = false
+    for part in n.parts[start.part..end.part] {
+        if !part.paired || part.ending is .Region { return .None }
+        noted = noted || part.noted
+    }
+    let first_name = n.first_name_from(start.at)
+    let last_name = if end.at == source.len() { n.names.own } else { n.first_name_from(edit.before(end.at)) }
+    if !n.has_names(p.reader.first.definitions, end.at, first_name, last_name) { return .None }
+
+    p.from = start.at
+    p.heads.clear()
+    p.builder.breaks = n.breaks
+    p.builder.store.nodes.clear()
+    p.reader.first.tree.rewind()
+    let names = n.names.definitions.len()
+    std.mem.swap(mut n.names, mut p.builder.store.names)
+    p.build_parts(source[..stop.at], end.node)
+    std.mem.swap(mut n.names, mut p.builder.store.names)
+    if n.names.definitions.len() != names { return .None }
+    for part in p.heads {
+        if !part.paired { return .None }
+        noted = noted || part.noted
+    }
+    if n.marks.are_some() && !starts_plain(source, read, [], p.heads) { return .None }
+
+    for i in first_name..last_name { n.names.definitions[i].at = p.reader.first.definitions[i - first_name].at }
+    for i in last_name..n.names.own { n.names.definitions[i].at = edit.moved(n.names.definitions[i].at) }
+    for comment in mut n.comments {
+        if comment.start < edit.old_end() { continue }
+        comment.start = edit.moved(comment.start)
+        comment.end = edit.moved(comment.end)
+    }
+    n.size = source.len()
+    let change = Change { first: start.part, removed: end.part - start.part, added: p.heads.len(), renumbers: false }
+    n.put_parts(mut p, change, edit)
+    if noted { change.renumbers = n.number_footnotes(source, change.first, change.first + change.added) }
+    .Some(change)
+}
+
+priv fn Note.first_name_from(n: Note, at: u64) -> u64 { std.slice.partition_point(n.names.definitions[..n.names.own]) { d => d.at < at } }
+
+priv fn Note.has_names(n: Note, found: Vec<Definition>, end: u64, first: u64, last: u64) -> bool {
+    let count: u64 = 0
+    for definition in found {
+        if definition.at >= end { break }
+        if first + count >= last || !n.names.definitions[first + count].says(definition) { return false }
+        count += 1
+    }
+    first + count == last
+}

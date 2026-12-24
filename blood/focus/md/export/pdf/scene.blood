@@ -1,0 +1,191 @@
+namespace focus.md
+
+priv const DRAWING_SCALE: f32 = 0.75
+
+@derive(Copy)
+pub struct SceneMeasure { priv faces: view Faces }
+
+pub const SCENE_LEADING: f32 = 1.35
+
+impl mermaid.TextMeasure for SceneMeasure {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        mermaid.TextBox { w: m.faces.width_of(text, scene_face(font), font.size_pt), h: font.size_pt * SCENE_LEADING, wrapped: false }
+    }
+
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox { wrapped_box(m, text, font, max_w) }
+}
+
+pub fn wrapped_box<M: mermaid.TextMeasure>(m: M, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+    let widest: f32 = 0.0
+    let count: u64 = 1
+    let line = ""
+    let width: f32 = 0.0
+    for word in text.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        let across = m.measure_line(longer, font).w
+        if across > max_w && !line.is_empty() {
+            widest = std.f32.max(widest, width)
+            count += 1
+            line = word.clone()
+            width = m.measure_line(line, font).w
+        } else {
+            line = move longer
+            width = across
+        }
+    }
+    mermaid.TextBox { w: std.f32.max(widest, width), h: count.to_f32() * font.size_pt * SCENE_LEADING, wrapped: count > 1 }
+}
+
+priv fn scene_face(font: mermaid.FontSpec) -> Face {
+    Face { used_for: if font.mono { .Code } else { .Words }, weight: font.weight, slant: if font.italic { .Italic } else { .Upright } }
+}
+
+priv fn set_drawing(mut w: PdfWriter, note: PageNote, source: view str, room: Column) needs { Nearby } {
+    let style = drawing_style(LIGHT)
+    let drawing = draw(source, style, SceneMeasure { faces: w.book.faces }) catch {
+        mermaid.Error.UnsupportedDiagram { .. } => return set_named_code(mut w, note, "mermaid", source, room)
+        problem => {
+            set_named_code(mut w, note, "mermaid", source, room)
+            w.book.space(4.5)
+            let phrase = w.book.phrase()
+            let words = drawing_problem(problem)
+            w.book.say(mut phrase, words, TextStyle { size: SMALL.0, leading: SMALL.1, color: LIGHT.danger })
+            return w.book.add_lines(move phrase, room, .Ltr)
+        }
+    }
+    let facing = room.facing(.Ltr)
+    let width = std.f32.max(drawing.scene.width, 1.0)
+    let height = std.f32.max(drawing.scene.height, 1.0)
+    let scale = std.f32.min(DRAWING_SCALE, std.f32.min((facing.width() - 2.0 * BOX_SIDE) / width, A4.text_height() * 0.8 / height))
+    let from = w.book.rows.len()
+    let panel = w.book.open_panel(facing, .Box { fill: .None, line: LIGHT.line, bar: .None, side: .Ltr })
+    w.book.add_header(note.options.labels.diagram, kind_of_drawing(source), facing)
+    let drawn = w.book.drawn.len()
+    let (x, y) = (facing.left + (facing.width() - width * scale) / 2.0, BOX_END)
+    w.book.add_scene(drawing.scene, x, y, scale)
+    for link in drawing.links {
+        let lead: LinkWay = if link.form == .Markdown { .Away(link.target.clone()) } else { near(Nearby.address(note.shown.file.path, split_target(link.target))) }
+        if lead is .Nowhere { continue }
+        w.book.leads.push(move lead)
+        let area = Area { x: x + link.rect.x * scale, y: y + link.rect.y * scale, w: link.rect.w * scale, h: link.rect.h * scale }
+        w.book.drawn.push(.Lead { area, lead: w.book.leads.len().to_u32() - 1 })
+    }
+    w.book.add_row(drawn, height * scale + 2.0 * BOX_END)
+    w.book.close_panel(panel)
+    w.book.keep(from, w.book.rows.len() - 1)
+}
+
+priv const SCENE_LAYERS: [u8; 4] = [0, 1, 2, 3]
+
+pub fn Book.add_scene(mut b: Book, scene: mermaid.Scene, x: f32, y: f32, scale: f32) {
+    for layer in SCENE_LAYERS { for fill in scene.fills { b.add_scene_fill(scene, fill, layer, x, y, scale) } }
+    for layer in SCENE_LAYERS { for stroke in scene.strokes { if stroke.layer == layer { b.add_scene_line(stroke, x, y, scale) } } }
+    for label in scene.labels { b.add_scene_label(label, x, y, scale) }
+}
+
+priv const LABEL_SPARE: f32 = 200.0
+
+pub fn Book.add_scene_label(mut b: Book, label: mermaid.Label, x: f32, y: f32, scale: f32) {
+    if is_blank(label.text) { return }
+    let phrase = b.phrase()
+    let style = TextStyle { face: scene_face(label.font), size: label.font.size_pt * scale, leading: label.h * scale, color: solid(label.color) }
+    b.say(mut phrase, label.text, style)
+    let place = phrase.place
+    let set = b.set(move phrase, .Ltr)
+    let align: LineAlign = match label.align {
+        .Center => .Center
+        .Left => if set.side == .Rtl { .End } else { .Start }
+        .Right => if set.side == .Rtl { .Start } else { .End }
+    }
+    let (before, after): (f32, f32) = match label.align { .Center => (LABEL_SPARE, LABEL_SPARE), .Left => (0.0, LABEL_SPARE), .Right => (LABEL_SPARE, 0.0) }
+    let _ = b.put_line(set, place, x + label.x * scale - before, label.w * scale + before + after, y + label.y * scale, align)
+}
+
+priv fn solid(c: color.Rgba) -> u32 { color.to_rgba_u32(c) >> 8 }
+
+pub fn Book.add_shape(mut b: Book, from: u64, x: f32, y: f32, scale: f32, shape: Shape) {
+    b.shapes.push(Shape { steps: Span { start: from, end: b.steps.len() }, ..shape })
+    b.drawn.push(.Shape { x, y, scale, shape: b.shapes.len().to_u32() - 1 })
+}
+
+pub fn Book.add_scene_fill(mut b: Book, scene: mermaid.Scene, fill: mermaid.Fill, wanted: u8, x: f32, y: f32, scale: f32) {
+    let from = b.steps.len()
+    let nothing = Span { start: 0, end: 0 }
+    match fill {
+        .Rect { x: left, y: top, w, h, radius, corners, color, layer } => {
+            if layer != wanted { return }
+            let half = std.f32.min(w, h) / 2.0
+            let round = match corners { .Sharp => 0.0, .Capsule | .Circle => half, .Rounded => std.f32.min(radius, half) }
+            b.add_box(left, top, w, h, round)
+            b.add_shape(from, x, y, scale, Shape { steps: nothing, fill: .Some(solid(color)) })
+        }
+        .Tris { from: first, len, color, layer } => {
+            if layer != wanted { return }
+            for tri in scene.tris[first.to_u64()..std.num.min(first.to_u64() + len.to_u64(), scene.tris.len())] {
+                b.steps.push(.Move((tri.a.x, tri.a.y)))
+                b.steps.push(.Line((tri.b.x, tri.b.y)))
+                b.steps.push(.Line((tri.c.x, tri.c.y)))
+                b.steps.push(.Close)
+            }
+            b.add_shape(from, x, y, scale, Shape { steps: nothing, fill: .Some(solid(color)), line: .Some(solid(color)), width: 0.3 })
+        }
+    }
+}
+
+priv const QUARTER: f32 = 0.5523
+
+pub fn Book.add_box(mut b: Book, x: f32, y: f32, w: f32, h: f32, round: f32) {
+    let (right, bottom, bend) = (x + w, y + h, round * (1.0 - QUARTER))
+    b.steps.push(.Move((x + round, y)))
+    b.steps.push(.Line((right - round, y)))
+    b.steps.push(.Curve((right - bend, y), (right, y + bend), (right, y + round)))
+    b.steps.push(.Line((right, bottom - round)))
+    b.steps.push(.Curve((right, bottom - bend), (right - bend, bottom), (right - round, bottom)))
+    b.steps.push(.Line((x + round, bottom)))
+    b.steps.push(.Curve((x + bend, bottom), (x, bottom - bend), (x, bottom - round)))
+    b.steps.push(.Line((x, y + round)))
+    b.steps.push(.Curve((x, y + bend), (x + bend, y), (x + round, y)))
+    b.steps.push(.Close)
+}
+
+pub fn Book.add_scene_line(mut b: Book, stroke: mermaid.Stroke, x: f32, y: f32, scale: f32) {
+    let from = b.steps.len()
+    let (start, handle, end) = ((stroke.p0.x, stroke.p0.y), (stroke.ctrl.x, stroke.ctrl.y), (stroke.p1.x, stroke.p1.y))
+    match stroke.kind {
+        .Line => {
+            b.steps.push(.Move(start))
+            b.steps.push(.Line(end))
+        }
+        .QuadBezier => {
+            b.steps.push(.Move(start))
+            b.steps.push(.Curve(two_thirds(start, handle), two_thirds(end, handle), end))
+        }
+        .Arc => b.add_arc(start, end.0, handle.0, handle.1)
+    }
+    let dash: Option<(f32, f32)> = if stroke.dash_period > 0.05 {
+        let on = stroke.dash_period * std.num.clamp(stroke.dash_duty, 0.05, 0.95)
+        .Some((on, stroke.dash_period - on))
+    } else {
+        .None
+    }
+    b.add_shape(from, x, y, scale, Shape { steps: Span { start: 0, end: 0 }, line: .Some(solid(stroke.color)), width: stroke.width, dash, cap: if stroke.round_cap { .Round } else { .Butt } })
+}
+
+priv fn two_thirds(from: (f32, f32), to: (f32, f32)) -> (f32, f32) { (from.0 + (to.0 - from.0) * 2.0 / 3.0, from.1 + (to.1 - from.1) * 2.0 / 3.0) }
+
+pub fn Book.add_arc(mut b: Book, middle: (f32, f32), radius: f32, from: f32, to: f32) {
+    let sweep = std.num.clamp(to - from, -std.f32.TAU, std.f32.TAU)
+    let count = std.num.max(std.f32.ceil(std.f32.abs(sweep) / (std.f32.PI / 2.0)).to_u64(), 1)
+    let step = sweep / count.to_f32()
+    let bend = 4.0 / 3.0 * std.f32.tan(step / 4.0) * radius
+    let angle = from
+    b.steps.push(.Move((middle.0 + radius * std.f32.cos(angle), middle.1 + radius * std.f32.sin(angle))))
+    for _ in 0..count {
+        let (cos, sin) = (std.f32.cos(angle), std.f32.sin(angle))
+        angle += step
+        let (cos_after, sin_after) = (std.f32.cos(angle), std.f32.sin(angle))
+        let first = (middle.0 + radius * cos - bend * sin, middle.1 + radius * sin + bend * cos)
+        let end = (middle.0 + radius * cos_after, middle.1 + radius * sin_after)
+        b.steps.push(.Curve(first, (end.0 + bend * sin_after, end.1 - bend * cos_after), end))
+    }
+}

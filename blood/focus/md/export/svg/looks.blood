@@ -1,0 +1,288 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum SvgAnchor { Start, Middle, End }
+
+@derive(Copy, Eq)
+priv enum SvgLine { Letters, Middle, Central, Hanging, Top, Bottom }
+
+@derive(Copy)
+priv struct SvgLook {
+    priv face: Face = Face {}
+    priv size: f64 = 16.0
+    priv anchor: SvgAnchor = .Start
+    priv line: SvgLine = .Letters
+    priv rise: f64 = 0.0
+    priv side: Direction = .Ltr
+    priv letter_gap: f64 = 0.0
+    priv word_gap: f64 = 0.0
+    priv keeps_spaces: bool = false
+    priv has_line_under: bool = false
+    priv has_line_through: bool = false
+}
+
+priv struct SvgPlaces {
+    priv x: Vec<f64> = []
+    priv y: Vec<f64> = []
+    priv dx: Vec<f64> = []
+    priv dy: Vec<f64> = []
+    priv seen: u64 = 0
+}
+
+priv const MOST_SVG_SIZE: f64 = 100_000.0
+
+priv fn markup_name(piece: view str, from: u64) -> str {
+    let bytes: [u8] = piece
+    let (start, end) = (from, from)
+    while end < bytes.len() && !is_space_byte(bytes[end]) && bytes[end] != '>' && bytes[end] != '/' {
+        end += 1
+        if bytes[end - 1] == ':' { start = end }
+    }
+    piece[start..end].clone()
+}
+
+priv fn renamed(piece: view str, name: str) -> str {
+    let from: u64 = if piece.starts_with("</") { 2 } else { 1 }
+    let bytes: [u8] = piece
+    let end = from
+    while end < bytes.len() && !is_space_byte(bytes[end]) && bytes[end] != '>' && bytes[end] != '/' { end += 1 }
+    let prefix = end - name.len()
+    "${piece[..prefix]}g${piece[end..]}"
+}
+
+priv fn attributes_of(piece: view str) -> Vec<(str, str)> {
+    let bytes: [u8] = piece
+    let found: Vec<(str, str)> = []
+    let at: u64 = 1
+    while at < bytes.len() && !is_space_byte(bytes[at]) { at += 1 }
+    while at < bytes.len() && found.len() < 256 {
+        while at < bytes.len() && (is_space_byte(bytes[at]) || bytes[at] == '/') { at += 1 }
+        let start = at
+        while at < bytes.len() && bytes[at] != '=' && bytes[at] != '>' && !is_space_byte(bytes[at]) { at += 1 }
+        let name: view str = piece[start..at]
+        while at < bytes.len() && is_space_byte(bytes[at]) { at += 1 }
+        if at >= bytes.len() || bytes[at] != '=' { if at == start { break } else { continue } }
+        at += 1
+        while at < bytes.len() && is_space_byte(bytes[at]) { at += 1 }
+        if at >= bytes.len() || !(bytes[at] is '"' | '\'') { break }
+        let end = piece.find_byte_in(at + 1, bytes.len(), bytes[at])
+        found.push((name.to_owned(), unescaped_words(piece[at + 1..end])))
+        at = end + 1
+    }
+    found
+}
+
+priv fn attribute_of(piece: view str, wanted: view str) -> Option<str> {
+    for (name, value) in attributes_of(piece) { if name == wanted { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn look_after(outer: SvgLook, piece: view str) -> SvgLook {
+    let look = SvgLook { rise: 0.0, has_line_under: outer.has_line_under, ..outer }
+    let style = ""
+    for (name, value) in attributes_of(piece) { if name == "style" { style = value.clone() } else { set_look(mut look, outer, name, value) } }
+    for rule in style.split(";") {
+        let colon = rule.find_byte_in(0, rule.len(), ':')
+        if colon < rule.len() { set_look(mut look, outer, trimmed(rule[..colon]), rule[colon + 1..]) }
+    }
+    look
+}
+
+priv fn set_look(mut look: SvgLook, outer: SvgLook, name: str, given: view str) {
+    let value = small(trimmed(given))
+    match name {
+        "font-size" => look.size = font_size(value, outer.size)
+        "font-family" => look.face.used_for = family_use(value)
+        "font-weight" => look.face.weight = font_weight(value, outer.face.weight)
+        "font-style" => look.face.slant = if value is "italic" | "oblique" { .Italic } else { .Upright }
+        "font" => set_font(mut look, outer, value)
+        "text-anchor" => look.anchor = match value { "middle" => .Middle, "end" => .End, _ => .Start }
+        "direction" => look.side = if value == "rtl" { .Rtl } else { .Ltr }
+        "dominant-baseline" | "alignment-baseline" => look.line = line_named(value)
+        "baseline-shift" => look.rise = match value { "sub" => -0.2 * outer.size, "super" => 0.35 * outer.size, _ => length_in(value, outer.size, outer.size) ?? 0.0 }
+        "letter-spacing" => look.letter_gap = length_in(value, look.size, 0.0) ?? 0.0
+        "word-spacing" => look.word_gap = length_in(value, look.size, 0.0) ?? 0.0
+        "xml:space" => look.keeps_spaces = value == "preserve"
+        "white-space" => look.keeps_spaces = value.starts_with("pre")
+        "text-decoration" | "text-decoration-line" => {
+            look.has_line_under = value.contains("underline")
+            look.has_line_through = value.contains("line-through")
+        }
+        _ => {}
+    }
+}
+
+priv fn line_named(value: str) -> SvgLine {
+    match value {
+        "middle" => .Middle
+        "central" => .Central
+        "hanging" => .Hanging
+        "text-before-edge" | "before-edge" | "text-top" | "top" => .Top
+        "text-after-edge" | "after-edge" | "text-bottom" | "bottom" | "ideographic" => .Bottom
+        _ => .Letters
+    }
+}
+
+priv fn family_use(value: str) -> FaceUse {
+    let first = trimmed(value[..value.find_byte_in(0, value.len(), ',')])
+    if first.contains("sora") { return .Titles }
+    for name in ["mono", "courier", "consol", "menlo", "code", "terminal"] { if first.contains(name) { return .Code } }
+    .Words
+}
+
+priv fn font_weight(value: str, outer: u16) -> u16 {
+    match value {
+        "normal" => 400
+        "bold" => 700
+        "bolder" => if outer < 600 { 700 } else { 900 }
+        "lighter" => if outer < 600 { 300 } else { 400 }
+        _ => if (try std.num.parse_u64(value)).ok() is .Some(n) { std.num.clamp(n, 1, 1_000).to_u16() } else { outer }
+    }
+}
+
+priv fn font_size(value: str, outer: f64) -> f64 {
+    let size: f64 = match value {
+        "xx-small" => 9.0
+        "x-small" => 10.0
+        "small" => 13.0
+        "medium" => 16.0
+        "large" => 18.0
+        "x-large" => 24.0
+        "xx-large" => 32.0
+        "smaller" => outer / 1.2
+        "larger" => outer * 1.2
+        _ => length_in(value, outer, outer) ?? outer
+    }
+    if size >= 0.0 && size <= MOST_SVG_SIZE { size } else { outer }
+}
+
+priv fn set_font(mut look: SvgLook, outer: SvgLook, value: str) {
+    look.face.weight = 400
+    look.face.slant = .Upright
+    let words = [word.clone() for word in value.split(" ") if word != ""]
+    for i in 0..words.len() {
+        let size: view str = words[i][..words[i].find_byte_in(0, words[i].len(), '/')]
+        if words[i] is "italic" | "oblique" {
+            look.face.slant = .Italic
+        } else if words[i] is "bold" | "bolder" | "lighter" || i + 1 < words.len() && size.len() == 3 && size.ends_with("00") {
+            look.face.weight = font_weight(words[i], outer.face.weight)
+        } else if length_in(size, outer.size, outer.size) is .Some(_) {
+            look.size = font_size(size.to_owned(), outer.size)
+            look.face.used_for = family_use(std.text.join(words[i + 1..].to_vec(), " "))
+            return
+        }
+    }
+}
+
+priv fn length_in(value: view str, size: f64, whole: f64) -> Option<f64> {
+    let text = trimmed(value.to_owned())
+    let bytes: [u8] = text
+    let end = length_end(bytes, 0)
+    let number = (try std.num.parse_f64(text[..end])).ok()?
+    let unit: f64 = match small(trimmed(text[end..])) {
+        "" | "px" => 1.0
+        "pt" => 4.0 / 3.0
+        "pc" => 16.0
+        "mm" => 96.0 / 25.4
+        "cm" => 96.0 / 2.54
+        "in" => 96.0
+        "em" => size
+        "ex" => size / 2.0
+        "rem" => 16.0
+        "%" => whole / 100.0
+        _ => return .None
+    }
+    let length = number * unit
+    if std.f64.is_finite(length) { .Some(length) } else { .None }
+}
+
+priv fn length_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    if at < bytes.len() && bytes[at] is '+' | '-' { at += 1 }
+    while at < bytes.len() && (is_digit_byte(bytes[at]) || bytes[at] == '.') { at += 1 }
+    if at + 1 < bytes.len() && bytes[at] is 'e' | 'E' {
+        let digits = if bytes[at + 1] is '+' | '-' { at + 2 } else { at + 1 }
+        if digits < bytes.len() && is_digit_byte(bytes[digits]) {
+            at = digits
+            while at < bytes.len() && is_digit_byte(bytes[at]) { at += 1 }
+        }
+    }
+    at
+}
+
+priv fn is_digit_byte(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv const MOST_SVG_PLACES: u64 = 40_000
+
+priv fn places_in(piece: view str, size: f64, room: (f64, f64)) -> SvgPlaces {
+    let places = SvgPlaces {}
+    for (name, value) in attributes_of(piece) {
+        match name {
+            "x" => places.x = lengths_in(value, size, room.0)
+            "y" => places.y = lengths_in(value, size, room.1)
+            "dx" => places.dx = lengths_in(value, size, room.0)
+            "dy" => places.dy = lengths_in(value, size, room.1)
+            _ => {}
+        }
+    }
+    places
+}
+
+priv fn lengths_in(value: str, size: f64, whole: f64) -> Vec<f64> {
+    let bytes: [u8] = value
+    let found: Vec<f64> = []
+    let at: u64 = 0
+    while found.len() < MOST_SVG_PLACES {
+        while at < bytes.len() && (is_space_byte(bytes[at]) || bytes[at] == ',') { at += 1 }
+        let start = at
+        while at < bytes.len() && !is_space_byte(bytes[at]) && bytes[at] != ',' { at += 1 }
+        if at == start { break }
+        found.push(length_in(value[start..at], size, whole) ?? break)
+    }
+    found
+}
+
+priv fn unescaped_words(text: view str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_byte_in(from, text.len(), '&')
+        std.text.push(mut out, text[from..at])
+        if at == text.len() { break }
+        let end = text.find_byte_in(at, std.num.min(text.len(), at + 12), ';')
+        let is_named = end < text.len() && text.byte(end) == ';'
+        let name: view str = if is_named { text[at + 1..end] } else { "" }
+        let sign: Option<u32> = match name {
+            "amp" => .Some('&')
+            "lt" => .Some('<')
+            "gt" => .Some('>')
+            "quot" => .Some('"')
+            "apos" => .Some('\'')
+            "nbsp" => .Some(0xA0)
+            _ => sign_numbered(name)
+        }
+        if sign is .Some(c) {
+            out.push_scalar(c)
+            from = end + 1
+        } else {
+            out.push("&")
+            from = at + 1
+        }
+    }
+    out
+}
+
+priv fn sign_numbered(name: view str) -> Option<u32> {
+    if !name.starts_with("#") { return .None }
+    let is_hex = name.starts_with("#x") || name.starts_with("#X")
+    let skipped: u64 = if is_hex { 2 } else { 1 }
+    let digits: view str = name[skipped..]
+    let code: u64 = 0
+    if digits.len() == 0 || digits.len() > 8 { return .None }
+    for b in std.bytes.of_str(digits) {
+        let value: u64 = if is_digit_byte(b) { b.to_u64() - 48 } else if is_hex && b >= 'a' && b <= 'f' { b.to_u64() - 87 } else if is_hex && b >= 'A' && b <= 'F' { b.to_u64() - 55 } else { return .None }
+        code *= if is_hex { 16 } else { 10 }
+        code += value
+    }
+    if code < 32 && code != 9 && code != 10 && code != 13 || code > 0x10_FFFF || code >= 0xD800 && code < 0xE000 { .None } else { .Some(code.to_u32()) }
+}

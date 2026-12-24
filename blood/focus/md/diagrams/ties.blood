@@ -1,0 +1,311 @@
+namespace focus.md
+
+@derive(Copy)
+pub struct BoxRoom { priv w: f32, priv h: f32, priv group: Option<u64> }
+
+pub struct Tie {
+    priv from: u64
+    priv to: u64
+    priv words: Named
+    priv is_dotted: bool
+    priv ends: (TieEnd, TieEnd)
+    priv counts: (str, str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TieEnd { Plain, Arrow, Triangle, Diamond, FullDiamond, Ring, One, MaybeOne, Many, MaybeMany }
+
+pub struct BoxPlan { priv way: str, priv groups: Vec<Named>, priv dress: Dress }
+
+pub struct Dress { priv kinds: Vec<(str, str)>, priv worn: Vec<(u64, str)>, priv own: Vec<(u64, str)> }
+
+pub struct PlacedBox { priv at: mermaid.Rect, priv look: BoxLook, priv ink: color.Rgba, priv soft: color.Rgba }
+
+priv const BOX_MARK: str = "\u{e000}"
+
+priv const BOX_LETTERS: f32 = 6.0
+
+priv const BOX_LINE: f32 = 24.0
+
+priv const BOX_X: f32 = 4.0
+
+priv const BOX_Y: f32 = 2.0
+
+priv const DIRECTIONS: [str; 5] = ["TD", "TB", "BT", "LR", "RL"]
+
+@derive(Copy)
+priv struct BoxRuler<M> { priv words: M, priv rooms: view Vec<BoxRoom>, priv line: f32 }
+
+impl<M: mermaid.TextMeasure + Copy> mermaid.TextMeasure for BoxRuler<M> {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        if font.size_pt > BOX_LETTERS + 0.5 { return m.words.measure_line(text, font) }
+        let place = m.rooms.len()
+        if text.starts_with(BOX_MARK) { place = std.text.parse_u64(text[BOX_MARK.len()..]) catch { std.Malformed { .. } | std.Overflow { .. } => m.rooms.len() } }
+        let w: f32 = if place < m.rooms.len() { std.f32.max(m.rooms[place].w - 2.0 * BOX_X, 0.0) } else { 0.0 }
+        mermaid.TextBox { w, h: m.line, wrapped: false }
+    }
+
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox { if font.size_pt > BOX_LETTERS + 0.5 { m.words.measure_wrap(text, font, max_w) } else { m.measure_line(text, font) } }
+}
+
+priv fn undressed() -> Dress { Dress { kinds: [], worn: [], own: [] } }
+
+priv fn is_look_name(name: view str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b >= 0x80) { return false }
+    }
+    true
+}
+
+pub fn Dress.take_kind(mut d: Dress, rest: view str) {
+    let end = rest.skip_bytes(0) { b => !is_space_or_tab(b) }
+    let (names, says): (view str, view str) = (rest[..end], rest[end..])
+    let (names, says) = (names.to_owned(), says.to_owned().replace(";", " ").trim())
+    if says.is_empty() || d.kinds.len() >= mermaid.MAX_CLASS_DEFS.to_u64() { return }
+    for name in names.split(",") { if is_look_name(name) { d.kinds.push((name.clone(), says.clone())) } }
+}
+
+pub fn Dress.wear(mut d: Dress, at: u64, name: view str) {
+    let is_known = is_look_name(name) && d.worn.len() < mermaid.MAX_EDGES_CEILING.to_u64()
+    if is_known { d.worn.push((at, name.to_owned())) }
+}
+
+pub fn Dress.wear_own(mut d: Dress, at: u64, says: view str) {
+    let own = says.to_owned().replace(";", " ").trim()
+    let is_known = !own.is_empty() && d.own.len() < mermaid.MAX_EDGES_CEILING.to_u64()
+    if is_known { d.own.push((at, own)) }
+}
+
+priv fn boxes_as_chart(plan: BoxPlan, rooms: Vec<BoxRoom>, ties: Vec<Tie>) -> str {
+    let out = "flowchart ${plan.way}\n"
+    for i in 0..rooms.len() { out.push("b$i\n") }
+    for k in 0..plan.groups.len() {
+        out.push("subgraph g$k\n")
+        out.push(std.text.join(["b$i\n" for i in 0..rooms.len() if rooms[i].group == .Some(k)], ""))
+        out.push("end\n")
+    }
+    for one in ties {
+        let line: str = if one.is_dotted { "-.-" } else { "---" }
+        out.push("b${one.from} $line b${one.to}\n")
+    }
+    for (name, says) in plan.dress.kinds { out.push("classDef $name $says\n") }
+    for (at, name) in plan.dress.worn { out.push("class b$at $name\n") }
+    for (at, says) in plan.dress.own { out.push("style b$at $says\n") }
+    out
+}
+
+pub fn Board.tie<M: mermaid.TextMeasure + Copy>(mut b: Board, m: M, plan: BoxPlan, rooms: Vec<BoxRoom>, ties: Vec<Tie>, between: f32) -> Vec<PlacedBox> fails { mermaid.Error } {
+    let highest: f32 = 0.0
+    for one in rooms { highest = std.f32.max(highest, one.h) }
+    let line = std.f32.clamp((highest - 2.0 * BOX_Y) / (mermaid.MAX_LABEL_LINES.to_f32() - 1.0), BOX_LETTERS, BOX_LINE)
+    let theme = b.style.clone()
+    let style = mermaid.Style { font_pt: BOX_LETTERS, node_pad_x: BOX_X, node_pad_y: BOX_Y, wrap_width: 1000.0, rank_spacing: between, node_spacing: 44.0, ..theme.clone() }
+    let chart = mermaid.parse_flowchart(boxes_as_chart(plan, rooms, ties), style.limits)?
+    for id in chart.nodes.ids() {
+        let k = id.index()
+        let lines = std.num.clamp(std.f32.ceil((rooms[k].h - 2.0 * BOX_Y) / line).to_u64(), 1, mermaid.MAX_LABEL_LINES)
+        chart.nodes.update_at(id) { node => node.label = "$BOX_MARK$k${std.text.repeat("\n", lines - 1)}" }
+    }
+    for id in chart.subgraphs.ids() { chart.subgraphs.update_at(id) { group => group.title = plan.groups[id.index()].text.clone() } }
+    for id in chart.edges.ids() {
+        let words = ties[id.index()].words.text.clone()
+        if words.is_empty() { continue }
+        let shown = folded(words, theme.edge_font_pt, theme.wrap_width, .Cut) ?? words
+        chart.edges.update_at(id) { edge => edge.label = .Some(shown.clone()) }
+    }
+    let scene = mermaid.layout_flowchart(chart, style, BoxRuler { words: m, rooms, line })?
+    scene.fills.retain { one => !is_of_a_box(one) }
+    scene.strokes.retain { one => one.layer != 2 }
+    scene.labels.retain { one => !one.text.starts_with(BOX_MARK) }
+    clear_frames(mut scene)
+    let first = b.scene.strokes.len()
+    b.take_scene(scene, 0.0)
+    for group in scene.subgraphs { b.link(plan.groups[group.id.index()].lead, group.title_rect) }
+    let out = [placed_box(mermaid.Rect {}, mermaid.NodeStyle {}, theme) for _ in rooms]
+    for node in scene.nodes { out[node.id.index()] = placed_box(node.rect, node.style, theme) }
+    for edge in scene.edges {
+        let tie: view Tie = ties[edge.id.index()]
+        if edge.label_rect is .Some(at) { b.link(tie.words.lead, at) }
+        let points = edge.waypoints.clone()
+        b.tie_end(m, tie.ends.0, tie.counts.0, points, out, tie.from, first)
+        points.reverse()
+        b.tie_end(m, tie.ends.1, tie.counts.1, points, out, tie.to, first)
+    }
+    out
+}
+
+priv fn is_of_a_box(fill: mermaid.Fill) -> bool { match fill { .Rect { layer, .. } | .Tris { layer, .. } => layer == 2 } }
+
+priv fn placed_box(at: mermaid.Rect, worn: mermaid.NodeStyle, style: mermaid.Style) -> PlacedBox {
+    let look = BoxLook { line: .Some(worn.stroke ?? style.node_border), width: std.f32.clamp(worn.stroke_width ?? 1.25, 0.5, 6.0), ..card_look(style) }
+    if worn.fill is .Some(fill) {
+        look.fill = laid_over(fill, style.surface)
+        let ink = worn.text_color ?? ink_on(look.fill, style)
+        return PlacedBox { at, look, ink, soft: ink }
+    }
+    if worn.text_color is .Some(ink) { return PlacedBox { at, look, ink, soft: ink } }
+    PlacedBox { at, look, ink: style.text, soft: style.muted }
+}
+
+priv fn moved_down(at: mermaid.Rect, y: f32) -> mermaid.Rect { mermaid.Rect { y: at.y + y, ..at } }
+
+priv fn point_down(p: mermaid.Pt, y: f32) -> mermaid.Pt { mermaid.Pt { x: p.x, y: p.y + y } }
+
+pub fn Board.take_scene(mut b: Board, scene: mermaid.Scene, y: f32) {
+    b.reach(mermaid.Rect { x: 0.0, y, w: std.f32.max(scene.width - b.style.padding, 0.0), h: std.f32.max(scene.height - b.style.padding, 0.0) })
+    let first = b.scene.tris.len().to_u32()
+    for tri in scene.tris { b.scene.tris.push(mermaid.SceneTri { a: point_down(tri.a, y), b: point_down(tri.b, y), c: point_down(tri.c, y), sharp_bits: tri.sharp_bits }) }
+    for fill in scene.fills {
+        b.scene.fills.push(match fill {
+            .Rect { x, y: top, w, h, radius, corners, color, layer } => .Rect { x, y: top + y, w, h, radius, corners, color, layer }
+            .Tris { from, len, color, layer } => .Tris { from: from + first, len, color, layer }
+        })
+    }
+    for one in scene.strokes {
+        let p1 = if one.kind == .Arc { one.p1 } else { point_down(one.p1, y) }
+        let ctrl = if one.kind == .QuadBezier { point_down(one.ctrl, y) } else { one.ctrl }
+        b.scene.strokes.push(mermaid.Stroke { p0: point_down(one.p0, y), p1, ctrl, ..one })
+    }
+    for one in scene.labels { b.scene.labels.push(mermaid.Label { key: std.hash.mix64(b.scene.labels.len() + 1), y: one.y + y, ..one.clone() }) }
+}
+
+@derive(Copy)
+priv struct TieEnd.Way { priv at: mermaid.Pt, priv ux: f32, priv uy: f32 }
+
+priv fn TieEnd.Way.point(w: TieEnd.Way, back: f32, aside: f32) -> mermaid.Pt { mermaid.Pt { x: w.at.x + w.ux * back - w.uy * aside, y: w.at.y + w.uy * back + w.ux * aside } }
+
+priv fn TieEnd.Way.ring(w: TieEnd.Way, back: f32) -> mermaid.Rect {
+    let middle = w.point(back, 0.0)
+    mermaid.Rect { x: middle.x - 4.5, y: middle.y - 4.5, w: 9.0, h: 9.0 }
+}
+
+priv fn room_of_end(end: TieEnd) -> f32 {
+    match end {
+        .Triangle => 13.0
+        .Diamond | .FullDiamond => 16.0
+        .Ring => 9.0
+        .MaybeOne => 18.5
+        .MaybeMany => 20.5
+        .One | .Many => 14.0
+        .Plain | .Arrow => 0.0
+    }
+}
+
+priv fn way_from(points: Vec<mermaid.Pt>) -> Option<TieEnd.Way> {
+    for i in 1..points.len() {
+        let (dx, dy) = (points[i].x - points[0].x, points[i].y - points[0].y)
+        let long = std.f32.hypot(dx, dy)
+        if long > 0.5 { return .Some(TieEnd.Way { at: points[0], ux: dx / long, uy: dy / long }) }
+    }
+    .None
+}
+
+priv fn cut_back(from: mermaid.Pt, to: mermaid.Pt, at: mermaid.Pt, by: f32) -> Option<mermaid.Pt> {
+    if std.f32.hypot(from.x - at.x, from.y - at.y) > 1.0 { return .None }
+    let long = std.f32.hypot(to.x - from.x, to.y - from.y)
+    let part = if long > by { by / long } else { 1.0 }
+    .Some(mermaid.Pt { x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part })
+}
+
+priv fn way_out(at: mermaid.Pt, box: mermaid.Rect) -> TieEnd.Way {
+    let sides = [(std.f32.abs(at.y - box.y), 0.0f32, -1.0f32), (std.f32.abs(at.y - box.y - box.h), 0.0, 1.0), (std.f32.abs(at.x - box.x), -1.0, 0.0), (std.f32.abs(at.x - box.x - box.w), 1.0, 0.0)]
+    let near = sides[0]
+    for side in sides { if side.0 < near.0 { near = side } }
+    TieEnd.Way { at, ux: near.1, uy: near.2 }
+}
+
+priv fn is_foot(end: TieEnd) -> bool { end is .One | .MaybeOne | .Many | .MaybeMany }
+
+pub fn Board.tie_end<M: mermaid.TextMeasure>(mut b: Board, m: M, end: TieEnd, count: str, points: Vec<mermaid.Pt>, boxes: Vec<PlacedBox>, own: u64, first: u64) {
+    let .Some(line) = way_from(points) else { return }
+    let out = way_out(points[0], boxes[own].at)
+    let way = if is_foot(end) { out } else { line }
+    let by = room_of_end(end)
+    if by > 0.0 {
+        for i in first..b.scene.strokes.len() {
+            let one = b.scene.strokes[i]
+            if one.kind != .Line || one.layer != 1 { continue }
+            let foot = way.point(by, 0.0)
+            if cut_back(one.p0, one.p1, way.at, by) is .Some(p) { b.scene.strokes[i].p0 = if is_foot(end) { foot } else { p } } else if cut_back(one.p1, one.p0, way.at, by) is .Some(p) { b.scene.strokes[i].p1 = if is_foot(end) { foot } else { p } }
+        }
+    }
+    b.draw_end(way, end)
+    if count.is_empty() { return }
+    let muted = b.style.muted
+    let words = cut_words(m, count, small_font(b.style), 120.0)
+    let at = b.count_place(m, words, line, out, boxes)
+    b.write(words, at.x, at.y, words.w, .Left, muted)
+}
+
+priv fn Board.count_place<M: mermaid.TextMeasure>(b: Board, m: M, own: Wording, line: TieEnd.Way, out: TieEnd.Way, boxes: Vec<PlacedBox>) -> mermaid.Rect {
+    let taken = [words_rect(m, label) for label in b.scene.labels]
+    for one in boxes { taken.push(one.at) }
+    let (w, h) = (own.w, own.h())
+    let is_first_before = if out.uy != 0.0 { line.ux > 0.05 } else { line.uy >= -0.05 }
+    let first: Option<mermaid.Rect> = .None
+    for far in 0..3 {
+        for is_before in [is_first_before, !is_first_before] {
+            let away = COUNT_AWAY + far.to_f32() * (h + 2.0)
+            let along = if out.ux + out.uy > 0.0 { away } else if out.uy != 0.0 { -away - h } else { -away - w }
+            let aside = if !is_before { COUNT_ASIDE } else if out.uy != 0.0 { -COUNT_ASIDE - w } else { -COUNT_ASIDE - h }
+            let (x, y) = if out.uy != 0.0 { (out.at.x + aside, out.at.y + along) } else { (out.at.x + along, out.at.y + aside) }
+            let place = mermaid.Rect { x: std.f32.max(x, 1.0), y: std.f32.max(y, 1.0), w, h }
+            if first is .None { first = .Some(place) }
+            let is_free = !taken.any({ one => one.overlaps(place, 0.0) }) && !b.scene.strokes.any({ one => one.layer > 0 && one.kind != .Arc && part_inside(one.p0, one.p1, place) is .Some(_) })
+            if is_free { return place }
+        }
+    }
+    first ?? mermaid.Rect { x: out.at.x, y: out.at.y, w, h }
+}
+
+priv const COUNT_ASIDE: f32 = 9.0
+
+priv const COUNT_AWAY: f32 = 4.0
+
+priv fn Board.draw_end(mut b: Board, way: TieEnd.Way, end: TieEnd) {
+    let (line, ground) = (b.style.line, b.style.surface)
+    let pen = Pen { color: line, layer: 3 }
+    let hollow = BoxLook { fill: ground, line: .Some(line), radius: 4.5, width: 1.5, layer: 3 }
+    match end {
+        .Plain => ()
+        .Arrow => for side in [5.0f32, -5.0] { b.line(way.at, way.point(10.0, side), pen) }
+        .Triangle => b.outline([way.at, way.point(13.0, 7.0), way.point(13.0, -7.0)], ground, pen)
+        .Diamond => b.outline([way.at, way.point(8.0, 5.0), way.point(16.0, 0.0), way.point(8.0, -5.0)], ground, pen)
+        .FullDiamond => b.outline([way.at, way.point(8.0, 5.0), way.point(16.0, 0.0), way.point(8.0, -5.0)], line, pen)
+        .Ring => b.box(way.ring(4.5), hollow)
+        .One => {
+            b.line(way.at, way.point(14.0, 0.0), pen)
+            for back in [6.0f32, 11.0] { b.line(way.point(back, 6.0), way.point(back, -6.0), pen) }
+        }
+        .MaybeOne => {
+            b.line(way.at, way.point(9.5, 0.0), pen)
+            b.line(way.point(6.0, 6.0), way.point(6.0, -6.0), pen)
+            b.box(way.ring(14.0), hollow)
+        }
+        .Many => {
+            b.line(way.at, way.point(14.0, 0.0), pen)
+            for side in [6.0f32, -6.0] { b.line(way.point(11.0, 0.0), way.point(0.0, side), pen) }
+            b.line(way.point(14.0, 6.0), way.point(14.0, -6.0), pen)
+        }
+        .MaybeMany => {
+            b.line(way.at, way.point(11.5, 0.0), pen)
+            for side in [6.0f32, -6.0] { b.line(way.point(11.0, 0.0), way.point(0.0, side), pen) }
+            b.box(way.ring(16.0), hollow)
+        }
+    }
+}
+
+priv fn under_its_title<M: mermaid.TextMeasure>(move b: Board, title: Named, m: M) -> Drawing fails { mermaid.Error } {
+    let drawn = move b
+    if title.text.is_empty() { return drawn.done("")? }
+    let out = new_board(drawn.style)
+    let padding = out.style.padding
+    drawn.scene.width += padding
+    drawn.scene.height += padding
+    let y = out.head(title, m, drawn.scene.width - 2.0 * padding) - padding
+    out.take_scene(drawn.scene, y)
+    for link in drawn.links { out.links.push(DrawingLink { rect: moved_down(link.rect, y), form: link.form, target: link.target.clone() }) }
+    out.done(title.text)?
+}

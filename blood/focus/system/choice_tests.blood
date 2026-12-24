@@ -1,0 +1,85 @@
+namespace focus.system
+
+priv fn end_request(mut services: focus.dbus.Bus, path: str, code: u32, uris: Vec<str>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let results = focus.dbus.Value.options([("uris", focus.dbus.Value.texts(uris))])
+    let _ = services.send(.Signal { path: path.clone(), interface: PORTAL_REQUEST, member: "Response" }, .None, [.U32(code), results])?
+}
+
+test "the reader chooses a folder, which has any name" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let ask = d.choose(Choice { what: .Folder, title: "Un coffre", start: .Some("/home/é"), parent: "wayland:x" })?
+            let call = asked(mut services)?
+            assert is_call(call, "OpenFile")
+            assert says(call.body[0], "wayland:x")
+            assert says(call.body[1], "Un coffre")
+            assert call.body[2].option("directory") is .Some(folder) && folder.as_bool() == .Some(true)
+            assert call.body[2].option("current_folder") is .Some(start) && start == focus.dbus.Value.Bytes(std.bytes.of_str("/home/é\0"))
+            services.reply(call, [.Path("/r/1")])?
+            assert d.news().is_empty()
+            end_request(mut services, "/r/2", 0, ["file:///other"])?
+            end_request(mut services, "/r/1", 0, ["file:///home/%C3%A9/a%20b%2Bc"])?
+            end_request(mut services, "/r/1", 0, ["file:///again"])?
+            assert d.news() == [News.Chosen { ask, paths: ["/home/é/a b+c"] }]
+        }?
+    }
+}
+
+test "several files of some kinds, and a new file by its name" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let kinds = [Kind { label: "Settings", patterns: ["*.json", "*.jsonc"] }].to_vec()
+            let files = d.choose(Choice { what: .Files { several: true, kinds }, title: "" })?
+            let call = asked(mut services)?
+            assert call.body[2].option("multiple") is .Some(several) && several.as_bool() == .Some(true)
+            assert call.body[2].option("filters") is .Some(filters) && filters.signature() == "a(sa(us))"
+            services.reply(call, [.Path("/r/1")])?
+            let new = d.choose(Choice { what: .NewFile { name: "report.html" }, title: "" })?
+            assert new != files
+            let save = asked(mut services)?
+            assert is_call(save, "SaveFile")
+            assert save.body[2].option("current_name") is .Some(name) && says(name, "report.html")
+            services.reply(save, [.Path("/r/2")])?
+            end_request(mut services, "/r/2", 0, ["file:///out/report.html"])?
+            end_request(mut services, "/r/1", 0, ["file:///a.json", "file://localhost/b.json"])?
+            assert d.news() == [News.Chosen { ask: new, paths: ["/out/report.html"] }, News.Chosen { ask: files, paths: ["/a.json", "/b.json"] }]
+        }?
+    }
+}
+
+test "a reader who chooses nothing is no failure, and a file that cannot be named is one" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            let endings: Vec<(u32, Vec<str>, bool)> = [
+                (1, [], true), (2, [], false), (0, [], false), (0, ["file:///a", "file:///%FF"], false)
+                (0, ["file://server/a"], false), (0, ["https://a/b"], false)
+            ]
+            for (code, uris, cancelled) in endings {
+                let ask = d.choose(Choice { what: .Files, title: "" })?
+                services.reply(asked(mut services)?, [.Path("/r")])?
+                end_request(mut services, "/r", code, uris)?
+                let news = d.news()
+                assert news.len() == 1
+                if cancelled { assert news[0] == .Cancelled { ask } } else { assert news[0] is .Failed { ask: failed, .. } && failed == ask }
+            }
+        }?
+    }
+}
+
+test "a desktop without a portal says that it has no chooser" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_desktop() { mut d, mut services =>
+            for (name, error) in [
+                ("ServiceUnknown", Error.NoChooser), ("UnknownInterface", Error.NoChooser), ("UnknownMethod", Error.NoChooser)
+                ("AccessDenied", Error.Refused { reason: "the words of AccessDenied" })
+            ] {
+                let ask = d.choose(Choice { what: .Folder, title: "" })?
+                let call = asked(mut services)?
+                refuse(mut services, call, name)?
+                assert d.news() == [News.Failed { ask, error: error.clone() }]
+            }
+        }?
+    }
+}

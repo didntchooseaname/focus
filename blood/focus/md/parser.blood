@@ -1,0 +1,189 @@
+namespace focus.md
+
+pub struct Parser {
+    priv reader: Reader
+    priv builder: Builder
+    priv heads: Vec<Head>
+    priv from: u64
+}
+
+pub fn Parser.new() -> Parser { Parser { reader: Reader.new(), builder: Builder.new(.Kept), heads: [], from: 0 } }
+
+priv const MOST_BYTES: u64 = 4_294_967_295
+
+priv const ENCODING_MARK: str = "\u{feff}"
+
+priv fn readable(source: str) -> Span {
+    let end = std.num.min(source.len(), MOST_BYTES)
+    while end > 0 && end < source.len() && !source.is_char_boundary(end) { end -= 1 }
+    Span { start: if source.starts_with(ENCODING_MARK) { ENCODING_MARK.len() } else { 0 }, end }
+}
+
+pub fn parse(source: view str, breaks: LineBreaks) -> Note {
+    let parser = Parser.new()
+    parser.read(source, breaks)
+}
+
+pub fn Parser.read(mut p: Parser, source: view str, breaks: LineBreaks) -> Note {
+    let whole = readable(source)
+    let text: view str = source[..whole.end]
+    p.from = whole.start
+    p.builder.breaks = breaks
+    p.builder.properties = .None
+    p.builder.store = Store.new()
+    p.builder.store.nodes.inlines.reserve(text.len() / 24)
+    p.builder.store.nodes.blocks.reserve(text.len() / 48)
+    p.heads.clear()
+    let comments: Vec<Span> = []
+    let marks = marks_of(text)
+    if comments_of(text) is .Some(found) {
+        let (bare, cuts) = without(text, found)
+        p.builder.cuts = move cuts
+        p.read_text(bare)
+        marks.is_odd = marks.tabs && !starts_plain(bare, Span { start: 0, end: bare.len() }, [], p.heads)
+        p.move_parts(bare, text)
+        p.builder.cuts = Origin.same()
+        comments = move found
+    } else {
+        p.read_text(text)
+    }
+    if marks.are_some() { marks.is_odd = marks.is_odd || !starts_plain(text, Span { start: 0, end: text.len() }, comments, p.heads) }
+    let store = std.mem.replace(mut p.builder.store, Store.new())
+    let note = Note {
+        size: source.len()
+        from: p.from
+        breaks
+        properties: p.builder.properties
+        parts: std.mem.take(mut p.heads)
+        nodes: move store.nodes
+        names: move store.names
+        footnotes: []
+        comments: move comments
+        marks
+        waste: 0
+    }
+    let count = note.parts.len()
+    note.number_footnotes(source, 0, count)
+    note
+}
+
+priv fn Parser.read_text(mut p: Parser, text: view str) {
+    p.reader.first.read(text, p.from, .Read)
+    p.builder.store.names.enter(mut p.reader.first.definitions)
+    p.build_parts(text, 0)
+}
+
+pub fn Parser.build_parts(mut p: Parser, text: view str, stop: u64) {
+    p.reader.forget()
+    let steps = std.num.max(text.len(), 65_536) * 16
+    while p.reader.first.tree.cur != 0 && p.reader.first.tree.cur != stop {
+        let group = p.reader.first.group(text, p.reader.first.tree.cur, stop, mut steps)
+        p.build_part(text, group)
+    }
+}
+
+priv fn own_line(text: str, at: u64) -> u64 { text.rskip_bytes(at) { b => b != '\n' && b != '\r' } }
+
+priv fn Parser.build_part(mut p: Parser, text: view str, group: Group) {
+    let first = group.first
+    let last = group.last
+    let node = p.reader.first.tree.nodes[first]
+    let before = if p.heads.is_empty() { p.from } else { p.heads[p.heads.len() - 1].end() }
+    let start = std.num.max(own_line(text, node.start), before)
+    let stop = p.reader.first.tree.nodes[last].next
+    let body = p.reader.first.tree.nodes[last].body
+    let end = p.reader.first.tree.nodes[last].end
+    if stop != 0 {
+        let next = p.reader.first.tree.nodes[stop].start
+        let line = own_line(text, next)
+        end = std.num.max(std.num.min(end, if line > node.start { line } else { next }), start)
+    }
+    p.builder.base = start
+    p.builder.store.start_part()
+    p.builder.open_root()
+    let part: view str = text[start..]
+    while !(p.reader.is_at_top() && p.reader.first.tree.cur == stop) {
+        let .Some(found) = p.reader.next(text, p.builder.store.names) else { break }
+        p.builder.take(mut p.reader, part, found)
+    }
+    p.builder.close_root(part)
+    if body is .Metadata { return }
+    let roots = p.builder.store.close_blocks(mut p.builder.blocks, 0)
+    let from = p.builder.store.start
+    let to = p.builder.store.nodes.counts()
+    p.heads.push(Head {
+        start
+        size: (end - start).to_u32()
+        roots
+        blocks: room_between(from.blocks, to.blocks)
+        inlines: room_between(from.inlines, to.inlines)
+        made: room_between(from.made, to.made)
+        ending: match body {
+            .List { .. } | .Footnote { .. } | .Indented => .Open
+            .Region { .. } => .Region
+            _ => .Closed
+        }
+        noted: p.builder.store.noted
+        paired: group.paired
+    })
+}
+
+priv fn Parser.move_parts(mut p: Parser, bare: view str, text: view str) {
+    let m = Move { origin: std.mem.replace(mut p.builder.cuts, Origin.same()), from: 0, back: 0 }
+    let made = std.mem.take(mut p.builder.store.nodes.made)
+    let before = p.from
+    for head in mut p.heads {
+        let part = Span { start: head.start, end: head.end() }
+        let whole = m.origin.span(part)
+        m.from = head.start
+        m.back = std.num.max(own_line(text, whole.start), before)
+        let made_from = p.builder.store.nodes.made.len()
+        p.builder.store.start.made = made_from
+        for k in head.made.span().start..head.made.span().end { p.builder.store.nodes.made.push(std.mem.take(mut made[k])) }
+        if whole.start != m.back || !m.origin.is_exact(part) {
+            p.builder.store.move_nodes(bare[head.start..], m, head.blocks.span(), head.inlines.span())
+        }
+        head.made = room_between(made_from, p.builder.store.nodes.made.len())
+        head.start = m.back
+        head.size = (std.num.max(whole.end, m.back) - m.back).to_u32()
+        before = head.end()
+    }
+    if p.builder.properties is .Some(found) { p.builder.properties = .Some(Properties { whole: m.origin.span(found.whole), inside: m.origin.span(found.inside) }) }
+    for i in 0..p.builder.store.names.own {
+        let at = p.builder.store.names.definitions[i].at
+        p.builder.store.names.definitions[i].at = m.origin.span(Span { start: at, end: at }).start
+    }
+}
+
+@derive(Copy)
+priv struct Group {
+    priv first: u64
+    priv last: u64
+    priv paired: bool
+}
+
+priv fn FirstPass.group(p: FirstPass, text: view str, first: u64, stop: u64, mut steps: u64) -> Group {
+    let .Some(head) = p.html_at(text, first) else { return Group { first, last: first, paired: true } }
+    let depth = depth_of(head)
+    let alone = Group { first, last: first, paired: depth.opens == depth.closes }
+    if depth.closes >= depth.opens || !has_tag_at(head, lead(head), DETAILS) { return alone }
+    let left = depth.opens - depth.closes
+    let node = p.tree.nodes[first].next
+    while node != 0 && node != stop && steps > 0 {
+        steps -= 1
+        if p.html_at(text, node) is .Some(html) {
+            steps -= std.num.min(steps, html.len())
+            let more = depth_of(html)
+            left += more.opens
+            if left <= more.closes { return Group { first, last: node, paired: left == more.closes } }
+            left -= more.closes
+        }
+        node = p.tree.nodes[node].next
+    }
+    alone
+}
+
+priv fn FirstPass.html_at(p: FirstPass, text: view str, node: u64) -> Option<view str> from { text } {
+    let found = p.tree.nodes[node]
+    if found.body is .HtmlBlock { .Some(text[found.start..found.end]) } else { .None }
+}

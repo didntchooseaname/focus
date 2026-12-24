@@ -1,0 +1,173 @@
+namespace focus.md
+
+@derive(Copy)
+priv struct TextStyle {
+    priv face: Face = Face {}
+    priv size: f32
+    priv leading: f32
+    priv color: u32
+    priv ground: Option<u32> = .None
+    priv pad: f32 = 0.0
+    priv underline: Option<u32> = .None
+    priv strike: StrikeForm = .None
+    priv rise: f32 = 0.0
+    priv lead: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+priv enum StrikeForm { None, Struck }
+
+priv struct StyledEnd { priv end: u64, priv style: TextStyle, priv held: Option<u32> }
+
+pub struct Phrase {
+    priv place: Span
+    priv stretches: Vec<StyledEnd>
+}
+
+@derive(Copy)
+priv struct GlyphRun {
+    priv place: Span
+    priv glyphs: Span
+    priv font: u32
+    priv stretch: u32
+    priv level: u8
+}
+
+@derive(Copy)
+priv struct LineStop { priv at: u64, priv width: f32, priv through: f32, priv is_needed: bool }
+
+pub struct SetPhrase {
+    priv phrase: Phrase
+    priv side: Direction
+    priv runs: Vec<GlyphRun>
+    priv stops: Vec<LineStop>
+}
+
+@derive(Copy)
+priv struct HeldBox { priv width: f32, priv above: f32, priv below: f32, priv picture: u32 }
+
+pub fn Book.phrase(b: Book) -> Phrase { Phrase { place: Span { start: b.text.len(), end: b.text.len() }, stretches: [] } }
+
+pub fn Book.say(mut b: Book, mut phrase: Phrase, words: str, style: TextStyle) {
+    if words.is_empty() { return }
+    let from: u64 = 0
+    while from < words.len() {
+        let end = words.skip_bytes(from) { c => c >= ' ' && c != 127 || c == '\n' }
+        b.text.push(words[from..end])
+        if end < words.len() { b.text.push(" ") }
+        from = end + 1
+    }
+    phrase.end_at(b.text.len(), style, .None)
+}
+
+pub fn Book.hold(mut b: Book, mut phrase: Phrase, held: HeldBox, style: TextStyle) {
+    b.text.push_scalar(OBJECT)
+    b.held.push(held)
+    phrase.end_at(b.text.len(), style, .Some(b.held.len().to_u32() - 1))
+}
+
+pub fn Phrase.end_at(mut p: Phrase, end: u64, style: TextStyle, held: Option<u32>) {
+    p.stretches.push(StyledEnd { end, style, held })
+    p.place.end = end
+}
+
+pub fn Book.set(mut b: Book, move phrase: Phrase, side: Direction) -> SetPhrase {
+    let own = text_direction(b.text[phrase.place.start..phrase.place.end]) ?? side
+    let runs = b.runs_of(phrase, own)
+    let stops = b.stops_of(phrase, runs)
+    SetPhrase { phrase: move phrase, side: own, runs: move runs, stops: move stops }
+}
+
+pub fn Book.runs_of(mut b: Book, phrase: Phrase, side: Direction) -> Vec<GlyphRun> {
+    let levels = levels_of(b.text, phrase.place, side)
+    let runs: Vec<GlyphRun> = []
+    let level: u64 = 0
+    let from = phrase.place.start
+    for i in 0..phrase.stretches.len() {
+        let stretch = phrase.stretches[i]
+        let rank = b.faces.rank_of(stretch.style.face)
+        while from < stretch.end {
+            while levels[level].end <= from { level += 1 }
+            let end = std.num.min(stretch.end, levels[level].end)
+            let run = GlyphRun { place: Span { start: from, end }, glyphs: Span { start: b.glyphs.len(), end: b.glyphs.len() }, font: 0, stretch: i.to_u32(), level: levels[level].level }
+            if stretch.held is .Some(_) { runs.push(run) } else { b.shape_run(mut runs, run, rank) }
+            from = end
+        }
+    }
+    runs
+}
+
+pub fn Book.shape_run(mut b: Book, mut runs: Vec<GlyphRun>, run: GlyphRun, rank: u64) {
+    let side: Direction = if run.level % 2 == 0 { .Ltr } else { .Rtl }
+    let from = run.place.start
+    let font: Option<u32> = .None
+    let at = from
+    while at < run.place.end {
+        let c = b.text.decode_char(at)
+        let next: Option<u32> = if c.c == '\n' { .None } else { .Some(b.faces.font_after(font, b.faces.ranks[rank].1, c.c)) }
+        if next != font {
+            if font is .Some(used) { b.add_run(mut runs, GlyphRun { place: Span { start: from, end: at }, font: used, ..run }, side) }
+            from = at
+            font = next
+        }
+        at += c.len
+    }
+    if font is .Some(used) { b.add_run(mut runs, GlyphRun { place: Span { start: from, end: at }, font: used, ..run }, side) }
+}
+
+pub fn Book.add_run(mut b: Book, mut runs: Vec<GlyphRun>, run: GlyphRun, side: Direction) {
+    let start = b.glyphs.len()
+    for g in shaped(b.faces.fonts[run.font.to_u64()], b.text, run.place, side) {
+        b.glyphs.push(g)
+        if g.glyph == 0 { b.miss(Span { start: g.from.to_u64(), end: g.to.to_u64() }) }
+    }
+    runs.push(GlyphRun { glyphs: Span { start, end: b.glyphs.len() }, ..run })
+}
+
+priv const MOST_MISSING: u64 = 256
+
+pub fn Book.miss(mut b: Book, place: Span) {
+    let letter = b.text[place.start..place.end].clone()
+    if b.missing.len() < MOST_MISSING && !b.missing.contains(letter) && !is_blank(letter) { b.missing.push(letter) }
+}
+
+priv fn is_breaking_space(text: str, at: u64) -> bool { break_class(text.decode_char(at).c) == .Space }
+
+pub fn Book.stops_of(b: Book, phrase: Phrase, runs: Vec<GlyphRun>) -> Vec<LineStop> {
+    let breaks = breaks_of(b.text, phrase.place)
+    let stops: Vec<LineStop> = Vec.with_capacity(breaks.len())
+    let x: f32 = 0.0
+    let width: f32 = 0.0
+    let next: u64 = 0
+    for run in runs {
+        let stretch = phrase.stretches[run.stretch.to_u64()]
+        let style = stretch.style
+        if run.place.start == stretch_start(phrase, run.stretch.to_u64()) { x += style.pad }
+        if stretch.held is .Some(held) {
+            while breaks[next].at <= run.place.start {
+                stops.push(LineStop { at: breaks[next].at, width, through: x, is_needed: breaks[next].is_needed })
+                next += 1
+            }
+            x += b.held[held.to_u64()].width
+            width = x
+        }
+        for k in 0..run.glyphs.len() {
+            let g = b.glyphs[if run.level % 2 == 0 { run.glyphs.start + k } else { run.glyphs.end - 1 - k }]
+            let from = g.from.to_u64()
+            while breaks[next].at <= from {
+                stops.push(LineStop { at: breaks[next].at, width, through: x, is_needed: breaks[next].is_needed })
+                next += 1
+            }
+            x += g.advance * style.size
+            if !is_breaking_space(b.text, from) { width = x }
+        }
+        if run.place.end == stretch.end && style.pad > 0.0 {
+            x += style.pad
+            width = x
+        }
+    }
+    for i in next..breaks.len() { stops.push(LineStop { at: breaks[i].at, width, through: x, is_needed: breaks[i].is_needed }) }
+    stops
+}
+
+priv fn stretch_start(phrase: Phrase, i: u64) -> u64 { if i == 0 { phrase.place.start } else { phrase.stretches[i - 1].end } }

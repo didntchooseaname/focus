@@ -1,0 +1,260 @@
+namespace focus.md
+
+priv fn set_note(mut w: PdfWriter, options: view HtmlOptions, move shown: Shown, room: Column, voice: Voice) needs { Nearby } {
+    let note = w.showing.enter(options, move shown)
+    let used: Vec<bool> = [false for _ in note.shown.note.footnotes()]
+    for item in note.shown.blocks {
+        let part = note.shown.note.part(note.shown.file.text, item.part.to_u64())
+        let around = margins(item.block.kind)
+        set_block(mut w, note, part, item.block, room, voice, around)
+        mark_footnotes(part, [item.block], mut used)
+    }
+    set_footnotes(mut w, note, mut used, room, voice)
+    w.showing.leave()
+}
+
+priv fn set_blocks(mut w: PdfWriter, note: PageNote, part: Part, list: Blocks, room: Column, voice: Voice) needs { Nearby } {
+    for block in part.blocks(list) {
+        let around = margins(block.kind)
+        set_block(mut w, note, part, block, room, voice, around)
+    }
+}
+
+priv fn set_block(mut w: PdfWriter, note: PageNote, part: Part, block: Block, room: Column, voice: Voice, around: (f32, f32)) needs { Nearby } {
+    w.book.space(around.0)
+    match block.kind {
+        .Heading { level, words, .. } => set_heading(mut w, note, part, block, level, words, room)
+        .Paragraph(words) => {
+            let phrase = set_words(mut w, note, part, words, voice.style())
+            if w.book.shows(phrase) { w.book.add_paragraph(move phrase, room, room.side) }
+        }
+        .List { first, tight, items } => {
+            let side = part.blocks_direction([block]) ?? room.side
+            set_list(mut w, note, part, first, if tight { .Tight } else { .Loose }, items, room.facing(side), voice)
+        }
+        .Item { inside, .. } | .Row(inside) | .Tab { inside, .. } => set_blocks(mut w, note, part, inside, room, voice)
+        .Quote(inside) => {
+            let facing = room.facing(part.blocks_direction(part.blocks(inside)) ?? room.side)
+            let panel = w.book.open_panel(facing, .Beside { line: LIGHT.line_2, side: facing.side })
+            set_blocks(mut w, note, part, inside, facing.inside(BOX_SIDE, 0.0), Voice { color: LIGHT.ink_2, ..voice })
+            w.book.close_panel(panel)
+        }
+        .Callout { family, title, inside, .. } => set_callout(mut w, note, part, part.words(family), title, inside, room, voice)
+        .Details { summary, inside, .. } => {
+            let phrase = set_words(mut w, note, part, summary, title_style())
+            set_box(mut w, note, part, move phrase, .None, inside, room, voice)
+        }
+        .Tabs { tabs, .. } => set_tabs(mut w, note, part, tabs, room, voice)
+        .Code { language, code, .. } => set_code(mut w, note, part.words(language), part.words(code), room)
+        .Math(tex) => set_listing(mut w, note, .None, part.words(tex), room)
+        .Table(rows) => set_table(mut w, note, part, rows, room.facing(part.blocks_direction([block]) ?? room.side), voice)
+        .Cell { words, .. } => {
+            let phrase = set_words(mut w, note, part, words, voice.style())
+            w.book.add_paragraph(move phrase, room, room.side)
+        }
+        .Embed(target) => set_embed(mut w, note, part.words(target), room, voice)
+        .Image { image, caption } => set_image(mut w, note, part, image, caption, room, voice)
+        .Rule => {
+            w.book.drawn.push(.Line { from: (room.left, RULE / 2.0), to: (room.right, RULE / 2.0), width: RULE, color: LIGHT.line })
+            w.book.add_row(w.book.drawn.len() - 1, RULE)
+        }
+        .Html(raw) => {
+            let words = html_words(part.words(raw))
+            let phrase = w.book.phrase()
+            w.book.say(mut phrase, trimmed(words), voice.style())
+            w.book.add_paragraph(move phrase, room, room.side)
+        }
+        .Directive { kind, text } => set_directive(mut w, note, part, kind, part.words(text), room, voice)
+        .Footnote { .. } => {}
+    }
+    w.book.space(around.1)
+}
+
+priv fn set_callout(mut w: PdfWriter, note: PageNote, part: Part, kind: view str, title: Inlines, inside: Blocks, room: Column, voice: Voice) needs { Nearby } {
+    let style = title_style()
+    let phrase = set_words(mut w, note, part, title, style)
+    if title.is_empty() { w.book.say(mut phrase, callout_title(note.options.labels, kind), style) }
+    let bar = match callout_kind(kind.to_owned()).family {
+        "danger" | "failure" | "bug" => LIGHT.danger
+        "warning" => LIGHT.warn
+        "success" | "tip" => LIGHT.ok
+        _ => LIGHT.ink_2
+    }
+    set_box(mut w, note, part, move phrase, .Some(bar), inside, room, voice)
+}
+
+priv fn set_tabs(mut w: PdfWriter, note: PageNote, part: Part, tabs: Blocks, room: Column, voice: Voice) needs { Nearby } {
+    let from = w.book.rows.len()
+    for tab in part.blocks(tabs) {
+        let .Tab { title, inside } = tab.kind else { continue }
+        let phrase = w.book.phrase()
+        w.book.say(mut phrase, part.words(title), title_style())
+        w.book.space(if w.book.rows.len() == from { 0.0 } else { BOX_END })
+        set_box(mut w, note, part, move phrase, .None, inside, room, voice)
+    }
+}
+
+pub fn Book.shows(b: Book, phrase: Phrase) -> bool {
+    phrase.stretches.any({ stretch => stretch.held is .Some(_) }) || !is_blank(b.text[phrase.place.start..phrase.place.end])
+}
+
+priv fn title_style() -> TextStyle { TextStyle { face: Face { weight: BOLD }, size: SMALL.0, leading: SMALL.1, color: LIGHT.ink } }
+
+priv fn set_heading(mut w: PdfWriter, note: PageNote, part: Part, block: Block, level: u8, words: Inlines, room: Column) needs { Nearby } {
+    let from = w.book.rows.len()
+    if level == 2 {
+        w.book.drawn.push(.Line { from: (room.left, RULE / 2.0), to: (room.right, RULE / 2.0), width: RULE, color: LIGHT.line })
+        w.book.add_row(w.book.drawn.len() - 1, 9.0)
+    }
+    w.book.anchors.push((note.anchors.id_at(part.span(block.place).start), from))
+    w.book.chapters.push(Chapter { row: from, level, title: part.heading_name(words) })
+    let (used_for, size, leading): (FaceUse, f32, f32) = match level {
+        1 => (.Titles, 19.5, 24.0)
+        2 => (.Titles, 15.0, 21.0)
+        3 => (.Words, 12.4, 18.0)
+        _ => (.Words, 10.9, 16.5)
+    }
+    let style = TextStyle { face: Face { used_for, weight: BOLD }, size, leading, color: if level >= 5 { LIGHT.ink_2 } else { LIGHT.ink } }
+    let phrase = set_words(mut w, note, part, words, style)
+    w.book.add_lines(move phrase, room, room.side)
+    if w.book.rows.len() == from { w.book.blank_row(leading) }
+    w.book.keep(from, w.book.rows.len())
+}
+
+priv fn set_box(mut w: PdfWriter, note: PageNote, part: Part, move title: Phrase, bar: Option<u32>, inside: Blocks, room: Column, voice: Voice) needs { Nearby } {
+    let words: view str = w.book.text[title.place.start..title.place.end]
+    let own = if is_blank(words) { part.blocks_direction(part.blocks(inside)) } else { text_direction(words) }
+    let facing = room.facing(own ?? room.side)
+    let inner = facing.inside(BOX_SIDE, BOX_SIDE)
+    let from = w.book.rows.len()
+    let panel = w.book.open_panel(facing, .Box { fill: .Some(LIGHT.ground_2), line: LIGHT.line, bar, side: facing.side })
+    w.book.blank_row(4.5)
+    w.book.add_lines(move title, inner, inner.side)
+    w.book.keep(from, w.book.rows.len())
+    if !inside.is_empty() {
+        w.book.blank_row(4.5)
+        let start = w.book.rows.len()
+        set_blocks(mut w, note, part, inside, inner, voice)
+        w.book.trim_start(start)
+        w.book.trim_end(start)
+    }
+    w.book.blank_row(BOX_END)
+    w.book.close_panel(panel)
+    w.book.keep_box(from)
+}
+
+pub fn Book.trim_start(mut b: Book, from: u64) { if from < b.rows.len() && b.rows[from].kind == .Space { b.rows[from].height = 0.0 } }
+
+priv fn set_list(mut w: PdfWriter, note: PageNote, part: Part, first: Option<u32>, spacing: ItemSpacing, items: Blocks, room: Column, voice: Voice) needs { Nearby } {
+    let number = (first ?? 0).to_u64()
+    let is_first = true
+    for item in part.blocks(items) {
+        let .Item { task, inside, .. } = item.kind else { continue }
+        if !is_first { w.book.space(1.5) }
+        is_first = false
+        let state: view str = if task is .Some(at) { part.words(.Source(at)) } else { "" }
+        let is_done = state == "x" || state == "X"
+        let own = Voice { color: if is_done { LIGHT.ink_3 } else { voice.color }, strike: if is_done { .Struck } else { voice.strike }, depth: voice.depth + 1, ..voice }
+        let body = room.inside(if task is .Some(_) { 16.5 } else { INDENT }, 0.0)
+        let drawn = w.book.drawn.len()
+        let baseline = if task is .Some(_) { w.draw_task(state, room) } else {
+            let bullets: [str; 3] = ["\u{2022}", "\u{25e6}", "\u{25aa}"]
+            let label = if first is .Some(_) { "$number." } else { bullets[voice.depth % 3].clone() }
+            w.draw_label(label, body, voice, .None)
+        }
+        number += 1
+        let from = w.book.rows.len()
+        for block in part.blocks(inside) {
+            let around = item_margins(block.kind, spacing)
+            set_block(mut w, note, part, block, body, own, around)
+        }
+        w.book.trim_start(from)
+        w.book.trim_end(from)
+        w.book.join_mark(from, drawn, baseline, voice)
+    }
+}
+
+pub fn PdfWriter.draw_label(mut w: PdfWriter, label: str, body: Column, voice: Voice, lead: Option<u32>) -> f32 {
+    let phrase = w.book.phrase()
+    w.book.say(mut phrase, label, TextStyle { size: voice.size.0, leading: voice.size.1, color: voice.color, lead })
+    let place = phrase.place
+    let set = w.book.set(move phrase, .Ltr)
+    let gap: f32 = 6.0
+    if body.side == .Rtl { w.book.put_line(set, place, body.right + gap, 1_000.0, 0.0, .Start).baseline } else {
+        w.book.put_line(set, place, body.left - gap - 1_000.0, 1_000.0, 0.0, .End).baseline
+    }
+}
+
+pub fn PdfWriter.draw_task(mut w: PdfWriter, state: view str, room: Column) -> f32 {
+    let side: f32 = 10.5
+    let area = Area { x: room.start_of(side), y: 1.0, w: side, h: side }
+    if state is "x" | "X" {
+        w.book.drawn.push(.Fill { area, color: LIGHT.ink })
+        w.book.drawn.push(.Tick { area, color: LIGHT.ground })
+        return side
+    }
+    w.book.drawn.push(.Outline { area, color: LIGHT.line_2 })
+    if !is_blank(state) {
+        let phrase = w.book.phrase()
+        w.book.say(mut phrase, state, TextStyle { face: Face { used_for: .Code }, size: 7.5, leading: side, color: LIGHT.ink_3 })
+        let place = phrase.place
+        let set = w.book.set(move phrase, .Ltr)
+        let _ = w.book.put_line(set, place, area.x, side, area.y, .Center)
+    }
+    side
+}
+
+pub fn Book.join_mark(mut b: Book, from: u64, drawn: u64, baseline: f32, voice: Voice) {
+    let row = from
+    while row < b.rows.len() && b.rows[row].kind == .Space { row += 1 }
+    let (above, _) = b.faces.around_line(voice.style())
+    let words = if row < b.rows.len() { b.rows[row].drawn.start } else { b.drawn.len() }
+    let line = if row < b.rows.len() { b.rows[row].baseline ?? above } else { above }
+    for i in drawn..words { b.drawn[i] = b.drawn[i].down(line - baseline) }
+    if row < b.rows.len() { b.rows[row].drawn.start = drawn } else { b.rows.push(Strip { height: voice.size.1, drawn: Span { start: drawn, end: words }, baseline: .Some(above) }) }
+}
+
+pub fn Drawn.down(d: Drawn, by: f32) -> Drawn {
+    match d {
+        .Glyphs { x, baseline, from, to, font, size, color } => .Glyphs { x, baseline: baseline + by, from, to, font, size, color }
+        .Fill { area, color } => .Fill { area: Area { y: area.y + by, ..area }, color }
+        .Outline { area, color } => .Outline { area: Area { y: area.y + by, ..area }, color }
+        .Line { from, to, width, color } => .Line { from: (from.0, from.1 + by), to: (to.0, to.1 + by), width, color }
+        .Tick { area, color } => .Tick { area: Area { y: area.y + by, ..area }, color }
+        .Picture { area, picture } => .Picture { area: Area { y: area.y + by, ..area }, picture }
+        .Shape { x, y, scale, shape } => .Shape { x, y: y + by, scale, shape }
+        .Lead { area, lead } => .Lead { area: Area { y: area.y + by, ..area }, lead }
+    }
+}
+
+priv fn set_footnotes(mut w: PdfWriter, note: PageNote, mut used: Vec<bool>, room: Column, voice: Voice) needs { Nearby } {
+    if !used.any({ is_used => is_used }) { return }
+    w.book.space(30.0)
+    w.book.drawn.push(.Line { from: (room.left, RULE / 2.0), to: (room.right, RULE / 2.0), width: RULE, color: LIGHT.line })
+    w.book.add_row(w.book.drawn.len() - 1, 9.0)
+    w.book.keep(w.book.rows.len() - 1, w.book.rows.len())
+    let own = Voice { color: LIGHT.ink_2, size: SMALL, depth: voice.depth }
+    let last: u32 = 0
+    for id in note.shown.note.footnotes() {
+        let part = note.shown.note.part(note.shown.file.text, id.part.to_u64())
+        let .Footnote { number, inside, .. } = part.block(id).kind else { continue }
+        if number == last || !used[number.to_u64() - 1] { continue }
+        last = number
+        mark_footnotes(part, part.blocks(inside), mut used)
+        w.book.space(3.0)
+        let body = room.inside(15.0, 0.0)
+        let drawn = w.book.drawn.len()
+        w.book.leads.push(.Near("#${note.mark}fnref.$number"))
+        let label = "$number."
+        let baseline = w.draw_label(label, body, own, .Some(w.book.leads.len().to_u32() - 1))
+        let from = w.book.rows.len()
+        w.book.name_row("${note.mark}fn.$number")
+        for block in part.blocks(inside) {
+            let around = item_margins(block.kind, .Tight)
+            set_block(mut w, note, part, block, body, own, around)
+        }
+        w.book.trim_start(from)
+        w.book.trim_end(from)
+        w.book.join_mark(from, drawn, baseline, own)
+    }
+}

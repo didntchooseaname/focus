@@ -1,0 +1,234 @@
+namespace focus.md
+
+priv struct Editor { priv source: str, priv note: Note, priv parser: Parser }
+
+priv fn Editor.new(source: str) -> Editor {
+    let parser = Parser.new()
+    let note = parser.read(source, .Kept)
+    Editor { source: source.clone(), note: move note, parser: move parser }
+}
+
+priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> Change {
+    e.source = "${e.source[..from]}$text${e.source[to..]}"
+    e.note.edit(mut e.parser, e.source, Edit { at: from, removed: to - from, added: text.len() })
+}
+
+priv fn Editor.insert(mut e: Editor, mark: str, text: str) -> Change {
+    let at = e.source.find(mark) ?? 0
+    e.replace(at, at, text)
+}
+
+priv fn Editor.parts(e: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.note.len() {
+        let printer = Printer { out: "" }
+        let part = Part { start: 0, ..e.note.part(e.source, i) }
+        printer.blocks(part, part.roots(), 0)
+        out.push(move printer.out)
+    }
+    out
+}
+
+priv fn Editor.faults(e: Editor, before: Vec<str>, change: Change) -> Vec<str> {
+    let faults: Vec<str> = []
+    let whole = tree_text(parse(e.source, .Kept), e.source)
+    let edited = tree_text(e.note, e.source)
+    if whole != edited { faults.push("the tree is\n$edited\nand not\n$whole") }
+    if change.renumbers { return faults }
+    let after = e.parts()
+    for i in 0..after.len() {
+        if i >= change.first && i < change.first + change.added { continue }
+        let old = if i < change.first { i } else { i + change.removed - change.added }
+        if after[i] != before[old] { faults.push("the part $i is not what the part $old was") }
+    }
+    faults
+}
+
+priv const TYPED: [str; 48] = [
+    "a", " ", "\n", "\n\n", "- ", "    ", "> ", "# ", "*", "**", "`", "```\n", "~~~\n", "[", "]", "[[", "]]", "[^n]", "[^n]: ", "[a]: /u\n", "[a]", "%", "%%", "|", "|---|\n",
+    "1. ", "- [ ] ", "---\n", "===\n", "<b>", "<details>\n", "</details>\n", "<div>", "\r", "\r\n", "\t", "$$", "==", "#tag", "{{#tabs}}\n", "{{#endtabs}}\n", "{{#ref}}", "&amp;",
+    "\\", "<!--", "é", "<script>\n", "text\n\n",
+]
+
+priv fn Editor.any_edit(e: Editor, mut tape: std.Tape) -> (u64, u64, str) {
+    if tape.pick(3) == 0 && e.note.len() > 0 {
+        let first = tape.pick(e.note.len())
+        let last = std.num.min(first + tape.pick(2), e.note.len() - 1)
+        let from = e.note.part(e.source, first).start
+        let to = if last + 1 < e.note.len() { e.note.part(e.source, last + 1).start } else { e.source.len() }
+        while to > from && (e.source.byte(to - 1) == '\n' || e.source.byte(to - 1) == '\r') { to -= 1 }
+        if tape.pick(3) == 0 && to < e.source.len() { to += 1 }
+        return (from, to, "")
+    }
+    let at = tape.pick(e.source.len() + 1)
+    while !e.source.is_char_boundary(at) { at -= 1 }
+    let to = std.num.min(at + tape.pick(3) * tape.pick(12), e.source.len())
+    while !e.source.is_char_boundary(to) { to += 1 }
+    (at, to, TYPED[tape.pick(TYPED.len())])
+}
+
+test "an edit gives the tree that reading the whole note gives" {
+    verify.property(verify.TrialOptions { trials: 1000 }) { tape =>
+        let e = Editor.new(any_note(mut tape))
+        let right = true
+        for _ in 0..8 {
+            let (at, to, text) = e.any_edit(mut tape)
+            tape.show("source", e.source.clone())
+            tape.show("typed", "$text in the place of $at..$to")
+            let before = e.parts()
+            let change = e.replace(at, to, text)
+            for fault in e.faults(before, change) {
+                tape.show("fault", fault.clone())
+                right = false
+            }
+            if !right { break }
+        }
+        right
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn type_and_erase(mut e: Editor, longer: str, at: u64) -> u64 {
+    let typed = e.note.edit(mut e.parser, longer, Edit { at, removed: 0, added: 1 })
+    let erased = e.note.edit(mut e.parser, e.source, Edit { at, removed: 1, added: 0 })
+    typed.added + erased.added
+}
+
+test "a letter typed in a paragraph allocates nothing once the memory is there" {
+    let section: str = "# Part\n\nSome **bold** words with a [[link]], `code` and a #tag\nover two lines.\n\n- one\n- two\n\n%%hidden%%\n\n"
+    let e = Editor.new(section.repeat(200))
+    let at = section.len() * 100 + (section.find("over") ?? 0)
+    let longer = "${e.source[..at]}x${e.source[at..]}"
+    for _ in 0..3 {
+        let _ = e.note.edit(mut e.parser, longer, Edit { at, removed: 0, added: 1 })
+        let _ = e.note.edit(mut e.parser, e.source, Edit { at, removed: 1, added: 0 })
+    }
+    for _ in 0..50 { assert type_and_erase(mut e, longer, at) == 2 }
+    assert e.faults(e.parts(), Change { first: 0, removed: 0, added: 0, renumbers: false }).is_empty()
+}
+
+test "only the part that a letter is typed in changes" {
+    let e = Editor.new("# One\n\ntext\n\n- a\n- b\n\nend\n")
+    assert e.insert("text", "x") == Change { first: 1, removed: 1, added: 1, renumbers: false }
+    assert e.insert("b", "x") == Change { first: 2, removed: 1, added: 1, renumbers: false }
+    assert e.insert("end", "x") == Change { first: 3, removed: 1, added: 1, renumbers: false }
+}
+
+test "a paragraph cut in two is two parts, and one again when they are joined" {
+    let e = Editor.new("one\n\ntwo words\n\nthree\n")
+    assert e.insert(" words", "\n\n") == Change { first: 1, removed: 1, added: 2, renumbers: false }
+    let at = e.source.find("\n\n words") ?? 0
+    assert e.replace(at, at + 2, "") == Change { first: 1, removed: 2, added: 1, renumbers: false }
+}
+
+test "two lists are one when the paragraph between them goes away" {
+    let e = Editor.new("- a\n\nb\n\n- c\n")
+    assert e.note.len() == 3
+    let before = e.parts()
+    let change = e.replace(5, 6, "")
+    assert e.note.len() == 1
+    assert e.faults(before, change) == []
+}
+
+test "the empty lines that a paragraph leaves are code in an item whose fence is open" {
+    for after in ["", "c\n"] {
+        let e = Editor.new("- a\n  ```\n\nb\n\n$after")
+        let before = e.parts()
+        let change = e.replace(11, 12, "")
+        assert e.faults(before, change) == []
+    }
+}
+
+test "a letter before the tabs of a book makes them text" {
+    let e = Editor.new("one\n\n{{#tabs}}\n{{#tab name=\"A\"}}\ntwo\n{{#endtab}}\n{{#endtabs}}\n")
+    let edits: Vec<(str, u64)> = [("a", 0), ("", 1), (" ", 0), ("b\n", 0)]
+    for (typed, removed) in edits {
+        let before = e.parts()
+        let change = e.replace(5, 5 + removed, typed)
+        assert e.faults(before, change) == []
+    }
+}
+
+test "a fence after a carriage return alone takes the tabs once it starts the note" {
+    let e = Editor.new("> a\n> b\r```\none\n\n{{#tabs}}\ntwo\n{{#endtabs}}\n\n```\nthree\n")
+    let before = e.parts()
+    let change = e.replace(0, 8, "")
+    assert e.faults(before, change) == []
+}
+
+test "a line that is indented as code depends on the footnote above it" {
+    for (source, from, to, text) in [
+        ("[^n]: a\n\n    [^m]: b\n\nc\n", 5u64, 5u64, "\n"),
+        ("[^n]:\n a\n\n    [^m]: b\n\nc\n", 5, 6, ""),
+        ("[^n] a\n\n    [^m]: b\n\nc\n", 4, 4, ":"),
+        ("[^n]: a\n\n    [^m]: b\n\nc\n", 4, 5, ""),
+    ] {
+        let e = Editor.new(source)
+        let before = e.parts()
+        let change = e.replace(from, to, text)
+        assert e.faults(before, change) == []
+    }
+}
+
+test "the line after a definition is read as it was only when it still is after one" {
+    for (source, from, to, text) in [
+        ("[a]: /u\n-\nb\n\nc\n", 7u64, 7u64, "\n"),
+        ("[a]: /u\n2. b\n\nc\n", 7, 7, "\n"),
+        ("[a]: /u\n\n2. b\n\nc\n", 8, 9, ""),
+        ("- a\n\n[a]: /u\n    b\nc\n", 18, 18, "d"),
+        ("<!--\n[a]: -->\n2. b\n\nc\n", 0, 5, ""),
+    ] {
+        let e = Editor.new(source)
+        let before = e.parts()
+        let change = e.replace(from, to, text)
+        assert e.faults(before, change) == []
+    }
+}
+
+test "an empty item ends where its line does, whatever is after it" {
+    let e = Editor.new("- \r \r\n> ")
+    let before = e.parts()
+    let change = e.replace(6, 8, "")
+    assert e.faults(before, change) == []
+}
+
+test "a fence that opens takes all that follows, and gives it back" {
+    let e = Editor.new("one\n\ntwo\n\n- three\n\nfour\n")
+    assert e.insert("two", "```\n") == Change { first: 1, removed: 3, added: 1, renumbers: false }
+    let at = e.source.find("```") ?? 0
+    assert e.replace(at, at + 4, "") == Change { first: 1, removed: 1, added: 3, renumbers: false }
+}
+
+test "a new address changes only the parts that use it" {
+    let e = Editor.new("[a]\n\nplain\n\n[a] too\n\n[a]: /one\n\nend\n")
+    let at = e.source.find("one") ?? 0
+    assert e.replace(at, at + 3, "two") == Change { first: 0, removed: 3, added: 3, renumbers: false }
+    assert e.note.part(e.source, 1).roots().len() == 1
+}
+
+test "a comment that opens or closes hides or shows what it covers" {
+    let e = Editor.new("one\n\ntwo %% three\n\nfour\n\nfive\n")
+    let before = e.parts()
+    let change = e.insert("five", "%%")
+    assert change == Change { first: 1, removed: 3, added: 2, renumbers: false }
+    assert e.faults(before, change).is_empty()
+    assert e.insert("one", "x") == Change { first: 0, removed: 1, added: 1, renumbers: false }
+}
+
+test "a footnote that comes first gives the others new numbers" {
+    let e = Editor.new("text\n\nsee[^b]\n\n[^b]: B\n\n[^a]: A\n")
+    let change = e.insert("text", "[^a]")
+    assert change.first == 0
+    assert change.added == 1
+    assert change.renumbers
+    let starts = [e.note.part(e.source, id.part.to_u64()).start for id in e.note.footnotes()]
+    assert starts == [e.source.find("[^a]:") ?? 0, e.source.find("[^b]:") ?? 0]
+}
+
+test "an edit that is not of this source reads all of it" {
+    let e = Editor.new("one\n\ntwo\n")
+    let other: str = "a\n\nb\n\nc\n"
+    let change = e.note.edit(mut e.parser, other, Edit { at: 900, removed: 5, added: 3 })
+    assert change.added == 3
+    assert tree_text(e.note, other) == tree_text(parse(other, .Kept), other)
+}

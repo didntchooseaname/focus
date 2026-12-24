@@ -1,0 +1,172 @@
+namespace focus.md
+
+priv fn targets(d: Drawing) -> Vec<(LinkForm, str)> { [(link.form, link.target.clone()) for link in d.links] }
+
+priv fn names(d: Drawing) -> Vec<str> { [label.text.clone() for label in d.scene.labels] }
+
+priv fn drawn(source: str) -> Drawing fails { mermaid.Error } { draw(source, mermaid.Style.dark(), mermaid.HeadlessMeasure {})? }
+
+priv fn refusal(source: str) -> Option<mermaid.Error> {
+    let _ = drawn(source) catch { e => return .Some(e) }
+    .None
+}
+
+test "a click and a link in a name make links of a drawing" {
+    let d = drawn("""
+        flowchart LR
+          A[Start] --> B["See [[Other note|the other]]"]
+          B --> C[Plain]
+          C --> D[Web]
+          click A "[[Target note#Part]]"
+          click D href "https://example.com/x" "tip"
+          click C call callback()
+        """)?
+    let found = targets(d)
+    assert found.len() == 3
+    for link in [(LinkForm.Wiki, "Target note#Part"), (.Wiki, "Other note"), (.Markdown, "https://example.com/x")] { assert found.contains(link) }
+    assert names(d).contains("See the other") && names(d).contains("Start")
+    for link in d.links {
+        assert link.rect.w > 10.0 && link.rect.h > 10.0
+        assert link.rect.x >= 0.0 && link.rect.right() <= d.scene.width && link.rect.bottom() <= d.scene.height
+    }
+}
+
+test "a link in a name can be on an arrow or on a group" {
+    let d = drawn("flowchart TD\nsubgraph g [In [[Site#Rack 2]]]\nA -->|by [[Cable]]| B\nend\nB --> C[[Subroutine]]\n")?
+    let found = targets(d)
+    assert found.len() == 2 && found.contains((LinkForm.Wiki, "Site#Rack 2")) && found.contains((LinkForm.Wiki, "Cable"))
+    for name in ["In Site > Rack 2", "by Cable", "Subroutine"] { assert names(d).contains(name) }
+}
+
+test "only the shape that names a link is one" {
+    let d = drawn("flowchart LR\nA[\"[[Note]]\"] --> B[Note]\nB --> C[\"[[ ]] and [[x\"]\n")?
+    assert targets(d) == [(LinkForm.Wiki, "Note")]
+    assert names(d).contains("[[ ]] and [[x")
+}
+
+test "a click opens a note or a page, and never a program" {
+    let d = drawn("""
+        flowchart LR
+        A --> B --> C --> D --> E --> F
+        click A "file:///etc/passwd"
+        click B "javascript://x"
+        click C [[A note]]
+        click C "second"
+        click D mailto:a@b.c
+        click E 'Notes/x'
+        click F callback "tip"
+        click G "none"
+        """)?
+    assert targets(d) == [(LinkForm.Wiki, "A note"), (.Markdown, "mailto:a@b.c"), (.Wiki, "Notes/x")]
+}
+
+test "open arrows keep the name of each shape" {
+    let d = drawn("flowchart LR\n  A[\"Left bar\"] --- B[\"Tabs\"] --- C[\"Right bar\"]\n  B --- D[Bottom]\n")?
+    for name in ["Left bar", "Tabs", "Right bar", "Bottom"] { assert names(d).contains(name) }
+    assert d.scene.nodes.len() == 4
+}
+
+test "what is no drawing, or is not whole, is not drawn" {
+    assert refusal("sankey-beta\nA,B,1\n") is .Some(.UnsupportedDiagram { .. })
+    for source in ["sequenceDiagram\n", "sequenceDiagram\nloop x\nA->>B: y\n", "stateDiagram-v2\n", "stateDiagram-v2\nstate A {\nB\n"] { assert refusal(source) is .Some(.Syntax { .. }) }
+    assert refusal("not a drawing") is .Some(.UnsupportedDiagram { .. })
+    assert refusal("") is .Some(.Empty)
+    assert refusal("flowchart LR\n") is .Some(.Syntax { .. })
+    assert refusal("flowchart LR\n A --> \n --> B[") is .Some(.Syntax { .. })
+    assert refusal("flowchart TD\n    A[Start --> B{Broken\n") is .Some(.Syntax { .. })
+    assert refusal("flowchart TD\n    A[\"[[a|${"x".repeat(5000)}]]\"]\n") is .Some(.LimitExceeded { .. })
+}
+
+test "any text is drawn or refused" {
+    let pieces: [str; 44] = [
+        "flowchart LR\n", "graph TD\n", "A", "B[x]", " --> ", " --- ", "-->|l|", "[[Note]]", "[[a|b]]", "[[", "]]", "\"", "{", "}", "(((", "subgraph g\n", "end\n", "click A \"[[N]]\"\n",
+        "\n", ";", "&", "%%", "\u{e000}0\u{e001}", "\u{e000}", "é", "style A fill:#f00\n",
+        "->>", "-->>+", "A->>B: [[Note]] x\n", "Note over A,B: [[a|b c]]\n", "loop [[Note]]\n", "alt x\n", "else [[N]]\n", "autonumber\n", "participant [[N]] as [[a|b]]\n", "actor A\n",
+        "[*]", " : ", "state ", "state A {\n", "}\n", "state f [[fork]]\n", "note right of A : [[N]]\n", "title [[N]]\n",
+    ]
+    verify.property(verify.TrialOptions { trials: 500 }) { tape =>
+        let source: str = match tape.pick(8) { 0 => "", 1 | 2 | 3 => "flowchart LR\n", 4 | 5 => "sequenceDiagram\n", _ => "stateDiagram-v2\n" }
+        for _ in 0..tape.pick(24) { source.push(pieces[tape.pick(pieces.len())]) }
+        tape.show("source", source.clone())
+        if refusal(source) is .Some(_) { return true }
+        let d = drawn(source)?
+        targets(d).all { t => source.contains("[[${t.1}") } && d.links.len() <= std.num.max(d.scene.nodes.len() + d.scene.edges.len() + d.scene.subgraphs.len(), d.scene.labels.len())
+    }
+}
+
+test "the words of a shape can be read on the color that a note gives it" {
+    let dark = mermaid.Style.dark()
+    let d = drawn("""
+        flowchart LR
+        A[Light] --> B[Dark]
+        B --> C[Named]
+        C --> D[Chosen]
+        D --> E[Plain]
+        style A fill:#fff
+        style B fill:#123
+        classDef pale fill:#ffd,stroke:#333
+        class C pale
+        style D fill:#fff,color:#f00
+        """)?
+    let color_of = [(label.text.clone(), label.color) for label in d.scene.labels]
+    for (name, ink) in color_of {
+        assert ink == match name { "Light" | "Named" => dark.surface, "Chosen" => color.from_rgba_u32(0xff0000ff), _ => dark.text }
+    }
+    assert color_of.len() == 5
+}
+
+test "a sketch gives every text that is measured, with its font" {
+    let style = mermaid.Style.dark()
+    let sketch = Sketch.read("---\ntitle: The plan\n---\nflowchart TD\nsubgraph g [Group]\nA[See [[Note]]] -->|by hand| B\nend\n", style)?
+    let texts = [(one.text.clone(), one.font.size_pt, one.font.weight) for one in sketch.texts(style)]
+    assert texts == [("See Note", 12.0, 400), ("B", 12.0, 400), ("Group", 11.0, 600), ("by hand", 11.0, 400), ("The plan", 14.0, 600)]
+}
+
+test "the words of a sequence lead where their links say" {
+    let d = drawn("""
+        %%{init: {"theme": "dark"}}%%
+        sequenceDiagram
+          autonumber
+          participant A as [[People/Ada|Ada]]
+          actor B
+          A->>+B: see [[Plan]] and read it before the next meeting of the whole team, all of it
+          Note over A,B: from [[Journal#Monday]]
+          loop each [[Week]]
+            B-->>-A: done
+          end
+          A->>B: Plan
+        """)?
+    let found = targets(d)
+    for (target, count) in [("People/Ada", 2u64), ("Plan", 1), ("Journal#Monday", 1), ("Week", 1)] { assert found.count { one => one == (LinkForm.Wiki, target.clone()) } == count }
+    assert found.len() == 5
+    for name in ["Ada", "from Journal > Monday", "2. done", "3. Plan", "loop"] { assert names(d).contains(name) }
+    for link in d.links { assert link.rect.w > 10.0 && link.rect.h > 10.0 && link.rect.right() <= d.scene.width && link.rect.bottom() <= d.scene.height }
+}
+
+test "a state leads where its click or its name says" {
+    let d = drawn("""
+        stateDiagram-v2
+          [*] --> Still
+          Still --> Moving: by [[Push]]
+          state "See [[Moving|it move]]" as Moving
+          state split [[fork]]
+          Moving --> split
+          split --> [*]
+          click Still "[[Rest]]"
+          note right of Still : as [[Newton]] says
+          style Still fill:#fff
+        """)?
+    let found = targets(d)
+    assert found.len() == 4
+    for target in ["Rest", "Moving", "Push", "Newton"] { assert found.contains((LinkForm.Wiki, target.clone())) }
+    for name in ["Still", "See it move", "by Push", "as Newton says"] { assert names(d).contains(name) }
+    assert !names(d).contains("fork")
+    for label in d.scene.labels { if label.text == "Still" { assert label.color == mermaid.Style.dark().surface } }
+}
+
+test "a sketch tells the words that a sequence writes" {
+    let style = mermaid.Style.dark()
+    let sketch = Sketch.read("sequenceDiagram\ntitle: The [[Plan]]\nautonumber\nA->>B: hi\nalt x\nB->>A: yes\nelse y\nend\n", style)?
+    let texts = [one.text.clone() for one in sketch.texts(style)]
+    assert texts == ["A", "B", "loop alt opt par critical break", "1. hi", "x", "2. yes", "y", "The Plan"]
+}

@@ -1,0 +1,190 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum WordsText {
+    Code
+    Comment
+    Quoted(u8)
+}
+
+@derive(Copy, Eq)
+pub struct WordsState {
+    priv grammar: u8
+    priv text: WordsText
+    priv names: Option<Tone>
+}
+
+pub fn WordsState.new(grammar: u64) -> WordsState { WordsState { grammar: grammar.to_u8(), text: .Code, names: .None } }
+
+pub fn WordsState.line(mut state: WordsState, line: str, from: u64, mut out: Tones) {
+    let s: [u8] = line
+    let kinds = state.grammar.to_u64() * 256
+    let at = match state.text {
+        .Code => from
+        .Comment => state.comment(s, from, from, mut out)
+        .Quoted(quote) => state.quoted(s, from, from, quote.to_u64(), mut out)
+    }
+    let first = skip_blank(s, from)
+    while at < s.len() {
+        let b = s[at]
+        match BYTE_KINDS[kinds + b.to_u64()] {
+            .Blank | .Nothing => { at += 1 }
+            .Word => { at = state.word(line, at, mut out) }
+            .Digit => {
+                let end = number_end(s, at)
+                out.add(at, end, .Number)
+                at = end
+            }
+            .Sigil => {
+                let name = at + 1
+                while peek(s, name) == b || peek(s, name) == '$' { name += 1 }
+                let end = code_word_end(s, name)
+                if end > at + 1 {
+                    out.add(at, end, .Variable)
+                    at = end
+                } else {
+                    at = state.sign(s, at, mut out)
+                }
+            }
+            .Sign => { at = state.mark(s, at, at == first, mut out) }
+            .Punctuation if b == '.' && std.text.is_ascii_digit(peek(s, at + 1)) => {
+                let end = number_end(s, at)
+                out.add(at, end, .Number)
+                at = end
+            }
+            .Operator | .Punctuation => { at = state.sign(s, at, mut out) }
+        }
+    }
+    state.names = .None
+}
+
+priv fn WordsState.comment(mut state: WordsState, s: [u8], from: u64, at: u64, mut out: Tones) -> u64 {
+    let closes = COMMENT_SIGNS[state.grammar.to_u64() * 4 + 3]
+    let end = closes.find(s, at)
+    state.text = if end is .Some(_) { .Code } else { .Comment }
+    let stop = match end {
+        .Some(end) => end + closes.size.to_u64()
+        .None => s.len()
+    }
+    out.add(from, stop, .Comment)
+    stop
+}
+
+priv fn WordsState.quoted(mut state: WordsState, s: [u8], from: u64, at: u64, number: u64, mut out: Tones) -> u64 {
+    let quote = QUOTE_SIGNS[state.grammar.to_u64() * 4 + number]
+    let size = quote.closes.size.to_u64()
+    let end = at
+    state.text = if quote.end is .Later { .Quoted(number.to_u8()) } else { .Code }
+    while end < s.len() {
+        if s[end] == '\\' && quote.inside is .Escaped {
+            end += 2
+        } else if s[end] == quote.closes.bytes[0] && quote.closes.is_at(s, end) {
+            let is_doubled = quote.inside is .Doubled && quote.closes.is_at(s, end + size)
+            end += if is_doubled { 2 * size } else { size }
+            if is_doubled { continue }
+            state.text = .Code
+            break
+        } else {
+            end += 1
+        }
+    }
+    end = std.num.min(end, s.len())
+    out.add(from, end, .String)
+    end
+}
+
+priv fn number_end(s: [u8], at: u64) -> u64 {
+    let is_hex = s[at] == '0' && (peek(s, at + 1) | 0x20) == 'x'
+    let end = at + 1
+    while end < s.len() {
+        let b = s[end]
+        let is_exponent = (b == '+' || b == '-') && (s[end - 1] | 0x20) == 'e' && !is_hex
+        if !(std.text.is_ascii_alnum(b) || b == '_' || is_exponent || b == '.' && std.text.is_ascii_digit(peek(s, end + 1))) { break }
+        end += 1
+    }
+    end
+}
+
+priv fn WordsState.mark(mut state: WordsState, s: [u8], at: u64, is_first: bool, mut out: Tones) -> u64 {
+    let g = state.grammar.to_u64()
+    let manner = MANNERS[g]
+    let b = s[at]
+    let opens = COMMENT_SIGNS[g * 4 + 2]
+    if (b != '=' || at == 0) && opens.is_at(s, at) { return state.comment(s, at, at + opens.size.to_u64(), mut out) }
+    let first = COMMENT_SIGNS[g * 4]
+    let second = COMMENT_SIGNS[g * 4 + 1]
+    if first.is_at(s, at) || second.is_at(s, at) {
+        out.add(at, s.len(), .Comment)
+        return s.len()
+    }
+    for i in 0..4 {
+        let quote = QUOTE_SIGNS[g * 4 + i].opens
+        if quote.is_at(s, at) { return state.quoted(s, at, at + quote.size.to_u64(), i, mut out) }
+    }
+    if b == '#' && is_first && manner.has_directives {
+        let end = code_word_end(s, at + 1)
+        out.add(at, end, .Keyword)
+        return end
+    }
+    if b == '@' && manner.attributes is .At && is_word_start(peek(s, at + 1)) {
+        let end = dotted_end(s, at + 1)
+        out.add(at, end, .Attribute)
+        return end
+    }
+    if b == '[' && manner.attributes is .Brackets && is_first {
+        let end = before_blank(s, at, s.len())
+        if s[end - 1] == ']' {
+            out.add(at, end, .Attribute)
+            return end
+        }
+    }
+    if manner.language is .Php && (b == '<' && peek(s, at + 1) == '?' || b == '?' && peek(s, at + 1) == '>') {
+        let end = if b == '?' { at + 2 } else if peek(s, at + 2) == '=' { at + 3 } else { code_word_end(s, at + 2) }
+        out.add(at, end, .Keyword)
+        return end
+    }
+    state.sign(s, at, mut out)
+}
+
+priv fn WordsState.sign(mut state: WordsState, s: [u8], at: u64, mut out: Tones) -> u64 {
+    if s[at] != '.' { state.names = .None }
+    match common_kind(s[at]) {
+        .Operator => out.add(at, at + 1, .Operator)
+        .Punctuation => out.add(at, at + 1, .Punctuation)
+        _ => ()
+    }
+    at + 1
+}
+
+priv fn WordsState.word(mut state: WordsState, line: str, at: u64, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let manner = MANNERS[state.grammar.to_u64()]
+    let end = code_word_end(s, at)
+    if manner.has_tails && (peek(s, end) == '?' || peek(s, end) == '!') && peek(s, end + 1) != '=' { end += 1 }
+    let word: view str = line[at..end]
+    let after = peek(s, skip_blank(s, end))
+    let before = before_blank(s, 0, at)
+    let is_member = follows(s, before, '.') && !(before > 1 && s[before - 2] == '.') || manner.language is .Php | .Perl && follows(s, before, '>') && before > 1 && s[before - 2] == '-'
+    let named = state.names
+    if !(peek(s, end) == '.' && is_word_start(peek(s, end + 1))) { state.names = .None }
+    let known: Option<Tone> = if is_member { .None } else { tone_of(manner.language, word) }
+    if known == .Some(.Keyword) { state.names = named_by(manner.language, word) }
+    let tone: Option<Tone> = if known is .Some(_) { known } else if named is .Some(_) { named } else if after == '(' {
+        .Some(.Function)
+    } else if is_member {
+        .Some(.Property)
+    } else {
+        capital_tone(word, manner.capitals)
+    }
+    if tone is .Some(tone) { out.add(at, end, tone) }
+    end
+}
+
+@inline
+priv fn follows(s: [u8], at: u64, b: u8) -> bool { at > 0 && s[at - 1] == b }
+
+priv fn capital_tone(word: [u8], capitals: Capitals) -> Option<Tone> {
+    if capitals is .Nothing || word[0] < 'A' || word[0] > 'Z' { return .None }
+    for b in word { if b >= 'a' && b <= 'z' || b >= 0x80 { return .Some(.Type) } }
+    if capitals is .Constants && word.len() > 1 { .Some(.Constant) } else { .Some(.Type) }
+}

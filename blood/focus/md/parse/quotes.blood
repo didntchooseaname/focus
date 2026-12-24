@@ -1,0 +1,103 @@
+namespace focus.md
+
+@derive(Copy)
+priv struct CalloutHead {
+    priv family: Span
+    priv fold: Fold
+    priv marker: u64
+    priv title: u64
+}
+
+priv fn callout_head(text: str) -> Option<CalloutHead> {
+    if !text.starts_with("[!") { return .None }
+    let close = text.find_byte_in(2, text.len(), ']')
+    if close == text.len() || close == 2 { return .None }
+    for c in text[2..close].chars() { if !is_word(c) && c != '-' && c != '_' { return .None } }
+    let mark = if close + 1 < text.len() { text.byte(close + 1) } else { 0 }
+    let fold: Fold = if mark == '+' { .Open } else if mark == '-' { .Closed } else { .Fixed }
+    let marker = close + if fold is .Fixed { 1 } else { 2 }
+    .Some(CalloutHead { family: Span { start: 2, end: close }, fold, marker, title: space_end(text, marker) })
+}
+
+pub fn Builder.close_quote(mut b: Builder, text: view str, from: u64, at: Place) {
+    if b.add_callout(text, from, at) { return }
+    let inside = b.close_level(text, from)
+    b.add_block(at, .Quote(inside))
+}
+
+priv fn Builder.first_text(b: Builder, from: u64) -> Option<(Inlines, Place)> {
+    if b.blocks.len() == from { return .None }
+    let .Paragraph(words) = b.blocks[from].kind else { return .None }
+    if words.is_empty() { return .None }
+    .Some((words, source_text(b.store.nodes.inlines[b.store.index(words)])?))
+}
+
+priv fn Builder.add_callout(mut b: Builder, text: view str, from: u64, at: Place) -> bool {
+    let .Some((words, there)) = b.first_text(from) else { return false }
+    let first = there.span()
+    let .Some(head) = callout_head(text[first.start..first.end]) else { return false }
+    let marker = place(first.start, first.start + head.marker)
+    let family: Words = .Source(place(first.start + head.family.start, first.start + head.family.end))
+
+    let start = b.store.index(words)
+    let end = start + words.len()
+    let line_end = start
+    while line_end < end && !is_break(b.store.nodes.inlines[line_end]) { line_end += 1 }
+    let title = b.store.cut_words(text, Inlines { from: words.from, count: (line_end - start).to_u32() }, first.start + head.title)
+    let body = Inlines { from: words.from + (line_end - start + 1).to_u32(), count: std.num.max(end, line_end + 1).to_u32() - line_end.to_u32() - 1 }
+    if body.is_empty() {
+        let _ = b.blocks.try_remove(from)
+    } else {
+        let body_start = b.store.nodes.inlines[line_end + 1].place.start
+        b.blocks[from] = Block { place: Place { start: body_start, end: b.blocks[from].place.end }, kind: .Paragraph(body) }
+    }
+    let inside = b.close_level(text, from)
+    b.add_block(at, .Callout { family, marker, fold: head.fold, title, inside })
+    true
+}
+
+priv fn Store.cut_words(mut s: Store, text: view str, words: Inlines, start: u64) -> Inlines {
+    if words.is_empty() { return words }
+    let list = words
+    let first = s.index(words)
+    if source_text(s.nodes.inlines[first]) is .Some(at) {
+        let cut = place(std.num.min(start, at.end.to_u64()), at.end.to_u64())
+        s.nodes.inlines[first] = text_at(cut)
+        if cut.is_empty() { list = Inlines { from: list.from + 1, count: list.count - 1 } }
+    }
+    if list.is_empty() { return list }
+    let last = s.index(list) + list.len() - 1
+    if source_text(s.nodes.inlines[last]) is .Some(at) {
+        let span = at.span()
+        let kept = place(span.start, span.start + tail(text[span.start..span.end]))
+        s.nodes.inlines[last] = text_at(kept)
+        if kept.is_empty() { list = Inlines { from: list.from, count: list.count - 1 } }
+    }
+    list
+}
+
+@derive(Copy)
+priv struct TaskBox { priv start: u64, priv end: u64, priv state_end: u64 }
+
+pub fn Builder.task_of(mut b: Builder, text: view str, frame: Frame) -> Option<TaskBox> {
+    if frame.task is .Some(found) {
+        let box = found.span()
+        return .Some(TaskBox { start: box.start, end: box.end, state_end: box.start + 2 })
+    }
+    let (words, there) = b.first_text(frame.blocks())?
+    let first = there.span()
+    let written: view str = text[first.start..first.end]
+    if !written.starts_with("[") || written.len() < 3 { return .None }
+    let state = written.decode_char(1)
+    let close = 1 + state.len
+    if is_space(state.c) || state.c == ']' || !written.matches_at(close, "]") { return .None }
+    let after = close + 1
+    if after < written.len() && written.byte(after) != ' ' { return .None }
+    let start = first.start + space_end(written, after)
+    let rest = words
+    if start < first.end { b.store.nodes.inlines[b.store.index(words)] = text_at(place(start, first.end)) } else {
+        rest = Inlines { from: words.from + 1, count: words.count - 1 }
+    }
+    b.blocks[frame.blocks()].kind = .Paragraph(rest)
+    .Some(TaskBox { start: first.start, end: first.start + after, state_end: first.start + close })
+}

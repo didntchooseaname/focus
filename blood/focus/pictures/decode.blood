@@ -1,0 +1,136 @@
+namespace focus.pictures
+
+priv const MOST_PIXELS: u64 = 64_000_000
+priv const LARGE_PIXELS: u64 = 16_000_000
+priv const MOST_DRAWN: u64 = 16_000_000
+
+priv const CAPS: image.Caps = image.Caps { max_pixels: MOST_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+
+@derive(Copy, Eq, Show)
+priv struct Look {
+    priv kind: LookKind
+    priv w: u32
+    priv h: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum LookKind { Photo, Drawing }
+
+priv fn look_at_start(start: [u8]) -> Option<Look> {
+    if start.starts_with(b"\x89PNG\r\n\x1a\n") && start.len() >= 24 {
+        return photo_look(std.bytes.load_u32_be(start, 16), std.bytes.load_u32_be(start, 20))
+    }
+    if start.starts_with(b"GIF8") && start.len() >= 10 {
+        return photo_look(std.bytes.load_u16_le(start, 6).to_u32(), std.bytes.load_u16_le(start, 8).to_u32())
+    }
+    if start.starts_with(b"BM") && start.len() >= 26 && std.bytes.load_u32_le(start, 14) >= 40 {
+        let (w, h) = (std.bytes.load_u32_le(start, 18), std.bytes.load_u32_le(start, 22))
+        return photo_look(w, if h > 0x7fff_ffff { 0u32.wrapping_sub(h) } else { h })
+    }
+    if start.starts_with(b"RIFF") && start.len() >= 30 && start[8..12] == b"WEBP" { return webp_look(start) }
+    if is_tiff(start) { return (try tiff_look(start)).ok() }
+    if !start.starts_with([0xff, 0xd8]) { return .None }
+    let header = image.probe(start, CAPS)?
+    let (w, h) = upright(header.w, header.h, turn_of(start))
+    photo_look(w, h)
+}
+
+priv fn webp_look(start: [u8]) -> Option<Look> {
+    if start[12..16] == b"VP8X" { return photo_look(1 + (std.bytes.load_u32_le(start, 24) & 0xff_ffff), 1 + (std.bytes.load_u32_le(start, 26) >> 8)) }
+    if start[12..16] == b"VP8L" {
+        let sides = std.bytes.load_u32_le(start, 21)
+        return photo_look(1 + (sides & 0x3fff), 1 + (sides >> 14 & 0x3fff))
+    }
+    photo_look(std.bytes.load_u16_le(start, 26).to_u32() & 0x3fff, std.bytes.load_u16_le(start, 28).to_u32() & 0x3fff)
+}
+
+priv fn photo_look(w: u32, h: u32) -> Option<Look> { if w == 0 || h == 0 { .None } else { .Some(Look { kind: .Photo, w, h }) } }
+
+priv fn upright(w: u32, h: u32, turn: Turn) -> (u32, u32) { if swaps(turn) { (h, w) } else { (w, h) } }
+
+priv fn look_at(bytes: [u8]) -> Look fails { Refusal } {
+    if is_drawing(bytes) {
+        let size = svg.probe_svg_viewport(bytes, 0, 0) catch { problem => fail drawing_refusal(problem) }
+        return Look { kind: .Drawing, w: small(size.width), h: small(size.height) }
+    }
+    if is_tiff(bytes) { return tiff_look(bytes) catch { problem => fail refusal_of(problem) } }
+    if is_ico(bytes) { return ico_look(bytes) catch { problem => fail refusal_of(problem) } }
+    let header = image.inspect(bytes, CAPS) catch { problem => fail refusal_of(problem) }
+    let turn: Turn = if header.format == .Jpeg { turn_of(bytes) } else { .Upright }
+    let (w, h) = upright(header.w, header.h, turn)
+    Look { kind: .Photo, w, h }
+}
+
+priv fn small(side: u64) -> u32 { std.num.min(side, std.u32.MAX.to_u64()).to_u32() }
+
+priv fn refusal_of(problem: image.Error) -> Refusal {
+    match problem {
+        .Malformed => .Damaged
+        .Unsupported => .UnknownFormat
+        .PixelLimit { w, h } => .TooManyPixels { w, h }
+    }
+}
+
+priv fn drawing_refusal(problem: svg.Error) -> Refusal {
+    match problem {
+        .CanvasTooLarge { width, height } => .TooManyPixels { w: small(width), h: small(height) }
+        .InvalidDimension | .LimitExceeded => .Damaged
+    }
+}
+
+priv fn is_drawing(bytes: [u8]) -> bool {
+    let from: u64 = if bytes.starts_with([0xef, 0xbb, 0xbf]) { 3 } else { 0 }
+    while from < bytes.len() && (bytes[from] == ' ' || bytes[from] >= 9 && bytes[from] <= 13) { from += 1 }
+    let end = std.num.min(bytes.len(), from + 4096)
+    from < end && bytes[from] == '<' && std.bytes.find(bytes, from, end, b"<svg") < end
+}
+
+priv fn fit(look: Look, room: Room) -> (u32, u32) {
+    let (w, h) = (look.w.to_u64(), look.h.to_u64())
+    let (across, down) = if room.w == 0 && room.h == 0 {
+        (w, h)
+    } else if room.h == 0 || (room.w != 0 && room.w.to_u64() * h <= room.h.to_u64() * w) {
+        (room.w.to_u64(), scaled(h, room.w.to_u64(), w))
+    } else {
+        (scaled(w, room.h.to_u64(), h), room.h.to_u64())
+    }
+    if look.kind == .Photo && (across > w || down > h) { return (look.w, look.h) }
+    if look.kind == .Drawing && across * down > MOST_DRAWN {
+        let side = std.f64.sqrt(MOST_DRAWN.to_f64() / (across.to_f64() * down.to_f64()))
+        return (std.num.max((across.to_f64() * side).to_u64(), 1).to_u32(), std.num.max((down.to_f64() * side).to_u64(), 1).to_u32())
+    }
+    (small(across), small(down))
+}
+
+priv fn scaled(side: u64, to: u64, from: u64) -> u64 { std.num.max((side * to + from / 2) / from, 1) }
+
+priv fn decode(bytes: [u8], w: u32, h: u32) -> Decoded fails { image.Error } {
+    if is_tiff(bytes) { return tiff_decode(bytes)? }
+    if is_ico(bytes) { return ico_decode(bytes)? }
+    let header = image.inspect(bytes, CAPS)?
+    let turn: Turn = if header.format == .Jpeg { turn_of(bytes) } else { .Upright }
+    let (across, down) = upright(w, h, turn)
+    if header.format != .Jpeg { return Decoded { image: image.decode(bytes, CAPS)?, w: header.w, h: header.h, turn } }
+    let scale: u32 = 8
+    while scale > 1 && header.w * (scale / 2) / 8 >= across && header.h * (scale / 2) / 8 >= down { scale /= 2 }
+    Decoded { image: image.jpeg_decode_with(bytes, CAPS, image.JpegOptions { scale })?, w: header.w, h: header.h, turn }
+}
+
+priv fn covers(d: Decoded, w: u32, h: u32) -> bool {
+    let (across, down) = upright(w, h, d.turn)
+    d.image.w >= std.num.min(across, d.w) && d.image.h >= std.num.min(down, d.h)
+}
+
+priv fn pixels_of(d: Decoded, w: u32, h: u32) -> image.Image fails { image.Error } {
+    let (across, down) = upright(w, h, d.turn)
+    turned(image.resize_with_cap(d.image, across, down, MOST_PIXELS)?, d.turn)
+}
+
+priv fn draw(bytes: [u8], w: u32, h: u32, faces: str) -> image.Image needs { std.sys.Fs } fails { svg.Error } {
+    let svg.Surface { width, height, pixels } = if focus.md.has_words(bytes) {
+        svg.render(focus.md.svg_with_words(bytes, focus.faces.paper_fonts(faces)), w.to_u64(), h.to_u64())?
+    } else {
+        svg.render(bytes, w.to_u64(), h.to_u64())?
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}

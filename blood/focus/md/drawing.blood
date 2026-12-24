@@ -1,0 +1,141 @@
+namespace focus.md
+
+pub struct Drawing {
+    pub scene: mermaid.Scene
+    pub links: Vec<DrawingLink>
+}
+
+pub struct DrawingLink {
+    pub rect: mermaid.Rect
+    pub form: LinkForm
+    pub target: str
+}
+
+pub fn draw<M: mermaid.TextMeasure + Copy>(source: view str, style: mermaid.Style, measure: M) -> Drawing fails { mermaid.Error } {
+    Sketch.read(source, style)?.lay(style, measure)?
+}
+
+pub fn Drawing.words(d: Drawing) -> str {
+    let said: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let out = if d.scene.title is .Some(title) { title.clone() } else { "" }
+    said.insert(out.clone(), true)
+    let i: u64 = 0
+    while i < d.scene.labels.len() {
+        let words = d.scene.labels[i].text.clone()
+        i += 1
+        while i < d.scene.labels.len() && is_next_line(d.scene.labels[i - 1], d.scene.labels[i]) {
+            words.push(" ")
+            words.push(d.scene.labels[i].text)
+            i += 1
+        }
+        if said.contains(words) { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(words)
+        said.insert(move words, true)
+    }
+    out
+}
+
+priv fn is_next_line(a: mermaid.Label, b: mermaid.Label) -> bool { a.x == b.x && a.w == b.w && a.font == b.font && std.f32.abs(a.y + a.h - b.y) < 0.5 }
+
+pub struct Lead { priv target: str }
+
+priv fn add_link(mut links: Vec<DrawingLink>, l: Lead, rect: mermaid.Rect) {
+    if l.target.is_empty() { return }
+    let is_address = l.target.contains("://") || l.target.starts_with("mailto:")
+    if is_address && !is_safe_url(l.target, .Link) { return }
+    links.push(DrawingLink { rect, form: if is_address { .Markdown } else { .Wiki }, target: l.target.clone() })
+}
+
+pub struct NameLink { priv target: str, priv shown: str }
+
+pub struct Click { priv name: str, priv at: u64, priv target: str }
+
+pub struct Unlinked { priv text: str, priv links: Vec<NameLink>, priv clicks: Vec<Click> }
+
+priv const MARK_START: str = "\u{e000}"
+
+priv const MARK_END: str = "\u{e001}"
+
+priv fn without_links(source: view str) -> Unlinked {
+    let out = Unlinked { text: std.text.with_capacity(source.len()), links: [], clicks: [] }
+    let has_states = kind_word(source).starts_with("stateDiagram")
+    let at: u64 = 0
+    while at < source.len() {
+        let end = std.num.min(source.find_byte_in(at, source.len(), '\n') + 1, source.len())
+        let line: view str = source[at..end]
+        at = end
+        let words = trimmed(line)
+        if click_on(words, at) is .Some(click) { out.clicks.push(move click) }
+        let is_unknown = has_states && (words.starts_with("click ") || words.starts_with("hide empty") || words.starts_with("scale "))
+        if is_unknown { out.text.push("\n") } else if words.starts_with("click ") || words.starts_with("%%") { out.text.push(line) } else { out.take_names(line) }
+    }
+    out.clicks.sort_by { a, b => a.name.cmp(b.name).then(a.at.cmp(b.at)) }
+    out
+}
+
+priv fn kind_word(source: view str) -> view str from { source } {
+    let at: u64 = 0
+    let closing = ""
+    while at < source.len() {
+        let end = source.find_byte_in(at, source.len(), '\n')
+        let words = trimmed(source[at..end])
+        at = end + 1
+        if !closing.is_empty() { if words.ends_with(closing) { closing = "" } } else if words == "---" { closing = "---" } else if words.starts_with("%%{") {
+            if !words.ends_with("}%%") { closing = "}%%" }
+        } else if !words.is_empty() && !words.starts_with("%%") { return words[..words.skip_bytes(0) { b => !is_space_or_tab(b) }] }
+    }
+    ""
+}
+
+priv fn Unlinked.take_names(mut u: Unlinked, line: view str) {
+    let from: u64 = 0
+    let at = line.find_sub_in(0, line.len(), "[[") ?? line.len()
+    while at < line.len() {
+        let end = line.skip_bytes(at + 2) { b => b != '[' && b != ']' && b != '\n' && b != '\r' }
+        let inside: view str = line[at + 2..end]
+        let is_shape = at > 0 && is_shape_name_byte(line.byte(at - 1)) || (inside == "fork" || inside == "join" || inside == "choice") && trimmed(line).starts_with("state ")
+        if !is_shape && line.matches_at(end, "]]") && !target_of(inside).is_empty() {
+            u.text.push(line[from..at])
+            u.text.push("$MARK_START${u.links.len()}$MARK_END")
+            u.links.push(NameLink { target: target_of(inside).to_owned(), shown: shown_of(inside) })
+            from = end + 2
+        }
+        at = line.find_sub_in(end, line.len(), "[[") ?? line.len()
+    }
+    u.text.push(line[from..])
+}
+
+priv fn is_shape_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
+
+priv fn target_of(inside: view str) -> view str from { inside } { trimmed(inside[..inside.find_byte_in(0, inside.len(), '|')]) }
+
+priv fn shown_of(inside: view str) -> str {
+    let bar = inside.find_byte_in(0, inside.len(), '|')
+    if bar < inside.len() && !is_blank(inside[bar + 1..]) { return trimmed(inside[bar + 1..]).to_owned() }
+    let target = split_target(target_of(inside))
+    let .Some(anchor) = target.anchor else { return target.note.to_owned() }
+    if target.note.is_empty() { anchor.to_owned() } else { "${target.note} > $anchor" }
+}
+
+priv fn click_on(line: view str, at: u64) -> Option<Click> {
+    if !line.starts_with("click ") { return .None }
+    let rest = trimmed(line[6..])
+    let end = rest.skip_bytes(0) { b => !is_space_or_tab(b) }
+    let name: view str = rest[..end]
+    let to = trimmed(rest[end..])
+    if to.starts_with("href ") { to = trimmed(to[5..]) }
+    if to.is_empty() || to.starts_with("call ") || to.starts_with("callback") { return .None }
+    let first = to.byte(0)
+    let inside: view str = if first == '"' || first == '\'' {
+        to[1..to.find_byte_in(1, to.len(), first)]
+    } else if to.starts_with("[[") {
+        to
+    } else {
+        to[..to.skip_bytes(0) { b => !is_space_or_tab(b) }]
+    }
+    let target = trimmed(inside)
+    if target.starts_with("[[") { target = target[2..target.find_byte_in(2, target.len(), ']')] }
+    target = target_of(target)
+    if target.is_empty() { .None } else { .Some(Click { name: name.to_owned(), at, target: target.to_owned() }) }
+}

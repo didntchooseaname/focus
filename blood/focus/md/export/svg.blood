@@ -1,0 +1,283 @@
+namespace focus.md
+
+priv const MOST_SVG_LETTERS: u64 = 40_000
+priv const MOST_SVG_OUTLINES: u64 = 16_777_216
+priv const MOST_SVG_DEPTH: u64 = 256
+
+pub fn has_words(svg: [u8]) -> bool { std.bytes.find(svg, 0, svg.len(), "<text") < svg.len() || std.bytes.find(svg, 0, svg.len(), ":text") < svg.len() }
+
+pub fn svg_with_words(source: [u8], fonts: Fonts) -> Vec<u8> {
+    let read = book_with(fonts)
+    if move read is .Some(book) { with_words(source, mut book) } else { source.to_vec() }
+}
+
+priv fn with_words(source: [u8], mut book: Book) -> Vec<u8> {
+    let around = try svg.probe_svg_viewport(source, 0, 0)
+    let .Ok(port) = around else { return source.to_vec() }
+    let text = std.text.from_utf8_lossy(source)
+    let w = SvgWriter { room: (port.ref_w, port.ref_h), out: std.bytes.Bytes.with_capacity(text.len() + text.len() / 4) }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let is_markup = bytes[at] == '<'
+        let end = if is_markup { markup_end(text, at) } else { text.find_byte_in(at, bytes.len(), '<') }
+        let piece: view str = text[at..end]
+        if !is_markup {
+            w.words(mut book, unescaped_words(piece), piece)
+        } else if piece.starts_with("<![CDATA[") {
+            let end_of_words = if piece.ends_with("]]>") && piece.len() >= 12 { piece.len() - 3 } else { piece.len() }
+            w.words(mut book, piece[9..end_of_words].clone(), piece)
+        } else if piece.starts_with("<!") || piece.starts_with("<?") {
+            w.quote(piece)
+        } else if piece.starts_with("</") {
+            w.close(mut book, piece)
+        } else {
+            w.open(piece)
+        }
+        at = end
+    }
+    w.finish(mut book)
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn markup_end(text: view str, at: u64) -> u64 {
+    let rest: view str = text[at..]
+    for (first, last) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+        if !rest.starts_with(first) { continue }
+        return if text.find_sub_in(at + first.len(), text.len(), last) is .Some(end) { end + last.len() } else { text.len() }
+    }
+    let bytes: [u8] = text
+    let (quote, depth): (u8, u64) = (0, 0)
+    for i in at + 1..bytes.len() {
+        let c = bytes[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            depth = depth.saturating_sub(1)
+        } else if c == '>' && depth == 0 {
+            return i + 1
+        }
+    }
+    bytes.len()
+}
+
+@derive(Copy, Eq)
+priv enum SvgRole { Other, Words, Silent }
+
+priv struct SvgTag { priv look: SvgLook, priv role: SvgRole, priv places: SvgPlaces }
+
+priv struct SvgSegment { priv slot: u64, priv look: SvgLook, priv words: str, priv dx: f64, priv dy: f64 }
+
+priv struct SvgWriter {
+    priv room: (f64, f64)
+    priv out: std.bytes.Bytes
+    priv opens: Vec<SvgTag> = []
+    priv deeper: u64 = 0
+    priv text_from: u64 = 0
+    priv held: Vec<str> = []
+    priv segments: Vec<SvgSegment> = []
+    priv pen_x: f64 = 0.0
+    priv pen_y: f64 = 0.0
+    priv has_gap: bool = false
+    priv is_empty: bool = true
+    priv chunks: u64 = 0
+    priv wanted: f64 = 0.0
+    priv widens: bool = false
+    priv letters: u64 = 0
+    priv outlines: u64 = 0
+}
+
+priv fn SvgWriter.is_in_text(w: SvgWriter) -> bool { w.text_from != 0 }
+
+priv fn SvgWriter.quote(mut w: SvgWriter, piece: view str) { if w.is_in_text() { w.held.push(piece.to_owned()) } else { w.out.push_str(piece) } }
+
+priv fn SvgWriter.look(w: SvgWriter) -> SvgLook { if w.opens.is_empty() { SvgLook {} } else { w.opens[w.opens.len() - 1].look } }
+
+priv fn SvgWriter.open(mut w: SvgWriter, piece: view str) {
+    let name = markup_name(piece, 1)
+    let is_alone = piece.ends_with("/>")
+    let starts = !w.is_in_text() && name == "text"
+    let has_words = starts || w.is_in_text() && name == "tspan"
+    let is_silent = w.is_in_text() && !has_words && name != "a"
+    if has_words { w.quote(renamed(piece, name)) } else { w.quote(piece) }
+    if is_alone { return }
+    if w.opens.len() >= MOST_SVG_DEPTH {
+        w.deeper += 1
+        return
+    }
+    let is_hidden = !w.opens.is_empty() && w.opens[w.opens.len() - 1].role == .Silent
+    let look = look_after(w.look(), piece)
+    let places = if has_words { places_in(piece, look.size, w.room) } else { SvgPlaces {} }
+    w.opens.push(SvgTag { look, role: if is_silent || is_hidden { .Silent } else if has_words { .Words } else { .Other }, places })
+    if !starts { return }
+    w.text_from = w.opens.len()
+    w.pen_x = 0.0
+    w.pen_y = 0.0
+    w.has_gap = false
+    w.is_empty = true
+    w.chunks = 0
+    w.wanted = length_in(attribute_of(piece, "textLength") ?? "", look.size, w.room.0) ?? 0.0
+    w.widens = attribute_of(piece, "lengthAdjust") == .Some("spacingAndGlyphs")
+}
+
+priv fn SvgWriter.close(mut w: SvgWriter, mut book: Book, piece: view str) {
+    if w.deeper > 0 {
+        w.deeper -= 1
+        return w.quote(piece)
+    }
+    let name = markup_name(piece, 2)
+    let is_words = !w.opens.is_empty() && w.opens[w.opens.len() - 1].role == .Words
+    if !w.opens.is_empty() { w.opens.truncate(w.opens.len() - 1) }
+    if is_words { w.quote(renamed(piece, name)) } else { w.quote(piece) }
+    if w.is_in_text() && w.opens.len() < w.text_from { w.finish(mut book) }
+}
+
+priv fn SvgWriter.finish(mut w: SvgWriter, mut book: Book) {
+    if !w.is_in_text() { return }
+    w.lay_chunk(mut book, true)
+    w.text_from = 0
+    for piece in w.held { w.out.push_str(piece) }
+    w.held.clear()
+}
+
+priv fn SvgWriter.words(mut w: SvgWriter, mut book: Book, words: str, piece: view str) {
+    if !w.is_in_text() { return w.quote(piece) }
+    if w.deeper > 0 || w.opens[w.opens.len() - 1].role == .Silent { return }
+    let slot = w.held.len()
+    w.held.push("")
+    let look = w.look()
+    for c in words.chars() {
+        if w.letters >= MOST_SVG_LETTERS { return }
+        let is_blank = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+        if is_blank && !look.keeps_spaces {
+            w.has_gap = w.has_gap || !w.is_empty
+            continue
+        }
+        if w.has_gap { w.letter(mut book, slot, look, ' ') }
+        w.has_gap = false
+        w.is_empty = false
+        w.letter(mut book, slot, look, if is_blank { ' ' } else { c })
+    }
+}
+
+priv fn SvgWriter.letter(mut w: SvgWriter, mut book: Book, slot: u64, look: SvgLook, c: u32) {
+    w.letters += 1
+    let step = next_place(mut w.opens)
+    if step.x is .Some(_) || step.y is .Some(_) {
+        w.lay_chunk(mut book, false)
+        w.pen_x = step.x ?? w.pen_x
+        w.pen_y = step.y ?? w.pen_y
+    }
+    let is_new = w.segments.is_empty() || step.dx != 0.0 || step.dy != 0.0 || w.segments[w.segments.len() - 1].slot != slot
+    if is_new { w.segments.push(SvgSegment { slot, look, words: "", dx: step.dx, dy: step.dy }) }
+    let last = w.segments.len() - 1
+    w.segments[last].words.push_scalar(c)
+}
+
+@derive(Copy)
+priv struct SvgStep { priv x: Option<f64>, priv y: Option<f64>, priv dx: f64, priv dy: f64 }
+
+priv fn next_place(mut opens: Vec<SvgTag>) -> SvgStep {
+    let step = SvgStep { x: .None, y: .None, dx: 0.0, dy: 0.0 }
+    let (has_dx, has_dy) = (false, false)
+    for i in 0..opens.len() {
+        let k = opens.len() - 1 - i
+        if opens[k].role != .Words { continue }
+        let at = opens[k].places.seen
+        opens[k].places.seen += 1
+        if step.x is .None && at < opens[k].places.x.len() { step.x = .Some(opens[k].places.x[at]) }
+        if step.y is .None && at < opens[k].places.y.len() { step.y = .Some(opens[k].places.y[at]) }
+        if !has_dx && at < opens[k].places.dx.len() {
+            step.dx = opens[k].places.dx[at]
+            has_dx = true
+        }
+        if !has_dy && at < opens[k].places.dy.len() {
+            step.dy = opens[k].places.dy[at]
+            has_dy = true
+        }
+    }
+    step
+}
+
+priv fn SvgWriter.lay_chunk(mut w: SvgWriter, mut book: Book, is_last: bool) {
+    let segments = std.mem.replace(mut w.segments, [])
+    if segments.is_empty() { return }
+    w.chunks += 1
+    let glyphs_before = book.glyphs.len()
+    let phrase = book.phrase()
+    for one in segments { book.say(mut phrase, one.words, TextStyle { face: one.look.face, size: one.look.size.to_f32(), leading: one.look.size.to_f32(), color: 0 }) }
+    let runs = book.runs_of(phrase, segments[0].look.side)
+    let widths = [width_of_run(book, run, segments[run.stretch.to_u64()].look) for run in runs]
+    let (own, letters): (f64, u64) = (0.0, 0)
+    for width in widths { own += width }
+    for one in segments {
+        own += one.dx
+        letters += one.words.char_count()
+    }
+    let (gap, wider): (f64, f64) = (0.0, 1.0)
+    if is_last && w.chunks == 1 && w.wanted > 0.0 && own > 0.0 {
+        if w.widens { wider = w.wanted / own } else if letters > 1 { gap = (w.wanted - own) / (letters - 1).to_f64() }
+        own = w.wanted
+    }
+    let is_rtl = segments[0].look.side == .Rtl
+    let start = w.pen_x - match segments[0].look.anchor { .Start => if is_rtl { own } else { 0.0 }, .Middle => own / 2.0, .End => if is_rtl { 0.0 } else { own } }
+    let rises: Vec<f64> = []
+    let rise = w.pen_y
+    for one in segments {
+        rise += one.dy
+        rises.push(rise)
+    }
+    let x = start
+    let last: u64 = segments.len()
+    for i in visual_order([run.level for run in runs]) {
+        let run = runs[i]
+        let k = run.stretch.to_u64()
+        let one: view SvgSegment = segments[k]
+        if k != last { x += one.dx * wider }
+        last = k
+        let drawn = ""
+        let from = x
+        let y = rises[k] + shift_of(book, one.look)
+        for g in book.glyphs[run.glyphs.start..run.glyphs.end] {
+            if w.outlines + drawn.len() > MOST_SVG_OUTLINES { break }
+            let at = (x + g.right.to_f64() * one.look.size * wider, y - g.up.to_f64() * one.look.size)
+            push_letter(mut drawn, book.faces.fonts[run.font.to_u64()], g.glyph, at, one.look.size, wider)
+            x += advance_in(book, g, one.look) * wider + if g.advance > 0.0 { gap } else { 0.0 }
+        }
+        push_lines(mut drawn, one.look, from, x, y)
+        w.outlines += drawn.len()
+        if drawn != "" { w.held[one.slot].push("<path d=\"$drawn\"/>") }
+    }
+    w.pen_x = if is_rtl { start } else { start + own }
+    w.pen_y = rise
+    book.glyphs.truncate(glyphs_before)
+}
+
+priv fn width_of_run(book: Book, run: GlyphRun, look: SvgLook) -> f64 {
+    let width: f64 = 0.0
+    for g in book.glyphs[run.glyphs.start..run.glyphs.end] { width += advance_in(book, g, look) }
+    width
+}
+
+priv fn advance_in(book: Book, g: PlacedGlyph, look: SvgLook) -> f64 {
+    let own = g.advance.to_f64() * look.size
+    if own <= 0.0 { return own }
+    own + look.letter_gap + if book.text.byte(g.from.to_u64()) == ' ' { look.word_gap } else { 0.0 }
+}
+
+priv fn shift_of(book: Book, look: SvgLook) -> f64 {
+    let (ascent, descent) = book.faces.height_of(TextStyle { face: look.face, size: 1.0, leading: 1.0, color: 0 })
+    let share: f64 = match look.line {
+        .Letters => 0.0
+        .Middle => 0.273
+        .Central => (ascent - descent).to_f64() / 2.0
+        .Hanging => 0.727
+        .Top => ascent.to_f64()
+        .Bottom => -descent.to_f64()
+    }
+    share * look.size - look.rise
+}

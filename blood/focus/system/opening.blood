@@ -1,0 +1,141 @@
+namespace focus.system
+
+priv const OPENED: Vec<str> = [
+    "md", "txt", "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico", "tif", "tiff"
+    "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov", "mkv"
+]
+
+@derive(Copy, Eq, Show)
+pub enum Opened {
+    Itself
+    Folder
+}
+
+priv linear struct Program {
+    priv child: std.sys.IoChild
+    priv target: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Opener {
+    Desktop
+    Application
+    Nobody
+}
+
+priv const NEVER_OPENED: Vec<str> = ["about", "blob", "data", "file", "javascript", "vbscript", "view-source"]
+
+pub fn opener_of(url: str) -> Opener {
+    let .Ok(parsed) = try std.url.parse(url) else { return .Nobody }
+    let address = parsed.href()
+    let .Some(scheme) = focus.md.url_scheme(address) else { return .Nobody }
+    if scheme.len() < 2 || NEVER_OPENED.contains(scheme) { return .Nobody }
+    if focus.md.is_safe_url(address, .Link) { .Desktop } else { .Application }
+}
+
+pub fn Desktop.open_address(mut d: Desktop, url: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Error }
+{
+    if opener_of(url) != .Desktop { fail .Unsafe }
+    hand_over(mut d, url)?
+}
+
+pub fn Desktop.open_elsewhere(mut d: Desktop, url: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Error }
+{
+    if opener_of(url) == .Nobody { fail .Unsafe }
+    hand_over(mut d, url)?
+}
+
+priv fn hand_over(mut d: Desktop, url: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Error }
+{
+    let address = ((try std.url.parse(url)).ok() ?? fail .Unsafe).href()
+    let started = try start(mut d, address, url)
+    if !(started is .Err(.NoProgram)) { return started? }
+    ask_service(mut d, focus.dbus.Call {
+        to: PORTAL, path: PORTAL_OBJECT, interface: "org.freedesktop.portal.OpenURI", member: "OpenURI"
+        body: [.Text(""), .Text(address), focus.dbus.Value.options([])]
+    }, .Dialog(.Address { url: url.clone() }), .NoProgram)?
+}
+
+pub fn Desktop.open_file(mut d: Desktop, path: str) -> Opened
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Error }
+{
+    let kind = if (try std.text.rsplit_once(path, ".")).ok() is .Some(pair) { std.text.ascii_lower_str(pair.after) } else { "" }
+    if OPENED.contains(kind) {
+        d.open_document(path)?
+        .Itself
+    } else {
+        d.show_file(path)?
+        .Folder
+    }
+}
+
+pub fn Desktop.open_document(mut d: Desktop, path: str) needs { std.sys.Process } fails { Error } {
+    if !is_whole_path(path) { fail .Unsafe }
+    start(mut d, path, path)?
+}
+
+pub fn Desktop.show_file(mut d: Desktop, path: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Error }
+{
+    if !is_whole_path(path) { fail .Unsafe }
+    let asked = try ask_service(mut d, focus.dbus.Call {
+        to: "org.freedesktop.FileManager1", path: "/org/freedesktop/FileManager1"
+        interface: "org.freedesktop.FileManager1", member: "ShowItems"
+        body: [focus.dbus.Value.texts([uri_of(path)]), .Text("")]
+    }, .Shown { path: path.clone() }, .NoProgram)
+    if asked is .Err(_) { start(mut d, folder_of(path), path)? }
+}
+
+priv fn folder_of(path: str) -> str {
+    let end = if (try std.text.rsplit_once(path, "/")).ok() is .Some(pair) { pair.before.len() } else { 0 }
+    if end == 0 { "/" } else { path[..end].clone() }
+}
+
+priv fn open_folder_of(mut d: Desktop, path: str) needs { std.sys.Process } {
+    if (try start(mut d, folder_of(path), path)) is .Err(error) { d.news.push(.NotOpened { target: path.clone(), error: error.clone() }) }
+}
+
+priv fn start(mut d: Desktop, argument: str, target: str) needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command(d.opener)
+    command.args = [argument.clone()]
+    command.stdout = .Null
+    command.stderr = .Null
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })
+    match move started {
+        .Ok(child) => d.programs.push(move Program { child, target: target.clone() })
+        .Err(why) => fail if why.kind is .NotFound { Error.NoProgram } else { Error.Refused { reason: "$why" } }
+    }
+}
+
+priv fn let_go(move program: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move program) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn part_with_programs(mut d: Desktop) needs { std.sys.Process } {
+    let at: u64 = 0
+    while at < d.programs.len() {
+        let ended = try d.programs[at].child.try_wait()
+        if ended is .Ok(.None) {
+            at += 1
+            continue
+        }
+        let .Ok(program) = move (try d.programs.swap_remove(at)) else { return }
+        let Program { child, target } = move program
+        let_go(move child)
+        let error = match ended {
+            .Ok(.Some(.Code(0))) | .Ok(.None) => continue
+            .Ok(.Some(.Code(2))) => Error.NotThere
+            .Ok(.Some(.Code(3))) => Error.NoProgram
+            .Ok(.Some(_)) | .Err(_) => Error.Refused { reason: "" }
+        }
+        d.news.push(.NotOpened { target, error })
+    }
+}

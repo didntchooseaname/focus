@@ -1,0 +1,312 @@
+namespace focus.md
+
+priv fn is_comment(html: str) -> bool {
+    let at = lead(html)
+    let start = at
+    while html.matches_at(at, "<!--") {
+        let .Some(end) = html.find_sub_in(at + 4, html.len(), "-->") else { return false }
+        at = space_end(html, end + 3)
+    }
+    at > start && at == html.len()
+}
+
+pub fn Builder.close_html_block(mut b: Builder, text: view str, at: Place) {
+    let gathered = std.mem.replace(mut b.gathered, Gathered.new())
+    let .Some(span) = gathered.span else { return }
+    let from = b.blocks.len()
+    let html: Words = .Source(at)
+    if gathered.is_made {
+        let written = gathered.text[..without_line_ends(gathered.text)].clone()
+        if is_comment(written) { return }
+        let since = b.store.nodes.counts()
+        let inner = b.nested()
+        inner.again = b.again
+        inner.add_html(written, Span { start: 0, end: written.len() })
+        let origin = Origin.from_lines(text, line_start(text, span.start), written)
+        b.take_back(move inner, written, move origin, since)
+        if b.blocks.len() == from { html = b.store.keep(move written) }
+    } else {
+        let whole = Span { start: span.start, end: span.start + without_line_ends(text[span.start..span.end]) }
+        if is_comment(text[whole.start..whole.end]) { return }
+        b.add_html(text, whole)
+        html = .Source(place(whole.start, whole.end))
+    }
+    if b.blocks.len() == from { b.add_block(at, .Html(html)) }
+    for i in from..b.blocks.len() { b.blocks[i].place = at }
+}
+
+priv fn without_line_ends(text: str) -> u64 { text.rskip_bytes(text.len()) { b => b == '\n' } }
+
+priv fn Builder.add_html(mut b: Builder, text: view str, span: Span) {
+    let whole = trimmed_span(text, span)
+    let html: view str = text[whole.start..whole.end]
+    let at = place(whole.start, whole.end)
+    if starts_fold(html, "<figure") {
+        if b.figure(text, whole) is .Some(kind) { b.add_block(at, kind) }
+    } else if starts_fold(html, "<img") || starts_fold(html, "<a ") || starts_fold(html, "<p>") || starts_fold(html, "<p ") || starts_fold(html, "<center") {
+        b.add_images(html, whole.start, at)
+    } else if starts_fold(html, "<pre") {
+        if b.preformatted(text, whole) is .Some(kind) { b.add_block(at, kind) }
+    } else if starts_fold(html, "<table") && b.again > 0 {
+        if html_rows(html) is .Some(rows) { b.add_html_table(text, whole.start, rows, at) }
+    }
+}
+
+priv fn dimension(written: view str) -> Option<u16> {
+    let number = trimmed(written).to_owned()
+    while number.ends_with("px") { number = number[..number.len() - 2].clone() }
+    let size = std.num.parse_f32(number) catch { std.Malformed { .. } => return .None }
+    if !(size > 0.0) { return .None }
+    .Some(if size >= 65_535.0 { 65_535 } else { (size + 0.5).floor().to_u16() })
+}
+
+priv fn dimension_of(html: view str, tag: Place, name: str) -> Option<u16> {
+    let span = attribute(html, tag, name)?.span()
+    dimension(html[span.start..span.end])
+}
+
+pub fn Builder.image_of(mut b: Builder, html: view str, at: Option<u64>, tag: Place) -> Option<Image> {
+    let target = attribute(html, tag, "src")?
+    if target.is_empty() { return .None }
+    let alt = attribute(html, tag, "alt") ?? Place { start: target.end, end: target.end }
+    .Some(Image {
+        target: b.value(html, at, target)
+        alt: b.value(html, at, alt)
+        width: dimension_of(html, tag, "width")
+        height: dimension_of(html, tag, "height")
+    })
+}
+
+priv fn Builder.figure(mut b: Builder, text: view str, whole: Span) -> Option<Block.Kind> {
+    let html: view str = text[whole.start..whole.end]
+    let image: Option<Image> = .None
+    let caption: Option<Span> = .None
+    let in_caption = false
+    let closed = false
+    for piece in html_pieces(html) {
+        match piece.token {
+            .Open { name, .. } => match tag_name(html, name) {
+                "img" => {
+                    if image is .Some(_) { return .None }
+                    image = .Some(b.image_of(html, .Some(whole.start), name)?)
+                }
+                "figcaption" => {
+                    in_caption = true
+                    caption = .Some(Span { start: piece.span.end, end: piece.span.end })
+                }
+                "figure" | "a" | "p" | "picture" | "source" | "br" | "span" | "center" | "div" => {}
+                _ => { if !in_caption { return .None } }
+            }
+            .Close { name } => match tag_name(html, name) {
+                "figcaption" => {
+                    if in_caption && caption is .Some(open) { caption = .Some(Span { start: open.start, end: piece.span.start }) }
+                    in_caption = false
+                }
+                "figure" => closed = true
+                _ => {}
+            }
+            .Text => { if !in_caption && !is_blank(html[piece.span.start..piece.span.end]) { return .None } }
+            .Comment => {}
+        }
+    }
+    if !closed { return .None }
+    let words = Inlines { from: 0, count: 0 }
+    if caption is .Some(span) && !span.is_empty() && b.again > 0 {
+        let inside = trimmed_span(html, span).down(whole.start)
+        words = b.read_words(text[inside.start..inside.end], Origin.shift(inside.start))
+    }
+    .Some(.Image { image: image?, caption: words })
+}
+
+priv fn Builder.add_images(mut b: Builder, html: view str, at: u64, whole: Place) {
+    let from = b.blocks.len()
+    let only = true
+    for piece in html_pieces(html) {
+        match piece.token {
+            .Open { name, .. } => match tag_name(html, name) {
+                "img" => {
+                    if b.image_of(html, .Some(at), name) is .Some(image) { b.add_block(whole, .Image { image, caption: Inlines { from: 0, count: 0 } }) }
+                    else { only = false }
+                }
+                "a" | "p" | "center" | "br" | "div" => {}
+                _ => only = false
+            }
+            .Close { .. } | .Comment => {}
+            .Text => { if !is_blank(html[piece.span.start..piece.span.end]) { only = false } }
+        }
+    }
+    if !only { b.blocks.truncate(from) }
+}
+
+priv fn language_of(class: view str) -> Option<view str> from { class } {
+    let at = lead(class)
+    while at < class.len() {
+        let end = word_end(class, at)
+        for prefix in ["language-", "lang-"] {
+            if class[at..end].starts_with(prefix) { return .Some(class[at + prefix.len()..end]) }
+        }
+        at = space_end(class, end)
+    }
+    .None
+}
+
+priv fn Builder.preformatted(mut b: Builder, text: view str, whole: Span) -> Option<Block.Kind> {
+    let html: view str = text[whole.start..whole.end]
+    let language = ""
+    let code = Gathered.new()
+    let depth: u64 = 0
+    let finished = false
+    for piece in html_pieces(html) {
+        let span = piece.span.down(whole.start)
+        let written: view str = text[span.start..span.end]
+        if finished {
+            if piece.token is .Text && is_blank(written) { continue }
+            return .None
+        }
+        match piece.token {
+            .Open { name, .. } => match tag_name(html, name) {
+                "pre" => depth += 1
+                "code" => {
+                    if attribute(html, name, "class") is .Some(class) {
+                        let words = class.span()
+                        if language_of(html[words.start..words.end]) is .Some(found) { language = std.text.lower(found) }
+                    }
+                }
+                "br" => code.add_made(text, "\n", Span { start: span.end, end: span.end })
+                _ => {}
+            }
+            .Close { name } if is_word_at(html, name, "pre") => {
+                if depth == 0 { return .None }
+                depth -= 1
+                finished = depth == 0
+            }
+            .Text => { if written.contains("&") { code.add_made(text, text_said(written), span) } else { code.add(text, span) } }
+            _ => {}
+        }
+    }
+    if !finished { return .None }
+    let span = code.span ?? Span { start: whole.end, end: whole.end }
+    let inside = code_inside(text[span.start..span.end]).down(span.start)
+    let words: Words = .Source(place(inside.start, inside.end))
+    if code.is_made {
+        let kept = code_inside(code.text)
+        words = b.store.keep(code.text[kept.start..kept.end].clone())
+    }
+    .Some(.Code { language: b.store.keep(move language), code: words, inside: place(inside.start, inside.end) })
+}
+
+priv fn code_inside(code: str) -> Span {
+    let from: u64 = if code.starts_with("\n") { 1 } else { 0 }
+    Span { start: from, end: std.num.max(from, without_line_ends(code)) }
+}
+
+priv struct HtmlRow { priv span: Span, priv cells: Vec<Span> }
+
+priv fn spans_cells(html: view str, tag: Place) -> bool {
+    for key in ["colspan", "rowspan"] {
+        if attribute(html, tag, key) is .Some(value) {
+            let span = value.span()
+            let count = std.num.parse_u32(html[span.start..span.end]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+            if count > 1 { return true }
+        }
+    }
+    false
+}
+
+priv fn html_rows(html: view str) -> Option<Vec<HtmlRow>> {
+    let rows: Vec<HtmlRow> = []
+    let row: Option<u64> = .None
+    let cells: Vec<Span> = []
+    let cell: Option<u64> = .None
+    let closed = false
+    let tables: u64 = 0
+    for piece in html_pieces(html) {
+        match piece.token {
+            .Open { name, .. } => match tag_name(html, name) {
+                "table" => {
+                    tables += 1
+                    if tables > 1 { return .None }
+                }
+                "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col" => {}
+                "tr" => {
+                    if row is .Some(_) || cell is .Some(_) { return .None }
+                    row = .Some(piece.span.start)
+                }
+                "td" | "th" => {
+                    if row is .None || cell is .Some(_) || spans_cells(html, name) { return .None }
+                    cell = .Some(piece.span.end)
+                }
+                _ => { if cell is .None { return .None } }
+            }
+            .Close { name } => match tag_name(html, name) {
+                "td" | "th" => {
+                    let start = cell?
+                    cell = .None
+                    cells.push(trimmed_span(html, Span { start, end: piece.span.start }))
+                }
+                "tr" => {
+                    rows.push(HtmlRow { span: Span { start: row?, end: piece.span.end }, cells: std.mem.take(mut cells) })
+                    row = .None
+                }
+                "table" => closed = true
+                _ => {}
+            }
+            .Text => { if cell is .None && !is_blank(html[piece.span.start..piece.span.end]) { return .None } }
+            .Comment => {}
+        }
+    }
+    if !closed || rows.is_empty() || row is .Some(_) || cell is .Some(_) { return .None }
+    .Some(move rows)
+}
+
+priv const MOST_CELLS: u64 = 262_144
+
+priv fn Builder.add_html_table(mut b: Builder, text: view str, at: u64, rows: Vec<HtmlRow>, whole: Place) {
+    let columns: u64 = 0
+    for row in rows { columns = std.num.max(columns, row.cells.len()) }
+    if rows.len() * columns > MOST_CELLS { return }
+    let first = b.blocks.len()
+    for row in rows {
+        let from = b.blocks.len()
+        let end: u32 = 0
+        for cell in row.cells {
+            let span = cell.down(at)
+            let words = b.cell_words(text, span)
+            let there = place(span.start, span.end)
+            end = there.end
+            b.add_block(there, .Cell { align: .None, words })
+        }
+        for _ in row.cells.len()..columns { b.add_block(Place { start: end, end }, .Cell { align: .None, words: Inlines { from: 0, count: 0 } }) }
+        let cells = b.store.close_blocks(mut b.blocks, from)
+        let span = row.span.down(at)
+        b.add_block(place(span.start, span.end), .Row(cells))
+    }
+    let list = b.store.close_blocks(mut b.blocks, first)
+    b.add_block(whole, .Table(list))
+}
+
+priv fn Builder.cell_words(mut b: Builder, text: view str, cell: Span) -> Inlines {
+    let written: view str = text[cell.start..cell.end]
+    if written.is_empty() { return Inlines { from: 0, count: 0 } }
+    let from = b.blocks.len()
+    b.read_inside(written, Origin.shift(cell.start))
+    if b.blocks.len() == from + 1 && b.blocks[from].kind is .Paragraph(words) {
+        b.blocks.truncate(from)
+        return words
+    }
+    let first = b.inlines.len()
+    let whole = place(cell.start, cell.end)
+    if b.blocks[from..].all({ block => block.kind is .Paragraph(_) }) {
+        for i in from..b.blocks.len() {
+            let .Paragraph(words) = b.blocks[i].kind else { continue }
+            if i > from { b.inlines.push(Inline { place: b.blocks[i].place, kind: .HardBreak }) }
+            let start = b.store.index(words)
+            for at in start..start + words.len() { b.inlines.push(b.store.nodes.inlines[at]) }
+        }
+    } else {
+        let plain = b.store.keep(html_text(written))
+        b.inlines.push(Inline { place: whole, kind: .Text(plain) })
+    }
+    b.blocks.truncate(from)
+    b.store.close_inlines(mut b.inlines, first)
+}

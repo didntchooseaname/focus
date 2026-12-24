@@ -1,0 +1,408 @@
+namespace focus.tex
+
+priv const MOST_DEPTH: u64 = 64
+priv const MOST_MADE: u64 = 65_536
+
+priv struct Made {
+    priv tex: str = ""
+    priv from: Vec<(u64, u64)> = []
+    priv depth: u64 = 0
+}
+
+priv fn rewritten(tex: view str, labels: Labels) -> Made {
+    let made = Made {}
+    if tex.len() > math.tex.MAX_INPUT_BYTES {
+        made.tex = tex.to_owned()
+        return made
+    }
+    let closings = closings_in(tex)
+    made.scope(Source { tex, labels, closings }, 0, tex.len())
+    made
+}
+
+priv fn source_of(m: Made, at: u64) -> u64 {
+    let source: u64 = 0
+    for (start, origin) in m.from {
+        if start > at { break }
+        source = origin
+    }
+    source
+}
+
+priv fn Made.is_full(m: Made) -> bool { m.tex.len() > MOST_MADE }
+
+priv fn Made.quote(mut m: Made, s: Source, at: u64, end: u64) {
+    m.from.push((m.tex.len(), at))
+    std.text.push(mut m.tex, s.tex[at..end])
+}
+
+priv fn Made.add(mut m: Made, words: view str) { std.text.push(mut m.tex, words) }
+
+priv fn Made.nested(mut m: Made, tex: str, labels: Labels) {
+    if m.depth >= MOST_DEPTH { return }
+    let closings = closings_in(tex)
+    let inner = Made { depth: m.depth + 1 }
+    inner.scope(Source { tex, labels, closings }, 0, tex.len())
+    m.add("{")
+    m.add(inner.tex)
+    m.add("}")
+}
+
+@derive(Copy)
+priv struct Cut { priv at: u64, priv after: u64, priv division: Division }
+
+priv fn Made.scope(mut m: Made, s: Source, at: u64, end: u64) {
+    if m.is_full() { return }
+    if m.depth >= MOST_DEPTH { return m.quote(s, at, end) }
+    m.depth += 1
+    let bytes: [u8] = s.tex
+    let (start, here) = (at, at)
+    let cut = Option<Cut>.None
+    while here < end {
+        let c = bytes[here]
+        let is_break = c == '&' || c == '\\' && word_at(s.tex, here) == "\\"
+        if is_break {
+            let after = std.num.min(piece_end(s.tex, here), end)
+            m.segment(s, start, here, cut)
+            m.quote(s, here, after)
+            start = after
+            here = after
+            cut = .None
+            continue
+        }
+        if c == '\\' && cut is .None && division_named(word_at(s.tex, here)) is .Some(division) {
+            cut = .Some(Cut { at: here, after: word_end(s.tex, here), division })
+        }
+        here = past_piece(s, here, end)
+    }
+    m.segment(s, start, end, cut)
+    m.depth -= 1
+}
+
+priv fn Made.segment(mut m: Made, s: Source, at: u64, end: u64, cut: Option<Cut>) {
+    let .Some(Cut { at: middle, after, division }) = cut else { return m.pieces(s, at, end) }
+    let stop = notes_after(s, after, end)
+    let (first, between, last) = words_around(division)
+    m.add(first)
+    m.pieces(s, at, middle)
+    m.add(between)
+    m.pieces(s, after, stop)
+    m.add(last)
+    m.pieces(s, stop, end)
+}
+
+priv fn notes_after(s: Source, at: u64, end: u64) -> u64 {
+    let bytes: [u8] = s.tex
+    let here = at
+    while here < end {
+        if bytes[here] == '\\' && is_note_word(word_at(s.tex, here)) { return here }
+        here = past_piece(s, here, end)
+    }
+    end
+}
+
+priv fn Made.pieces(mut m: Made, s: Source, at: u64, end: u64) {
+    let bytes: [u8] = s.tex
+    let here = at
+    while here < end && !m.is_full() {
+        here = match bytes[here] {
+            '\\' => m.word(s, here, end)
+            '{' => match closing_of(s, here, end) {
+                .Some(close) => {
+                    m.group(s, here + 1, close)
+                    close + 1
+                }
+                .None => {
+                    m.quote(s, here, here + 1)
+                    here + 1
+                }
+            }
+            _ => {
+                let after = std.num.min(piece_end(s.tex, here), end)
+                m.quote(s, here, after)
+                after
+            }
+        }
+    }
+}
+
+priv fn Made.group(mut m: Made, s: Source, from: u64, to: u64) {
+    m.add("{")
+    m.scope(s, from, to)
+    m.add("}")
+}
+
+priv fn Made.word(mut m: Made, s: Source, at: u64, end: u64) -> u64 {
+    let bytes: [u8] = s.tex
+    let after = word_end(s.tex, at)
+    if after > end {
+        m.quote(s, at, end)
+        return end
+    }
+    let name = word_at(s.tex, at)
+    m.from.push((m.tex.len(), at))
+    let starred: Option<Change> = if after < end && bytes[after] == '*' { change_of(s.tex[at + 1..after + 1]) } else { .None }
+    let change = if starred is .Some(_) { starred } else { change_of(name) }
+    let next = if starred is .Some(_) { after + 1 } else { after }
+    if change is .Some(what) {
+        if m.change(s, what, next, end) is .Some(done) { return done }
+    } else if m.known_word(s, name, at, after, end) is .Some(done) {
+        return done
+    }
+    m.quote(s, at, after)
+    after
+}
+
+priv fn Made.change(mut m: Made, s: Source, change: Change, at: u64, end: u64) -> Option<u64> {
+    match change {
+        .As(other) => {
+            m.add(other)
+            .Some(at)
+        }
+        .Words(before, last) => {
+            let group = group_at(s, at, end)?
+            m.add(before)
+            m.quote(s, group.from, group.to)
+            m.add(last)
+            .Some(group.after)
+        }
+        .Instead(other) => {
+            let group = group_at(s, at, end)?
+            m.add(other)
+            .Some(group.after)
+        }
+        .Around(before, last) => {
+            let held = argument_at(s, at, end)?
+            m.add(before)
+            m.scope(s, held.from, held.to)
+            m.add(last)
+            .Some(held.after)
+        }
+    }
+}
+
+priv fn Made.known_word(mut m: Made, s: Source, name: view str, at: u64, after: u64, end: u64) -> Option<u64> {
+    match name {
+        "begin" => return m.opened(s, at, after, end)
+        "left" => return m.fence(s, at, after, end)
+        "color" => return m.colored(s, at, after, end, .Rest)
+        "textcolor" => return m.colored(s, at, after, end, .Group)
+        "operatorname" => return m.operator(s, at, after, end)
+        "ref" | "eqref" => return m.reference(s, name, after, end)
+        "ce" => {
+            let held = argument_at(s, after, end)?
+            m.nested(formula_of(s.tex[held.from..held.to], m.depth), s.labels)
+            return .Some(held.after)
+        }
+        "Braket" => return m.split_by_bars(s, after, end, "\\left\\langle ", "\\middle|", "\\right\\rangle ")
+        "Set" => return m.split_by_bars(s, after, end, "\\left\\{\\,", "\\,\\middle|\\,", "\\,\\right\\}")
+        "set" => return m.split_by_bars(s, after, end, "\\{\\,", "\\mid ", "\\,\\}")
+        "ketbra" | "Ketbra" => return m.outer_product(s, after, end)
+        _ => {}
+    }
+    if is_sized_fence(name) { return m.sized_fence(s, at, after, end) }
+    if spread_named(name) is .Some(arrow) { return m.spread(s, arrow, after, end) }
+    for (known, kind) in ATOM_KINDS { if known == name { return m.of_kind(s, kind, after, end) } }
+    for (known, words) in OLD_LETTERS {
+        if known != name { continue }
+        m.add(words)
+        m.scope(s, after, end)
+        m.add("}")
+        return .Some(end)
+    }
+    for (known, sign) in LARGE_SIGNS { if known == name { return .Some(m.sign(mark_of_kind(.Op, LARGE), sign, after)) } }
+    let (sign, kind) = symbol_named(name)?
+    .Some(m.sign(if kind == .Ord { "" } else { mark_of_kind(kind) }, sign, after))
+}
+
+priv fn Made.sign(mut m: Made, before: str, sign: u32, after: u64) -> u64 {
+    m.add(before)
+    m.tex.push_scalar(sign)
+    if before != "" { m.add("}") }
+    after
+}
+
+@derive(Copy, Eq)
+priv enum Reach { Rest, Group }
+
+priv fn Made.colored(mut m: Made, s: Source, at: u64, after: u64, end: u64, reach: Reach) -> Option<u64> {
+    let color = group_at(s, after, end)?
+    m.quote(s, at, color.after)
+    if reach == .Rest { return .Some(color.after) }
+    let held = argument_at(s, color.after, end) ?? return .Some(color.after)
+    m.group(s, held.from, held.to)
+    .Some(held.after)
+}
+
+priv fn Made.operator(mut m: Made, s: Source, at: u64, after: u64, end: u64) -> Option<u64> {
+    let bytes: [u8] = s.tex
+    let next = if after < end && bytes[after] == '*' { after + 1 } else { after }
+    let held = group_at(s, next, end)?
+    m.quote(s, at, next)
+    m.group(s, held.from, held.to)
+    .Some(held.after)
+}
+
+priv fn Made.reference(mut m: Made, s: Source, name: view str, after: u64, end: u64) -> Option<u64> {
+    let label = group_at(s, after, end)?
+    let tag = tag_of(s.labels, s.tex[label.from..label.to])
+    m.add(if name == "ref" { "\\text{" } else { "\\text{(" })
+    m.add(tag)
+    m.add(if name == "ref" { "}" } else { ")}" })
+    .Some(label.after)
+}
+
+priv fn Made.split_by_bars(mut m: Made, s: Source, after: u64, end: u64, first: view str, between: view str, last: view str) -> Option<u64> {
+    let held = argument_at(s, after, end)?
+    m.add(first)
+    let here = held.from
+    while next_letter(s, '|', here, held.to) is .Some(bar) {
+        m.scope(s, here, bar)
+        m.add(between)
+        here = bar + 1
+    }
+    m.scope(s, here, held.to)
+    m.add(last)
+    .Some(held.after)
+}
+
+priv fn Made.outer_product(mut m: Made, s: Source, after: u64, end: u64) -> Option<u64> {
+    let ket = argument_at(s, after, end)?
+    let bra = argument_at(s, ket.after, end)?
+    m.add("\\lvert {")
+    m.scope(s, ket.from, ket.to)
+    m.add("}\\rangle\\langle {")
+    m.scope(s, bra.from, bra.to)
+    m.add("}\\rvert ")
+    .Some(bra.after)
+}
+
+priv fn Made.spread(mut m: Made, s: Source, arrow: Arrow, after: u64, end: u64) -> Option<u64> {
+    let below: Option<Argument> = if arrow.place == .Along { option_at(s, after, end) } else { .None }
+    let held = argument_at(s, if below is .Some(option) { option.after } else { after }, end)?
+    m.add(mark_of_sign(match arrow.place { .Over => OVER, .Under => UNDER, .Along => ALONG }, arrow.sign))
+    if arrow.place == .Along {
+        m.add("\\xrightarrow")
+        if below is .Some(option) {
+            m.add("[{")
+            m.scope(s, option.from, option.to)
+            m.add("}]")
+        }
+    }
+    m.group(s, held.from, held.to)
+    m.add("}")
+    .Some(held.after)
+}
+
+priv fn Made.of_kind(mut m: Made, s: Source, kind: math.tex.AtomKind, after: u64, end: u64) -> Option<u64> {
+    let held = argument_at(s, after, end)?
+    let next = past_spaces(s.tex, held.after, end)
+    let bytes: [u8] = s.tex
+    let how: view str = if next < end && bytes[next] == '\\' { word_at(s.tex, next) } else { "" }
+    let has_limits = kind == .Op && (how == "limits" || how == "nolimits")
+    m.add(mark_of_kind(kind, if has_limits && how == "nolimits" { AT_THE_SIDE } else { 0 }))
+    m.scope(s, held.from, held.to)
+    m.add("}")
+    .Some(if has_limits { word_end(s.tex, next) } else { held.after })
+}
+
+@derive(Copy)
+priv struct Fence { priv number: Option<u64>, priv from: u64, priv after: u64 }
+
+priv fn fence_at(s: Source, at: u64, end: u64) -> Option<Fence> {
+    let bytes: [u8] = s.tex
+    let from = past_spaces(bytes, at, end)
+    if from >= end { return .None }
+    let after = std.num.min(piece_end(s.tex, from), end)
+    let number: Option<u64> = match bytes[from] {
+        '\\' => fence_named(word_at(s.tex, from))
+        '<' => fence_named("lt")
+        '>' => fence_named("gt")
+        _ => .None
+    }
+    .Some(Fence { number, from, after })
+}
+
+priv fn Made.fence(mut m: Made, s: Source, at: u64, after: u64, end: u64) -> Option<u64> {
+    let close = closing_of(s, at, end)?
+    let left = fence_at(s, after, close)?
+    let right = fence_at(s, word_end(s.tex, close), end)?
+    let is_marked = left.number is .Some(_) || right.number is .Some(_)
+    if is_marked { m.add(mark(FENCE, number_or_none(left.number), number_or_none(right.number))) }
+    m.add("\\left")
+    m.fence_sign(s, left)
+    m.scope(s, left.after, close)
+    m.quote(s, close, close + 6)
+    m.fence_sign(s, right)
+    if is_marked { m.add("}") }
+    .Some(right.after)
+}
+
+priv fn number_or_none(number: Option<u64>) -> u8 { if number is .Some(n) { (n + 1).to_u8() } else { 0 } }
+
+priv fn Made.fence_sign(mut m: Made, s: Source, fence: Fence) {
+    if fence.number is .Some(_) { return m.add(".") }
+    m.quote(s, fence.from, fence.after)
+    m.add(" ")
+}
+
+priv fn Made.sized_fence(mut m: Made, s: Source, at: u64, after: u64, end: u64) -> Option<u64> {
+    let fence = fence_at(s, after, end)?
+    let number = fence.number?
+    m.add(mark_of_sign(SIZED, FENCES[number].1))
+    m.add(s.tex[at..after])
+    m.add("|}")
+    .Some(fence.after)
+}
+
+priv fn Made.opened(mut m: Made, s: Source, at: u64, after: u64, end: u64) -> Option<u64> {
+    let close = closing_of(s, at, end)?
+    let name = group_at(s, after, close)?
+    let last = group_at(s, word_end(s.tex, close), end)?
+    let called = s.tex[name.from..name.to]
+    if s.tex[last.from..last.to] != called { return .None }
+    if called == "CD" {
+        m.nested(table_of_diagram(s, name.after, close), s.labels)
+        return .Some(last.after)
+    }
+    let (first, ending): (str, str) = opened_as(called)
+    m.add(first)
+    let inside = m.after_place(s, called, name.after, close)
+    m.scope(s, inside, close)
+    m.quote(s, close, close)
+    m.add(ending)
+    .Some(last.after)
+}
+
+priv fn opened_as(name: view str) -> (str, str) {
+    for (known, first, last) in OPENED { if known == name { return (first.clone(), last.clone()) } }
+    ("\\begin{$name}", "\\end{$name}")
+}
+
+priv fn Made.after_place(mut m: Made, s: Source, name: view str, at: u64, close: u64) -> u64 {
+    let bytes: [u8] = s.tex
+    let here = at
+    let takes_side = !name.ends_with("matrix*")
+    if takes_side && here < close && bytes[here] == '[' && option_at(s, here, close) is .Some(side) && side.to - side.from <= 1 { here = side.after }
+    if name.contains("alignat") || name == "alignedat" { return if group_at(s, here, close) is .Some(count) { count.after } else { here } }
+    if name != "array" && name != "subarray" && name != "darray" { return here }
+    let columns = group_at(s, here, close) ?? return here
+    m.add("{")
+    m.columns(bytes[columns.from..columns.to])
+    m.add("}")
+    columns.after
+}
+
+priv fn Made.columns(mut m: Made, columns: [u8]) {
+    let depth: u64 = 0
+    for c in columns {
+        if c == '{' { depth += 1 }
+        if c == '}' { depth = depth.saturating_sub(1) }
+        if depth > 0 { continue }
+        match c {
+            'l' | 'c' | 'r' | '|' => m.tex.push_scalar(c.to_u32())
+            'p' | 'm' | 'b' => m.add("l")
+            _ => {}
+        }
+    }
+}

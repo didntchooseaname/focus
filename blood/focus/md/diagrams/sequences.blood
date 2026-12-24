@@ -1,0 +1,183 @@
+namespace focus.md
+
+pub struct SequenceChart { priv own: mermaid.Sequence, priv leads: Vec<NamedLead>, priv frames: Vec<SequenceFrame> }
+
+pub struct SequenceFrame { priv title: Named, priv fill: Option<color.Rgba>, priv members: Vec<u64> }
+
+pub struct SaidFrame { priv title: str, priv fill: Option<color.Rgba>, priv keys: Vec<str> }
+
+pub struct SaidSequence { priv text: str, priv frames: Vec<SaidFrame>, priv first: u64, priv step: u64 }
+
+@derive(Copy)
+pub struct Counting { priv next: u64, priv step: u64 }
+
+priv const COUNT_MOST: u64 = 1_000_000
+
+priv const FRAME_ASIDE: f32 = 8.0
+
+priv fn read_sequence(u: Unlinked, style: mermaid.Style) -> SequenceChart fails { mermaid.Error } {
+    let said = sequence_said(u.text, style.limits)?
+    let own = mermaid.parse_sequence(said.text, style.limits)?
+    let keys = [one.key.clone() for one in own.participants]
+    let frames: Vec<SequenceFrame> = []
+    for one in said.frames {
+        let members: Vec<u64> = []
+        for key in one.keys { if keys.find_index({ had => had == key }) is .Some(at) { members.push(at) } }
+        frames.push(SequenceFrame { title: u.name(one.title)?, fill: one.fill, members: move members })
+    }
+    let leads = name_words(u, mut own, style, Counting { next: said.first, step: said.step })?
+    SequenceChart { own: move own, leads: move leads, frames: move frames }
+}
+
+priv fn sequence_said(text: str, limits: mermaid.Limits) -> SaidSequence fails { mermaid.Error } {
+    let out = SaidSequence { text: std.text.with_capacity(text.len()), frames: [], first: 1, step: 1 }
+    let is_in = false
+    let (number, opened): (u32, u32) = (0, 0)
+    let most = limits.max_subgraphs.to_u64()
+    for line in text.split("\n") {
+        if number > 0 { out.text.push("\n") }
+        number += 1
+        let words = trimmed(line)
+        if !is_in && after_word(words, "box") is .Some(rest) {
+            if out.frames.len() >= most { fail mermaid.Error.LimitExceeded { kind: .Subgraphs, limit: most, line: number, col: 1 } }
+            out.frames.push(said_frame(rest))
+            is_in = true
+            opened = number
+            continue
+        }
+        if is_in && std.text.eq_ignore_ascii_case(words, "end") {
+            is_in = false
+            continue
+        }
+        if after_word(words, "autonumber") is .Some(rest) {
+            let counts = [count_said(one) for one in rest.split_whitespace()]
+            if counts.len() > 0 && counts[0] is .Some(first) { out.first = first }
+            if counts.len() > 1 && counts[1] is .Some(step) { out.step = step }
+        }
+        if participant_said(words) is .Some(rest) {
+            let plain = without_kind(rest)
+            if is_in { out.frames[out.frames.len() - 1].keys.push(key_said(plain)) }
+            out.text.push(words[..words.len() - rest.len()])
+            out.text.push(plain)
+        } else { out.text.push(line) }
+    }
+    if is_in { fail mermaid.Error.Syntax { line: opened, col: 1, message: "unclosed box" } }
+    out
+}
+
+priv fn count_said(words: str) -> Option<u64> {
+    let count = std.text.parse_u64(words) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if count < COUNT_MOST { .Some(count) } else { .None }
+}
+
+priv fn participant_said(words: view str) -> Option<view str> from { words } {
+    let rest = after_word(words, "create") ?? words
+    if after_word(rest, "participant") is .Some(name) { return .Some(name) }
+    after_word(rest, "actor")
+}
+
+priv fn without_kind(words: view str) -> str {
+    let open = words.find_sub_in(0, words.len(), "@{") ?? return words.to_owned()
+    let end = std.num.min(words.find_byte_in(open, words.len(), '}') + 1, words.len())
+    "${words[..open]}${words[end..]}"
+}
+
+priv fn key_said(words: str) -> str {
+    let low = std.text.ascii_lower_str(words)
+    let end = low.find_sub_in(0, low.len(), " as ") ?? low.len()
+    words[..end].trim()
+}
+
+priv fn said_frame(words: view str) -> SaidFrame {
+    let end: u64 = if words.starts_with("rgb") && words.contains(")") { words.find_byte_in(0, words.len(), ')') + 1 } else { words.skip_bytes(0) { b => !is_space_or_tab(b) } }
+    let first: view str = words[..end]
+    if first == "transparent" { return SaidFrame { title: trimmed(words[end..]).to_owned(), fill: .None, keys: [] } }
+    let fill = color_said(first)
+    let title: view str = if fill is .Some(_) { trimmed(words[end..]) } else { words }
+    SaidFrame { title: title.to_owned(), fill, keys: [] }
+}
+
+priv fn color_said(words: view str) -> Option<color.Rgba> {
+    let low = std.text.ascii_lower_str(words.to_owned())
+    let bytes: [u8] = low
+    if low.starts_with("rgb") { return color.parse_rgb_strict(bytes) }
+    let bits = if low.starts_with("#") { color.parse_hex(bytes) } else { color.lookup_named(bytes) }
+    .Some(color.from_rgba_u32(bits?))
+}
+
+pub fn SequenceChart.texts(c: SequenceChart, style: mermaid.Style) -> Vec<SketchText> {
+    let (name, words) = (mermaid.FontSpec { size_pt: style.font_pt, weight: 500 }, small_font(style))
+    let out = [SketchText { text: one.label.clone(), font: name } for one in c.own.participants]
+    out.push(SketchText { text: "loop alt opt par critical break", font: small_strong_font(style) })
+    for event in c.own.events {
+        match event {
+            .Message { label, .. } | .BlockStart { label, .. } | .BlockDivider { label } => out.push(SketchText { text: label.clone(), font: words })
+            .Note { text, .. } => out.push(SketchText { text: text.clone(), font: words })
+            .Activate { .. } | .Deactivate { .. } | .BlockEnd => ()
+        }
+    }
+    for one in c.frames { out.push(SketchText { text: one.title.text.clone(), font: small_strong_font(style) }) }
+    if c.own.title is .Some(title) { out.push(SketchText { text: title.clone(), font: title_font(style) }) }
+    out
+}
+
+pub fn SequenceChart.lay<M: mermaid.TextMeasure>(c: SequenceChart, theme: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let style = mermaid.Style { cluster_border: color_between(theme.cluster_border, theme.line, 0.75), ..theme.clone() }
+    let links: Vec<DrawingLink> = []
+    if c.frames.is_empty() {
+        let scene = mermaid.layout_sequence(c.own, style, m)?
+        clear_words(mut scene, m, style.label_bg)
+        link_labels(scene.labels, c.leads, mut links)
+        return drawn_with(move scene, move links)
+    }
+    let own = c.own.clone()
+    own.title = .None
+    let scene = mermaid.layout_sequence(own, style, m)?
+    let spans = member_spans(scene)
+    let b = new_board(style)
+    let title = unnamed()
+    if c.own.title is .Some(words) { title.text = words.clone() }
+    let top = b.head(title, m, std.f32.max(scene.width - 2.0 * style.padding, 0.0)) - FRAME_ASIDE
+    let high: f32 = 0.0
+    let names: Vec<Wording> = []
+    for one in c.frames {
+        let (left, right) = one.across(spans)
+        let words = cut_words(m, one.title.text, small_strong_font(style), std.f32.max(right - left - 12.0, 40.0))
+        if words.w > 0.0 { high = std.f32.max(high, words.h() + 6.0) }
+        names.push(move words)
+    }
+    let down = top + FRAME_ASIDE + high - style.padding
+    for i in 0..names.len() {
+        let (left, right) = c.frames[i].across(spans)
+        if right <= left { continue }
+        let at = mermaid.Rect { x: left, y: top, w: right - left, h: scene.height + down - style.padding + FRAME_ASIDE - top }
+        let fill = if c.frames[i].fill is .Some(own) { readable_ground(own, style) } else { style.surface }
+        b.box(at, BoxLook { fill, line: .Some(style.cluster_border), radius: 6.0, width: 1.0, layer: 0 })
+        b.write(names[i], left, top + 5.0, right - left, .Center, style.text)
+        b.link(c.frames[i].title.lead, mermaid.Rect { x: left, y: top + 5.0, w: right - left, h: names[i].h() })
+    }
+    b.take_scene(scene, down)
+    clear_words(mut b.scene, m, style.label_bg)
+    let labels = [one.clone() for one in b.scene.labels]
+    link_labels(labels, c.leads, mut b.links)
+    b.done(title.text)?
+}
+
+priv fn member_spans(scene: mermaid.Scene) -> Vec<(f32, f32)> {
+    let out = [(one.p0.x, one.p0.x) for one in scene.strokes if one.layer == 0 && one.dash_period > 0.0 && one.p0.x == one.p1.x]
+    for label in scene.labels {
+        if label.font.weight != 500 { continue }
+        for i in 0..out.len() { if std.f32.abs(label.x + label.w / 2.0 - (out[i].0 + out[i].1) / 2.0) < 0.5 { out[i] = (std.f32.min(out[i].0, label.x), std.f32.max(out[i].1, label.x + label.w)) } }
+    }
+    out
+}
+
+pub fn SequenceFrame.across(f: SequenceFrame, spans: Vec<(f32, f32)>) -> (f32, f32) {
+    let (left, right): (f32, f32) = (std.f32.MAX, 0.0)
+    for i in f.members {
+        if i >= spans.len() { continue }
+        left = std.f32.min(left, spans[i].0 - FRAME_ASIDE)
+        right = std.f32.max(right, spans[i].1 + FRAME_ASIDE)
+    }
+    if right > left { (std.f32.max(left, 1.0), right) } else { (0.0, 0.0) }
+}

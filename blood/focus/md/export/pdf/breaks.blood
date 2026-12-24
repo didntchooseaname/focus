@@ -1,0 +1,140 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+priv enum BreakClass {
+    Newline, Space
+    Gap
+    Glue
+    Mark, Letter, Number
+    Open, Close, Parenthesis, Quote
+    End, Comma, Slash
+    Hyphen
+    After
+    Before
+    Prefix, Unit
+    Block
+    Small
+    Flag
+}
+
+priv fn break_class(c: u32) -> BreakClass {
+    if c < 0x80 {
+        return match c {
+            '\n' => .Newline
+            ' ' | '\t' | '\r' => .Space
+            '(' | '[' | '{' => .Open
+            ')' | ']' => .Parenthesis
+            '}' => .Close
+            '"' | '\'' => .Quote
+            '!' | '?' => .End
+            ',' | '.' | ':' | ';' => .Comma
+            '/' | '\\' => .Slash
+            '-' => .Hyphen
+            '|' => .After
+            '$' | '+' => .Prefix
+            '%' => .Unit
+            _ => if c >= '0' && c <= '9' { .Number } else if c < 32 { .Mark } else { .Letter }
+        }
+    }
+    if is_combining(c) || c == 0x200d || c >= 0xfe00 && c <= 0xfe0f || c >= 0x1f3fb && c <= 0x1f3ff { return .Mark }
+    match c {
+        0x85 | 0x2028 | 0x2029 => .Newline
+        0xa0 | 0x202f | 0x2007 | 0x2011 | 0x2060 | 0xfeff => .Glue
+        0x200b => .Gap
+        0xab | 0xbb | 0x2018 | 0x2019 | 0x201c | 0x201d | 0x2039 | 0x203a => .Quote
+        0xa1 | 0xbf | 0x201a | 0x201e | 0x3008 | 0x300a | 0x300c | 0x300e | 0x3010 | 0x3014 | 0x3016 | 0xff08 | 0xff3b | 0xff5b => .Open
+        0x3001 | 0x3002 | 0x3009 | 0x300b | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x3017 | 0xff01 | 0xff09 | 0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff1f | 0xff3d | 0xff5d => .Close
+        0x61b | 0x61f | 0x6d4 => .End
+        0x60c | 0x66b | 0x66c => .Comma
+        0xad | 0x2010 | 0x2012 | 0x2013 | 0x2014 | 0x2e3a | 0x2e3b => .After
+        0xb4 => .Before
+        0xa3 | 0xa4 | 0xa5 | 0xb1 | 0x20ac | 0x2116 | 0x2212 => .Prefix
+        0xa2 | 0xb0 | 0x2030 | 0x2032 | 0x2033 | 0x66a | 0x2103 => .Unit
+        0x2026 | 0x3005 | 0x30fb | 0x30fc | 0x309d | 0x309e | 0x30fd | 0x30fe | 0x203c | 0x2047 | 0x2048 | 0x2049 => .Small
+        _ => {
+            if c >= 0x2000 && c <= 0x200a || c == 0x205f || c == 0x3000 { return .Space }
+            if c >= 0x660 && c <= 0x669 || c >= 0x6f0 && c <= 0x6f9 { return .Number }
+            if c >= 0x1f1e6 && c <= 0x1f1ff { return .Flag }
+            if c >= 0x2e80 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xff00 && c <= 0xff60 || c >= 0x1f000 && c <= 0x1faff || c >= 0x20000 && c <= 0x3ffff || c == OBJECT { return .Block }
+            .Letter
+        }
+    }
+}
+
+priv const OBJECT: u32 = 0xfffc
+
+@derive(Copy)
+priv struct LineBreak { priv at: u64, priv is_needed: bool }
+
+@derive(Copy)
+priv struct WordSoFar {
+    priv last: BreakClass
+    priv is_apart: bool
+    priv is_number: bool
+    priv is_dash: bool
+    priv flags: u64
+}
+
+priv fn breaks_of(text: str, span: Span) -> Vec<LineBreak> {
+    let out: Vec<LineBreak> = []
+    let word: Option<WordSoFar> = .None
+    let at = span.start
+    while at < span.end {
+        let c = text.decode_char(at)
+        let class = break_class(c.c)
+        if class == .Newline {
+            out.push(LineBreak { at: at + c.len, is_needed: true })
+            word = .None
+        } else if word is .Some(so_far) {
+            let is_held = class == .Mark && !so_far.is_apart
+            if !is_held && class != .Space && so_far.can_end(class) { out.push(LineBreak { at, is_needed: false }) }
+            word = .Some(so_far.then(class))
+        } else if class != .Space {
+            word = .Some(first_of_word(class))
+        }
+        at += c.len
+    }
+    if out.is_empty() || !out[out.len() - 1].is_needed || out[out.len() - 1].at < span.end { out.push(LineBreak { at: span.end, is_needed: true }) }
+    out
+}
+
+priv fn first_of_word(class: BreakClass) -> WordSoFar {
+    WordSoFar {
+        last: if class == .Mark { .Letter } else { class }, is_apart: false, is_number: class == .Number, is_dash: class == .Hyphen
+        flags: if class == .Flag { 1 } else { 0 }
+    }
+}
+
+priv fn WordSoFar.then(w: WordSoFar, class: BreakClass) -> WordSoFar {
+    if class == .Mark && !w.is_apart { return w }
+    if class == .Space { return WordSoFar { is_apart: true, ..w } }
+    if w.is_apart { return first_of_word(class) }
+    WordSoFar {
+        last: class, is_apart: false, is_number: class == .Number || w.is_number && class is .Comma | .Slash, is_dash: w.is_dash && class == .Hyphen
+        flags: if class == .Flag { w.flags + 1 } else { 0 }
+    }
+}
+
+priv fn WordSoFar.can_end(w: WordSoFar, next: BreakClass) -> bool {
+    let left = w.last
+    if left == .Gap { return true }
+    if next == .Gap { return false }
+    if w.is_apart {
+        return !(left == .Open || next is .Close | .Parenthesis | .End | .Slash || left is .Close | .Parenthesis && next == .Small || left == .Quote && next == .Open)
+    }
+    match (left, next) {
+        (.Glue, _) => false
+        (_, .Glue) => left is .Hyphen | .After
+        (_, .Close | .Parenthesis | .End | .Slash | .Comma | .Quote | .After | .Hyphen | .Small) => false
+        (.Open | .Quote | .Before, _) => false
+        (.Letter | .Number, .Letter | .Mark | .Number | .Prefix | .Unit | .Open) => false
+        (.Prefix | .Unit, .Letter | .Mark | .Number | .Open) | (.Prefix, .Block) | (.Block, .Unit) => false
+        (.Hyphen, .Number) => false
+        (.Hyphen, .Letter | .Mark) => !w.is_dash
+        (.Comma, .Letter | .Mark) => false
+        (.Comma | .Slash, .Number) | (.Close | .Parenthesis, .Prefix | .Unit) => !w.is_number
+        (.Parenthesis, .Letter | .Mark | .Number) => false
+        (.Flag, .Flag) => w.flags % 2 == 0
+        _ => true
+    }
+}

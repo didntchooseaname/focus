@@ -1,0 +1,228 @@
+namespace focus.md
+
+priv const BLOCK_ELEMENTS: [str; 62] = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center",
+    "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu",
+    "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+]
+
+priv fn order_name(name: str, s: [u8], from: u64, to: u64) -> Ordering {
+    let n: [u8] = name
+    for i in 0..std.num.min(n.len(), to - from) {
+        let order = n[i].cmp(s[from + i] | 0x20)
+        if !(order is .Equal) { return order }
+    }
+    n.len().cmp(to - from)
+}
+
+priv fn opens_html_block(s: [u8], at: u64) -> bool {
+    let from = if peek(s, at) == '/' { at + 1 } else { at }
+    let to = skip_alnum(s, from)
+    if to == from || to - from > 10 { return false }
+    let i = std.slice.partition_point(BLOCK_ELEMENTS) { name => order_name(name, s, from, to) is .Less }
+    if i >= BLOCK_ELEMENTS.len || !(order_name(BLOCK_ELEMENTS[i], s, from, to) is .Equal) { return false }
+    if to >= s.len() { return true }
+    match s[to] {
+        ' ' | '\t' | '\r' | '\n' | '>' => true
+        '/' => peek(s, to + 1) == '>'
+        _ => false
+    }
+}
+
+priv fn opens_html_line(s: [u8], at: u64) -> bool {
+    let tag = TagReader { from: at, at, mark: at, out: std.bytes.Bytes.new() }
+    tag.read(s, .None) && is_blank_line(s, tag.at)
+}
+
+@inline
+priv fn eq_name(s: [u8], at: u64, name: str) -> bool {
+    let n: [u8] = name
+    if s.len() < at + n.len() { return false }
+    for i in 0..n.len { if (s[at + i] | 0x20) != n[i] { return false } }
+    true
+}
+
+priv fn html_end(s: [u8], at: u64) -> Option<str> {
+    let c = peek(s, at)
+    if c == '?' { return .Some("?>") }
+    if c == '!' {
+        if s[at..].starts_with("!--") { return .Some("-->") }
+        if s[at..].starts_with("![CDATA[") { return .Some("]]>") }
+        return if std.text.is_ascii_alpha(peek(s, at + 1)) { .Some(">") } else { .None }
+    }
+    for name in ["pre", "style", "script", "textarea"] {
+        if !eq_name(s, at, name) { continue }
+        let to = at + name.len()
+        if to >= s.len() || is_space_byte(s[to]) || s[to] == '>' { return .Some("</$name>") }
+    }
+    .None
+}
+
+priv struct InlineTag { priv end: u64, priv text: Option<str> }
+
+pub struct TagReader {
+    priv from: u64
+    priv at: u64
+    priv mark: u64
+    priv out: std.bytes.Bytes
+}
+
+priv fn inline_tag(s: [u8], at: u64, tree: Tree) -> Option<InlineTag> {
+    let tag = TagReader { from: at, at, mark: at, out: std.bytes.Bytes.new() }
+    if !tag.read(s, .Some(tree)) { return .None }
+    if tag.mark == at { return .Some(InlineTag { end: tag.at, text: .None }) }
+    tag.out.push_bytes(s[tag.mark..tag.at])
+    .Some(InlineTag { end: tag.at, text: .Some(tag.out.into_str_lossy()) })
+}
+
+pub fn TagReader.read(mut r: TagReader, s: [u8], block: Option<view Tree>) -> bool {
+    let closes = peek(s, r.at + 1) == '/'
+    let name = if closes { r.at + 2 } else { r.at + 1 }
+    r.at = name
+    while r.at < s.len() && std.text.is_ascii_alpha(s[r.at]) { r.at += 1 }
+    if r.at == name { return false }
+    while r.at < s.len() && (std.text.is_ascii_alnum(s[r.at]) || s[r.at] == '-') { r.at += 1 }
+    if !closes {
+        while true {
+            let before = r.at
+            if !r.skip_space(s, block) || r.at >= s.len() { return false }
+            if s[r.at] == '/' || s[r.at] == '>' { break }
+            if r.at == before || !r.attribute(s, block) { return false }
+        }
+    }
+    r.at = skip_blank(s, r.at)
+    if !closes && peek(s, r.at) == '/' { r.at += 1 }
+    if peek(s, r.at) != '>' { return false }
+    r.at += 1
+    true
+}
+
+priv fn TagReader.next_line(mut r: TagReader, s: [u8], next: u64, block: Option<view Tree>) -> bool {
+    let .Some(tree) = block else { return false }
+    r.at = tree.after_marks(s, next)
+    if r.at > next {
+        r.out.push_bytes(s[r.mark..next])
+        r.mark = r.at
+    }
+    true
+}
+
+priv fn TagReader.skip_space(mut r: TagReader, s: [u8], block: Option<view Tree>) -> bool {
+    while r.at < s.len() && is_space_byte(s[r.at]) {
+        if eol_at(s, r.at) is .Some(next) {
+            if !r.next_line(s, next, block) { return false }
+        } else {
+            r.at += 1
+        }
+    }
+    true
+}
+
+priv fn TagReader.attribute(mut r: TagReader, s: [u8], block: Option<view Tree>) -> bool {
+    let c = s[r.at]
+    if !(std.text.is_ascii_alpha(c) || c == '_' || c == ':') { return false }
+    r.at += 1
+    while r.at < s.len() && (std.text.is_ascii_alnum(s[r.at]) || s[r.at] == '_' || s[r.at] == '.' || s[r.at] == ':' || s[r.at] == '-') { r.at += 1 }
+    let name_end = r.at
+    if !r.has_value(s, block) {
+        r.at = name_end
+        return true
+    }
+    if !r.skip_space(s, block) { return false }
+    r.at += 1
+    r.skip_space(s, block) && r.value(s, block)
+}
+
+priv fn TagReader.has_value(r: TagReader, s: [u8], block: Option<view Tree>) -> bool {
+    let at = r.at
+    while at < s.len() && is_space_byte(s[at]) {
+        if eol_at(s, at) is .Some(next) {
+            let .Some(tree) = block else { return false }
+            at = tree.after_marks(s, next)
+        } else {
+            at += 1
+        }
+    }
+    peek(s, at) == '='
+}
+
+pub fn TagReader.value(mut r: TagReader, s: [u8], block: Option<view Tree>) -> bool {
+    let quote = peek(s, r.at)
+    if quote == '"' || quote == '\'' {
+        r.at += 1
+        while r.at < s.len() {
+            if s[r.at] == quote {
+                r.at += 1
+                return true
+            }
+            if eol_at(s, r.at) is .Some(next) {
+                if !r.next_line(s, next, block) { return false }
+            } else {
+                r.at += 1
+            }
+        }
+        return false
+    }
+    let from = r.at
+    while r.at < s.len() && !ends_bare_value(s[r.at]) { r.at += 1 }
+    r.at > from
+}
+
+@inline
+priv fn ends_bare_value(b: u8) -> bool {
+    b is '\'' | '"' | ' ' | '=' | '>' | '<' | '`' | '\n' | '\r'
+}
+
+@derive(Copy)
+pub struct SeenHtml {
+    priv comment: u64 = 0
+    priv cdata: u64 = 0
+    priv declaration: u64 = 0
+    priv processing: u64 = 0
+}
+
+pub fn SeenHtml.after_bang(mut seen: SeenHtml, s: [u8], from: u64) -> Option<u64> {
+    let c = peek(s, from)
+    let at = from + 1
+    if c == '-' && at > seen.comment {
+        if peek(s, at) != '-' { return .None }
+        at -= 1
+        while at < s.len() {
+            at = std.bytes.find_byte(s, at, s.len(), '-')
+            if at >= s.len() { return .None }
+            at += 1
+            seen.comment = at
+            if peek(s, at) == '-' && peek(s, at + 1) == '>' { return .Some(at + 2) }
+        }
+        return .None
+    }
+    if c == '[' && at > seen.cdata && at <= s.len() && s[at..].starts_with("CDATA[") {
+        at = std.bytes.find_byte(s, at + 6, s.len(), ']')
+        let end = skip_byte(s, at, ']')
+        if end > at && peek(s, end) == '>' { return .Some(end + 1) }
+        seen.cdata = end
+        return .None
+    }
+    if std.text.is_ascii_alpha(c) && at > seen.declaration {
+        at = std.bytes.find_byte(s, at, s.len(), '>')
+        if at < s.len() { return .Some(at + 1) }
+        seen.declaration = at
+    }
+    .None
+}
+
+pub fn SeenHtml.after_question(mut seen: SeenHtml, s: [u8], from: u64) -> Option<u64> {
+    if from <= seen.processing { return .None }
+    let at = from
+    while at < s.len() {
+        at = std.bytes.find_byte(s, at, s.len(), '?')
+        if at >= s.len() { break }
+        at += 1
+        if peek(s, at) == '>' { return .Some(at + 1) }
+    }
+    seen.processing = at
+    .None
+}

@@ -1,0 +1,134 @@
+namespace focus.md
+
+@derive(Copy, Eq)
+pub struct CssState { priv depth: u32, priv text: CssText }
+
+@derive(Copy, Eq)
+priv enum CssText { Code, Comment }
+
+pub fn CssState.new() -> CssState { CssState { depth: 0, text: .Code } }
+
+pub fn CssState.line(mut state: CssState, line: str, from: u64, to: u64, mut out: Tones) {
+    let s: [u8] = line
+    let at = from
+    let mark = from
+    let condition = from
+    while at < to {
+        if state.text is .Comment {
+            let end = line.find_sub_in(at, to, "*/")
+            let stop = match end {
+                .Some(end) => end + 2
+                .None => to
+            }
+            if end is .Some(_) { state.text = .Code }
+            out.add(at, stop, .Comment)
+            at = stop
+            continue
+        }
+        if mark < at { mark = at }
+        while mark < to && s[mark] != '{' && s[mark] != '}' && s[mark] != ';' { mark += 1 }
+        if s[at] == '@' { condition = mark }
+        let selects = at >= condition && if mark == to { state.depth == 0 } else { s[mark] == '{' }
+        at = state.part(line, at, to, if selects { .Selector } else { .Value }, mut out)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CssPlace { Selector, Value }
+
+priv fn CssState.part(mut state: CssState, line: str, at: u64, to: u64, place: CssPlace, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let b = s[at]
+    let next = if at + 1 < to { s[at + 1] } else { 0 }
+    if b == '/' && next == '*' {
+        out.add(at, at + 2, .Comment)
+        state.text = .Comment
+        return at + 2
+    }
+    if b == '/' && next == '/' && !follows(s, at, ':') {
+        out.add(at, to, .Comment)
+        return to
+    }
+    match b {
+        '"' | '\'' => {
+            let end = std.num.min(std.bytes.find_byte(s, at + 1, to, b) + 1, to)
+            out.add(at, end, .String)
+            end
+        }
+        '{' | '}' => {
+            out.add(at, at + 1, .Punctuation)
+            state.depth = if b == '{' { state.depth.saturating_add(1) } else { state.depth.saturating_sub(1) }
+            at + 1
+        }
+        ';' | ',' | '(' | ')' | '[' | ']' => {
+            out.add(at, at + 1, .Punctuation)
+            at + 1
+        }
+        '>' | '+' | '~' | '*' | '=' | '/' => {
+            out.add(at, at + 1, .Operator)
+            at + 1
+        }
+        '@' | '!' => {
+            let end = css_name_end(s, at + 1, to)
+            out.add(at, end, .Keyword)
+            end
+        }
+        '$' => {
+            let end = css_name_end(s, at + 1, to)
+            out.add(at, end, .Variable)
+            end
+        }
+        '#' | '.' | ':' if place is .Selector => {
+            let end = css_name_end(s, skip_byte(s, at, b), to)
+            out.add(at, std.num.min(end, to), .Type)
+            std.num.min(std.num.max(end, at + 1), to)
+        }
+        ':' => {
+            out.add(at, at + 1, .Punctuation)
+            at + 1
+        }
+        '#' => {
+            let end = css_name_end(s, at + 1, to)
+            out.add(at, end, .Number)
+            end
+        }
+        _ => css_word(line, at, to, place, mut out)
+    }
+}
+
+priv fn css_name_end(s: [u8], at: u64, to: u64) -> u64 {
+    let end = at
+    while end < to && (is_code_word(s[end]) || s[end] == '-') { end += 1 }
+    end
+}
+
+priv fn css_word(line: str, at: u64, to: u64, place: CssPlace, mut out: Tones) -> u64 {
+    let s: [u8] = line
+    let b = s[at]
+    let next = if at + 1 < to { s[at + 1] } else { 0 }
+    if std.text.is_ascii_digit(b) || (b == '-' || b == '.') && (std.text.is_ascii_digit(next) || next == '.') {
+        let end = at + 1
+        while end < to && (std.text.is_ascii_alnum(s[end]) || s[end] == '.' || s[end] == '%') { end += 1 }
+        out.add(at, end, .Number)
+        return end
+    }
+    let end = css_name_end(s, at, to)
+    if end == at { return at + 1 }
+    let after = peek(s, skip_blank(s, end))
+    if line.matches_at(at, "--") {
+        out.add(at, end, .Variable)
+    } else if place is .Selector {
+        out.add(at, end, .Tag)
+    } else if after == ':' {
+        out.add(at, end, .Property)
+    } else if after == '(' {
+        out.add(at, end, .Function)
+        if is_same_word(b"url", s[at..end], .Same) && peek(s, end) == '(' && peek(s, end + 1) != '"' && peek(s, end + 1) != '\'' && end < to {
+            let close = std.bytes.find_byte(s, end, to, ')')
+            out.add(end, end + 1, .Punctuation)
+            out.add(end + 1, close, .String)
+            return close
+        }
+    }
+    end
+}

@@ -1,0 +1,112 @@
+namespace focus.tex
+
+@derive(Copy, Eq, Show)
+pub enum Place { Over, Under, Along }
+
+@derive(Copy, Eq, Show)
+pub struct Arrow { pub place: Place, pub sign: u32 }
+
+pub fn arrow_of(color: math.tex.Color) -> Option<Arrow> {
+    if color.a != 0 { return .None }
+    let place: Place = match color.r { OVER => .Over, UNDER => .Under, ALONG => .Along, _ => return .None }
+    .Some(Arrow { place, sign: sign_in(color) })
+}
+
+priv const OVER: u8 = 1
+priv const UNDER: u8 = 2
+priv const ALONG: u8 = 3
+priv const SIZED: u8 = 4
+priv const KIND: u8 = 5
+priv const FENCE: u8 = 6
+
+priv const AT_THE_SIDE: u8 = 1
+priv const LARGE: u8 = 2
+
+priv fn sign_in(color: math.tex.Color) -> u32 { color.g.to_u32() << 8 | color.b.to_u32() }
+
+priv fn mark(family: u8, high: u8, low: u8) -> str {
+    let out = "\\textcolor{#"
+    std.enc.push_hex(mut out, [family, high, low, 0], 4)
+    out.push("}{")
+    out
+}
+
+priv fn mark_of_sign(family: u8, sign: u32) -> str { mark(family, (sign >> 8 & 0xFF).to_u8(), (sign & 0xFF).to_u8()) }
+
+priv const KINDS: [math.tex.AtomKind; 8] = [.Ord, .Op, .Bin, .Rel, .Open, .Close, .Punct, .Inner]
+
+priv fn number_of_kind(kind: math.tex.AtomKind) -> u8 {
+    for i in 0..KINDS.len() { if KINDS[i] == kind { return i.to_u8() } }
+    0
+}
+
+priv fn mark_of_kind(kind: math.tex.AtomKind, how: u8 = 0) -> str { mark(KIND, how, number_of_kind(kind)) }
+
+priv const FENCES: [(str, u32); 18] = [
+    ("uparrow", 0x2191), ("downarrow", 0x2193), ("updownarrow", 0x2195), ("Uparrow", 0x21D1), ("Downarrow", 0x21D3), ("Updownarrow", 0x21D5)
+    ("lgroup", 0x27EE), ("rgroup", 0x27EF), ("lmoustache", 0x23B0), ("rmoustache", 0x23B1), ("ulcorner", 0x231C), ("urcorner", 0x231D)
+    ("llcorner", 0x231E), ("lrcorner", 0x231F), ("llbracket", 0x27E6), ("rrbracket", 0x27E7), ("lt", 0x27E8), ("gt", 0x27E9)
+]
+
+priv fn fence_named(name: view str) -> Option<u64> {
+    for i in 0..FENCES.len() { if FENCES[i].0 == name { return .Some(i) } }
+    .None
+}
+
+priv fn settle_marks(mut doc: math.tex.MathDoc) {
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i] is .Scripts { base, sub, sup, .. } && limits_on(doc, base) is .Some(limits) { doc.nodes[i] = .Scripts { base, sub, sup, limits } }
+    }
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i] is .Color { color, body } && color.a == 0 { settle(mut doc, i, color, body) }
+    }
+}
+
+priv fn limits_on(doc: math.tex.MathDoc, base: math.tex.NodeId) -> Option<math.tex.LimitMode> {
+    let .Color { color, .. } = doc.nodes[base.raw.to_u64()] else { return .None }
+    if color.a != 0 { return .None }
+    match color.r {
+        OVER | UNDER if is_bracket(sign_in(color)) => .Some(.Limits)
+        KIND if color.b == number_of_kind(.Op) => .Some(if color.g == AT_THE_SIDE { .NoLimits } else { .Auto })
+        _ => .None
+    }
+}
+
+priv fn is_bracket(sign: u32) -> bool { sign >= 0x23B4 && sign <= 0x23B5 || sign >= 0x23DC && sign <= 0x23E1 }
+
+priv fn settle(mut doc: math.tex.MathDoc, i: u64, color: math.tex.Color, body: math.tex.NodeId) {
+    let inner = body.raw.to_u64()
+    match color.r {
+        ALONG => if doc.nodes[inner] is .Group { items, .. } { doc.nodes[inner] = .Group { items, kind: .Rel } }
+        SIZED => if only_in(doc, body) is .Some(one) && doc.nodes[one.raw.to_u64()] is .SizedDelimiter { size, kind, .. } {
+            doc.nodes[i] = .SizedDelimiter { codepoint: sign_in(color), size, kind }
+        }
+        FENCE => if only_in(doc, body) is .Some(one) && doc.nodes[one.raw.to_u64()] is .Delimited { left, right, body: held } {
+            let fence = math.tex.Node.Delimited { left: fence_or(color.g, left), right: fence_or(color.b, right), body: held }
+            doc.nodes[one.raw.to_u64()] = fence
+            if doc.nodes[inner] is .Group { items, .. } { doc.nodes[i] = .Group { items, kind: .Inner } }
+        }
+        KIND => settle_kind(mut doc, i, color, body)
+        _ => {}
+    }
+}
+
+priv fn fence_or(number: u8, own: u32) -> u32 { if number > 0 && number.to_u64() <= FENCES.len() { FENCES[number.to_u64() - 1].1 } else { own } }
+
+priv fn settle_kind(mut doc: math.tex.MathDoc, i: u64, color: math.tex.Color, body: math.tex.NodeId) {
+    if color.b.to_u64() >= KINDS.len() { return }
+    let kind = KINDS[color.b.to_u64()]
+    match doc.nodes[body.raw.to_u64()] {
+        .Glyph { codepoint, .. } => doc.nodes[i] = .Glyph { codepoint, kind, is_big_op: color.g == LARGE, limits: .NoLimits }
+        .Group { items, .. } => doc.nodes[i] = .Group { items, kind }
+        _ => {}
+    }
+}
+
+priv fn only_in(doc: math.tex.MathDoc, id: math.tex.NodeId) -> Option<math.tex.NodeId> {
+    match doc.nodes[id.raw.to_u64()] {
+        .Group { items, .. } if items.len == 1 => .Some(doc.children[items.start.to_u64()])
+        .SizedDelimiter { .. } | .Delimited { .. } => .Some(id)
+        _ => .None
+    }
+}

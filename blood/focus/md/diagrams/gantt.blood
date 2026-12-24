@@ -1,0 +1,283 @@
+namespace focus.md
+
+pub struct Gantt {
+    priv title: Named
+    priv sections: Vec<Named>
+    priv tasks: Vec<Task>
+    priv axis: str
+    priv is_dated: bool
+}
+
+pub struct Task {
+    priv name: Named
+    priv key: str
+    priv section: u64
+    priv look: TaskLook
+    priv start: i64
+    priv end: i64
+}
+
+@derive(Copy)
+pub struct TaskLook { priv is_done: bool = false, priv is_active: bool = false, priv is_vital: bool = false, priv is_point: bool = false }
+
+pub struct Tick { priv at: i64, priv words: str }
+
+@derive(Copy)
+pub struct PlanRoom { priv left: f32, priv wide: f32, priv first: i64, priv last: i64 }
+
+priv const QUIET_WORDS: [str; 8] = ["tickInterval", "todayMarker", "topAxis", "includes", "weekday", "displayMode", "click", "%%"]
+
+priv const TICKS: [i64; 13] = [1000, 10_000, 60_000, 600_000, 1_800_000, 3_600_000, 10_800_000, 21_600_000, 43_200_000, 86_400_000, 172_800_000, 604_800_000, 1_209_600_000]
+
+priv const MONTH_TICKS: [i64; 10] = [1, 3, 6, 12, 60, 120, 600, 1200, 6000, 12_000]
+
+priv const TICKS_MOST: u64 = 12
+
+priv const BAR: f32 = 24.0
+
+priv const BAR_GAP: f32 = 8.0
+
+priv const BESIDE: f32 = 8.0
+
+priv const SATURDAY: u64 = 5
+
+priv const FRIDAY: u64 = 4
+
+priv fn read_gantt(u: Unlinked, rows: Rows, limits: mermaid.Limits) -> Gantt fails { mermaid.Error } {
+    let (title, form, axis) = (rows.title.clone(), "YYYY-MM-DD", "")
+    let off = DaysOff { weekdays: [false; 7], days: [], steps: 0 }
+    let weekend = if rows.all.any({ row => after_word(row.words, "weekend") == .Some("friday") }) { FRIDAY } else { SATURDAY }
+    let is_whole_end = false
+    let sections: Vec<Named> = []
+    let tasks: Vec<Task> = []
+    let said: Vec<SaidTask> = []
+    let most = limits.max_nodes.to_u64()
+    for row in rows.all {
+        let words: view str = row.words
+        if after_word(words, "title") is .Some(rest) {
+            title = rest.to_owned()
+            continue
+        }
+        if after_word(words, "dateFormat") is .Some(rest) {
+            if rest.len() > LONGEST_FORM { fail wrong_row(row, "the form of the dates is too long") }
+            form = rest.to_owned()
+            continue
+        }
+        if after_word(words, "axisFormat") is .Some(rest) {
+            if rest.len() > LONGEST_FORM { fail wrong_row(row, "the form of the dates is too long") }
+            axis = rest.to_owned()
+            continue
+        }
+        if after_word(words, "section") is .Some(rest) {
+            if sections.len() >= most { fail too_many(.Subgraphs, most, row) }
+            sections.push(u.name(rest)?)
+            continue
+        }
+        if after_word(words, "excludes") is .Some(rest) {
+            take_days_off(mut off, rest, form, weekend)
+            continue
+        }
+        if words == "inclusiveEndDates" {
+            is_whole_end = true
+            continue
+        }
+        if after_word(words, "weekend") is .Some(_) { continue }
+        if QUIET_WORDS.any({ word => after_word(words, word) is .Some(_) }) { continue }
+        if tasks.len() >= most { fail too_many(.Nodes, most, row) }
+        let (task, dates) = read_task(u, row, sections.len())?
+        tasks.push(move task)
+        said.push(move dates)
+    }
+    if tasks.is_empty() { fail wrong_start(rows, "no nodes: a plan has at least one task") }
+    let is_dated = set_times(mut tasks, mut said, form, mut off, is_whole_end)?
+    for i in 0..tasks.len() {
+        let clicked = u.clicked(tasks[i].key)
+        if !tasks[i].key.is_empty() && !clicked.target.is_empty() { tasks[i].name.lead = move clicked }
+    }
+    Gantt { title: u.name(title)?, sections: move sections, tasks: move tasks, axis: move axis, is_dated }
+}
+
+priv fn read_task(u: Unlinked, row: ChartRow, section: u64) -> (Task, SaidTask) fails { mermaid.Error } {
+    let words: view str = row.words
+    let colon = words.find_byte_in(0, words.len(), ':')
+    if colon == words.len() { fail wrong_row(row, "a task is name : start, length") }
+    let look = TaskLook {}
+    let parts: Vec<str> = []
+    let told: view str = words[colon + 1..]
+    for part in told.to_owned().split(",") {
+        let own = part.trim()
+        match own {
+            "done" => look.is_done = true
+            "active" => look.is_active = true
+            "crit" => look.is_vital = true
+            "milestone" | "vert" => look.is_point = true
+            "" => ()
+            _ => parts.push(own)
+        }
+    }
+    let count = parts.len()
+    if count == 0 || count > 3 { fail wrong_row(row, "a task is name : start, length") }
+    let start = if count > 1 { parts[count - 2].clone() } else { "" }
+    let key = if count > 2 { parts[0].clone() } else { "" }
+    let task = Task { name: u.name(words[..colon])?, key, section, look, start: 0, end: 0 }
+    let own = ChartRow { number: row.number, indent: row.indent, words: row.words.clone() }
+    (move task, SaidTask { row: move own, start: move start, end: parts[count - 1].clone() })
+}
+
+pub fn Gantt.span(g: Gantt) -> (i64, i64) {
+    let (first, last) = (g.tasks[0].start, g.tasks[0].end)
+    for one in g.tasks {
+        first = std.num.min(first, one.start)
+        last = std.num.max(last, one.end)
+    }
+    (first, std.num.max(last, first + 1000))
+}
+
+pub fn Gantt.ticks(g: Gantt, most: u64) -> Vec<Tick> {
+    let (first, last) = g.span()
+    let out: Vec<Tick> = []
+    let (long, room) = (last - first, most.to_i64())
+    for step in TICKS {
+        if long / step >= room || step < DAY && long > 2 * DAY { continue }
+        let shift = if step >= 7 * DAY { 4 * DAY } else { 0 }
+        let at = if g.is_dated { floor_div(first - shift + step - 1, step) * step + shift } else { first }
+        while at <= last {
+            out.push(Tick { at, words: g.tick_words(at - first, at, step) })
+            at += step
+        }
+        return out
+    }
+    for months in MONTH_TICKS {
+        if long / (months * 28 * DAY) >= room { continue }
+        let day = std.time.civil_from_days(day_of(first))
+        let at = floor_div(day.year.to_i64() * 12 + day.month.to_i64() - 1 + months - 1, months) * months
+        while civil_day(floor_div(at, 12), at - floor_div(at, 12) * 12 + 1, 1) is .Some(number) {
+            let time = number * DAY
+            if time > last { return out }
+            if time >= first { out.push(Tick { at: time, words: g.tick_words(time - first, time, months * 30 * DAY) }) }
+            at += months
+        }
+        return out
+    }
+    out
+}
+
+pub fn Gantt.tick_words(g: Gantt, since: i64, at: i64, step: i64) -> str {
+    if !g.is_dated {
+        if step < 60_000 { return "${since / 1000} s" }
+        if step < 3_600_000 { return "${since / 60_000} min" }
+        return if step < DAY { "${since / 3_600_000} h" } else { "${since / DAY} d" }
+    }
+    time_shown(at, if g.axis.is_empty() { axis_form(step, g.span().1 - g.span().0) } else { g.axis.clone() })
+}
+
+priv fn axis_form(step: i64, long: i64) -> str {
+    if step < 60_000 { return "%H:%M:%S" }
+    if step < DAY { return if long > DAY { "%m-%d %H:%M" } else { "%H:%M" } }
+    if step < 28 * DAY { return "%Y-%m-%d" }
+    if step < 360 * DAY { "%Y-%m" } else { "%Y" }
+}
+
+pub fn Gantt.texts(g: Gantt, style: mermaid.Style) -> Vec<SketchText> {
+    let out = [SketchText { text: g.title.text.clone(), font: title_font(style) }]
+    for one in g.sections { out.push(SketchText { text: one.text.clone(), font: strong_font(style) }) }
+    for one in g.tasks { out.push(SketchText { text: one.name.text.clone(), font: small_font(style) }) }
+    for most in 1..=TICKS_MOST { for tick in g.ticks(most) { out.push(SketchText { text: tick.words.clone(), font: small_font(style) }) } }
+    out
+}
+
+pub fn PlanRoom.place(r: PlanRoom, time: i64) -> f32 { r.left + ((time - r.first).to_f64() / (r.last - r.first).to_f64()).to_f32() * r.wide }
+
+priv fn ticks_that_fit<M: mermaid.TextMeasure>(g: Gantt, m: M, font: mermaid.FontSpec, wide: f32) -> Vec<Tick> {
+    for less in 0..TICKS_MOST {
+        let ticks = g.ticks(TICKS_MOST - less)
+        let room = wide / std.f32.max(ticks.len().to_f32(), 1.0)
+        if ticks.all({ tick => m.measure_line(tick.words, font).w + 12.0 <= room }) { return ticks }
+    }
+    g.ticks(1)
+}
+
+pub fn Gantt.lay<M: mermaid.TextMeasure>(g: Gantt, style: mermaid.Style, m: M) -> Drawing fails { mermaid.Error } {
+    let b = new_board(style)
+    let whole = (if style.max_width > 0.0 { std.f32.max(style.max_width, 320.0) } else { 800.0 }) - 2.0 * style.padding
+    let top = b.head(g.title, m, whole)
+    let names = [cut_words(m, one.text, strong_font(style), whole * 0.25) for one in g.sections]
+    let side: f32 = 0.0
+    for one in names { if one.w > 0.0 { side = std.f32.max(side, one.w + 14.0) } }
+    let (first, last) = g.span()
+    let room = PlanRoom { left: style.padding + side, wide: whole - side, first, last }
+    let (y, i) = (top, 0u64)
+    let taken: Vec<mermaid.Rect> = []
+    while i < g.tasks.len() {
+        let (section, from) = (g.tasks[i].section, y)
+        while i < g.tasks.len() && g.tasks[i].section == section {
+            y = b.task(g.tasks[i], m, room, y, mut taken)
+            i += 1
+        }
+        if section > 0 {
+            let own: view Wording = names[section - 1]
+            y = std.f32.max(y, from + own.h() + BAR_GAP)
+            let at = mermaid.Rect { x: style.padding, y: from, w: whole, h: y - from }
+            b.box(at, BoxLook { fill: style.cluster_fill, radius: 4.0, layer: 0 })
+            b.write(own, at.x + 7.0, from + (at.h - own.h()) / 2.0, std.f32.max(side - 14.0, 0.0), .Left, style.text)
+            b.link(g.sections[section - 1].lead, mermaid.Rect { x: at.x, y: from, w: side, h: at.h })
+        }
+        y += 6.0
+    }
+    b.days(ticks_that_fit(g, m, small_font(style), room.wide), m, room, (top, y), taken)
+    b.done(g.title.text)?
+}
+
+pub fn Board.days<M: mermaid.TextMeasure>(mut b: Board, ticks: Vec<Tick>, m: M, room: PlanRoom, span: (f32, f32), taken: Vec<mermaid.Rect>) {
+    let (top, bottom) = span
+    let style = b.style.clone()
+    let free = style.padding
+    for tick in ticks {
+        let x = room.place(tick.at)
+        for (from, to) in parts_outside(mermaid.Pt { x, y: top }, mermaid.Pt { x, y: bottom }, taken) { b.line(from, to, Pen { color: style.surface_border, width: 1.0, layer: 0 }) }
+        let own = cut_words(m, tick.words, small_font(style), 400.0)
+        let at = std.f32.max(std.f32.min(x - own.w / 2.0, room.left + room.wide - own.w), style.padding)
+        if at < free { continue }
+        free = at + own.w + BESIDE
+        b.write(own, at, bottom + 4.0, own.w, .Center, style.muted)
+    }
+}
+
+priv fn fill_of(look: TaskLook, style: mermaid.Style) -> color.Rgba {
+    if look.is_done { return style.surface }
+    color_between(style.node_fill, style.text, if look.is_active { 0.45 } else { 0.16 })
+}
+
+pub fn Board.task<M: mermaid.TextMeasure>(mut b: Board, task: Task, m: M, room: PlanRoom, top: f32, mut taken: Vec<mermaid.Rect>) -> f32 {
+    let style = b.style.clone()
+    let look = task.look
+    let words = task.name.text.replace("\n", " ")
+    let (from, to, right) = (room.place(task.start), room.place(task.end), room.left + room.wide)
+    let half = BAR / 2.0 - 2.0
+    let middle = std.f32.clamp((from + to) / 2.0, room.left + half, right - half)
+    let begin = if look.is_point { middle - half } else { std.f32.min(from, right - 3.0) }
+    let end = if look.is_point { middle + half } else { std.f32.max(to, begin + 3.0) }
+    let own = cut_words(m, words, small_font(style), room.wide)
+    let is_line = own.lines.len() == 1
+    let is_inside = is_line && !look.is_point && own.w + 12.0 <= end - begin
+    let is_after = is_line && end + BESIDE + own.w <= right
+    let is_before = is_line && begin - BESIDE - own.w >= room.left
+    let is_over = !is_inside && !is_after && !is_before
+    let y = top + BAR_GAP / 2.0 + if is_over { own.h() + 2.0 } else { 0.0 }
+    let bar = mermaid.Rect { x: begin, y, w: end - begin, h: BAR }
+    let fill = fill_of(look, style)
+    let line = if look.is_vital { style.text } else { style.node_border }
+    if look.is_point {
+        b.reach(bar)
+        let center = y + BAR / 2.0
+        b.fan([mermaid.Pt { x: middle, y: center - half }, mermaid.Pt { x: middle + half, y: center }, mermaid.Pt { x: middle, y: center + half }, mermaid.Pt { x: middle - half, y: center }], style.text, 2)
+    } else { b.box(bar, BoxLook { fill, line: .Some(line), radius: 4.0, width: if look.is_vital { 2.25 } else { 1.0 } }) }
+    let ink = if is_inside { ink_on(fill, style) } else { style.text }
+    let x = if is_inside { begin + (end - begin - own.w) / 2.0 } else if is_after { end + BESIDE } else if is_before { begin - BESIDE - own.w } else { std.f32.clamp(begin, room.left, std.f32.max(right - own.w, room.left)) }
+    let line_y = if is_over { top + BAR_GAP / 2.0 } else { y + (BAR - own.h()) / 2.0 }
+    b.write(own, x, line_y, own.w, .Left, if look.is_done && is_inside { style.muted } else { ink })
+    taken.push(bar)
+    taken.push(mermaid.Rect { x, y: line_y, w: own.w, h: own.h() })
+    b.link(task.name.lead, rect_around(bar, mermaid.Rect { x, y: line_y, w: own.w, h: own.h() }))
+    y + BAR + BAR_GAP / 2.0
+}
