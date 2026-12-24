@@ -26,7 +26,7 @@ fetch() {
     local file=${3:-$parts/$(basename "$1")}
     if [ -z "${3:-}" ] && ! { [ -f "$file" ] && has_sum "$file" "$2"; }; then
         rm -f "$file"
-        curl --fail --silent --show-error --location --output "$file.part" "$1" || { rm -f "$file.part"; return 1; }
+        curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output "$file.part" "$1" || { rm -f "$file.part"; return 1; }
         has_sum "$file.part" "$2" || { rm -f "$file.part"; echo "$1 is not the file that was chosen" >&2; return 1; }
         mv "$file.part" "$file"
     fi
