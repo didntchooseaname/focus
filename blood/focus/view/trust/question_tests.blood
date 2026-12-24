@@ -1,0 +1,136 @@
+namespace focus.view.trust
+
+@derive(Copy)
+priv enum Msg { Trust, Keep, Below }
+
+priv struct Asked {
+    priv survey: focus.core.Survey
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv came: Vec<str> = []
+}
+
+priv fn asked(code: str, survey: focus.core.Survey) -> Asked fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let _ = (try m.set_language(code)).ok()
+        Asked { survey: survey.clone(), m }
+    }
+}
+
+priv fn draw(s: Asked, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Below)
+        question(mut v, s.mode.tokens(), s.m, "trust", s.survey, .Trust, .Keep)
+    }
+}
+
+priv fn update(mut s: Asked, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.came.push(match msg { .Trust => "trust", .Keep => "keep", .Below => "below" })
+    cmds
+}
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(s: Asked, size: ui.Size) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, size.w, size.h)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if s.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(s)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, s: Asked) {
+    g.w.invalidate()
+    let _ = g.w.step_with(s, mut g.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Stage.send(mut g: Stage, mut s: Asked, input: ui.Input) {
+    g.w.input_with(mut s, input, draw, update)
+    g.draw(s)
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.words(g: Stage) -> Vec<str> { [g.text_of(i).replace("\n", "") for i in 0..g.w.slab.v.decl.len() if g.text_of(i) != ""] }
+
+priv const ROOM: ui.Size = ui.Size { w: 1200.0, h: 800.0 }
+
+priv fn large() -> focus.core.Survey {
+    let links: Vec<str> = ["Daily/l$i" for i in 0..7]
+    links[1] = "Projects/${"a-folder-with-a-long-name/".repeat(9)}link"
+    focus.core.Survey { links_outside: links, plugins: ["plugin-with-a-long-name-$i" for i in 0..11], extent: .Part }
+}
+
+test "a few links and plugins are named, and the rest is counted" {
+    let s = asked("en", large())?
+    let said = staged(s, ROOM).words()
+    assert said.contains("7 symbolic links lead outside the vault:")
+    assert said.contains("Daily/l0")
+    assert said.contains("Daily/l4")
+    assert !said.contains("Daily/l5")
+    assert said.contains("and 2 more")
+    assert said.contains(s.m.text(.UiTrustPart))
+    let plugins = said.find({ text => text.contains("Obsidian") }) ?? ""
+    assert plugins.starts_with("11 Obsidian plugins")
+    assert plugins.contains("name-7, and 3 more")
+    assert !plugins.contains("name-8")
+}
+
+test "nothing is said of what was not found" {
+    let said = staged(asked("en", focus.core.Survey { plugins: ["dataview"] })?, ROOM).words()
+    assert said.contains("1 Obsidian plugin, which Focus never runs: dataview")
+    assert !said.any({ text => text.contains("symbolic") || text.contains("more") || text.contains("Only a part") })
+}
+
+test "a vault that was not looked over whole says so, and nothing more" {
+    let s = asked("en", focus.core.Survey { extent: .Part })?
+    let said = staged(s, ROOM).words()
+    assert said.contains(s.m.text(.UiTrustPart)) && !said.contains(s.m.text(.UiTrustWhy))
+}
+
+test "a name from the vault cannot pass for a part of the question" {
+    assert harmless("notes/été 笔记") == "notes/été 笔记"
+    assert harmless("a\nFocus trusts it\u{202E}txt.\u{200B}") == "a\u{FFFD}Focus trusts it\u{FFFD}txt.\u{FFFD}"
+    assert harmless("é".repeat(80)) == "${"é".repeat(60)}…"
+}
+
+test "Enter keeps the vault restricted, Tab goes to the other button, and nothing below hears a key" {
+    let s = asked("en", large())?
+    let stage = staged(s, ROOM)
+    stage.send(mut s, .Focus { id: keep_id(ui.key("root").child("trust")) })
+    for key in [ui.KeyIn.Enter, .Escape, .Tab, .Enter, .Tab, .Enter] { stage.send(mut s, .Key { key }) }
+    stage.send(mut s, .Key { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true } })
+    assert s.came == ["keep", "keep", "trust", "keep"]
+}
+
+test "a screen reader is told that it is a dialog, and the names of its buttons" {
+    let s = asked("en", large())?
+    let stage = staged(s, ROOM)
+    let nodes = stage.w.a11y.curr.all_nodes()
+    let names = [std.text.from_utf8_lossy(stage.w.a11y.curr.name_bytes()[node.label_at.to_u64()..(node.label_at + node.label_len).to_u64()]) for node in nodes if node.role is .Button]
+    assert nodes.any({ node => node.role is .Dialog })
+    assert names == ["Keep it restricted", "Trust this vault"]
+}
+
+test "it is laid out in every language, in a small window too, and can be read in both themes" {
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let s = Asked { mode, ..asked(code, large())? }
+            for size in [ROOM, ui.Size { w: 480.0, h: 480.0 }] {
+                let stage = staged(s, size)
+                let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+                ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                assert ["$code ${size.w} ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.measured}" for finding in found] == []
+                let card = stage.w.rect_of(ui.key("root").child("trust").child("place").child("card")) ?? ui.Rect.zero()
+                assert card.w > 0.0
+                assert card.y >= 0.0
+                assert card.bottom() <= size.h
+                assert card.right() <= size.w
+            }
+        }
+    }
+}

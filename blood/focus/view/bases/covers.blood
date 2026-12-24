@@ -1,0 +1,225 @@
+namespace focus.view.bases
+
+pub struct CoverPlace {
+    pub root: str
+    pub remote: bool
+    pub scale: f32
+    pub seat: u32
+    pub window: u64
+}
+
+@derive(Eq, Show)
+pub enum CoverWish {
+    Measure(focus.pictures.Source)
+    Want(focus.pictures.Want)
+    Keep(Vec<focus.pictures.Source>)
+}
+
+pub fn CoverWish.grant(wish: CoverWish, g: focus.pictures.Gallery, seat: u32) {
+    match wish {
+        .Measure(source) => g.measure(source, seat)
+        .Want(want) => g.want(want)
+        .Keep(sources) => g.keep(sources, seat)
+    }
+}
+
+priv struct Covers {
+    priv seat: u32 = 0
+    priv scale: f32 = 1.0
+    priv all: Vec<Print> = []
+    priv kept: Vec<focus.pictures.Source> = []
+    priv turn: u64 = 0
+}
+
+priv struct Print {
+    priv source: focus.pictures.Source
+    priv modified: Option<std.time.Timestamp>
+    priv size: Option<(u32, u32)> = .None
+    priv is_measured: bool = false
+    priv asked: Option<(u32, u32)> = .None
+    priv shot: Option<Shot> = .None
+    priv is_refused: bool = false
+    priv seen: u64 = 0
+}
+
+priv struct Shot {
+    priv parts: Vec<focus.view.picture.Part>
+    priv w: u32
+    priv h: u32
+    priv asked: (u32, u32)
+}
+
+priv const SPARE: u64 = 48
+priv const LONGEST: u32 = 4096
+
+pub fn Panel.tend_covers(mut p: Panel, place: CoverPlace) -> Vec<CoverWish> needs { ui.WindowHost } {
+    let covers = covers_near(p)
+    let look = shown_look(p)
+    let box = (pixels(card_room(p), place.scale), pixels(picture_height(p, card_room(p)), place.scale))
+    p.covers.seat = place.seat
+    p.covers.scale = place.scale
+    p.covers.turn += 1
+    let (near, asks): (Vec<focus.pictures.Source>, Vec<CoverWish>) = ([], [])
+    for cover in covers {
+        let .Some((source, modified)) = source_of(cover, place) else { continue }
+        if near.contains(source) { continue }
+        let at = entry_of(mut p.covers, source, modified)
+        p.covers.all[at].seen = p.covers.turn
+        near.push(source)
+        if want_of(mut p.covers.all[at], look.fit, box, place.seat) is .Some(ask) { asks.push(ask) }
+    }
+    drop_spare(mut p.covers, place.window)
+    if near == p.covers.kept { return asks }
+    for print in mut p.covers.all { if print.seen != p.covers.turn { forget(mut print) } }
+    p.covers.kept = near.clone()
+    let wishes: Vec<CoverWish> = [.Keep(near)]
+    for ask in move asks { wishes.push(ask) }
+    wishes
+}
+
+pub fn Panel.take_cover(mut p: Panel, news: focus.pictures.News, window: u64) -> bool needs { ui.WindowHost } {
+    match news {
+        .Size { source, w, h, seat } => {
+            let at = known_at(p.covers, source, seat) ?? return false
+            if p.covers.all[at].size == .Some((w, h)) { return false }
+            p.covers.all[at].size = .Some((w, h))
+        }
+        .Pixels { source, w, h, rgba, seat, .. } => {
+            let at = known_at(p.covers, source, seat) ?? return false
+            let asked = p.covers.all[at].asked ?? return false
+            drop_shot(mut p.covers.all[at], window)
+            p.covers.all[at].shot = .Some(Shot { parts: focus.view.picture.upload_parts(window, w, h, rgba), w, h, asked })
+        }
+        .Refused { source, seat, .. } => {
+            let at = known_at(p.covers, source, seat) ?? return false
+            drop_shot(mut p.covers.all[at], window)
+            p.covers.all[at].is_refused = true
+        }
+        .Copied { .. } => return false
+    }
+    true
+}
+
+pub fn Panel.has_covers(p: Panel) -> bool { !p.covers.all.is_empty() || !p.covers.kept.is_empty() }
+
+pub fn Panel.rest_covers(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    for print in mut p.covers.all { drop_shot(mut print, window) }
+    p.covers.all = []
+    p.covers.kept = []
+}
+
+priv fn covers_near(p: Panel) -> Vec<focus.bases.Cover> {
+    let .Some(table) = p.table else { return [] }
+    if !is_cards(p) || shown_look(p).image is .None { return [] }
+    let (first, end) = p.list.drawn()
+    let out: Vec<focus.bases.Cover> = []
+    for at in first..std.num.min(end, p.lines.len()) {
+        let .Cards { group, from, to } = p.lines[at] else { continue }
+        for i in from..to { out.push(table.rows[table.groups[group].rows[i]].cover.clone()) }
+    }
+    out
+}
+
+priv fn source_of(cover: focus.bases.Cover, place: CoverPlace) -> Option<(focus.pictures.Source, Option<std.time.Timestamp>)> {
+    match cover {
+        .File { path, modified } if focus.pictures.is_picture(path) => .Some((.File { root: place.root.clone(), path: path.clone() }, .Some(modified)))
+        .Address(address) if place.remote => .Some((.Address(address.clone()), .None))
+        _ => .None
+    }
+}
+
+priv fn entry_of(mut c: Covers, source: focus.pictures.Source, modified: Option<std.time.Timestamp>) -> u64 {
+    if c.all.find_index({ one => one.source == source }) is .Some(at) {
+        if c.all[at].modified != modified {
+            c.all[at].modified = modified
+            c.all[at].size = .None
+            c.all[at].is_refused = false
+            forget(mut c.all[at])
+            if std.mem.take(mut c.all[at].shot) is .Some(shot) { c.all[at].shot = .Some(Shot { asked: (0, 0), ..shot }) }
+        }
+        return at
+    }
+    c.all.push(Print { source: source.clone(), modified })
+    c.all.len() - 1
+}
+
+priv fn known_at(c: Covers, source: focus.pictures.Source, seat: u32) -> Option<u64> { if seat == c.seat { c.all.find_index { one => one.source == source } } else { .None } }
+
+priv fn forget(mut print: Print) {
+    print.is_measured = print.size is .Some(_)
+    print.asked = .None
+}
+
+priv fn want_of(mut print: Print, fit: focus.bases.ImageFit, box: (u32, u32), seat: u32) -> Option<CoverWish> {
+    if print.is_refused { return .None }
+    let asked = match (fit, print.size) {
+        (.Contain, _) => box
+        (.Cover, .Some((w, h))) => if w.to_u64() * box.1.to_u64() > h.to_u64() * box.0.to_u64() { (LONGEST, box.1) } else { (box.0, LONGEST) }
+        (.Cover, .None) => {
+            if print.is_measured { return .None }
+            print.is_measured = true
+            return .Some(.Measure(print.source.clone()))
+        }
+    }
+    if print.asked == .Some(asked) || print.shot is .Some(shot) && shot.asked == asked { return .None }
+    print.asked = .Some(asked)
+    .Some(.Want(focus.pictures.Want { source: print.source.clone(), w: asked.0, h: asked.1, seat }))
+}
+
+priv fn pixels(points: f32, scale: f32) -> u32 { std.f32.max(points * scale, 1.0).ceil().to_u32() }
+
+priv fn drop_spare(mut c: Covers, window: u64) needs { ui.WindowHost } {
+    let turn = c.turn
+    let far = [one.seen for one in c.all if one.seen != turn]
+    if far.len() <= SPARE { return }
+    far.sort()
+    let least = far[far.len() - SPARE]
+    for print in mut c.all { if print.seen < least { drop_shot(mut print, window) } }
+    c.all.retain { one => one.seen >= least }
+}
+
+priv fn drop_shot(mut print: Print, window: u64) needs { ui.WindowHost } {
+    if std.mem.take(mut print.shot) is .Some(shot) { focus.view.picture.release_parts(window, shot.parts) }
+}
+
+priv fn print_of(p: Panel, cover: focus.bases.Cover) -> Option<view Print> from { p } {
+    for at in 0..p.covers.all.len() {
+        let is_it = match (p.covers.all[at].source, cover) {
+            (.File { path, .. }, .File { path: named, .. }) => path == named
+            (.Address(address), .Address(named)) => address == named
+            _ => false
+        }
+        if is_it { return .Some(p.covers.all[at]) }
+    }
+    .None
+}
+
+priv fn size_shown(shot: Shot, fit: focus.bases.ImageFit, box: ui.Size, scale: f32) -> ui.Size {
+    let (w, h) = (std.f32.max(shot.w.to_f32(), 1.0), std.f32.max(shot.h.to_f32(), 1.0))
+    let share = match fit {
+        .Cover => std.f32.max(box.w / w, box.h / h)
+        .Contain => std.f32.min(1.0 / scale, std.f32.min(box.w / w, box.h / h))
+    }
+    ui.Size { w: w * share, h: h * share }
+}
+
+priv fn cover(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Panel, of: focus.bases.Cover, box: ui.Size) {
+    let back = if of is .Color { r, g, b } { ui.Color.srgb(r, g, b, 1.0) } else { t.card_2 }
+    v.col("cover", ui.Box { h: .Fixed(box.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(back), clip_children: true, pad: ui.Insets.zero() }) }) { mut v =>
+        v.decorative()
+        if of is .Nothing | .Color { .. } { return }
+        let print = print_of(p, of)
+        if print is .Some(known) && known.shot is .Some(shot) { return picture(mut v, shot, size_shown(shot, shown_look(p).fit, box, p.covers.scale)) }
+        if print is .None || print is .Some(known) && known.is_refused { focus.kit.icon(mut v, "sign", .Image, focus.kit.ICON, t.ink_4) }
+    }
+}
+
+priv fn picture(mut v: ui.View<Msg>, shot: Shot, size: ui.Size) {
+    v.col("picture", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), gap: 0.0 }) { mut v =>
+        for i in 0..shot.parts.len() {
+            let part = shot.parts[i]
+            let room = ui.Size { w: size.w, h: size.h * part.h.to_f32() / shot.h.to_f32() }
+            v.col_ix(i, ui.Box { w: .Fixed(room.w), h: .Fixed(room.h) }) { mut v => v.image("part", room, part.image) }
+        }
+    }
+}

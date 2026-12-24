@@ -1,0 +1,166 @@
+namespace focus.view.ops
+
+priv fn numbers(p: Panel) -> str {
+    let .Open(board) = p.stage else { return "" }
+    std.text.join([board.contents.findings[at].id.clone() for at in p.findings.order], " ")
+}
+
+priv fn some_finding(number: u64, severity: focus.ops.Severity, score: str, status: focus.ops.Finding.Status, cwe: Vec<str>) -> focus.ops.Finding {
+    focus.ops.Finding { path: "$FOLDER/Findings/F-$number.md", id: "F-$number", title: "Finding $number", severity, score: focus.ops.Score.parse(score), status, cwe: cwe.clone() }
+}
+
+priv fn with_findings(findings: Vec<focus.ops.Finding>) -> focus.ops.Contents {
+    let all = contents()
+    all.findings = findings.clone()
+    all
+}
+
+test "the worst finding is first, and the filters combine" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let all = with_findings([
+            some_finding(1, .Low, "3.1", .Draft, ["CWE-79"]), some_finding(2, .Critical, "9.1", .Confirmed, ["CWE-89", "CWE-79"]), some_finding(3, .Critical, "9.8", .Draft, [])
+            some_finding(10, .Low, "3.1", .Fixed, ["CWE-798"]), some_finding(9, .Info, "", .Draft, [])
+        ])
+        let _ = p.hear(.Open(board_with(engagement(), all)), m)
+        assert numbers(p) == "F-3 F-2 F-1 F-10 F-9"
+        let cases: Vec<(FindingColumn, str)> = [
+            (.Severity, "F-9 F-10 F-1 F-2 F-3"), (.Number, "F-1 F-2 F-3 F-9 F-10"), (.Number, "F-10 F-9 F-3 F-2 F-1")
+            (.Score, "F-3 F-2 F-1 F-10 F-9"), (.Status, "F-1 F-3 F-9 F-2 F-10"), (.Severity, "F-3 F-2 F-1 F-10 F-9")
+        ]
+        for (by, wanted) in cases {
+            let _ = p.update(.Findings(.Sort(by)), m)
+            assert numbers(p) == wanted
+        }
+        let filters: Vec<(str, str)> = [("79", "F-2 F-1"), ("cwe-798", "F-10"), ("cross site", "F-2 F-1"), ("zebra", ""), ("scripting", "F-2 F-1"), ("sql inj", "F-2"), ("", "F-3 F-2 F-1 F-10 F-9")]
+        for (words, wanted) in filters {
+            let _ = p.update(.Findings(.Weakness(ui.FieldChange { operation: if words == "" { .Backspace } else { .Type }, selection: ui.FieldSelection { anchor: 0, caret: p.findings.weakness.value.len() }, text: words.clone() })), m)
+            assert numbers(p) == wanted
+        }
+        for (menu, at, wanted) in [(MenuName.FilterSeverity, 1u64, "F-3 F-2"), (.FilterStatus, 2, "F-2"), (.FilterSeverity, 0, "F-2"), (.FilterStatus, 0, "F-3 F-2 F-1 F-10 F-9")] {
+            let _ = p.update(.Hang { menu, from: ui.Rect.zero() }, m)
+            assert tell(p.update(.Pick(at), m)) == ["to ${if menu == .FilterStatus { Spot.FilterStatus } else { Spot.FilterSeverity }}"]
+            assert numbers(p) == wanted
+        }
+    } }
+}
+
+test "the chosen finding is read, changed and rated" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert tell(p.update(.Findings(.Input(key(.Down))), m)) == ["read text F-002.md"] && p.findings.beside == .Finding
+        assert tell(p.update(.Findings(.Input(key(.Enter))), m)) == ["open $FOLDER/Findings/F-002.md"]
+        let _ = p.update(.Hang { menu: .FindingStatus, from: ui.Rect.zero() }, m)
+        assert tell(p.update(.Pick(1), m)) == ["to Spot.FindingStatus", "F-002.md ${focus.ops.Finding.Status.Confirmed}"]
+        let _ = p.update(.Hang { menu: .FindingSeverity, from: ui.Rect.zero() }, m)
+        assert tell(p.update(.Pick(1), m)) == ["to Spot.FindingSeverity", "F-002.md Severity.High"]
+        let cases: Vec<(focus.operating.FindingList, str, str)> = [
+            (.Assets, " 10.0.0.9, dc01 ,", "F-002.md add FindingList.Assets 10.0.0.9|dc01")
+            (.Weaknesses, "cwe_79", "F-002.md add FindingList.Weaknesses CWE-79")
+            (.Weaknesses, "sql injection", "F-002.md add FindingList.Weaknesses CWE-89")
+            (.Techniques, "t1059.001 T1003", "F-002.md add FindingList.Techniques T1059.001|T1003")
+        ]
+        for (list, words, wanted) in cases {
+            let _ = p.update(.Findings(.Entry { list, change: typed(words) }), m)
+            let told = tell(p.update(.Findings(.AddEntry(list)), m))
+            assert told.len() == 2 && told[0] == wanted
+        }
+        for word in ["T105", "T1059.1", "T1059.0001", "X1059", "T1059-001", "T105a"] {
+            let _ = p.update(.Findings(.Entry { list: .Techniques, change: typed(word) }), m)
+            assert tell(p.update(.Findings(.AddEntry(.Techniques)), m)) == ["to Spot.Technique"]
+            assert p.findings.entries.wrong is .Some((_, why)) && why.contains(word)
+            p.findings.entries.technique.set("")
+        }
+        let _ = p.update(.Findings(.Entry { list: .Weaknesses, change: typed("zzzz") }), m)
+        assert tell(p.update(.Findings(.AddEntry(.Weaknesses)), m)) == ["to Spot.Weakness"] && p.findings.entries.wrong is .Some(_)
+        assert tell(p.update(.Findings(.Remove { list: .Assets, word: "10.0.0.5" }), m)) == ["F-002.md remove FindingList.Assets 10.0.0.5"]
+        let _ = p.update(.Findings(.Pick { metric: 5, value: 1 }), m)
+        assert tell(p.update(.Findings(.Rate), m)) == ["F-002.md rate CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:H/A:H"]
+        p.findings.rating.vector.set("")
+        let _ = p.update(.Findings(.Vector(typed("CVSS:4.0/AV:N"))), m)
+        assert p.findings.rating.reading == .Wrong && p.update(.Findings(.Rate), m).is_empty()
+        p.findings.rating.vector.set("")
+        let whole = "CVSS:4.0/AV:P/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+        let _ = p.update(.Findings(.Vector(typed(whole))), m)
+        assert p.findings.rating.reading == .Right && tell(p.update(.Findings(.CopyVector), m)) == ["copy CopyKind.Plain $whole"]
+    } }
+}
+
+test "a new finding is chosen once it is among the others, whatever the filters" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        p.findings.severity = .Some(.Critical)
+        assert tell(p.update(.Findings(.Show(.New)), m)) == ["to Spot.FindingTitle"] && tell(p.update(.Findings(.Make), m)) == ["to Spot.FindingTitle"]
+        let _ = p.update(.Findings(.Title(typed(" Open share "))), m)
+        assert tell(p.update(.Findings(.Make), m)) == ["new Open share Severity.Medium"] && p.update(.Findings(.Make), m).is_empty()
+        p.wait_for(.NewFinding, 1)
+        assert p.hear(.NotDone { number: 1, why: .NoneOpen }, m).is_empty() && p.findings.new_error != "" && p.findings.title.value == " Open share "
+        let _ = p.update(.Findings(.Make), m)
+        p.wait_for(.NewFinding, 2)
+        let _ = p.hear(.Answered { number: 2, answer: .Made("$FOLDER/Findings/F-3.md") }, m)
+        let all = contents()
+        all.findings.push(some_finding(3, .Medium, "", .Draft, []))
+        assert tell(p.hear(.Open(board_with(engagement(), all)), m)) == ["read text F-3.md"]
+        assert p.findings.chosen == "$FOLDER/Findings/F-3.md" && p.findings.severity is .None && p.findings.beside == .Finding && p.findings.list.cursor() is .Some(_)
+    } }
+}
+
+test "the text of a finding is written once it is left, and is never lost" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        p.set_screen(.Some(.Findings))
+        let _ = p.update(.Findings(.Press(0)), m)
+        let path = p.findings.chosen.clone()
+        p.wait_for(.Body(path.clone()), 1)
+        let _ = p.hear(.Answered { number: 1, answer: .Body("Old") }, m)
+        p.leave()
+        assert take_texts(mut p) { mut _page => .Same }.wishes.is_empty()
+        assert tell(p.update(.Findings(.Press(1)), m)) == ["read text F-001.md", "to Spot.Findings"]
+        let settled = take_texts(mut p) { mut page => write_in(mut page, "New") }
+        assert tell(settled.wishes) == ["write F-002.md [Old] [New]"] && settled.picture == .Changed
+        assert p.unsaved() == .Waiting
+        p.wait_for(.WroteBody(path.clone()), 2)
+        assert p.hear(.NotDone { number: 2, why: .Changed(path.clone()) }, m).len() == 1 && p.findings.bodies.len() == 1
+        assert tell(p.update(.Findings(.Press(0)), m)) == ["to Spot.Findings"] && p.findings.bodies[0].page.text() == "New"
+        p.wait_for(.Body(path.clone()), 3)
+        let _ = p.hear(.Answered { number: 3, answer: .Body("Other") }, m)
+        assert p.findings.bodies[0].page.text() == "New" && p.findings.bodies[0].state is .Failed(_)
+        let _ = p.update(.Findings(.Press(1)), m)
+        let _ = take_texts(mut p) { mut _page => .Same }
+        assert p.unsaved() == .Waiting
+        p.wait_for(.WroteBody(path.clone()), 4)
+        assert p.hear(.NotDone { number: 4, why: .Changed(path.clone()) }, m).len() == 1 && p.unsaved() == .Refused
+        assert p.show_refused().len() == 1 && p.findings.chosen == path
+        assert tell(p.update(.Findings(.Reload), m)) == ["read text F-002.md"]
+        p.wait_for(.Body(path.clone()), 5)
+        let _ = p.hear(.Answered { number: 5, answer: .Body("Other") }, m)
+        assert p.findings.bodies[0].page.text() == "Other" && p.findings.bodies[0].state is .Ready
+        let _ = p.update(.Findings(.Reload), m)
+        p.findings.bodies[0].page.replace("More")
+        p.leave()
+        assert take_texts(mut p) { mut _page => .Same }.wishes.is_empty()
+        p.wait_for(.Body(path.clone()), 7)
+        let _ = p.hear(.Answered { number: 7, answer: .Body("Else") }, m)
+        assert tell(take_texts(mut p) { mut _page => .Same }.wishes) == ["write F-002.md [Other] [More]"]
+        p.wait_for(.WroteBody(path.clone()), 8)
+        let _ = p.hear(.NotDone { number: 8, why: .Changed(path.clone()) }, m)
+        let _ = p.update(.Findings(.Reload), m)
+        p.set_screen(.None)
+        p.wait_for(.Body(path.clone()), 9)
+        let _ = p.hear(.Answered { number: 9, answer: .Body("Other") }, m)
+        let last = take_texts(mut p) { mut page => write_in(mut page, "Last") }
+        assert tell(last.wishes) == ["write F-002.md [Other] [Last]"] && p.findings.bodies[0].state is .Writing
+        p.wait_for(.WroteBody(path.clone()), 6)
+        let _ = p.hear(.Answered { number: 6, answer: .Done }, m)
+        assert p.findings.bodies[0].before == "Last" && p.findings.bodies[0].state is .Ready && p.unsaved() == .Nothing
+    } }
+}
+
+priv fn write_in(mut page: focus.page.Page, words: str) -> focus.page.Outcome {
+    page.replace(words)
+    .Changed
+}

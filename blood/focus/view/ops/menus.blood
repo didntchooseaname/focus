@@ -1,0 +1,180 @@
+namespace focus.view.ops
+
+priv const STATUSES: Vec<focus.ops.Engagement.Status> = [.Planning, .InProgress, .Reporting, .Done]
+priv const KINDS: Vec<focus.ops.Engagement.Kind> = [.ExternalPentest, .InternalPentest, .WebPentest, .RedTeam, .Lab, .Exam]
+
+priv fn row(move label: str) -> focus.kit.MenuItem { .Row(focus.kit.MenuRow { label }) }
+
+priv fn choice(move label: str, is_chosen: bool) -> focus.kit.MenuItem {
+    .Row(focus.kit.MenuRow { label, kind: .Choice(if is_chosen { .On } else { .Off }) })
+}
+
+priv fn opened(p: Panel) -> Option<MenuName> {
+    let .Some(open) = p.menu else { return .None }
+    .Some(open.name)
+}
+
+priv fn items_of(p: Panel, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    let .Some(open) = p.menu else { return [] }
+    if open.name is .Kind | .Exam | .Steps { return dialog_items(p, open.name, m) }
+    if open.name == .Engagements { return engagement_items(p, m) }
+    let .Open(board) = p.stage else { return [] }
+    match open.name {
+        .Status => [choice(m.text(status_text(one)).to_owned(), one == board.engagement.status) for one in STATUSES]
+        .Target => {
+            let target = if board.target() is .Some(host) { host.path.clone() } else { "" }
+            let items: Vec<focus.kit.MenuItem> = [choice(m.text(.OpsNoTarget).to_owned(), target == "")]
+            for host in board.contents.hosts { items.push(choice(host_words(host), host.path == target)) }
+            items
+        }
+        .Credential(at) => {
+            let items: Vec<focus.kit.MenuItem> = [row(one.label.clone()) for one in choices_at(p.side, board, at)]
+            if at < p.side.variables.len() && p.side.variables[at].follows != "" {
+                items.push(.Line)
+                items.push(.Row(focus.kit.MenuRow { label: m.text(.OpsVarCredentialUnlink).to_owned(), icon: .Some(.Unlink) }))
+            }
+            items
+        }
+        .HostStatus => {
+            let status: focus.ops.Host.Status = if chosen_host(p.hosts, board) is .Some(host) { host.status } else { .New }
+            [choice(m.text(host_status_text(one)).to_owned(), one == status) for one in HOST_STATUSES]
+        }
+        .FilterSeverity | .FilterStatus | .FindingStatus | .FindingSeverity | .NewSeverity => finding_items(p.findings, open.name, chosen_finding(p.findings, board), m)
+        .SecretKind => [choice(SECRET_KINDS[at].clone(), at == p.credentials.kind) for at in 0..SECRET_KINDS.len()]
+        .JournalTarget => {
+            let items = [choice(m.text(.OpsJournalAllTargets).to_owned(), p.journal.target is .None)]
+            for one in p.journal.targets { items.push(choice(one.clone(), p.journal.target == .Some(one.clone()))) }
+            items
+        }
+        .Engagements | .Kind | .Exam | .Steps => []
+    }
+}
+
+priv fn engagement_items(p: Panel, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    let folder = if p.stage is .Open(board) { board.engagement.folder.clone() } else { "" }
+    let items: Vec<focus.kit.MenuItem> = [choice(one.name.clone(), one.folder == folder) for one in p.listing.all]
+    if !items.is_empty() { items.push(.Line) }
+    items.push(.Row(focus.kit.MenuRow { label: m.text(.OpsNewEngagement).to_owned(), icon: .Some(.Plus) }))
+    if folder != "" { items.push(.Row(focus.kit.MenuRow { label: m.text(.OpsTrash).to_owned(), icon: .Some(.Trash), kind: .Danger })) }
+    items
+}
+
+priv fn host_words(host: focus.ops.Host) -> str { if host.hostname is .Some(name) && name != "" { "${host.ip}  $name" } else { host.ip.clone() } }
+
+priv fn choices_at(side: Side, board: focus.operating.Board, at: u64) -> Vec<focus.ops.Choice> {
+    if at >= side.variables.len() { return [] }
+    let .Standard(v) = side.variables[at].name else { return [] }
+    focus.ops.choices_for(v, board.contents.credentials)
+}
+
+priv fn hang_menu(mut p: Panel, name: MenuName, from: ui.Rect) -> Vec<Wish> {
+    let is_open = p.menu is .Some(open) && open.name == name
+    p.menu = if is_open { Option<OpenMenu>.None } else { .Some(OpenMenu { name, menu: focus.kit.Menu { from } }) }
+    []
+}
+
+priv fn steer_menu(mut p: Panel, move by: focus.kit.MenuMove, m: focus.i18n.Messages) -> Vec<Wish> {
+    let items = items_of(p, m)
+    let .Some(open) = p.menu else { return [] }
+    let menu = open.menu
+    menu.move_by(items, by)
+    p.menu = .Some(OpenMenu { name: open.name, menu })
+    []
+}
+
+priv fn close_menu(mut p: Panel) -> Vec<Wish> {
+    let .Some(open) = p.menu else { return [] }
+    p.menu = .None
+    [.Attend(match open.name {
+        .Engagements => .Engagement
+        .Status => .Status
+        .Target => .Target
+        .Credential(at) => .Variable(at)
+        .HostStatus => .HostStatus
+        .FilterSeverity => .FilterSeverity
+        .FilterStatus => .FilterStatus
+        .FindingStatus => .FindingStatus
+        .FindingSeverity => .FindingSeverity
+        .NewSeverity => .NewSeverity
+        .SecretKind => .SecretKind
+        .JournalTarget => .JournalTarget
+        .Kind | .Exam => .Kind
+        .Steps => .Steps
+    })]
+}
+
+priv fn pick(mut p: Panel, at: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(open) = p.menu else { return [] }
+    let wishes = close_menu(mut p)
+    if open.name is .Kind | .Exam | .Steps {
+        pick_in_dialog(mut p, open.name, at)
+        return wishes
+    }
+    if open.name == .Engagements {
+        let first_act = p.listing.all.len() + (if p.listing.all.is_empty() { 0 } else { 1 })
+        if at < p.listing.all.len() { wishes.push(.Choose(p.listing.all[at].folder.clone())) }
+        if at == first_act { return open_dialog(mut p) }
+        if at == first_act + 1 && p.stage is .Open(board) {
+            p.unwanted = .Some(Unwanted { folder: board.engagement.folder.clone(), name: board.engagement.name() })
+            return [.Attend(.TrashYes)]
+        }
+        return wishes
+    }
+    let .Open(board) = p.stage else { return wishes }
+    match open.name {
+        .Status => if at < STATUSES.len() && STATUSES[at] != board.engagement.status { wishes.push(do(.Status(STATUSES[at]))) }
+        .Target => {
+            let hosts = board.contents.hosts
+            if at <= hosts.len() { wishes.push(do(.Target(if at == 0 { .None } else { .Some(hosts[at - 1].path.clone()) }))) }
+        }
+        .Credential(line) => {
+            let choices = choices_at(p.side, board, line)
+            if line < p.side.variables.len() && p.side.variables[line].name is .Standard(v) {
+                if at < choices.len() { wishes.push(do(.Follow { variable: v, credential: choices[at].credential.clone() })) }
+                if at == choices.len() + 1 { wishes.push(do(.Unfollow(v))) }
+            }
+        }
+        .HostStatus => if at < HOST_STATUSES.len() && p.hosts.chosen != "" { wishes.push(do(.HostStatus { path: p.hosts.chosen.clone(), status: HOST_STATUSES[at] })) }
+        .FilterSeverity | .FilterStatus | .FindingStatus | .FindingSeverity | .NewSeverity => {
+            for wish in move pick_in_findings(mut p.findings, open.name, at) { wishes.push(wish) }
+            settle_findings(mut p.findings, board, p.size)
+        }
+        .SecretKind => if at < SECRET_KINDS.len() { p.credentials.kind = at }
+        .JournalTarget => if at <= p.journal.targets.len() {
+            p.journal.target = if at == 0 { Option<str>.None } else { .Some(p.journal.targets[at - 1].clone()) }
+            settle_journal(mut p.journal, board, p.size)
+        }
+        .Engagements | .Kind | .Exam | .Steps => ()
+    }
+    wishes
+}
+
+priv fn finding_items(f: Findings, name: MenuName, chosen: Option<focus.ops.Finding>, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    let (severity, status) = (f.severity, f.status)
+    if name == .NewSeverity { severity = .Some(f.new_severity) }
+    if name is .FindingStatus | .FindingSeverity && chosen is .Some(one) {
+        severity = .Some(one.severity)
+        status = .Some(one.status)
+    }
+    let items: Vec<focus.kit.MenuItem> = match name {
+        .FilterSeverity => [choice(m.text(.OpsFilterAll).to_owned(), severity is .None)]
+        .FilterStatus => [choice(m.text(.OpsFilterAll).to_owned(), status is .None)]
+        _ => []
+    }
+    if name is .FilterStatus | .FindingStatus {
+        for one in FINDING_STATUSES { items.push(choice(m.text(finding_status_text(one)).to_owned(), status == .Some(one))) }
+    } else { for one in SEVERITIES { items.push(choice(m.text(severity_text(one)).to_owned(), severity == .Some(one))) } }
+    items
+}
+
+priv fn pick_in_findings(mut f: Findings, name: MenuName, at: u64) -> Vec<Wish> {
+    match name {
+        .FilterSeverity => f.severity = if at == 0 || at > SEVERITIES.len() { Option<focus.ops.Severity>.None } else { .Some(SEVERITIES[at - 1]) }
+        .FilterStatus => f.status = if at == 0 || at > FINDING_STATUSES.len() { Option<focus.ops.Finding.Status>.None } else { .Some(FINDING_STATUSES[at - 1]) }
+        .FindingStatus => if at < FINDING_STATUSES.len() && f.chosen != "" { return [change(f, .Status(FINDING_STATUSES[at]))] }
+        .FindingSeverity => if at < SEVERITIES.len() && f.chosen != "" { return [change(f, .Severity(SEVERITIES[at]))] }
+        .NewSeverity => if at < SEVERITIES.len() { f.new_severity = SEVERITIES[at] }
+        _ => ()
+    }
+    []
+}

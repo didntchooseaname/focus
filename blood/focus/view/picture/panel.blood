@@ -1,0 +1,258 @@
+namespace focus.view.picture
+
+pub struct Panel {
+    priv root: str
+    priv path: str
+    priv state: State = .Reading
+    priv full: Option<Pixels> = .None
+    priv print: Option<Print> = .None
+    priv quarter: focus.pictures.Quarter = .Upright
+    priv asked: Option<(Pixels, focus.pictures.Quarter)> = .None
+    priv pose: Pose = Pose {}
+    priv before: Pose = Pose {}
+    priv area: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv scale: f32 = 1.0
+    priv held: Option<(f32, f32)> = .None
+    priv nature: focus.pictures.Nature = .Still
+}
+
+@derive(Eq, Show)
+priv enum State {
+    Reading
+    Shown
+    Refused(str)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Pixels { priv w: u32, priv h: u32 }
+
+priv struct Print {
+    priv parts: Vec<Part>
+    priv size: Pixels
+    priv full: Pixels
+    priv quarter: focus.pictures.Quarter
+}
+
+@derive(Copy, Eq, Show)
+pub struct Part { pub image: ui.ImageId, pub h: u32 }
+
+priv const SIDE_MAX: u32 = 8192
+
+pub enum Msg {
+    Input(ui.InputEvent)
+    Do(Deed)
+    Press(Deed)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    ZoomIn
+    ZoomOut
+    Fit
+    FitWidth
+    FullSize
+    TurnRight
+    TurnLeft
+    Copy
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Measure(focus.pictures.Source)
+    Want(focus.pictures.Want)
+    Copy(focus.pictures.Source)
+    Clip(Vec<u8>)
+    Turn(Way)
+    Say(Notice)
+    Attend
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Next, Previous }
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+}
+
+pub fn Panel.open(root: str, path: str) -> (Panel, Vec<Wish>) {
+    let p = Panel { root: root.clone(), path: path.clone() }
+    let wishes: Vec<Wish> = [.Measure(p.source())]
+    (p, wishes)
+}
+
+pub fn Panel.path(p: Panel) -> str { p.path.clone() }
+
+pub fn Panel.source(p: Panel) -> focus.pictures.Source { .File { root: p.root.clone(), path: p.path.clone() } }
+
+pub fn Panel.film(p: Panel) -> Option<focus.pictures.Want> {
+    if !(p.state is .Shown) || p.nature == .Still { return .None }
+    let (box, quarter) = p.asked?
+    .Some(focus.pictures.Want { source: p.source(), w: box.w, h: box.h, quarter })
+}
+
+pub fn Panel.show(mut p: Panel, path: str) -> Vec<Wish> {
+    if path == p.path { return [] }
+    p.path = path.clone()
+    if p.state is .Shown { p.before = p.pose }
+    p.state = .Reading
+    p.full = .None
+    p.asked = .None
+    p.quarter = .Upright
+    p.held = .None
+    p.nature = .Still
+    [.Measure(p.source())]
+}
+
+pub fn Panel.resize(mut p: Panel, area: ui.Size, scale: f32) -> Vec<Wish> {
+    if area == p.area && scale == p.scale { return [] }
+    p.area = area
+    p.scale = scale
+    p.pose = held_in(p.pose, area, seen_size(p))
+    ask(mut p)
+}
+
+priv fn seen_quarter(p: Panel) -> focus.pictures.Quarter { if p.state is .Shown && p.print is .Some(print) { print.quarter } else { p.quarter } }
+
+priv fn seen_size(p: Panel) -> ui.Size { if p.full is .Some(full) { size_turned(full, seen_quarter(p)) } else { ui.Size { w: 1.0, h: 1.0 } } }
+
+priv fn size_turned(full: Pixels, quarter: focus.pictures.Quarter) -> ui.Size {
+    let (w, h) = (full.w.to_f32(), full.h.to_f32())
+    if quarter.is_sideways() { ui.Size { w: h, h: w } } else { ui.Size { w, h } }
+}
+
+priv fn percent(p: Panel) -> i64 { std.num.max((zoom_in(p.pose, p.area, seen_size(p)) * 100.0).round().to_i64(), 1) }
+
+priv fn ask(mut p: Panel) -> Vec<Wish> {
+    let .Some(full) = p.full else { return [] }
+    if p.area.w <= 0.0 || p.area.h <= 0.0 || p.state is .Refused(_) { return [] }
+    let size = size_turned(full, p.quarter)
+    let pose = if p.quarter == seen_quarter(p) { p.pose } else { first_pose(p.area, size) }
+    let need = box_for(size, zoom_in(pose, p.area, size) * p.scale, pose.zoom, is_drawing(p.path))
+    if p.asked == .Some((need, p.quarter)) { return [] }
+    p.asked = .Some((need, p.quarter))
+    [.Want(focus.pictures.Want { source: p.source(), w: need.w, h: need.h, quarter: p.quarter })]
+}
+
+priv fn box_for(size: ui.Size, shown: f32, zoom: Zoom, drawing: bool) -> Pixels {
+    let share: f32 = 1.0
+    if zoom is .By(_) {
+        while share / 2.0 >= shown { share /= 2.0 }
+        while drawing && share < shown { share *= 2.0 }
+    } else { share = if drawing { shown } else { std.f32.min(shown, 1.0) } }
+    share = std.f32.min(share, SIDE_MAX.to_f32() / size.w)
+    Pixels { w: std.num.max((size.w * share).ceil().to_u32(), 1), h: 0 }
+}
+
+priv fn is_drawing(path: str) -> bool { focus.core.has_extension(path, "svg") }
+
+pub fn Panel.take(mut p: Panel, news: focus.pictures.News, window: u64, m: focus.i18n.Messages) -> Vec<Wish> needs { ui.WindowHost } {
+    match news {
+        .Size { source, w, h, seat: 0 } => if source == p.source() {
+            let full = Pixels { w, h }
+            if p.full == .Some(full) { return [] }
+            p.full = .Some(full)
+            p.asked = .None
+            p.pose = first_pose(p.area, size_turned(full, p.quarter))
+            return ask(mut p)
+        }
+        .Pixels { source, w, h, rgba, quarter, seat: 0, nature } => if source == p.source() && p.full is .Some(full) {
+            let was_turned = seen_quarter(p) != quarter
+            let parts = upload_parts(window, w, h, rgba)
+            drop_print(mut p, window)
+            p.print = .Some(Print { parts: move parts, size: Pixels { w, h }, full, quarter })
+            p.state = .Shown
+            p.nature = nature
+            if was_turned { p.pose = first_pose(p.area, size_turned(full, quarter)) }
+            return ask(mut p)
+        }
+        .Refused { source, why, seat: 0 } => if source == p.source() {
+            drop_print(mut p, window)
+            p.state = .Refused(refusal_words(why, m))
+        }
+        .Copied { source, png } => if source == p.source() {
+            return match png {
+                .Ok(bytes) => [.Clip(bytes.clone())]
+                .Err(why) => [.Say(Notice { tone: .Danger, words: refusal_words(why, m) })]
+            }
+        }
+        .Size { .. } | .Pixels { .. } | .Refused { .. } => {}
+    }
+    []
+}
+
+pub fn Panel.close(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    drop_print(mut p, window)
+    p.asked = .None
+}
+
+priv fn drop_print(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    if move std.mem.take(mut p.print) is .Some(print) { release_parts(window, print.parts) }
+}
+
+pub fn upload_parts(window: u64, w: u32, h: u32, rgba: [u8]) -> Vec<Part> needs { ui.WindowHost } {
+    let parts: Vec<Part> = []
+    let line = w.to_u64() * 4
+    let top: u32 = 0
+    while top < h {
+        let lines = std.num.min(h - top, SIDE_MAX)
+        let (from, to) = (top.to_u64() * line, (top + lines).to_u64() * line)
+        parts.push(Part { image: upload(window, rgba[from..to], w, lines), h: lines })
+        top += lines
+    }
+    parts
+}
+
+pub fn release_parts(window: u64, parts: [Part]) needs { ui.WindowHost } { for part in parts { release(window, part.image) } }
+
+priv fn upload(window: u64, rgba: [u8], w: u32, h: u32) -> ui.ImageId needs { ui.WindowHost } {
+    if window == 0 { ui.ImageId.none() } else { ui.ImageId { raw: ui.WindowHost.image(window, 0, rgba, w.to_u64(), h.to_u64()).to_u32() } }
+}
+
+priv fn release(window: u64, image: ui.ImageId) needs { ui.WindowHost } { if window != 0 && !image.is_none() { let _ = ui.WindowHost.release_image(window, image.raw.to_u64()) } }
+
+pub fn Panel.facts(p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.full is .Some(full) { out.push(m.format(.UiStatusImageSize { width: m.number(full.w.to_i64()), height: m.number(full.h.to_i64()) })) }
+    if s.file_at(p.path) is .Some(file) && s.file(file) is .Some(entry) { out.push(m.bytes(entry.size)) }
+    let all = siblings(p.path, s)
+    let at = all.find_index { one => one == p.path }
+    if all.len() > 1 && at is .Some(at) {
+        out.push(m.format(.MediaPdfEmbedPage { page: m.number((at + 1).to_i64()), count: all.len().to_i64() }))
+    }
+    out
+}
+
+pub fn beside(path: str, way: Way, s: focus.core.Snapshot) -> Option<str> {
+    let all = siblings(path, s)
+    let at = all.find_index { one => one == path }?
+    match way {
+        .Next => all.get_cloned(at + 1)
+        .Previous => if at == 0 { .None } else { all.get_cloned(at - 1) }
+    }
+}
+
+priv fn siblings(path: str, s: focus.core.Snapshot) -> Vec<str> {
+    let tree = s.tree()
+    let .Some(at) = tree.find_index { node => s.node_path(node) == path } else { return [] }
+    let parent = tree[at].parent
+    let (from, to): (u64, u64) = match parent { .Some(folder) => (folder.to_u64() + 1, tree[folder.to_u64()].subtree_end.to_u64()), .None => (0, tree.len()) }
+    let out: Vec<str> = []
+    for node in tree[from..to] {
+        let name = s.node_path(node).to_owned()
+        if node.parent == parent && node.kind == .Attachment && focus.pictures.is_picture(name) { out.push(move name) }
+    }
+    out
+}
+
+pub fn refusal_words(why: focus.pictures.Refusal, m: focus.i18n.Messages) -> str {
+    match why {
+        .NotFound | .Outside | .NotAFile => m.text(.MediaPdfMissing).to_owned()
+        .TooManyPixels { w, h } => m.format(.MediaImageTooLarge { width: m.number(w.to_i64()), height: m.number(h.to_i64()) })
+        .TooLarge { most } => m.format(.PictureTooHeavy(m.bytes(most)))
+        .UnknownFormat => m.text(.PictureUnknown).to_owned()
+        .System(error) => m.format(.MediaImageUnreadable(focus.view.system_words(m, error)))
+        _ => m.text(.PictureDamaged).to_owned()
+    }
+}

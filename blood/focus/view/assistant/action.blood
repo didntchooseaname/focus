@@ -1,0 +1,124 @@
+namespace focus.view.assistant
+
+priv struct ActionRun {
+    priv output: focus.ai.Output
+    priv path: str
+    priv target: str
+}
+
+priv struct Offer {
+    priv run: ActionRun
+    priv text: str
+    priv change: Change
+}
+
+@derive(Eq, Show)
+priv struct ActionRow {
+    priv id: str
+    priv label: str
+    priv missing: Option<focus.i18n.Text> = .None
+}
+
+priv fn target_of(c: Context, scope: focus.ai.Scope) -> Option<str> {
+    match scope {
+        .Selection => if c.near.chosen == "" { .None } else { .Some(c.near.chosen.clone()) }
+        .Note => if c.near.note is .Some(note) { .Some(note.text.clone()) } else { .None }
+    }
+}
+
+priv fn words_of(m: focus.i18n.Messages, template: focus.ai.Template, text: str) -> str {
+    if template.builtin { m.look_up(text, []) ?? text.clone() } else { text.clone() }
+}
+
+priv fn templates_of(p: Panel) -> Vec<focus.ai.Template> {
+    [t.clone() for t in focus.ai.merged_templates(p.manner.ai.actions) if t.enabled && (!t.ops_only || p.manner.mode == .Ops)]
+}
+
+priv fn list_actions(p: Panel, m: focus.i18n.Messages) -> Vec<ActionRow> {
+    let has_note = p.context.near.note is .Some(_)
+    [
+        ActionRow {
+            id: t.id.clone(), label: words_of(m, t, t.label)
+            missing: if target_of(p.context, t.scope) is .Some(_) { .None } else { .Some(if has_note { .AiActionNeedsSelection } else { .AiActionNeedsNote }) }
+        }
+        for t in templates_of(p)
+    ]
+}
+
+@derive(Eq, Show)
+pub struct Offered {
+    pub id: str
+    pub label: str
+    pub about: str
+    pub scope: focus.ai.Scope
+}
+
+pub fn Panel.offered(p: Panel, m: focus.i18n.Messages) -> Option<Vec<Offered>> {
+    if !is_ready(p) { return .None }
+    .Some([Offered { id: t.id.clone(), label: words_of(m, t, t.label), about: words_of(m, t, t.description), scope: t.scope } for t in templates_of(p)])
+}
+
+priv fn reply_language(p: Panel, m: focus.i18n.Messages, text: str) -> focus.ai.ReplyIn {
+    let shown = focus.ai.language_name(m.language().to_owned())
+    match p.manner.ai.reply_language {
+        .Question => .Question { otherwise: shown }
+        .Interface => .Named(shown)
+        .Note => .Named(focus.ai.detect_language(text) ?? shown)
+        .English => .Named("English")
+        .French => .Named("French")
+        .Arabic => .Named("Arabic")
+        .Chinese => .Named("Chinese")
+    }
+}
+
+priv fn action_language(p: Panel, m: focus.i18n.Messages, text: str) -> str {
+    match reply_language(p, m, text) { .Named(name) | .Question { otherwise: name } => name.clone() }
+}
+
+priv fn question_of_action(p: Panel, id: str, m: focus.i18n.Messages) -> Option<Asked> needs { std.sys.Clock } {
+    let templates = templates_of(p)
+    let template = templates.find({ t => t.id == id })?
+    let target = target_of(p.context, template.scope)?
+    let near = p.context.near.note.clone() ?? NearNote { path: "", title: "", text: "" }
+    let is_selection = template.scope == .Selection
+    let now = std.sys.Clock.wall()
+    let vars = focus.ai.Vars {
+        selection: if is_selection { target.clone() } else { "" }
+        note: near.text.clone(), title: near.title.clone(), path: near.path.clone(), tags: near.tags.clone()
+        date: std.time.format_date(((try std.time.local(now)).ok() ?? std.time.utc(now)).date)
+        language: action_language(p, m, target)
+    }
+    let label = words_of(m, template, template.label)
+    let asked = new_asked(label, template.render(vars), [if is_selection { m.text(.AiContextSelection).to_owned() } else { near.title.clone() }])
+    asked.title = cut(if near.title == "" { label.clone() } else { m.format(.AiActionOnNote { action: label, note: near.title }) }, TITLE)
+    asked.run = .Some(ActionRun { output: template.output, path: near.path.clone(), target })
+    .Some(asked)
+}
+
+priv fn unfenced(answer: str) -> str {
+    let text = answer.trim()
+    let lines = text.lines()
+    let count = lines.len()
+    if count < 2 || !lines[0].starts_with("```") || lines[count - 1].trim() != "```" { return text }
+    if [() for line in lines[1..count - 1] if line.starts_with("```")].len() > 0 { return text }
+    std.text.join(lines[1..count - 1].to_vec(), "\n")
+}
+
+priv fn offer_of(run: ActionRun, answer: str) -> Option<Offer> {
+    if run.output == .Chat || answer.trim_view().is_empty() { return .None }
+    let text = if run.output == .Replace { unfenced(answer) } else { answer.trim() }
+    let change = if run.output == .Replace { change_between(run.target, text) } else { Change { place: "" } }
+    change.place = run.path.clone()
+    .Some(Offer { run: run.clone(), text, change })
+}
+
+priv fn name_for(text: str, fallback: str) -> str {
+    let name = fallback.clone()
+    for line in text.lines() {
+        let heading = line.trim()
+        if heading.starts_with("# ") && heading.len() > 2 { name = heading[2..].trim(); break }
+    }
+    let kept = std.text.Builder.new()
+    for c in name.chars() { if !(c is '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { kept.push_scalar(c) } }
+    kept.finish().trim()
+}

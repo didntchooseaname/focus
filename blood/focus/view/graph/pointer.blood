@@ -1,0 +1,156 @@
+namespace focus.view.graph
+
+priv const SLOP: f32 = 4.0
+priv const REACH: f32 = 6.0
+priv const WHEEL: f32 = 0.0022
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Down { .. } | .Move | .Up { .. } | .Cancel | .Leave | .Wheel { .. } => true
+        .Text { text } => !(event.mods.ctrl || event.mods.opt || event.mods.cmd) && text.trim() != ""
+        .Key { key, .. } => key_of(key, event.mods) is .Some(_)
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, move event: ui.InputEvent) -> Vec<Wish> needs { std.sys.Clock } {
+    if p.drawing is .None { return [] }
+    if !(event.kind is .Move) { p.touched = .Yes }
+    match event.kind {
+        .Move => move_hand(mut p, event.x, event.y)
+        .Down { button, clicks } => press(mut p, button, clicks, event)
+        .Up { .. } => let_go(mut p)
+        .Cancel => drop_hand(mut p)
+        .Leave => {
+            p.hover = .None
+            []
+        }
+        .Wheel { dy, .. } => {
+            take_camera(mut p, nearer(p.goal, p.size, std.f32.exp(0.0 - dy * WHEEL), event.x, event.y))
+            []
+        }
+        .Text { text } => {
+            let .Some(zoom) = zoom_of(text) else { return find_from_graph(mut p, text) }
+            zoom_by(mut p, zoom)
+            []
+        }
+        .Key { key, .. } => if key_of(key, event.mods) is .Some(act) { press_key(mut p, act, event.rect) } else { [] }
+        _ => []
+    }
+}
+
+priv fn node_at(p: Panel, x: f32, y: f32) -> Option<u32> {
+    let .Some(drawing) = p.drawing else { return .None }
+    let best: Option<u32> = .None
+    let nearest = REACH
+    for i in 0..p.spots.len() {
+        if !is_born(p.film, i) { continue }
+        let at = in_window(p.camera, p.size, p.spots[i])
+        let (dx, dy) = (at.x - x, at.y - y)
+        let near = REACH + size_shown(p, drawing.graph.nodes[i].degree)
+        if dx * dx + dy * dy > near * near { continue }
+        let gap = std.f32.sqrt(dx * dx + dy * dy) - (near - REACH)
+        if gap >= nearest { continue }
+        nearest = gap
+        best = .Some(i.to_u32())
+    }
+    best
+}
+
+priv fn move_hand(mut p: Panel, x: f32, y: f32) -> Vec<Wish> {
+    match p.hand {
+        .Free => {
+            let node = node_at(p, x, y)
+            if node != p.hover { p.touched = .Yes }
+            p.hover = node
+            []
+        }
+        .Ground { x: from_x, y: from_y, moved } => {
+            let (dx, dy) = (x - from_x, y - from_y)
+            if moved == .No && dx * dx + dy * dy < SLOP * SLOP { return [] }
+            p.touched = .Yes
+            p.hand = .Ground { x, y, moved: .Yes }
+            p.hover = .None
+            take_camera(mut p, dragged(p.goal, dx, dy))
+            p.camera = Camera { zoom: p.camera.zoom, ..dragged(p.camera, dx, dy) }
+            []
+        }
+        .Node { node, x: from_x, y: from_y, moved, press } => {
+            let (dx, dy) = (x - from_x, y - from_y)
+            if moved == .No && dx * dx + dy * dy < SLOP * SLOP { return [] }
+            if p.film is .Shown(_) {
+                p.hand = .Ground { x: from_x, y: from_y, moved: .Yes }
+                return move_hand(mut p, x, y)
+            }
+            p.touched = .Yes
+            p.hand = .Node { node, x: from_x, y: from_y, moved: .Yes, press }
+            let at = in_graph(p.camera, p.size, x, y)
+            p.spots[node.to_u64()] = at
+            p.aims[node.to_u64()] = at
+            p.framing = .Free
+            p.goal = p.camera
+            [.Arrange(.Hold { number: number_of(p), node, at })]
+        }
+    }
+}
+
+priv fn number_of(p: Panel) -> u64 { if p.drawing is .Some(drawing) { drawing.number } else { 0 } }
+
+priv fn press(mut p: Panel, button: ui.Button, clicks: u32, event: ui.InputEvent) -> Vec<Wish> {
+    let node = node_at(p, event.x, event.y)
+    p.hover = node
+    match (button, node) {
+        (.Right, .Some(at)) => {
+            p.chosen = .Some(at)
+            p.open = .Menu { menu: focus.kit.Menu { from: focus.kit.point_of(event) }, node: at }
+            [.Attend(.Graph)]
+        }
+        (.Right, .None) => []
+        (.Middle, .Some(at)) => {
+            p.hand = .Node { node: at, x: event.x, y: event.y, moved: .No, press: .NewTab }
+            []
+        }
+        (_, .Some(at)) => {
+            let press: focus.view.Place = if event.mods.ctrl { .NewTab } else { .Here }
+            p.hand = .Node { node: at, x: event.x, y: event.y, moved: .No, press }
+            [.Attend(.Graph)]
+        }
+        (_, .None) => {
+            if clicks == 2 { zoom_by(mut p, .Whole) }
+            p.hand = .Ground { x: event.x, y: event.y, moved: .No }
+            [.Attend(.Graph)]
+        }
+    }
+}
+
+priv fn let_go(mut p: Panel) -> Vec<Wish> {
+    match p.hand {
+        .Node { node, moved: .No, press, .. } => {
+            p.hand = .Free
+            p.chosen = .Some(node)
+            open_node(p, node, press)
+        }
+        .Ground { moved: .No, .. } => {
+            p.hand = .Free
+            p.chosen = .None
+            []
+        }
+        .Free | .Ground { .. } | .Node { .. } => drop_hand(mut p)
+    }
+}
+
+priv fn drop_hand(mut p: Panel) -> Vec<Wish> {
+    let was = p.hand
+    p.hand = .Free
+    if was is .Node { node, moved: .Yes, .. } { [.Arrange(.LetGo { number: number_of(p), node })] } else { [] }
+}
+
+priv fn open_node(p: Panel, node: u32, place: focus.view.Place) -> Vec<Wish> {
+    let .Some(drawing) = p.drawing else { return [] }
+    match drawing.graph.nodes[node.to_u64()].kind {
+        .Note(note) | .Canvas(note) => [.Open(focus.view.Opening { note, place })]
+        .Tag(tag) => [.SearchTag(tag.clone())]
+        .Missing(name) => [.Create(name.clone())]
+        .File(path) => [.OpenFile(path.clone())]
+    }
+}

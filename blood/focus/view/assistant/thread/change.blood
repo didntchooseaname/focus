@@ -1,0 +1,137 @@
+namespace focus.view.assistant
+
+@derive(Copy, Eq, Show)
+priv enum ChangeState {
+    Waiting
+    Allowed
+    Applied
+    Failed
+    Refused
+}
+
+priv struct Change {
+    priv question: u64 = 0
+    priv place: str
+    priv words: str = ""
+    priv lines: Vec<ChangedLine> = []
+    priv more: u64 = 0
+    priv rows: Vec<ChangeRow> = []
+    priv columns: u64 = 0
+    priv left: u64 = 0
+    priv added: u64 = 0
+    priv removed: u64 = 0
+    priv state: ChangeState = .Waiting
+}
+
+priv struct ChangedLine {
+    priv line: focus.history.DiffLine
+    priv parts: Vec<focus.history.Part> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChangeRow {
+    priv line: u64
+    priv part: focus.history.Part
+    priv place: RowPlace
+    priv after: Rest = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum RowPlace { First, Next }
+
+@derive(Copy, Eq, Show)
+priv enum Rest { Nothing, Words }
+
+priv const LINES: u64 = 24
+priv const ROWS: u64 = 40
+priv const ROWS_OF_LINE: u64 = 6
+priv const ROWS_OF_SAME: u64 = 2
+priv const LEAST_COLUMNS: u64 = 8
+
+priv const WRITERS: [str; 4] = ["create_note", "update_note", "append_to_note", "replace_in_note"]
+
+priv fn change_of(question: u64, about: focus.chat.Matter) -> Change {
+    match about {
+        .Write(p) => {
+            if p.before is .None && !WRITERS.any({ name => name == p.tool }) { return Change { question, place: p.path.clone(), words: p.after.clone() } }
+            let change = change_between(p.before.clone() ?? "", p.after)
+            change.question = question
+            change.place = p.path.clone()
+            change
+        }
+        .Server(r) => {
+            let change = change_between("", std.json.format_pretty(r.arguments) catch { std.json.Bad { .. } => r.arguments.clone() })
+            change.question = question
+            change.place = "${r.server}.${r.tool}"
+            change
+        }
+    }
+}
+
+priv fn change_between(before: str, after: str) -> Change {
+    let all = focus.history.diff(before, after)
+    let parts = parts_of(all)
+    let change = Change { place: "" }
+    let near: Vec<u64> = []
+    for i in 0..all.len() {
+        match all[i] {
+            .Added(_) => change.added += 1
+            .Removed(_) => change.removed += 1
+            .Same(_) => {
+                let is_near = i > 0 && !(all[i - 1] is .Same(_)) || i + 1 < all.len() && !(all[i + 1] is .Same(_))
+                if !is_near { continue }
+            }
+        }
+        near.push(i)
+    }
+    if near.len() > LINES { near.truncate(LINES) }
+    if all.len() <= near.len() + 1 { near = [i for i in 0..all.len()] }
+    change.more = all.len() - near.len()
+    change.lines = [ChangedLine { line: all[i].clone(), parts: parts[i].clone() } for i in near]
+    change
+}
+
+priv fn parts_of(all: [focus.history.DiffLine]) -> Vec<Vec<focus.history.Part>> {
+    let out: Vec<Vec<focus.history.Part>> = [[] for _ in all]
+    let at: u64 = 0
+    while at < all.len() {
+        let from = at
+        while at < all.len() && all[at] is .Removed(_) { at += 1 }
+        let half = at - from
+        while at < all.len() && all[at] is .Added(_) { at += 1 }
+        if at == from { at += 1; continue }
+        if at - from != half * 2 { continue }
+        for i in from..from + half {
+            if focus.history.changed_parts(words_in(all[i]), words_in(all[i + half])) is .Some((was, is)) {
+                out[i] = was
+                out[i + half] = is
+            }
+        }
+    }
+    out
+}
+
+priv fn words_in(line: focus.history.DiffLine) -> view str from { line } { match line { .Same(words) | .Removed(words) | .Added(words) => words } }
+
+priv fn lay_change(mut c: Change, columns: u64) {
+    if c.columns == columns { return }
+    c.columns = columns
+    c.left = 0
+    c.rows.clear()
+    for i in 0..c.lines.len() {
+        if c.rows.len() >= ROWS { c.left += 1; continue }
+        let one = c.lines[i]
+        let parts = focus.history.folds(words_in(one.line), columns)
+        let most = if one.line is .Same(_) { ROWS_OF_SAME } else { ROWS_OF_LINE }
+        let first: u64 = 0
+        if parts.len() > most {
+            let start = if one.parts.is_empty() { 0 } else { one.parts[0].from }
+            let changed = parts.find_index({ part => part.to > start }) ?? 0
+            first = std.num.min(changed.saturating_sub(1), parts.len() - most)
+        }
+        let end = std.num.min(first + most, parts.len())
+        for row in first..end {
+            c.rows.push(ChangeRow { line: i, part: parts[row], place: if row == first { .First } else { .Next }, after: if row + 1 == end && end < parts.len() { .Words } else { .Nothing } })
+        }
+    }
+}

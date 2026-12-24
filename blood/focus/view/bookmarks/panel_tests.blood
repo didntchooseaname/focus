@@ -1,0 +1,386 @@
+namespace focus.view.bookmarks
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv width: f32 = 300.0
+    priv marked: Vec<str>
+    priv recent: Vec<str>
+    priv opened: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv said: Vec<Notice> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+priv fn made_in(temp: std.test.TempDir) -> focus.core.Vault needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let root = temp.join("vault")?
+    for folder in ["a", "b"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    for name in ["One.md", "Two.md", "photo.png", "a/Same.md", "b/Same.md"] { std.sys.Fs.write("$root/$name", std.bytes.of_str("words\n"))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn desk(code: str, vault: focus.core.Vault) -> Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(), m, marked: ["Two.md", "Lost.md", "photo.png"], recent: ["a/Same.md", "One.md", "b/Same.md", "Older.md"] }
+    d.p.resize(500.0, .Comfortable)
+    d.p.set_lists(d.marked, d.recent)
+    look(mut d, vault)
+    d
+}
+
+priv fn look(mut d: Desk, vault: focus.core.Vault) {
+    let reader = vault.reader()
+    defer reader.release()
+    let wishes: Vec<Wish> = []
+    reader.read { s => for wish in move d.p.look(s) { wishes.push(wish) } }
+    d.grant(move wishes)
+}
+
+priv fn Desk.grant(mut d: Desk, move wishes: Vec<Wish>) {
+    for wish in move wishes {
+        match move wish {
+            .Open(opening) => d.opened.push("${opening.note.raw} ${opening.place}")
+            .OpenSystem(path) => d.opened.push(path)
+            .Keep(paths) => {
+                match paths.kind { .Bookmarks => d.marked = paths.paths.clone(), .Recent => d.recent = paths.paths.clone() }
+                d.p.set_lists(d.marked, d.recent)
+            }
+            .Copy(text) => d.copied.push(text)
+            .Say(notice) => d.said.push(notice)
+            .Attend(spot) => d.attend = .Some(spot)
+        }
+    }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) { d.grant(d.p.update(move msg, d.m)) }
+
+priv fn Desk.press(mut d: Desk, keys: [(ui.KeyIn, ui.Mods)]) { for (key, mods) in keys { d.hear(.Input(pressed(key, mods))) } }
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods, time_ns: 0 }
+}
+
+priv fn seen(d: Desk) -> str {
+    let words: Vec<str> = []
+    for i in 0..d.p.rows.len() {
+        let name = match d.p.rows[i] {
+            .Head(kind) => "$kind:"
+            .Nothing(_) => "nothing"
+            .Item { .. } => if entry_at(d.p, .Some(d.p.rows[i])) is .Some(entry) { "${entry.name}${if entry.found == .Gone { "?" } else { "" }}" } else { "" }
+        }
+        words.push(if d.p.list.cursor() == .Some(i) { "[$name]" } else { name })
+    }
+    std.text.join(words, " ")
+}
+
+test "the lists show what the vault has, and a bookmark whose file is gone stays" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        assert seen(d) == "Kind.Bookmarks: Two Lost? photo.png Kind.Recent: Same (a) One Same (b)"
+        d.press([(.Home, PLAIN), (.Down, PLAIN), (.Down, PLAIN), (.Enter, PLAIN)])
+        assert d.opened.is_empty()
+        assert d.said.len() == 1
+        assert d.said[0].words.contains("Lost")
+        assert d.marked.contains("Lost.md")
+        d.press([(.Down, PLAIN), (.Enter, PLAIN)])
+        assert d.opened == ["photo.png"]
+    }
+}
+
+test "a note opens where it is asked, and Left and Right fold its list" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([(.Home, PLAIN), (.Down, PLAIN), (.Enter, PLAIN), (.Enter, CTRL), (.Char { ch: 'c' }, CTRL)])
+        assert d.opened.len() == 2
+        assert d.opened[0].ends_with("Place.Here")
+        assert d.opened[1].ends_with("Place.NewTab")
+        assert d.copied == ["Two.md"]
+        d.press([(.Left, PLAIN), (.Left, PLAIN)])
+        assert seen(d) == "[Kind.Bookmarks:] Kind.Recent: Same (a) One Same (b)"
+        d.press([(.Space, PLAIN)])
+        assert seen(d).starts_with("[Kind.Bookmarks:] Two Lost?")
+    }
+}
+
+test "a bookmark is taken away with Delete and comes back at its place with the undo" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([(.Home, PLAIN), (.Down, PLAIN), (.Delete, PLAIN)])
+        look(mut d, vault)
+        assert d.marked == ["Lost.md", "photo.png"]
+        assert seen(d).starts_with("Kind.Bookmarks: [Lost?]")
+        assert d.said.len() == 1
+        if d.said[0].undo is .Some(undo) { d.grant(d.p.take_back(undo)) }
+        assert d.marked == ["Two.md", "Lost.md", "photo.png"]
+    }
+}
+
+test "the recent notes are cleared from their menu, and come back with the undo" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([(.End, PLAIN), (.F { n: 10 }, ui.Mods { shift: true })])
+        let line: u64 = 0
+        if d.p.menu is .Some(open) { for i in 0..open.lines.len() { if open.lines[i] == .Some(.Clear) { line = i } } }
+        d.hear(.Pick(line))
+        look(mut d, vault)
+        assert d.recent.is_empty()
+        assert seen(d).ends_with("Kind.Recent: [nothing]")
+        assert d.attend == .Some(.Rows)
+        if d.said[0].undo is .Some(undo) { d.grant(d.p.take_back(undo)) }
+        assert d.recent.len() == 4
+    }
+}
+
+test "bookmarks change places with Alt and the arrows, and by hand" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([(.Home, PLAIN), (.Down, PLAIN), (.Down, ALT), (.Down, ALT), (.Down, ALT)])
+        assert d.marked == ["Lost.md", "photo.png", "Two.md"]
+        assert seen(d).contains("[Two] Kind.Recent:")
+        d.press([(.Up, ALT)])
+        assert d.marked == ["Lost.md", "Two.md", "photo.png"]
+        let rect = ui.Rect { x: 0.0, y: 100.0, w: 300.0, h: 28.0 }
+        for kind in [ui.DragKind.Start, .Move, .End] { d.hear(.Carry { row: 3, event: ui.DragEvent { kind, x: 10.0, y: 100.0 - d.p.density.row() * 1.5, start_x: 0.0, start_y: 0.0, dx: 0.0, dy: 0.0, rect } }) }
+        assert d.marked == ["photo.png", "Lost.md", "Two.md"]
+    }
+}
+
+priv fn Desk.drag(mut d: Desk, from: u64, ways: [f32]) {
+    let row = d.p.density.row()
+    let rect = ui.Rect { x: 0.0, y: from.to_f32() * row, w: 300.0, h: row }
+    let event = ui.DragEvent { kind: .Start, x: 10.0, y: rect.y + 4.0, start_x: 10.0, start_y: rect.y + 4.0, dx: 0.0, dy: 0.0, rect }
+    d.hear(.Carry { row: from, event })
+    let y = event.y
+    for down in ways {
+        y = event.y + down * row
+        d.hear(.Carry { row: from, event: ui.DragEvent { kind: .Move, y, ..event } })
+    }
+    d.hear(.Carry { row: from, event: ui.DragEvent { kind: .End, y, ..event } })
+}
+
+test "a press on a bookmark opens it, and a drag that comes back does nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.drag(1, [])
+        d.drag(1, [0.2])
+        assert d.opened.len() == 2
+        d.drag(1, [1.0, 0.0])
+        d.drag(1, [-9.0, 0.0])
+        d.drag(1, [-9.0])
+        assert d.opened.len() == 2
+        assert d.marked == ["Two.md", "Lost.md", "photo.png"]
+    }
+}
+
+test "a note that is moved keeps its bookmark, by Focus or by another program" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        assert (try vault.rename("Two.md", "b/Deux.md", .Follow, { _ => true })) is .Ok(_)
+        look(mut d, vault)
+        assert d.marked == ["b/Deux.md", "Lost.md", "photo.png"]
+        d.grant(d.p.moved("photo.png", "a/photo.png"))
+        d.grant(d.p.moved("a", "c"))
+        assert d.marked == ["b/Deux.md", "Lost.md", "c/photo.png"]
+        assert d.recent[0] == "c/Same.md"
+    }
+}
+
+test "a file is marked and unmarked from elsewhere, and letters reach a name" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.grant(d.p.toggle("One.md", d.m))
+        look(mut d, vault)
+        assert d.p.is_marked("One.md")
+        assert seen(d).contains("photo.png One Kind.Recent:")
+        d.hear(.Input(ui.InputEvent { kind: .Text { text: "p" }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods: PLAIN, time_ns: 1 }))
+        assert seen(d).contains("[photo.png]")
+        d.grant(d.p.toggle("One.md", d.m))
+        assert !d.p.is_marked("One.md")
+    }
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(d.width), h: .Fill }) { mut v => panel(mut v, t, d.m, "side", d.p) }
+        over(mut v, t, d.m, d.p)
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("left").child("side") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window, the keys and the button at the end of a row reach the panel" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        let stage = staged(d)
+        stage.send(mut d, .Focus { id: Spot.Rows.id(side()) })
+        for key in [ui.KeyIn.Down, .Down] { stage.send(mut d, .Key { key }) }
+        assert seen(d).contains("[Lost?]")
+        let y = d.p.density.row() * 2.5
+        for event in [ui.Input.Move { x: 285.0, y }, .Down { x: 285.0, y }, .Up { x: 285.0, y }] { stage.send(mut d, event) }
+        assert d.marked == ["Two.md", "photo.png"]
+        assert d.opened.is_empty()
+        for event in [ui.Input.Move { x: 60.0, y: 40.0 }, .Down { x: 60.0, y: 40.0 }, .Up { x: 60.0, y: 40.0 }] { stage.send(mut d, event) }
+        assert d.opened.len() == 1
+        d.hear(.Input(ui.InputEvent { kind: .Down { button: .Middle, clicks: 1 }, y: 40.0, ..pressed(.Enter, PLAIN) }))
+        assert d.opened.len() == 2
+        assert d.opened[1].ends_with("NewTab")
+    }
+}
+
+test "the list is the one stop of Tab, and the arrows reach each of its rows" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        let stage = staged(d)
+        stage.send(mut d, .Focus { id: Spot.Rows.id(side()) })
+        stage.send(mut d, .Key { key: .Home })
+        for at in 0..d.p.rows.len() {
+            assert d.p.list.cursor() == .Some(at)
+            stage.send(mut d, .Key { key: .Tab })
+            assert stage.w.eph.focus == Spot.Rows.id(side())
+            stage.send(mut d, .Key { key: .Down })
+        }
+    }
+}
+
+priv fn Desk.go_to(mut d: Desk, step: u64) {
+    match step {
+        0 => d.press([(.Home, PLAIN), (.Down, PLAIN), (.Down, PLAIN)])
+        1 => d.press([(.F { n: 10 }, ui.Mods { shift: true })])
+        2 => {
+            d.hear(.CloseMenu)
+            d.press([(.End, PLAIN), (.F { n: 10 }, ui.Mods { shift: true })])
+        }
+        _ => {
+            d.hear(.CloseMenu)
+            d.p.set_lists([], [])
+        }
+    }
+}
+
+test "it is laid out in every language, in a narrow panel too" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            let d = desk(code, vault)?
+            for width in WIDTHS {
+                d.p.set_lists(["Two.md", "Lost.md", "photo.png"], ["a/Same.md", "One.md"])
+                d.width = width
+                let stage = staged(d)
+                for step in 0..4 {
+                    d.go_to(step)
+                    stage.draw(d)
+                    let found = ["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})]
+                    assert found == []
+                }
+            }
+        }
+    }
+}
+
+priv const WIDTHS: [f32; 2] = [200.0, 360.0]
+
+test "what can be read has enough contrast in both themes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bookmarks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let d = desk("en", vault)?
+            d.mode = mode
+            let stage = staged(d)
+            for step in 0..4 {
+                d.go_to(step)
+                stage.draw(d)
+                let found: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                assert ["$mode $step '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+            }
+        }
+    }
+}

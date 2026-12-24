@@ -1,0 +1,352 @@
+namespace focus.view.tasks
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv width: f32 = 300.0
+    priv opened: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv said: Vec<str> = []
+    priv asked: Vec<focus.desk.Act> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+priv fn made_in(temp: std.test.TempDir) -> focus.core.Vault needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let root = temp.join("vault")?
+    for folder in ["a", "Templates"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    let notes: [(str, str); 4] = [
+        ("Work.md", "# Work\n\n- [ ] Call the [[Office|office]] about **the lease**\n- [x] Send `the letter`\n- [ ] Écrire\n")
+        ("a/Home.md", "- [ ] Paint the shed before the rain comes back, with the green that is left from the door\n")
+        ("Templates/Meeting.md", "- [ ] Write what was said\n")
+        ("Quiet.md", "words\n")
+    ]
+    for (path, text) in notes { std.sys.Fs.write("$root/$path", std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn desk(code: str, vault: focus.core.Vault) -> Desk needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(), m }
+    d.p.resize(ui.Size { w: 300.0, h: 500.0 }, .Comfortable)
+    d.p.leave_out("Templates")
+    look(mut d, vault)
+    d
+}
+
+priv fn look(mut d: Desk, vault: focus.core.Vault) needs { std.tasks.Tasks } {
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => d.p.list_tasks(s) }
+}
+
+priv fn settle(mut d: Desk, mut vault: focus.core.Vault) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for act in move std.mem.take(mut d.asked) {
+        let .ToggleTask { note, task } = act else { continue }
+        let outcome: Result<focus.desk.Acted, focus.core.VaultError> = (try vault.turn_task(note, task)).map { move done => .Toggled(done) }
+        d.grant(d.p.acted(act, outcome, d.m))
+    }
+    if d.p.is_stale() { look(mut d, vault) }
+}
+
+priv fn Desk.grant(mut d: Desk, move wishes: Vec<Wish>) {
+    for wish in move wishes {
+        match move wish {
+            .Open(opening) => d.opened.push("${if opening.line is .Some(line) { "$line" } else { "top" }} ${opening.place}")
+            .Act(act) => d.asked.push(act)
+            .Copy(text) => d.copied.push(text)
+            .Say(words) => d.said.push(words)
+            .Attend(spot) => d.attend = .Some(spot)
+        }
+    }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) { d.grant(d.p.update(move msg)) }
+
+priv fn Desk.press(mut d: Desk, keys: [ui.KeyIn]) { for key in keys { d.hear(.Input(input_of(.Key { key, repeat: false }, PLAIN))) } }
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn input_of(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods, time_ns: 0 }
+}
+
+priv fn seen(d: Desk) -> str {
+    let words: Vec<str> = []
+    for i in 0..d.p.rows.len() {
+        let name = match d.p.rows[i] {
+            .Note { group, count } => "${d.p.groups[group].title}:$count"
+            .Task { group, at } => "${if d.p.groups[group].items[at].task.done { "x " } else { "" }}${d.p.groups[group].items[at].words}"
+        }
+        words.push(if d.p.list.cursor() == .Some(i) { "[$name]" } else { name })
+    }
+    std.text.join(words, " / ")
+}
+
+priv const SHED: str = "Paint the shed before the rain comes back, with the green that is left from the door"
+
+test "the tasks read as text, note by note, without those of the templates" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        assert seen(d) == "Home:1 / $SHED / Work:2 / Call the office about the lease / Écrire"
+        d.hear(.Show(.Done))
+        assert seen(d) == "Work:1 / x Send the letter"
+        d.hear(.Show(.All))
+        assert seen(d).ends_with("Work:3 / Call the office about the lease / x Send the letter / Écrire")
+        d.p.leave_out("")
+        assert seen(d).contains("Write what was said")
+    }
+}
+
+test "Space checks a task, which stays so that Space takes it back" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([.End, .Up, .Space])
+        settle(mut d, mut vault)
+        assert seen(d).ends_with("Work:2 / [x Call the office about the lease] / Écrire")
+        let work = temp.join("vault/Work.md")?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(work)?).contains("- [x] Call the [[Office|office]] about **the lease**")
+        d.press([.Space])
+        settle(mut d, mut vault)
+        assert seen(d).ends_with("Work:2 / [Call the office about the lease] / Écrire")
+        d.press([.Space])
+        settle(mut d, mut vault)
+        d.hear(.Show(.Open))
+        assert seen(d).ends_with("[Work:1] / Écrire")
+    }
+}
+
+test "a task goes with its note, and one that is gone says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([.End])
+        assert (try vault.rename("Work.md", "a/Desk.md", .Follow, { _ => true })) is .Ok(_)
+        d.p.vault_changed()
+        settle(mut d, mut vault)
+        assert seen(d).starts_with("Work:2 / ")
+        assert seen(d).contains("[Écrire]")
+        std.sys.Fs.write(temp.join("vault/a/Desk.md")?, std.bytes.of_str("- [ ] Other\n"))?
+        d.press([.Space])
+        settle(mut d, mut vault)
+        assert d.said.len() == 1
+        assert d.said[0].starts_with("The task was not changed")
+    }
+}
+
+test "a task opens at its line, in a new tab with Ctrl, and is copied as it is written" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([.End, .Up, .Enter, .Left, .Enter])
+        d.hear(.Input(input_of(.Key { key: .Enter, repeat: false }, CTRL)))
+        assert d.opened == ["2 Place.Here", "top Place.Here", "top Place.NewTab"]
+        d.press([.Right])
+        d.hear(.Input(input_of(.Key { key: .Char { ch: 'c' }, repeat: false }, CTRL)))
+        assert d.copied == ["Call the [[Office|office]] about **the lease**"]
+    }
+}
+
+test "notes fold, and words find tasks in them, with or without their accents" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press([.Home, .Space])
+        assert seen(d).starts_with("[Home:1] / Work:2")
+        d.hear(.Input(input_of(.Text { text: "ecr" }, PLAIN)))
+        assert seen(d) == "Work:1 / Écrire"
+        assert d.attend == .Some(.Filter)
+        d.p.filter.set("home rain")
+        d.hear(.Down)
+        d.p.vault_changed()
+        settle(mut d, mut vault)
+        assert seen(d).ends_with(SHED)
+        d.hear(.EndFilter)
+        assert seen(d).contains("Home:1")
+        assert !seen(d).contains(SHED)
+        assert d.attend == .Some(.Rows)
+    }
+}
+
+test "long tasks take more lines, and no more than three" {
+    assert [lines_of(words, 200.0) for words in ["Short", SHED]] == [1, 3]
+    assert lines_of(SHED, 2000.0) == 1
+    assert lines_of("把棚子漆成绿色，趁雨还没有回来", 150.0) == 2
+    assert lines_of(SHED, 0.0) == MOST_LINES
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(d.width), h: .Fill }) { mut v => panel(mut v, t, d.m, "side", d.p) }
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("left").child("side") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window, a click on the box checks a task and one on its words opens it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        let stage = staged(d)
+        let y = head_high(d.p) + d.p.density.row() * 1.5
+        for input in [ui.Input.Move { x: 30.0, y }, .Down { x: 30.0, y }, .Up { x: 30.0, y }] { stage.send(mut d, input) }
+        assert d.asked.len() == 1
+        assert d.opened.is_empty()
+        for input in [ui.Input.Move { x: 90.0, y }, .Down { x: 90.0, y }, .Up { x: 90.0, y }] { stage.send(mut d, input) }
+        assert d.asked.len() == 1
+        assert d.opened == ["0 Place.Here"]
+        stage.send(mut d, .Focus { id: Spot.Rows.id(side()) })
+        for key in [ui.KeyIn.End, .Space] { stage.send(mut d, .Key { key }) }
+        assert d.asked.len() == 2
+        stage.send(mut d, .Focus { id: Spot.Filter.id(side()) })
+        stage.send(mut d, .Key { key: .Down })
+        stage.send(mut d, .Key { key: .Enter })
+        d.hear(.Input(ui.InputEvent { y: d.p.density.row() * 1.5, ..input_of(.Down { button: .Left, clicks: 1 }, CTRL) }))
+        assert d.opened.len() == 3
+        assert d.opened[2] == "0 Place.NewTab"
+    }
+}
+
+test "Tab gets past the tasks in one step, and the arrows reach each of them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault)?
+        let stage = staged(d)
+        let rows = Spot.Rows.id(side())
+        let show = side().child("head").child("show")
+        stage.send(mut d, .Focus { id: rows })
+        for stop in [Spot.Filter.id(side()), focus.kit.choice_id(show, 0), focus.kit.choice_id(show, 1), focus.kit.choice_id(show, 2), rows] {
+            stage.send(mut d, .Key { key: .Tab })
+            assert stage.w.eph.focus == stop
+        }
+        stage.send(mut d, .Key { key: .Home })
+        for at in 0..d.p.rows.len() {
+            assert d.p.list.cursor() == .Some(at)
+            assert stage.w.eph.focus == rows
+            stage.send(mut d, .Key { key: .Down })
+        }
+    }
+}
+
+priv fn Desk.go_to(mut d: Desk, step: u64) {
+    match step {
+        0 => d.press([.Home, .Down])
+        1 => d.hear(.Show(.All))
+        2 => {
+            d.p.filter.set("zebra")
+            d.hear(.Show(.Done))
+        }
+        _ => d.p.groups = []
+    }
+}
+
+test "it is laid out in every language, in a narrow panel too" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for width in WIDTHS {
+                let d = desk(code, vault)?
+                d.width = width
+                d.p.resize(ui.Size { w: width, h: 500.0 }, .Comfortable)
+                let stage = staged(d)
+                for step in 0..4 {
+                    d.go_to(step)
+                    stage.draw(d)
+                    let found = ["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})]
+                    assert found == []
+                }
+            }
+        }
+    }
+}
+
+priv const WIDTHS: [f32; 3] = [200.0, 300.0, 800.0]
+
+test "what can be read has enough contrast in both themes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tasks")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let d = desk("en", vault)?
+            d.mode = mode
+            let stage = staged(d)
+            for step in 0..4 {
+                d.go_to(step)
+                stage.draw(d)
+                let found: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                assert ["$mode $step '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+            }
+        }
+    }
+}

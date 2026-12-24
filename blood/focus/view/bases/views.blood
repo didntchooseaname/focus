@@ -1,0 +1,117 @@
+namespace focus.view.bases
+
+priv fn change_view(mut p: Panel, m: focus.i18n.Messages, change: focus.bases.Change) -> Vec<Wish> {
+    let .Some(from) = p.known else { return [] }
+    let to = focus.tabling.Known { text: from.text.clone(), base: from.base.clone() }
+    to.base.change(p.at, change)
+    if to.base == from.base { return [] }
+    let stored = try focus.bases.with_change(from.text, p.at, change)
+    if stored is .Ok(text) { to.text = text.clone() } else { p.stored = .InPart }
+    p.done.push(.View { from: from.clone(), to: to.clone() })
+    p.undone = []
+    go_to_view(mut p, m, from.clone(), to)
+}
+
+priv fn go_to_view(mut p: Panel, m: focus.i18n.Messages, from: focus.tabling.Known, to: focus.tabling.Known) -> Vec<Wish> {
+    p.known = .Some(to.clone())
+    show_widths(mut p, m)
+    let wishes: Vec<Wish> = []
+    if from.text != to.text {
+        p.writing += 1
+        let (seen, text) = (from.text.clone(), to.text.clone())
+        wishes.push(if p.home is .Some(path) { .Act(.WriteBase { path: path.clone(), change: focus.core.TextChange { seen, text } }) } else { .Rewrite { seen, text } })
+    }
+    wishes.append_move(p.ask())
+    wishes
+}
+
+priv fn show_widths(mut p: Panel, m: focus.i18n.Messages) {
+    let .Some(shown) = view_here(p) else { return }
+    let .Some(table) = std.mem.take(mut p.table) else { return }
+    for column in mut table.columns { column.width = shown.width_of(column.property) }
+    p.table = .Some(table)
+    lay(mut p, m)
+}
+
+priv fn order_of(p: Panel, column: u64) -> Option<focus.bases.Direction> {
+    let .Some(table) = p.table else { return .None }
+    if view_here(p) is .Some(shown) { shown.order_of(table.columns[column].property) } else { .None }
+}
+
+priv fn turn_order(mut p: Panel, m: focus.i18n.Messages, column: u64) -> Vec<Wish> {
+    let next: Option<focus.bases.Direction> = match order_of(p, column) { .None => .Some(.Ascending), .Some(.Ascending) => .Some(.Descending), .Some(.Descending) => .None }
+    sort_by(mut p, m, column, next)
+}
+
+priv fn sort_by(mut p: Panel, m: focus.i18n.Messages, column: u64, direction: Option<focus.bases.Direction>) -> Vec<Wish> {
+    let .Some(name) = written_name(p, column) else { return [] }
+    change_view(mut p, m, .Sort(if direction is .Some(way) { [focus.bases.SortKey { property: name, direction: way }] } else { [] }))
+}
+
+priv fn written_name(p: Panel, column: u64) -> Option<str> { if p.table is .Some(table) && column < table.columns.len() { .Some(table.columns[column].written.clone()) } else { .None } }
+
+priv fn written_names(p: Panel) -> Vec<str> { if p.table is .Some(table) { [column.written.clone() for column in table.columns] } else { [] } }
+
+priv fn set_width(mut p: Panel, m: focus.i18n.Messages, column: u64, points: Option<f32>) -> Vec<Wish> {
+    let .Some(property) = written_name(p, column) else { return [] }
+    change_view(mut p, m, .Width { property, points: if points is .Some(width) { .Some(std.f32.clamp(width, NARROWEST, WIDEST).round().to_u64()) } else { .None } })
+}
+
+priv fn nudge(mut p: Panel, m: focus.i18n.Messages, by: f32) -> Vec<Wish> {
+    if p.column >= p.across.widths.len() { return [] }
+    let width = p.across.widths[p.column] + by
+    keep_until(mut p, p.column)
+    set_width(mut p, m, p.column, .Some(width))
+}
+
+priv fn fit(mut p: Panel, m: focus.i18n.Messages, column: u64) -> Vec<Wish> {
+    let .Some(table) = p.table else { return [] }
+    if column >= p.across.widths.len() { return [] }
+    p.across.widths[column] = std.f32.min(fitting(m, table, column, p.labels[column]), std.f32.max(p.across.room, NARROWEST))
+    keep_until(mut p, column + 1)
+    let wishes = set_width(mut p, m, column, .None)
+    flow(mut p, .None)
+    p.across.slide_to(p.across.slid)
+    wishes
+}
+
+priv fn hold_edge(mut p: Panel, m: focus.i18n.Messages, column: u64, hold: Hold) -> Vec<Wish> {
+    if column >= p.across.widths.len() { return [] }
+    match hold {
+        .Take(x) => {
+            p.held = .Some(HeldEdge { column, x, width: p.across.widths[column] })
+            keep_until(mut p, column)
+        }
+        .Pull(x) => if p.held is .Some(held) && held.column == column { flow(mut p, .Some((column, std.f32.clamp(held.width + x - held.x, NARROWEST, WIDEST)))) }
+        .Let => {
+            let held = std.mem.take(mut p.held)
+            p.across.slide_to(p.across.slid)
+            if held is .Some(one) && one.width != p.across.widths[column] { return set_width(mut p, m, column, .Some(p.across.widths[column])) }
+        }
+        .Fit => {
+            p.held = .None
+            return fit(mut p, m, column)
+        }
+    }
+    []
+}
+
+priv fn move_column(mut p: Panel, m: focus.i18n.Messages, column: u64, to: Option<u64>) -> Vec<Wish> {
+    let names = written_names(p)
+    if column >= names.len() || names.len() < 2 && to is .None { return [] }
+    let name = (try names.remove(column)).ok() ?? return []
+    if to is .Some(place) {
+        let _ = (try names.insert(std.num.min(place, names.len()), name)).ok()
+        p.column = std.num.min(place, names.len() - 1)
+    }
+    change_view(mut p, m, .Columns(names))
+}
+
+priv fn turn_column(mut p: Panel, m: focus.i18n.Messages, property: str) -> Vec<Wish> {
+    let names = written_names(p)
+    if place_among(p, property) is .Some(at) { return move_column(mut p, m, at, .None) }
+    names.push(property.clone())
+    change_view(mut p, m, .Columns(names))
+}
+
+priv fn place_among(p: Panel, id: str) -> Option<u64> { if p.table is .Some(table) { table.columns.find_index { column => column.property.id() == id } } else { .None } }

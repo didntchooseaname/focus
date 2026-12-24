@@ -1,0 +1,372 @@
+namespace focus.view.tags
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv vault: Vec<focus.core.TagCount>
+    priv searched: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv renamed: Vec<(str, str)> = []
+    priv said: Vec<Notice> = []
+    priv outcome: Result<focus.desk.Acted, focus.core.VaultError>
+    priv previews: Vec<str> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+priv fn rewritten(notes: u64) -> Result<focus.desk.Acted, focus.core.VaultError> {
+    .Ok(.Rewritten(focus.core.BulkReport { rewritten: [focus.core.Rewritten { note: focus.core.NoteId { raw: i.to_u32() }, path: "$i.md", changes: 1, lost: 0 } for i in 0..notes] }))
+}
+
+priv fn desk(code: str) -> Desk fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    m.set_language(code)?
+    Desk { p: Panel.new(), m, vault: found([("red", 5), ("red/ad", 3), ("red/ad/tool", 1), ("blue", 2)]), outcome: rewritten(3) }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) {
+    let wishes = d.p.update(move msg, d.m)
+    while !wishes.is_empty() {
+        let next: Vec<Wish> = []
+        for wish in move wishes {
+            match move wish {
+                .Search(tag) => d.searched.push(tag)
+                .Copy(text) => d.copied.push(text)
+                .Say(notice) => d.said.push(notice)
+                .Attend(spot) => d.attend = .Some(spot)
+                .Preview { from, .. } => {
+                    d.previews.push(from)
+                    d.p.wait_for_notes(d.previews.len())
+                }
+                .Act(act) => {
+                    if act is .RenameTag { from, to } { d.renamed.push((from.clone(), to.clone())) }
+                    next = d.p.acted(act, d.outcome.clone(), d.m)
+                }
+            }
+        }
+        wishes = move next
+    }
+    if d.p.is_stale() { fill(mut d.p, d.vault.clone()) }
+}
+
+priv fn Desk.press(mut d: Desk, keys: [ui.KeyIn]) { for key in keys { d.hear(.Input(pressed(key, ui.Mods {}))) } }
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods, time_ns: 0 }
+}
+
+priv fn seen(d: Desk) -> str {
+    std.text.join([if d.p.list.cursor() == .Some(i) { "[${d.p.tags[d.p.rows[i]].name}]" } else { d.p.tags[d.p.rows[i]].name.clone() } for i in 0..d.p.rows.len()], " ")
+}
+
+priv fn listed(code: str) -> Desk fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let d = desk(code)?
+    d.p.resize(500.0, .Comfortable)
+    fill(mut d.p, d.vault.clone())
+    d
+}
+
+priv fn typed(f: ui.TextField, move text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: f.value.len() }, text }
+}
+
+priv fn write_name(mut d: Desk, name: str) {
+    let .Some(naming) = d.p.naming else { return }
+    let change = typed(naming.field, name.clone())
+    d.hear(.Name(change))
+}
+
+test "the arrows go through the tags, and open and shut what is under them" {
+    let d = listed("en")?
+    assert seen(d) == "blue red"
+    d.press([.End, .Right, .Right])
+    assert seen(d) == "blue red [red/ad]"
+    d.press([.Space, .Down])
+    assert seen(d) == "blue red red/ad [red/ad/tool]"
+    d.press([.Left, .Left, .Left, .Left])
+    assert seen(d) == "blue [red]"
+}
+
+test "Enter looks for the notes of a tag, and Ctrl C copies it" {
+    let d = listed("en")?
+    d.press([.End, .Enter])
+    d.hear(.Input(pressed(.Char { ch: 'c' }, ui.Mods { cmd: true })))
+    assert d.searched == ["red"] && d.copied == ["#red"]
+}
+
+test "what is typed on the tags looks for one, and Escape shows them all again" {
+    let d = listed("en")?
+    d.hear(.Input(ui.InputEvent { kind: .Text { text: "to" }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods: ui.Mods {}, time_ns: 0 }))
+    assert seen(d) == "red red/ad red/ad/tool" && d.p.filter.value == "to" && d.attend == .Some(.Filter)
+    d.hear(.Down)
+    assert seen(d) == "[red] red/ad red/ad/tool" && d.attend == .Some(.Rows)
+    d.hear(.EndFilter)
+    assert seen(d) == "blue [red]"
+}
+
+test "the keyboard stays on its tag when the vault changes or the order does" {
+    let d = listed("en")?
+    d.press([.End])
+    d.vault.push(focus.core.TagCount { tag: "zebra", notes: 9 })
+    d.vault.push(focus.core.TagCount { tag: "ape", notes: 1 })
+    d.p.vault_changed()
+    fill(mut d.p, d.vault.clone())
+    assert seen(d) == "ape blue [red] zebra"
+    d.hear(.Sort)
+    assert seen(d) == "zebra [red] blue ape"
+}
+
+priv fn renamed_in(texts: [str], from: str, to: str) -> focus.core.BulkReport needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    std.sys.Fs.make_dir_all("/v")?
+    for i in 0..texts.len() { std.sys.Fs.write("/v/$i.md", std.bytes.of_str(texts[i]))? }
+    let vault = focus.core.Vault.open("/v", focus.core.VaultOptions {})?
+    defer vault.release()
+    let _ = vault.scan()
+    vault.rename_tag(from, to) { _ => true }?
+}
+
+test "a tag gets another name in its row, the keyboard follows it, and the message undoes it" {
+    let d = listed("en")?
+    let report = provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } { renamed_in(["#red", "#red/ad"], "red", "crimson")? }
+    d.outcome = .Ok(.Rewritten(report.clone()))
+    d.press([.End, .Space, .F { n: 2 }])
+    assert d.attend == .Some(.Name(1)) && naming_words(d.p, d.m).contains("5")
+    write_name(mut d, "#crimson")
+    d.vault = found([("crimson", 5), ("crimson/ad", 3), ("blue", 2)])
+    d.hear(.EndName(.Yes))
+    assert d.renamed == [("red", "crimson")] && d.said.len() == 1
+    let back: Option<focus.desk.Act> = if report.undo is .Some(undo) { .Some(.Undo(undo.clone())) } else { .None }
+    assert back is .Some(_) && d.said[0].undo == back && d.said[0].tone == .Ok
+    assert seen(d) == "blue [crimson] crimson/ad"
+}
+
+priv fn preview() -> focus.core.BulkReport {
+    focus.core.BulkReport {
+        rewritten: [focus.core.Rewritten { note: focus.core.NoteId { raw: i.to_u32() }, path: "a folder with a long name/note $i.md", changes: 1, lost: 0 } for i in 0u64..2]
+        failed: [focus.core.Failure { path: "odd.md", why: .OddTag("odd.md") }]
+    }
+}
+
+test "the notes that a new name changes are shown before it is given, those that cannot follow first" {
+    let d = listed("en")?
+    d.press([.End, .F { n: 2 }])
+    assert d.previews == ["red"] && naming_words(d.p, d.m).contains("5")
+    d.p.previewed(1, .Ok(preview()), d.m)
+    let .Some(naming) = d.p.naming else { assert false; return }
+    assert [note.name.clone() for note in naming.touched.notes] == ["odd", "note 0", "note 1"]
+    assert naming.touched.notes[0].refusal is .Some(_) && naming_words(d.p, d.m).contains("2 notes") && d.renamed.is_empty()
+    for (by, at) in [(1i64, 0u64), (1, 1), (1, 2), (1, 2), (-1, 1)] {
+        d.hear(.Through(by))
+        assert d.p.naming is .Some(now) && now.touched.list.cursor() == .Some(at)
+    }
+}
+
+test "an answer for a tag that is no longer named is left, and a refused question leaves the number of the list" {
+    let d = listed("en")?
+    d.press([.End, .F { n: 2 }])
+    d.hear(.EndName(.No))
+    d.p.previewed(1, .Ok(preview()), d.m)
+    assert d.p.naming is .None
+    d.press([.F { n: 2 }])
+    d.p.previewed(1, .Ok(preview()), d.m)
+    assert d.p.naming is .Some(naming) && naming.touched.notes.is_empty()
+    d.p.previewed(2, .Err(.UnknownNote(focus.core.NoteId { raw: 1 })), d.m)
+    assert naming_words(d.p, d.m).contains("5")
+}
+
+test "two tags made one can be parted again" {
+    let d = listed("en")?
+    let report = provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } { renamed_in(["#red", "#blue and #red"], "red", "Blue")? }
+    d.outcome = .Ok(.Rewritten(report))
+    d.press([.End, .F { n: 2 }])
+    write_name(mut d, "Blue")
+    assert naming_words(d.p, d.m).contains("blue")
+    d.hear(.EndName(.Yes))
+    assert d.renamed == [("red", "Blue")] && d.said[0].undo is .Some(_) && seen(d).contains("[blue]")
+}
+
+test "the filter goes when the new name would not show under it, and stays when it would" {
+    for (typed_word, name, left, shown) in [("re", "crimson", "", "blue [crimson]"), ("CRI", "crimson", "CRI", "[crimson]")] {
+        let d = listed("en")?
+        d.p.filter.set(typed_word)
+        d.vault = found([("cripple", 5), ("red", 5), ("blue", 2)])
+        fill(mut d.p, d.vault.clone())
+        d.press([.Home, .F { n: 2 }])
+        write_name(mut d, name)
+        d.vault = found([("crimson", 5), ("blue", 2)])
+        d.hear(.EndName(.Yes))
+        assert d.p.filter.value == left && seen(d) == shown
+    }
+}
+
+test "a name that is no tag is not taken, and Escape leaves the tag as it was" {
+    let d = listed("en")?
+    d.press([.End, .F { n: 2 }])
+    write_name(mut d, "two words")
+    d.hear(.EndName(.Yes))
+    assert d.renamed.is_empty() && d.p.naming is .Some(_) && naming_words(d.p, d.m) == d.m.text(.UiTagRenameInvalid)
+    d.hear(.EndName(.No))
+    assert d.p.naming is .None && d.renamed.is_empty() && d.attend == .Some(.Rows)
+}
+
+test "it is said when notes keep the old name" {
+    for (outcome, tone) in [(Result<focus.desk.Acted, focus.core.VaultError>.Err(.UnknownNote(focus.core.NoteId { raw: 1 })), focus.kit.Tone.Danger), (rewritten(0), .Neutral), (.Ok(.Rewritten(focus.core.BulkReport { failed: [focus.core.Failure { path: "a.md", why: .UnknownNote(focus.core.NoteId { raw: 1 }) }] })), .Warn)] {
+        let d = listed("en")?
+        d.outcome = outcome.clone()
+        d.press([.End, .F { n: 2 }])
+        write_name(mut d, "crimson")
+        d.hear(.EndName(.Yes))
+        assert d.said.len() == 1 && d.said[0].tone == tone && d.said[0].undo == .None
+    }
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        panel(mut v, t, d.m, "side", d.p)
+        over(mut v, t, d.m, d.p)
+    }
+}
+
+test "all of it is reached in a window: the rows, the field in a row and the filter" {
+    let d = listed("en")?
+    let stage = staged(d, 300.0)
+    let rows = Spot.Rows.id(side())
+    stage.send(mut d, .Focus { id: rows })
+    for key in [ui.KeyIn.End, .Space, .F { n: 2 }] { stage.send(mut d, .Key { key }) }
+    assert seen(d) == "blue [red] red/ad"
+    assert stage.w.eph.focus == Spot.Name(1).id(side())
+    for key in [ui.KeyIn.Escape, .Down] { stage.send(mut d, .Key { key }) }
+    assert seen(d) == "blue red [red/ad]" && stage.w.eph.focus == rows
+    let y = HEAD + focus.kit.Density.Comfortable.row() * 1.5
+    for event in [ui.Input.Down { x: 120.0, y }, .Up { x: 120.0, y }] { stage.send(mut d, event) }
+    assert seen(d) == "blue [red] red/ad" && d.searched == ["red"]
+    for event in [ui.Input.Down { x: 14.0, y }, .Up { x: 14.0, y }] { stage.send(mut d, event) }
+    assert seen(d) == "blue [red]" && d.searched == ["red"]
+}
+
+test "Tab gets past the tags in one step, and the arrows reach each of them" {
+    let d = listed("en")?
+    let stage = staged(d, 300.0)
+    let rows = Spot.Rows.id(side())
+    stage.send(mut d, .Focus { id: rows })
+    for stop in [Spot.Filter.id(side()), side().child("head").child("order"), rows] {
+        stage.send(mut d, .Key { key: .Tab })
+        assert stage.w.eph.focus == stop
+    }
+    stage.send(mut d, .Key { key: .Home })
+    for at in 0..d.p.rows.len() {
+        assert d.p.list.cursor() == .Some(at) && stage.w.eph.focus == rows
+        stage.send(mut d, .Key { key: .Down })
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("side") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk, width: f32) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, width, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+priv fn Desk.go_to(mut d: Desk, step: u64) {
+    match step {
+        0 => d.press([.End, .Space, .Down])
+        1 => {
+            d.press([.F { n: 2 }])
+            let asked = d.previews.len()
+            d.p.previewed(asked, .Ok(preview()), d.m)
+        }
+        2 => {
+            d.hear(.EndName(.No))
+            d.hear(.Input(pressed(.F { n: 10 }, ui.Mods { shift: true })))
+        }
+        3 => {
+            d.hear(.CloseMenu)
+            let change = typed(d.p.filter, "no such tag")
+            d.hear(.Filter(change))
+        }
+        _ => {
+            d.vault = []
+            fill(mut d.p, [])
+        }
+    }
+}
+
+priv const WIDTHS: [f32; 2] = [200.0, 360.0]
+
+test "it is laid out in every language, in a narrow panel too" {
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        for width in WIDTHS {
+            let d = listed(code)?
+            let stage = staged(d, width)
+            for step in 0..5 {
+                d.go_to(step)
+                stage.draw(d)
+                let found = ["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})]
+                assert found == []
+            }
+        }
+    }
+}
+
+test "the sign of a tag stands where the reading of the tag starts" {
+    for code in ["en", "ar"] {
+        let d = desk(code)?
+        d.vault = found([("red", 5), ("كتب", 3)])
+        d.p.resize(500.0, .Comfortable)
+        fill(mut d.p, d.vault.clone())
+        let stage = staged(d, 300.0)
+        for i in 0u64..2 {
+            let name = Spot.Rows.id(side()).index(i).child("name")
+            let (.Some(sign), .Some(letters)) = (stage.w.rect_of(name.child("from-0")), stage.w.rect_of(name.child("from-1"))) else { assert false; return }
+            assert (sign.x > letters.x) == (d.p.tags[d.p.rows[i]].name != "red")
+        }
+    }
+}
+
+test "what can be read has enough contrast in both themes" {
+    for mode in [focus.kit.Mode.Light, .Dark] {
+        let d = listed("en")?
+        d.mode = mode
+        let stage = staged(d, 300.0)
+        for step in 0..5 {
+            d.go_to(step)
+            stage.draw(d)
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+            assert ["$mode $step '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+        }
+    }
+}

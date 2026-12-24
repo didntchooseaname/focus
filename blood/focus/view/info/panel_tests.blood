@@ -1,0 +1,238 @@
+namespace focus.view.info
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv width: f32 = 300.0
+    priv wishes: Vec<Wish> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+priv const PLAN: str = "---\ntags: [red/ad, web]\naliases: [The plan, Way in]\nowner: Ada\nsummary: How to get from the first machine to the domain, and what to write down of it on the way there\nyear: 2024\nreview:\n---\n# Plan\n## Way\n- [x] look\n- [ ] ask\n"
+
+priv fn made_in(temp: std.test.TempDir) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let root = temp.join("vault")?
+    std.sys.Fs.make_dir_all("$root/deep/down")?
+    let long = PLAN
+    for _ in 0..660 { long.push("word ") }
+    std.sys.Fs.write("$root/deep/down/Plan.md", std.bytes.of_str(long))?
+    std.sys.Fs.write("$root/Bare.md", std.bytes.of_str(""))?
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn note_at(vault: focus.core.Vault, path: str) -> focus.core.NoteId {
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => s.note_at(path) } ?? focus.core.NoteId { raw: 999 }
+}
+
+priv fn desk(code: str, vault: focus.core.Vault, path: str) -> Desk needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(), m }
+    d.p.resize(ui.Size { w: 300.0, h: 500.0 }, .Comfortable)
+    d.p.show(.Some(note_at(vault, path)))
+    d.look(vault)
+    d
+}
+
+priv fn Desk.look(mut d: Desk, vault: focus.core.Vault) needs { std.sys.Clock } {
+    let reader = vault.reader()
+    defer reader.release()
+    d.wishes.append_move(reader.read { s => d.p.look(s, d.m) })
+}
+
+priv fn Desk.answer(mut d: Desk, vault: focus.core.Vault, versions: u64, copies: u64, keeping: focus.versions.Keeping) needs { std.sys.Clock } {
+    let note = d.p.note ?? focus.core.NoteId { raw: 0 }
+    let at = std.time.Timestamp { ns: 0 }
+    let entries: Vec<focus.versions.Entry> = [focus.versions.Entry { source: .Copy { note, path: "", origin: .Syncthing, device: .None }, at, bytes: 1 } for _ in 0..copies]
+    let hash = std.text.repeat("a", 64)
+    if focus.history.VersionId.parse("1-e-0-$hash") is .Some(id) { for _ in 0..versions { entries.push(focus.versions.Entry { source: .Version { id: id.clone(), kind: .Edit }, at, bytes: 1 }) } }
+    let shelf: Result<focus.versions.Shelf, focus.versions.Problem> = .Ok(focus.versions.Shelf { note, path: "", entries, keeping })
+    d.p.wait_for(4)
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => d.p.take_shelf(4, shelf, s, d.m) }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) {
+    for wish in move d.p.update(move msg) {
+        if wish is .Attend(spot) { d.attend = .Some(spot) }
+        d.wishes.push(wish)
+    }
+}
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 500.0 }, mods, time_ns: 0 }
+}
+
+priv fn Desk.go(mut d: Desk, value: str) { if (d.p.lines.find_index { line => line.value == value }) is .Some(at) { d.p.list.put(at) } }
+
+priv fn seen(d: Desk) -> Vec<str> { ["${line.name}: ${line.value}" for line in d.p.lines] }
+
+test "a note shows its path, its numbers, its versions, its tags and its properties" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("info")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "deep/down/Plan.md")?
+        let note = note_at(vault, "deep/down/Plan.md")
+        assert d.wishes == [.Count(note)]
+        d.answer(vault, 12, 1, .On)
+        let lines = seen(d)
+        assert lines[0] == "Plan.md: deep/down/Plan.md"
+        assert lines[1].starts_with("Modified: ")
+        assert lines[2].starts_with("Size: ")
+        assert lines[3..] == [
+            "Words: 665", "Reading time: 3 min", "Headings: 2", "Tasks done: 1 of 2", "Versions: 12", "Copies in conflict: 1", "Tags: ", ": red/ad", ": web"
+            "Properties: ", "aliases: The plan", ": Way in", "owner: Ada", "summary: How to get from the first machine to the domain, and what to write down of it on the way there", "year: 2024", "review: "
+        ]
+    }
+}
+
+test "Enter copies the path and a value, looks for a tag, and shows the versions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("info")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "deep/down/Plan.md")?
+        d.answer(vault, 12, 0, .On)
+        d.wishes = []
+        for value in ["deep/down/Plan.md", "red/ad", "Way in", "12", "1 of 2", ""] {
+            d.go(value)
+            d.hear(.Input(pressed(.Enter, PLAIN)))
+        }
+        assert d.wishes == [.Copy("deep/down/Plan.md"), .Search("red/ad"), .Copy("Way in"), .Versions(note_at(vault, "deep/down/Plan.md"))]
+        d.go("1 of 2")
+        d.hear(.Input(pressed(.Char { ch: 'c' }, CTRL)))
+        assert d.wishes.len() == 5
+        assert d.wishes[4] == .Copy("1 of 2")
+    }
+}
+
+test "the keyboard stays on its line when the note changes, and an old answer is not taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("info")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "deep/down/Plan.md")?
+        d.go("web")
+        d.answer(vault, 3, 1, .On)
+        assert line_here(d.p) == .Some(Line { kind: .Tag, name: "", value: "web" })
+        d.p.show(.Some(note_at(vault, "Bare.md")))
+        assert d.p.lines.is_empty()
+        assert d.p.is_stale()
+        assert d.p.shelf is .None
+        d.look(vault)
+        d.answer(vault, 0, 0, .Off)
+        assert seen(d).len() == 5
+        assert seen(d)[4] == "Versions: Not kept"
+        d.p.show(.None)
+        assert !d.p.is_stale()
+    }
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(d.width), h: .Fill }) { mut v => panel(mut v, t, d.m, "info", d.p) }
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("side").child("info") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window the list is one stop of Tab, and the button of the path copies it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("info")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "deep/down/Plan.md")?
+        d.answer(vault, 12, 1, .On)
+        let stage = staged(d)
+        stage.send(mut d, .Focus { id: Spot.Rows.id(side()) })
+        stage.send(mut d, .Key { key: .Home })
+        for at in 0..d.p.lines.len() {
+            assert d.p.list.cursor() == .Some(at)
+            stage.send(mut d, .Key { key: .Tab })
+            assert stage.w.eph.focus == Spot.Rows.id(side())
+            stage.send(mut d, .Key { key: .Down })
+        }
+        stage.send(mut d, .Key { key: .Home })
+        d.wishes = []
+        let (x, y) = (d.width - focus.kit.S2 - 8.0, d.p.density.row())
+        for event in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { stage.send(mut d, event) }
+        assert d.wishes == [.Copy("deep/down/Plan.md"), .Attend(.Rows)]
+    }
+}
+
+test "it is laid out in every language, in a narrow panel too, and can be read in both themes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("info")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for (path, width) in [("deep/down/Plan.md", 240.0f32), ("Bare.md", 240.0), ("deep/down/Plan.md", 420.0)] {
+                let d = desk(code, vault, path)?
+                        d.width = width
+                d.p.resize(ui.Size { w: width, h: 500.0 }, .Comfortable)
+                d.mode = if width > 300.0 { .Dark } else { .Light }
+                d.answer(vault, if path == "Bare.md" { 0 } else { 1234 }, 2, if path == "Bare.md" { .Off } else { .On })
+                let stage = staged(d)
+                for step in 0..2 {
+                    if step == 1 {
+                        d.p.show(.None)
+                        stage.draw(d)
+                    }
+                    let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+                    ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if d.mode == .Light { .Light } else { .Dark } }, mut found)
+                    assert ["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+                }
+            }
+        }
+    }
+}

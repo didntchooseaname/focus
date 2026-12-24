@@ -1,0 +1,147 @@
+namespace focus.view.settings
+
+priv struct Tested {
+    priv provider: focus.ai.Provider
+    priv address: str
+    priv found: Option<Result<Vec<str>, focus.ai.Error>> = .None
+    priv balance: Option<str> = .None
+}
+
+priv fn is_in_clear(address: str) -> bool { !address.starts_with("https://") && !focus.ai.is_loopback(address) }
+
+priv fn provider_lines(known: Known, settings: focus.settings.Settings, m: focus.i18n.Messages) -> Vec<Extra> {
+    let .Some(provider) = settings.ai.provider else { return [] }
+    let access: focus.kit.Use = if settings.ai.enabled { .Enabled } else { .Disabled }
+    let endpoint = settings.ai.endpoint(provider)
+    let address = endpoint.address()
+    let out: Vec<Extra> = []
+    if !provider.spec().local {
+        let secret: focus.ai.Secret = .ProviderKey(provider)
+        let (said, acts) = place_of(known, secret, access, m)
+        if seen(known, secret) is .Some(.Held(_)) && is_in_clear(address) { said.push(Said { text: m.text(.SettingsAiErrorKeyInClear).to_owned(), tone: .Bad }) }
+        let body: Body = .Secret { secret, hint: m.text(.SettingsAiProviderKeyPlaceholder).to_owned(), said, acts }
+        out.push(extra("ai.provider", "ai.provider_key", .Ai, m.text(.SettingsAiProviderKeyLabel), m.text(.SettingsAiProviderKeyDesc), body, access, m))
+    }
+    let tested: Option<Tested> = if known.tested is .Some(last) && last.provider == provider && last.address == address { .Some(last.clone()) } else { .None }
+    let said: Vec<Said> = []
+    let is_running = false
+    let models: Vec<str> = []
+    if tested is .Some(last) {
+        match last.found {
+            .None => is_running = true
+            .Some(.Err(why)) => {
+                said.push(Said { text: refusal_of(why, provider, m), tone: .Bad })
+                let message = why.told().to_owned()
+                if !message.is_empty() { said.push(quiet(m.format(.AiErrorTold { provider: provider.spec().label, message }))) }
+            }
+            .Some(.Ok(names)) => {
+                said.push(Said { text: m.format(.SettingsAiProviderModelsFound(names.len().to_i64())), tone: .Good })
+                models = names.clone()
+            }
+        }
+        if last.balance is .Some(amount) { said.push(Said { text: "${m.text(.SettingsAiBalanceLabel)} $amount" }) }
+    }
+    said.push(quiet(if focus.ai.is_loopback(address) { m.format(.SettingsAiProviderLocal(address)) } else { m.format(.SettingsAiProviderRemote(address)) }))
+    let button = Act { label: m.text(if is_running { .SettingsAiTesting } else { .SettingsAiProviderTestAction }).to_owned(), does: .Do(.TestProvider), access: if is_running { .Disabled } else { access } }
+    out.push(extra("ai.provider", "ai.provider_test", .Ai, m.text(.SettingsAiProviderTestLabel), m.text(.SettingsAiProviderTestDesc), .Told { said, acts: [button] }, access, m))
+    if !models.is_empty() {
+        let chosen: Option<u64> = if endpoint.model_name() is .Some(name) { models.find_index { model => model == name } } else { .None }
+        out.push(extra("ai.provider", "ai.provider_models", .Ai, m.text(.SettingsAiProviderModelsLabel), m.text(.SettingsAiProviderModelsDesc), .Models { names: models, chosen, hint: m.text(.SettingsAiProviderModelPlaceholder).to_owned() }, access, m))
+    }
+    out
+}
+
+priv fn place_of(known: Known, secret: focus.ai.Secret, access: focus.kit.Use, m: focus.i18n.Messages) -> (Vec<Said>, Vec<Act>) {
+    let is_token = secret is .SyncToken { .. }
+    let is_value = secret is .ServerVariable { .. }
+    let said: Vec<Said> = []
+    let acts: Vec<Act> = []
+    if known.unfit == .Some(secret.clone()) { said.push(Said { text: m.text(if is_token { .SettingsSyncTokenUnfit } else { .SettingsAiKeyUnfit }).to_owned(), tone: .Bad }) }
+    if known.not_kept == .Some(secret.clone()) { said.push(Said { text: m.text(if is_token { .SettingsSyncTokenStoreFailed } else if is_value { .SettingsMcpValueStoreFailed } else { .SettingsAiKeyStoreFailed }).to_owned(), tone: .Bad }) }
+    if known.not_forgotten == .Some(secret.clone()) { said.push(Said { text: m.text(.SettingsSecretForgetFailed).to_owned(), tone: .Bad }) }
+    let server = if secret is .SyncToken(server) { server.clone() } else { "" }
+    match seen(known, secret) {
+        .None => if access == .Enabled { said.push(quiet(m.text(if is_token { .SettingsSyncTokenLooking } else { .SettingsAiKeyChecking }))) }
+        .Some(.Nowhere) => said.push(quiet(if is_token { m.format(.SettingsSyncTokenNone(server)) } else { m.text(if is_value { .SettingsMcpValueMissing } else { .SettingsAiKeyMissing }).to_owned() }))
+        .Some(.Unfit(place)) => {
+            said.push(Said { text: unfit_words(secret, place, m), tone: .Bad })
+            if place != .Environment { acts.push(forget_act(known, secret, access, m)) }
+        }
+        .Some(.Held(place)) => {
+            said.push(Said { tone: .Good, text: match place {
+                .Environment => {
+                    let variable = secret.variable() ?? ""
+                    if is_token { m.text(.SettingsSyncTokenEnvironment).to_owned() } else { m.format(.SettingsAiKeyEnvironment(variable)) }
+                }
+                .Keyring => if is_token { m.format(.SettingsSyncTokenStored(server)) } else { m.text(.SettingsAiKeyKeyring).to_owned() }
+                .File => m.text(.SettingsAiKeyFile).to_owned()
+            } })
+            if place != .Environment { acts.push(forget_act(known, secret, access, m)) }
+        }
+    }
+    (said, acts)
+}
+
+priv fn forget_act(known: Known, secret: focus.ai.Secret, access: focus.kit.Use, m: focus.i18n.Messages) -> Act {
+    asking(Act { label: m.text(.SettingsSyncTokenForget).to_owned(), does: .Forget(secret.clone()), icon: .Some(.Trash), kind: .Ghost, access }, known, m)
+}
+
+priv fn unfit_words(secret: focus.ai.Secret, place: focus.ai.Secret.Place, m: focus.i18n.Messages) -> str {
+    let variable = secret.variable() ?? ""
+    match (secret, place) {
+        (.SyncToken { .. }, .Environment) => m.text(.SettingsSyncTokenUnfitEnvironment).to_owned()
+        (.SyncToken(server), _) => m.format(.SettingsSyncTokenUnfitKept(server))
+        (_, .Environment) => m.format(.SettingsAiKeyUnfitEnvironment(variable))
+        _ => m.text(.SettingsAiKeyUnfitKept).to_owned()
+    }
+}
+
+priv fn refusal_of(why: focus.ai.Error, provider: focus.ai.Provider, m: focus.i18n.Messages) -> str {
+    match why {
+        .MissingKey => m.text(.SettingsAiErrorMissingKey).to_owned()
+        .NotAKey { variable } => unfit_words(.ProviderKey(provider), if variable is .Some(_) { .Environment } else { .Keyring }, m)
+        .InvalidKey { .. } => m.text(.SettingsAiErrorInvalidKey).to_owned()
+        .KeyInClear => m.text(.SettingsAiErrorKeyInClear).to_owned()
+        .InsufficientBalance { .. } => m.text(.SettingsAiErrorBalance).to_owned()
+        .RateLimited { .. } => m.text(.SettingsAiErrorRate).to_owned()
+        .Network(_) => m.text(.SettingsAiErrorNetwork).to_owned()
+        .BadRequest { status, .. } => "${m.text(.SettingsAiErrorOther)} ($status)"
+        .Server { status, .. } => "${m.text(.SettingsAiErrorOther)} ($status)"
+        _ => m.text(.SettingsAiErrorOther).to_owned()
+    }
+}
+
+priv fn agent_lines(facts: Facts, known: Known, settings: focus.settings.Settings, m: focus.i18n.Messages) -> Vec<Extra> {
+    let command: Body = if facts.mcp_command is .Some(text) {
+        let is_copied = known.copied == text
+        let copy = Act { label: m.text(if is_copied { .SettingsAiCopied } else { .SettingsAiCopy }).to_owned(), does: .Copy(text.clone()), icon: .Some(if is_copied { .Check } else { .Copy }) }
+        .Told { said: [Said { text: text.clone(), is_code: true }], acts: [copy] }
+    } else { .Told { said: [quiet(m.text(.SettingsMcpNoVault))], acts: [] } }
+    let has_vault: focus.kit.Use = if facts.root is .Some(_) && settings.ai.enabled { .Enabled } else { .Disabled }
+    let empty = asking(act_of(.SettingsAiClearAction, .EmptyConversations, has_vault, known, m), known, m)
+    [
+        task_line("ai.history", "ai.clear", .Ai, .SettingsAiClearLabel, .SettingsAiClearDesc, empty, known, m)
+        extra("ai.agent_socket", "ai.mcp_command", .Ai, m.text(.SettingsAiMcpCommandLabel), m.text(.SettingsAiMcpCommandDesc), command, .Enabled, m)
+        extra("ai.agent_socket", "ai.skill", .Ai, m.text(.SettingsAiSkillLabel), m.text(.SettingsAiSkillDesc), install_of(facts.skill, .InstallSkill, known, m), .Enabled, m)
+        extra("ai.agent_socket", "ai.agents_md", .Ai, m.text(.SettingsAiAgentsMdLabel), m.text(.SettingsAiAgentsMdDesc), install_of(facts.agents, .WriteAgents, known, m), .Enabled, m)
+    ]
+}
+
+priv fn install_of(installed: Option<focus.clerk.Installed>, task: focus.clerk.Task, known: Known, m: focus.i18n.Messages) -> Body {
+    let is_skill = task == .InstallSkill
+    let said: Vec<Said> = if outcome_of(known, task) is .Some(.Failed(_)) { said_of(known, task, m) } else { [] }
+    let .Some(file) = installed else {
+        said.push(quiet(m.text(if is_skill { .SettingsAiSkillNoFolder } else { .SettingsAiAgentsNoVault })))
+        return .Told { said, acts: [] }
+    }
+    let path = file.path.clone()
+    let (text, tone): (str, Tone) = match file.state {
+        .Missing => (if is_skill { m.format(.SettingsAiSkillMissing(path)) } else { m.format(.SettingsAiAgentsMissing(path)) }, .Quiet)
+        .Outdated => (if is_skill { m.format(.SettingsAiSkillOutdated(path)) } else { m.format(.SettingsAiAgentsOutdated(path)) }, .Warning)
+        .Current => (if is_skill { m.format(.SettingsAiSkillInstalled(path)) } else { m.format(.SettingsAiAgentsCurrent(path)) }, .Good)
+    }
+    said.push(Said { text, tone })
+    if file.state == .Current { return .Told { said, acts: [] } }
+    let label: focus.i18n.Text = if file.state == .Outdated { .SettingsAiSkillUpdate } else if is_skill { .SettingsAiSkillAction } else { .SettingsAiAgentsAction }
+    .Told { said, acts: [act_of(label, task, .Enabled, known, m)] }
+}

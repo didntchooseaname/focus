@@ -1,0 +1,209 @@
+namespace focus.view.album
+
+priv fn answer(mut a: Album, number: u64, wanted: Vec<focus.page.Wanted>, asked: Vec<focus.page.PictureCalled>, place: Place, r: focus.core.Reader, m: focus.i18n.Messages) -> Vec<(focus.page.PictureCalled, focus.page.PictureFact)> {
+    a.beats += 1
+    let known = a.stands.find_index { one => one.number == number }
+    if known is .None && wanted.is_empty() { return [] }
+    let terms = Terms { note: place.note.clone(), vault: r.version(), texts: m.generation(), remote: place.remote, is_allowed: false }
+    let at = known ?? stand_of(mut a, number)
+    if !asked.is_empty() {
+        a.stands[at].is_allowed = true
+        ask_again(mut a, at, asked)
+    }
+    terms.is_allowed = a.stands[at].is_allowed
+    let is_other = a.stands[at].terms != terms
+    a.stands[at].terms = terms
+    let called: Vec<focus.page.PictureCalled> = []
+    if is_other { for link in a.stands[at].links { called.push(link.called.clone()) } }
+    for one in wanted {
+        let own = focus.page.PictureCalled { note: one.note.clone(), target: one.target.clone() }
+        if !a.stands[at].numbers.contains(key_called(own)) { called.push(own) }
+    }
+    if !called.is_empty() {
+        let found = r.read { s => [find(s, place.root, if one.note.is_empty() { place.note } else { one.note }, one.target) for one in called] }
+        for i in 0..called.len() { link_to(mut a, at, called[i], found[i]) }
+    }
+    note_wants(mut a, at, wanted, place)
+    drop_spare(mut a)
+    tell_links(mut a, at, m)
+}
+
+priv fn stand_of(mut a: Album, number: u64) -> u64 {
+    if a.stands.find_index({ one => one.number == number }) is .Some(at) { return at }
+    a.stands.push(Stand { number, terms: Terms { note: "", vault: 0, texts: 0, remote: .Never, is_allowed: false } })
+    a.stands.len() - 1
+}
+
+priv fn key_called(one: focus.page.PictureCalled) -> str { if one.note.is_empty() { one.target.clone() } else { "${one.note}\n${one.target}" } }
+
+priv fn ask_again(mut a: Album, at: u64, asked: Vec<focus.page.PictureCalled>) {
+    for one in asked {
+        let .Some(link) = a.stands[at].numbers.get_cloned(key_called(one)) else { continue }
+        let .Entry(i) = a.stands[at].links[link.to_u64()].lead else { continue }
+        let i = i.to_u64()
+        a.entries[i].refusal = .None
+        a.entries[i].is_measured = false
+        note_change(mut a, i)
+    }
+}
+
+priv enum Found {
+    At(focus.pictures.Source, Option<Stamp>)
+    Missing
+    Outside
+}
+
+priv fn find(s: focus.core.Snapshot, root: str, note: str, target: str) -> Found {
+    let to = if s.note_at(note) is .Some(id) { s.resolve(id, target) } else { s.resolve_from_root(target) }
+    if to is .External { return .At(.Address(target.clone()), .None) }
+    let named = focus.transfer.named_in(s, note, focus.core.Destination.from_path(target).target)
+    if named is .None { named = focus.transfer.named_in(s, note, target) }
+    match named {
+        .Some(.File(path)) => {
+            let stamp: Option<Stamp> = if s.file_at(path) is .Some(file) && s.file(file) is .Some(entry) { .Some(Stamp { size: entry.size, modified: entry.modified }) } else { .None }
+            .At(.File { root: root.clone(), path }, stamp)
+        }
+        .Some(.Outside) => .Outside
+        _ => .Missing
+    }
+}
+
+priv fn link_to(mut a: Album, at: u64, called: focus.page.PictureCalled, found: Found) {
+    let lead: Lead = match found {
+        .Missing => .Missing
+        .Outside => .Outside
+        .At(source, stamp) => .Entry(entry_for(mut a, source, stamp))
+    }
+    a.stands[at].heard = .None
+    let key = key_called(called)
+    if a.stands[at].numbers.get_cloned(key) is .Some(i) {
+        a.stands[at].links[i.to_u64()].lead = lead
+        a.stands[at].links[i.to_u64()].told = .None
+        return
+    }
+    a.stands[at].numbers.insert(key, a.stands[at].links.len().to_u32())
+    a.stands[at].links.push(Link { called: called.clone(), lead })
+}
+
+priv fn entry_for(mut a: Album, source: focus.pictures.Source, stamp: Option<Stamp>) -> u32 {
+    let key = key_of(source)
+    let .Some(number) = a.numbers.get_cloned(key) else {
+        let number = a.entries.len().to_u32()
+        a.numbers.insert(key, number)
+        a.entries.push(Entry { source: source.clone(), stamp })
+        return number
+    }
+    let i = number.to_u64()
+    if a.entries[i].stamp != stamp {
+        a.entries[i].stamp = stamp
+        a.entries[i].refusal = .None
+        a.entries[i].is_measured = false
+        a.entries[i].asked = .None
+        if a.entries[i].shot is .Some(_) { a.entries[i].shot = restale(std.mem.take(mut a.entries[i].shot)) }
+        note_change(mut a, i)
+    }
+    number
+}
+
+priv fn restale(move shot: Option<Shot>) -> Option<Shot> { if move shot is .Some(one) { .Some(Shot { asked: 0, w: 0, ..one }) } else { .None } }
+
+priv fn is_granted(e: Entry, terms: Terms) -> bool { e.source is .File { .. } || terms.remote == .Always || terms.remote == .OnPress && terms.is_allowed }
+
+priv fn note_wants(mut a: Album, at: u64, wanted: Vec<focus.page.Wanted>, place: Place) {
+    let (waits, wants): (Vec<u32>, Vec<(u32, u32)>) = ([], [])
+    for near in [focus.page.Nearness.Near, .Far] {
+        for one in wanted {
+            if one.nearness != near { continue }
+            let .Some(link) = a.stands[at].numbers.get_cloned(key_called(focus.page.PictureCalled { note: one.note.clone(), target: one.target.clone() })) else { continue }
+            let .Entry(i) = a.stands[at].links[link.to_u64()].lead else { continue }
+            let entry: view Entry = a.entries[i.to_u64()]
+            if entry.refusal is .Some(_) || !is_granted(entry, a.stands[at].terms) { continue }
+            let .Some(full) = entry.size else {
+                if near == .Near || entry.source is .File { .. } { waits.push(i) }
+                continue
+            }
+            if one.box is .Some(box) {
+                wants.push((i, width_for(box, full, place.scale, is_drawing(entry.source))))
+                a.entries[i.to_u64()].seen = a.beats
+            }
+        }
+    }
+    a.stands[at].waits = waits
+    a.stands[at].wants = wants
+}
+
+priv fn is_drawing(source: focus.pictures.Source) -> bool { match source { .File { path, .. } => focus.core.has_extension(path, "svg"), .Address(url) => focus.core.has_extension(url, "svg") } }
+
+priv fn width_for(box: ui.Size, full: (u32, u32), scale: f32, drawing: bool) -> u32 {
+    let (w, h) = (full.0.to_f32(), full.1.to_f32())
+    let need = std.f32.max(box.w, box.h * w / h) * scale
+    let most = std.f32.min(std.f32.sqrt(MOST_PIXELS * w / h), 8192.0)
+    std.num.max(std.f32.min(if drawing { need } else { std.f32.min(need, w) }, most).ceil().to_u32(), 1)
+}
+
+priv fn tell_links(mut a: Album, at: u64, m: focus.i18n.Messages) -> Vec<(focus.page.PictureCalled, focus.page.PictureFact)> {
+    let facts: Vec<(focus.page.PictureCalled, focus.page.PictureFact)> = []
+    if a.stands[at].heard == .Some(a.changes) { return facts }
+    a.stands[at].heard = .Some(a.changes)
+    for i in 0..a.stands[at].links.len() {
+        let (told, shot) = (a.stands[at].links[i].told, a.stands[at].links[i].shot)
+        let now = shot_of(a, a.stands[at].links[i].lead)
+        let changed = change_of(a, a.stands[at].links[i].lead)
+        let is_new = if told is .Some(last) { last < changed } else { true }
+        if !is_new && shot == now { continue }
+        let called = a.stands[at].links[i].called.clone()
+        if is_new {
+            facts.push((called.clone(), fact_of(a, a.stands[at].links[i], a.stands[at].terms, m)))
+            a.stands[at].links[i].told = .Some(a.changes)
+        }
+        if shot != now {
+            facts.push((called, .Textures(textures_of(a, a.stands[at].links[i].lead))))
+            a.stands[at].links[i].shot = now
+        }
+    }
+    facts
+}
+
+priv fn change_of(a: Album, lead: Lead) -> u64 { if lead is .Entry(i) { a.entries[i.to_u64()].changed } else { 0 } }
+
+priv fn shot_of(a: Album, lead: Lead) -> u64 { if lead is .Entry(i) && a.entries[i.to_u64()].shot is .Some(shot) { shot.number } else { 0 } }
+
+priv fn textures_of(a: Album, lead: Lead) -> Vec<focus.page.Texture> {
+    if lead is .Entry(i) && a.entries[i.to_u64()].shot is .Some(shot) { [focus.page.Texture { image: part.image, h: part.h } for part in shot.parts] } else { [] }
+}
+
+priv fn fact_of(a: Album, link: Link, terms: Terms, m: focus.i18n.Messages) -> focus.page.PictureFact {
+    match link.lead {
+        .Missing => .Missing(m.format(.ReadingImageMissing(link.called.target.clone())))
+        .Outside => .Refused(m.text(.PictureOutside).to_owned())
+        .Entry(i) => {
+            let entry: view Entry = a.entries[i.to_u64()]
+            if entry.source is .Address(url) {
+                let host = host_of(url)
+                match terms.remote {
+                    .Never => return .Refused(m.format(.ReadingRemoteOff(host)))
+                    .OnPress => if !terms.is_allowed { return .Held(m.format(.PictureHeld(host))) }
+                    .Always => {}
+                }
+                if entry.refusal is .Some(why) { return refused_by(host, why, m) }
+            }
+            if entry.refusal is .Some(why) { return .Refused(focus.view.picture.refusal_words(why, m)) }
+            if entry.size is .Some((w, h)) { .Size { w, h } } else { .Awaited }
+        }
+    }
+}
+
+priv fn refused_by(host: str, why: focus.pictures.Refusal, m: focus.i18n.Messages) -> focus.page.PictureFact {
+    match why {
+        .NotHttps => .Refused(m.text(.PictureNotHttps).to_owned())
+        .NotPublic => .Refused(m.format(.ReadingRemoteLocal(host.clone())))
+        .NoServer | .TooManyLeads | .Unreached(_) => .Held(m.format(.PictureUnreached(host.clone())))
+        .Status(status) => .Held(m.format(.PictureNotGiven { host: host.clone(), status: m.number(status.to_i64()) }))
+        _ => .Refused(focus.view.picture.refusal_words(why, m))
+    }
+}
+
+priv fn host_of(url: str) -> str {
+    if (try std.url.parse(url)) is .Ok(parsed) && !parsed.host.is_empty() { return parsed.host.clone() }
+    url[..std.text.floor_char_boundary(url, std.num.min(url.len(), 40))].clone()
+}

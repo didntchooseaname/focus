@@ -1,0 +1,259 @@
+namespace focus.view.files
+
+pub struct Panel {
+    priv active: str = ""
+    priv rows: Vec<Row> = []
+    priv unfolded: Set<str> = Set.new()
+    priv cursor: Option<u64> = .None
+    priv awaited: str = ""
+    priv list: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv height: f32 = 0.0
+    priv state: Listing = .Stale
+    priv turns: u64 = 0
+    priv filter: ui.TextField = ui.TextField {}
+    priv naming: Option<Naming> = .None
+    priv menu: Option<OpenMenu> = .None
+    priv leaving: Option<Leaving> = .None
+    priv held: Option<Held> = .None
+    priv landing: Option<u64> = .None
+    priv typed: str = ""
+    priv typed_at: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Listing { Fresh, Stale }
+
+@derive(Copy, Eq, Show)
+priv struct Held {
+    priv from: u64
+    priv over: Option<u64> = .None
+    priv has_left: bool = false
+}
+
+pub enum Msg {
+    Press(u64)
+    Input(ui.InputEvent)
+    Carry { row: u64, event: ui.DragEvent }
+    Filter(ui.FieldChange)
+    EndFilter
+    Down
+    Take(focus.view.Place)
+    Name(ui.FieldChange)
+    EndName(Answer)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+    Trash(Answer)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Yes, No }
+
+@derive(Eq, Show)
+pub enum Wish {
+    Open(focus.view.Opening)
+    Act(focus.desk.Act)
+    MoveTo(str)
+    Merge(focus.core.NoteId)
+    Versions(focus.core.NoteId)
+    OpenFile { path: str, place: focus.view.Place }
+    OpenSystem(str)
+    NewTable(str)
+    Import(str)
+    Export { path: str, note: Option<focus.core.NoteId> }
+    Bookmark(str)
+    Copy(str)
+    CopyFile(str)
+    Paste(str)
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Filter, Rows, Name(u64) }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    match spot {
+        .Filter => panel.child("head").child("filter").child("box").child("field")
+        .Rows => panel.child("rows")
+        .Name(row) => panel.child("rows").index(row).child("field")
+    }
+}
+
+priv struct Leaving { priv path: str, priv place: focus.core.Trash }
+
+@derive(Copy)
+pub struct Habits {
+    pub links: focus.core.LinkUpdate = .Follow
+    pub trash: Trashing = .Ask
+    pub place: focus.core.Trash = .Vault
+    pub others: Others = .Hidden
+}
+
+@derive(Copy, Eq)
+pub enum Trashing { Ask, Now }
+
+@derive(Copy, Eq)
+pub enum Others { Shown, Hidden }
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.unfolded(p: Panel) -> Vec<str> { p.unfolded.items() }
+
+pub fn Panel.turns(p: Panel) -> u64 { p.turns }
+
+pub fn Panel.unfold(mut p: Panel, folders: [str]) {
+    for folder in folders {
+        if !p.unfolded.insert_str_view(folder) { continue }
+        p.state = .Stale
+        p.turns += 1
+    }
+}
+
+pub fn Panel.resize(mut p: Panel, height: f32, density: focus.kit.Density) {
+    let left = std.f32.max(height - HEAD, 0.0)
+    if left == p.height { return }
+    p.height = left
+    measure(mut p, density)
+}
+
+pub fn Panel.set_active(mut p: Panel, path: str) {
+    if p.active == path { return }
+    p.active = path.clone()
+    p.unfold(focus.view.folders_of(path))
+}
+
+pub fn Panel.name_new(mut p: Panel, path: str, s: focus.core.Snapshot, habits: Habits, density: focus.kit.Density) -> Vec<Wish> {
+    p.unfold(focus.view.folders_of(path))
+    p.filter.set("")
+    p.list_files(s, habits, density)
+    let .Some(at) = row_at(p, path) else { return [] }
+    go(mut p, at, density)
+    start_naming(mut p, at)
+}
+
+pub fn Panel.will_have(mut p: Panel, from: str, to: str) {
+    p.awaited = to.clone()
+    for folder in p.unfolded.items() {
+        if folder == from || folder.starts_with("$from/") { let _ = p.unfolded.insert("$to${folder[from.len()..]}") }
+    }
+}
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages, habits: Habits, density: focus.kit.Density) -> Vec<Wish> {
+    if p.naming is .Some(_) && !(msg is .Name(_) || msg is .EndName(_) || msg is .Input(_)) {
+        let wishes = end_naming(mut p, .Yes, habits)
+        for wish in move follow(mut p, msg, m, habits, density) { wishes.push(wish) }
+        return wishes
+    }
+    follow(mut p, msg, m, habits, density)
+}
+
+priv fn follow(mut p: Panel, move msg: Msg, m: focus.i18n.Messages, habits: Habits, density: focus.kit.Density) -> Vec<Wish> {
+    match move msg {
+        .Press(at) => press(mut p, at, .Here, density)
+        .Input(event) => take_input(mut p, event, m, habits, density)
+        .Carry { row, event } => carry(mut p, row, event, habits, density)
+        .Filter(change) => {
+            let before = p.filter.value.clone()
+            let _ = p.filter.apply_change(change)
+            if p.filter.value != before { p.state = .Stale }
+            []
+        }
+        .EndFilter => {
+            p.filter.set("")
+            p.state = .Stale
+            [.Attend(.Rows)]
+        }
+        .Down => {
+            if first_found(p) is .Some(at) { go(mut p, at, density) } else if !p.rows.is_empty() { go(mut p, p.cursor ?? 0, density) }
+            [.Attend(.Rows)]
+        }
+        .Take(place) => {
+            let .Some(at) = first_found(p) else { return [.Attend(.Rows)] }
+            go(mut p, at, density)
+            press(mut p, at, place, density)
+        }
+        .Name(change) => {
+            if std.mem.take(mut p.naming) is .Some(naming) {
+                let _ = naming.field.apply_change(change)
+                p.naming = .Some(naming)
+            }
+            []
+        }
+        .EndName(answer) => {
+            let wishes = end_naming(mut p, answer, habits)
+            wishes.push(.Attend(.Rows))
+            wishes
+        }
+        .Steer(to) => { steer(mut p, to, m); [] }
+        .Pick(at) => pick(mut p, at, m, habits)
+        .CloseMenu => { p.menu = .None; [.Attend(.Rows)] }
+        .Trash(answer) => {
+            let leaving = std.mem.take(mut p.leaving)
+            let wishes: Vec<Wish> = [.Attend(.Rows)]
+            if leaving is .Some(Leaving { path, .. }) && answer == .Yes { wishes.push(.Act(.Trash(path.clone()))) }
+            wishes
+        }
+    }
+}
+
+priv fn press(mut p: Panel, at: u64, place: focus.view.Place, density: focus.kit.Density) -> Vec<Wish> {
+    if at >= p.rows.len() { return [] }
+    p.cursor = .Some(at)
+    match p.rows[at].kind {
+        .Folder => {
+            if p.filter.value.trim().is_empty() { fold(mut p, at, density); return [] }
+            let path = p.rows[at].path.clone()
+            p.filter.set("")
+            p.unfold(focus.view.folders_of("$path/"))
+            p.awaited = path
+            p.state = .Stale
+            [.Attend(.Rows)]
+        }
+        .Note => if p.rows[at].note is .Some(note) { [.Open(focus.view.Opening { note, place })] } else { [] }
+        .Attachment | .Other => [.OpenFile { path: p.rows[at].path.clone(), place }]
+    }
+}
+
+priv fn folder_here(p: Panel) -> str { folder_at(p, p.cursor) }
+
+priv fn folder_at(p: Panel, row: Option<u64>) -> str {
+    let .Some(at) = row else { return "" }
+    if at >= p.rows.len() { return "" }
+    if p.rows[at].kind == .Folder { p.rows[at].path.clone() } else { focus.core.parent_dir(p.rows[at].path).to_owned() }
+}
+
+priv fn carry(mut p: Panel, at: u64, event: ui.DragEvent, habits: Habits, density: focus.kit.Density) -> Vec<Wish> {
+    let row = density.row()
+    let down = std.f32.floor((event.y - event.rect.y) / row)
+    let to = std.f32.max(at.to_f32() + down, 0.0).to_u64()
+    match event.kind {
+        .Start => p.held = .Some(Held { from: at })
+        .Move => {
+            let had_left = p.held is .Some(held) && held.has_left
+            p.held = .Some(Held { from: at, over: if to == at || to >= p.rows.len() { .None } else { .Some(to) }, has_left: had_left || to != at })
+        }
+        .Cancel => p.held = .None
+        .End => {
+            let held = std.mem.take(mut p.held)
+            if to == at && !(held is .Some(own) && own.has_left) { return press(mut p, at, .Here, density) }
+            if held is .Some(Held { over: .Some(over), .. }) && at < p.rows.len() && over < p.rows.len() {
+                let folder = if p.rows[over].kind == .Folder { p.rows[over].path.clone() } else { focus.core.parent_dir(p.rows[over].path).to_owned() }
+                let from = p.rows[at].path.clone()
+                if moved_to(from, folder) is .Some(to) {
+                    p.will_have(from, to)
+                    return [.Act(.Rename { from, to, links: habits.links })]
+                }
+            }
+        }
+    }
+    []
+}
+
+pub fn moved_to(path: str, folder: str) -> Option<str> {
+    let to = in_folder(folder, focus.core.file_name(path).to_owned())
+    if to == path || folder == path || folder.starts_with("$path/") { .None } else { .Some(to) }
+}

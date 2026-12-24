@@ -1,0 +1,265 @@
+namespace focus.view.bookmarks
+
+pub struct Panel {
+    priv marked: Part = Part {}
+    priv recent: Part = Part {}
+    priv rows: Vec<Row> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv density: focus.kit.Density = .Comfortable
+    priv state: State = .Stale
+    priv menu: Option<OpenMenu> = .None
+    priv held: Option<(u64, Hold)> = .None
+}
+
+priv struct Part {
+    priv entries: Vec<Entry> = []
+    priv fold: focus.kit.Fold = .Open
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+@derive(Copy, Eq, Show)
+priv enum Row {
+    Head(Kind)
+    Item { kind: Kind, at: u64 }
+    Nothing(Kind)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Hold {
+    Still
+    Over(u64)
+    Astray
+}
+
+pub enum Msg {
+    Press(u64)
+    Remove(u64)
+    Input(ui.InputEvent)
+    Carry { row: u64, event: ui.DragEvent }
+    Slide(focus.kit.Pull)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Open(focus.view.Opening)
+    OpenSystem(str)
+    Keep(Paths)
+    Copy(str)
+    Say(Notice)
+    Attend(Spot)
+}
+
+@derive(Eq, Show)
+pub struct Paths {
+    pub kind: Kind
+    pub paths: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub words: str
+    pub undo: Option<Paths> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Rows }
+
+pub fn Spot.id(_spot: Spot, panel: ui.Id) -> ui.Id { panel.child("rows") }
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.set_lists(mut p: Panel, bookmarks: [str], recent: [str]) {
+    if paths_of(p.marked.entries) == bookmarks && paths_of(p.recent.entries) == recent { return }
+    let on = keyboard_on(p)
+    p.marked.entries = entries_of(bookmarks, p.marked.entries)
+    p.recent.entries = entries_of(recent, p.recent.entries)
+    p.state = .Stale
+    lay(mut p, on)
+}
+
+pub fn Panel.resize(mut p: Panel, height: f32, density: focus.kit.Density) {
+    p.density = density
+    p.list.resize(height, density.row())
+}
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.look(mut p: Panel, s: focus.core.Snapshot) -> Vec<Wish> {
+    let on = keyboard_on(p)
+    let marked = find_all(mut p.marked.entries, s)
+    let recent = find_all(mut p.recent.entries, s)
+    p.state = .Fresh
+    lay(mut p, on)
+    let wishes: Vec<Wish> = []
+    if marked == .Changed { wishes.push(kept(p, .Bookmarks)) }
+    if recent == .Changed { wishes.push(kept(p, .Recent)) }
+    wishes
+}
+
+pub fn Panel.moved(mut p: Panel, from: str, to: str) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for kind in [Kind.Bookmarks, .Recent] {
+        let entries = [Entry { path: carried(entry.path, from, to) ?? entry.path.clone(), ..entry.clone() } for entry in part(p, kind).entries]
+        if paths_of(entries) != paths_of(part(p, kind).entries) { wishes.push(replace(mut p, kind, entries)) }
+    }
+    wishes
+}
+
+pub fn Panel.is_marked(p: Panel, path: str) -> bool { p.marked.entries.any { entry => entry.path == path } }
+
+pub fn Panel.toggle(mut p: Panel, path: str, m: focus.i18n.Messages) -> Vec<Wish> {
+    for at in 0..p.marked.entries.len() { if p.marked.entries[at].path == path { return remove(mut p, .Bookmarks, at, m) } }
+    let entries = p.marked.entries.clone()
+    entries.push(Entry { path: path.clone(), name: focus.core.stem(path).to_owned() })
+    [replace(mut p, .Bookmarks, entries)]
+}
+
+pub fn Panel.take_back(mut p: Panel, undo: Paths) -> Vec<Wish> {
+    let entries = entries_of(undo.paths, part(p, undo.kind).entries)
+    [replace(mut p, undo.kind, entries)]
+}
+
+priv fn part(p: Panel, kind: Kind) -> view Part from { p } { match kind { .Bookmarks => p.marked, .Recent => p.recent } }
+
+priv fn replace(mut p: Panel, kind: Kind, entries: Vec<Entry>) -> Wish {
+    let on = keyboard_on(p)
+    match kind { .Bookmarks => p.marked.entries = entries.clone(), .Recent => p.recent.entries = entries.clone() }
+    p.state = .Stale
+    lay(mut p, on)
+    kept(p, kind)
+}
+
+priv fn kept(p: Panel, kind: Kind) -> Wish { .Keep(Paths { kind, paths: paths_of(part(p, kind).entries) }) }
+
+priv const NOTHING: f32 = 3.0
+
+priv fn keyboard_on(p: Panel) -> Option<(Row, str)> { if row_here(p) is .Some(row) { .Some((row, path_here(p) ?? "")) } else { .None } }
+
+priv fn lay(mut p: Panel, on: Option<(Row, str)>) {
+    let rows: Vec<Row> = []
+    for kind in [Kind.Bookmarks, .Recent] {
+        rows.push(.Head(kind))
+        if part(p, kind).fold == .Closed { continue }
+        let shown = [at for at in 0..part(p, kind).entries.len() if kind == .Bookmarks || part(p, kind).entries[at].found != .Gone]
+        if shown.is_empty() { rows.push(.Nothing(kind)) }
+        for at in shown { rows.push(.Item { kind, at }) }
+    }
+    let cursor = p.list.cursor()
+    if on is .Some((row, path)) {
+        for i in 0..rows.len() {
+            let is_it = match (rows[i], row) {
+                (.Item { kind, at }, .Item { kind: old, .. }) => kind == old && part(p, kind).entries[at].path == path
+                (now, before) => now == before
+            }
+            if is_it { cursor = .Some(i) }
+        }
+    }
+    if cursor is .Some(at) && at >= rows.len() { cursor = .Some(rows.len() - 1) }
+    let spans: Vec<f32> = [if row is .Nothing(_) { NOTHING } else { 1.0 } for row in rows]
+    p.list.fill_spans(spans, cursor)
+    p.rows = move rows
+}
+
+priv fn row_here(p: Panel) -> Option<Row> { if p.list.cursor() is .Some(at) && at < p.rows.len() { .Some(p.rows[at]) } else { .None } }
+
+priv fn entry_at(p: Panel, row: Option<Row>) -> Option<Entry> {
+    if row is .Some(.Item { kind, at }) && at < part(p, kind).entries.len() { .Some(part(p, kind).entries[at].clone()) } else { .None }
+}
+
+priv fn path_here(p: Panel) -> Option<str> { if entry_at(p, row_here(p)) is .Some(entry) { .Some(entry.path.clone()) } else { .None } }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Press(row) => {
+            p.list.put(row)
+            return press(mut p, .Here, m)
+        }
+        .Remove(row) => {
+            p.list.put(row)
+            return do_deed(mut p, .Remove, m)
+        }
+        .Input(event) => return take_input(mut p, event, m)
+        .Carry { row, event } => return carry(mut p, row, event, m)
+        .Slide(pull) => p.list.slide(pull)
+        .Steer(to) => if std.mem.take(mut p.menu) is .Some(open) {
+            open.menu.move_by(items_of(open, m), to)
+            p.menu = .Some(open)
+        }
+        .Pick(line) => return pick(mut p, line, m)
+        .CloseMenu => {
+            p.menu = .None
+            return [.Attend(.Rows)]
+        }
+    }
+    []
+}
+
+priv fn press(mut p: Panel, place: focus.view.Place, m: focus.i18n.Messages) -> Vec<Wish> {
+    if row_here(p) is .Some(.Head(kind)) {
+        fold(mut p, kind, part(p, kind).fold.other())
+        return []
+    }
+    let .Some(entry) = entry_at(p, row_here(p)) else { return [] }
+    match entry.found {
+        .Note(note) => [.Open(focus.view.Opening { note, place })]
+        .File => [.OpenSystem(entry.path.clone())]
+        .Gone => [.Say(Notice { words: m.format(.VaultBookmarkGone { name: entry.name }) })]
+        .Unknown => []
+    }
+}
+
+priv fn fold(mut p: Panel, kind: Kind, fold: focus.kit.Fold) {
+    let on = keyboard_on(p)
+    match kind { .Bookmarks => p.marked.fold = fold, .Recent => p.recent.fold = fold }
+    lay(mut p, on)
+}
+
+priv fn remove(mut p: Panel, kind: Kind, at: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    let undo = Paths { kind, paths: paths_of(part(p, kind).entries) }
+    let name = part(p, kind).entries[at].name.clone()
+    let entries = [part(p, kind).entries[i].clone() for i in 0..part(p, kind).entries.len() if i != at]
+    let words = match kind { .Bookmarks => m.format(.VaultBookmarkRemoved { name }), .Recent => m.format(.VaultRecentRemoved { name }) }
+    [replace(mut p, kind, entries), .Say(Notice { words, undo: .Some(undo) })]
+}
+
+priv fn put_at(mut p: Panel, from: u64, to: u64) -> Vec<Wish> {
+    let count = p.marked.entries.len()
+    if from >= count || to >= count || from == to { return [] }
+    let others = [i for i in 0..count if i != from]
+    let entries = [p.marked.entries[if i == to { from } else { others[if i < to { i } else { i - 1 }] }].clone() for i in 0..count]
+    [replace(mut p, .Bookmarks, entries)]
+}
+
+priv fn carry(mut p: Panel, row: u64, event: ui.DragEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    let over = p.list.row_below(row, event.y - event.rect.y)
+    match event.kind {
+        .Start => p.held = .Some((row, .Still))
+        .Move => {
+            let was_still = p.held is .Some((_, .Still))
+            let hold: Hold = if over == .Some(row) { if was_still { .Still } else { .Astray } } else if over is .Some(target) { .Over(target) } else { .Astray }
+            p.held = .Some((row, hold))
+        }
+        .Cancel => p.held = .None
+        .End => {
+            let was_still = std.mem.take(mut p.held) is .Some((_, .Still))
+            if row >= p.rows.len() { return [] }
+            if over == .Some(row) {
+                if !was_still { return [] }
+                p.list.put(row)
+                return press(mut p, .Here, m)
+            }
+            if over is .Some(target) && p.rows[row] is .Item { kind: .Bookmarks, at } && p.rows[target] is .Item { kind: .Bookmarks, at: to } {
+                p.list.put(row)
+                return put_at(mut p, at, to)
+            }
+        }
+    }
+    []
+}

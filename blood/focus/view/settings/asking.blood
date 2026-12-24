@@ -1,0 +1,250 @@
+namespace focus.view.settings
+
+pub fn Panel.hear(mut p: Panel, move news: focus.clerk.News, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    match move news {
+        .Did { task, outcome } => note(mut p.known, task, outcome)
+        .Secret { secret, standing } => {
+            if p.known.kept.contains(secret) && standing is .Held(_) {
+                if secret is .SyncToken { .. } && p.check(vault) { wishes.push(.Do(.CheckRepository)) }
+                if drop_plain(mut settings, secret) { wishes.push(.Save(.Settings)) }
+            }
+            p.known.kept.retain { kept => kept != secret }
+            p.known.places.retain { held => held.secret != secret }
+            p.known.places.push(Placed { secret, standing })
+        }
+        .Tools { server, found } => {
+            if checked(p.known, server) is .Some(_) {
+                forget_check(mut p, server)
+                p.known.checks.push(Checked { server, found: .Some(found) })
+            }
+        }
+        .NotKept(secret) => {
+            p.known.kept.retain { kept => kept != secret }
+            p.known.not_kept = .Some(secret)
+        }
+        .NotForgotten(secret) => p.known.not_forgotten = .Some(secret)
+        .Models { provider, found, balance } => if std.mem.take(mut p.known.tested) is .Some(last) {
+            p.known.tested = .Some(if last.provider == provider { Tested { found: .Some(found), balance, ..last } } else { last })
+        }
+        .Repository { access, branches } => if p.known.reached is .Some(last) { p.known.reached = .Some(Reached { address: last.address.clone(), state: .Answered { access, branches } }) }
+        .Agents(agents) => {
+            p.facts.mcp_command = agents.command
+            p.facts.skill = agents.skill
+            p.facts.agents = agents.file
+        }
+        .Folder(found) => p.facts.repository = .Some(found)
+        .Document(text) => {
+            import(mut p, mut wishes, text, mut settings, mut vault)
+            p.refresh(settings, vault, m)
+            look(mut p, mut wishes)
+        }
+        .Actions(text) => import_actions(mut p, mut wishes, text, mut settings)
+        .Survey { .. } | .Wrote { .. } => ()
+        .Created(made) => if p.known.reached is .Some(last) { p.known.reached = .Some(Reached { address: last.address.clone(), state: .Created(made) }) }
+    }
+    p.refresh(settings, vault, m)
+    wishes
+}
+
+priv fn note(mut k: Known, task: focus.clerk.Task, move outcome: focus.clerk.Outcome) {
+    k.outcomes.retain { told => told.task != task }
+    k.outcomes.push(Told { task, outcome })
+}
+
+priv fn import(mut p: Panel, mut wishes: Vec<Wish>, text: str, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>) {
+    let had = Before { settings: settings.clone(), vault: vault.clone() }
+    match (try focus.settings.imported(text, mut settings, mut vault)) {
+        .Err(_) => note(mut p.known, .ImportSettings, .Failed { why: "" })
+        .Ok(read) => {
+            let servers_off = keep_servers_off(had.settings.ai.servers, mut settings.ai.servers)
+            let is_sync_off = keep_sync_off(had.vault, mut vault)
+            let addresses_left = keep_addresses(had.settings.ai, mut settings.ai)
+            let meaning = keep_meaning(had.settings, mut settings)
+            addresses_left.append_move(meaning.left)
+            note(mut p.known, .ImportSettings, .Imported { taken: read.taken, refused: [one.key.clone() for one in read.refused], servers_off, is_sync_off, is_meaning_off: meaning.is_off, addresses_left })
+            if settings != had.settings { wishes.push(.Save(.Settings)) }
+            if vault != had.vault { wishes.push(.Save(.Vault)) }
+            if wishes.is_empty() { return }
+            p.known.checks.clear()
+            forget_undone(mut p)
+            p.undone_all = .Some(had)
+        }
+    }
+}
+
+priv fn keep_servers_off(had: [focus.ai.McpServer.Config], mut servers: Vec<focus.ai.McpServer.Config>) -> Vec<str> {
+    let off: Vec<str> = []
+    for server in mut servers {
+        let was_wanted = server.enabled
+        if had.find_index({ other => is_same_server(other, server) }) is .Some(i) { server = had[i].clone() } else { server.enabled = false }
+        if was_wanted && !server.enabled { off.push(server.name.clone()) }
+    }
+    off
+}
+
+priv fn is_same_server(a: focus.ai.McpServer.Config, b: focus.ai.McpServer.Config) -> bool {
+    a.name == b.name && a.command == b.command && a.args == b.args && a.allowed_tools == b.allowed_tools && a.env.keys() == b.env.keys()
+}
+
+priv fn keep_sync_off(had: Option<focus.settings.VaultSettings>, mut vault: Option<focus.settings.VaultSettings>) -> bool {
+    let .Some(before) = had else { return false }
+    let .Some(now) = std.mem.take(mut vault) else { return false }
+    let was_wanted = now.sync.enabled
+    now.sync.enabled = before.sync.enabled && address_of(now.sync) == address_of(before.sync)
+    let is_off = was_wanted && !now.sync.enabled
+    vault = .Some(now)
+    is_off
+}
+
+priv fn keep_addresses(had: focus.settings.Ai, mut ai: focus.settings.Ai) -> Vec<str> {
+    let left: Vec<str> = []
+    for provider in focus.ai.PROVIDERS {
+        let (before, now) = (had.endpoint(provider), ai.endpoint(provider))
+        if now.address() == before.address() { continue }
+        left.push("${provider.spec().label}: ${now.address()}")
+        now.base_url = before.base_url.clone()
+        ai.set_endpoint(now)
+    }
+    left
+}
+
+priv struct MeaningKept { priv is_off: bool, priv left: Vec<str> }
+
+priv fn keep_meaning(had: focus.settings.Settings, mut now: focus.settings.Settings) -> MeaningKept {
+    let left: Vec<str> = []
+    let before = had.search
+    let asked = now.search.clone()
+    if (asked.semantic_service, asked.semantic_online_url.clone(), asked.semantic_online_model.clone()) != (before.semantic_service, before.semantic_online_url.clone(), before.semantic_online_model.clone()) {
+        let address = asked.semantic_service.address(asked.online_address(now.ai))
+        left.push(std.text.join([part.clone() for part in [asked.semantic_service.spec().label, address, asked.online_model()] if !part.is_empty()], " "))
+        now.search.semantic_service = before.semantic_service
+        now.search.semantic_online_url = before.semantic_online_url.clone()
+        now.search.semantic_online_model = before.semantic_online_model.clone()
+    }
+    let leaves = what_leaves(now)
+    let is_off = leaves is .Some(_) && leaves != what_leaves(had)
+    if is_off { now.search.semantic = false }
+    MeaningKept { is_off, left }
+}
+
+@derive(Eq)
+priv struct Leaving { priv engagements: str, priv excluded: Vec<str>, priv hides_addresses: bool }
+
+priv fn what_leaves(all: focus.settings.Settings) -> Option<Leaving> {
+    if !all.ai.enabled || !all.search.semantic || !all.search.semantic_service.is_online() { return .None }
+    .Some(Leaving { engagements: all.ops.folder.text().to_owned(), excluded: all.files.exclude.clone(), hides_addresses: all.ai.redact_ips })
+}
+
+priv fn look(mut p: Panel, mut wishes: Vec<Wish>) {
+    for at in p.shown {
+        if p.lines[at].access == .Disabled { continue }
+        let .Secret { secret, .. } = p.lines[at].body else { continue }
+        if p.known.looked.contains(secret) { continue }
+        p.known.looked.push(secret.clone())
+        wishes.push(.Look(secret.clone()))
+    }
+}
+
+priv fn keep_secret(mut p: Panel, mut wishes: Vec<Wish>, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Typing {
+    let .Some(secret) = std.mem.take(mut p.typed_for) else { return .Fits }
+    let text = p.typed.take()
+    if text.expose() == "" { return .Fits }
+    p.known.unfit = if secret.fits(text.expose().to_owned()) { .None } else { .Some(secret.clone()) }
+    if p.known.unfit is .Some(_) {
+        p.refresh(settings, vault, m)
+        return .Unfit
+    }
+    p.known.places.retain { held => held.secret != secret }
+    if !p.known.looked.contains(secret) { p.known.looked.push(secret.clone()) }
+    p.known.not_kept = .None
+    p.known.not_forgotten = .None
+    p.undone_all = .None
+    p.known.kept.push(secret.clone())
+    p.refresh(settings, vault, m)
+    wishes.push(.Keep(focus.clerk.Typed { secret, text }))
+    .Fits
+}
+
+@derive(Copy, Eq, Show)
+priv enum Typing { Fits, Unfit }
+
+priv fn drop_plain(mut settings: focus.settings.Settings, secret: focus.ai.Secret) -> bool {
+    let .ServerVariable { server, variable } = secret else { return false }
+    let is_dropped = false
+    for one in mut settings.ai.servers {
+        if one.name != server || (one.env.get_cloned(variable) ?? "") == "" { continue }
+        one.env.insert(variable.clone(), "")
+        is_dropped = true
+    }
+    is_dropped
+}
+
+priv fn press(mut p: Panel, at: u64, act: u64, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let acts = acts_in(p.lines[at].body)
+    if act >= acts.len() || acts[act].access == .Disabled { return [] }
+    let does = acts[act].does.clone()
+    let wishes: Vec<Wish> = []
+    if acts[act].asks && p.known.asked != .Some(does.clone()) {
+        p.known.asked = .Some(does.clone())
+        p.refresh(settings, vault, m)
+        return []
+    }
+    p.known.asked = .None
+    match does {
+        .Do(task) => {
+            if keep_secret(mut p, mut wishes, settings, vault, m) == .Unfit { return wishes }
+            let goes = match task {
+                .TestProvider => p.try_provider(settings)
+                .CheckRepository => p.check(vault)
+                .CreateRepository => {
+                    let .Some(last) = p.known.reached else { return [] }
+                    p.known.reached = .Some(Reached { address: last.address.clone(), state: .Creating })
+                    true
+                }
+                _ => true
+            }
+            p.known.outcomes.retain { told => told.task != task }
+            if goes { wishes.push(.Do(task)) }
+        }
+        .Forget(secret) => {
+            p.known.places.retain { held => held.secret != secret }
+            p.known.not_forgotten = .None
+            p.undone_all = .None
+            if drop_plain(mut settings, secret) { wishes.push(.Save(.Settings)) }
+            wishes.push(.Forget(secret))
+        }
+        .Browse(address) => wishes.push(.Browse(address))
+        .Copy(text) => {
+            p.known.copied = text.clone()
+            wishes.push(.Copy(text))
+        }
+        .TakeKeys => wishes = take_keys(mut p, at, mut settings)
+        .DropKeys => if command_at(p, at) is .Some(i) { wishes = set_keys(mut p, [(i, [])], at, mut settings) }
+        .Meaning(deed) => wishes.push(.Meaning(deed))
+        .Server(deed) => return do_server(mut p, deed, mut settings, vault, m)
+        .Action(deed) => return do_action(mut p, deed, mut settings, vault, m)
+        .SaveDraft(of) => return save_draft(mut p, of, mut settings, vault, m)
+        .DropDraft(of) => return drop_draft(mut p, of, settings, vault, m)
+        .LeaveKeys => {
+            p.known.listening = .None
+            wishes.push(.Attend(spot_of(p, at)))
+        }
+    }
+    p.refresh(settings, vault, m)
+    wishes
+}
+
+priv fn Panel.try_provider(mut p: Panel, settings: focus.settings.Settings) -> bool {
+    let .Some(provider) = settings.ai.provider else { return false }
+    p.known.tested = .Some(Tested { provider, address: settings.ai.endpoint(provider).address() })
+    true
+}
+
+priv fn Panel.check(mut p: Panel, vault: Option<focus.settings.VaultSettings>) -> bool {
+    let .Some(of) = vault else { return false }
+    let .Some(address) = address_of(of.sync) else { return false }
+    p.known.reached = .Some(Reached { address, state: .Asking })
+    true
+}

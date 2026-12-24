@@ -1,0 +1,357 @@
+namespace focus.view.props
+
+@derive(Copy, Eq)
+priv enum Place { Item, Gap }
+
+priv fn open(mut p: Panel, move edit: Editing, m: focus.i18n.Messages) -> Vec<Wish> {
+    let slot = edit.slot
+    let asked: Option<Asked> = match (slot, edit.kind) {
+        (.New | .Name(_), _) => .Some(.Names)
+        (_, .Tags) => .Some(.Tags)
+        (_, .Text | .Number | .Multitext | .Aliases) => .Some(.Values(edit.name.clone()))
+        (_, .Date | .Datetime | .Checkbox) => .None
+    }
+    let is_known = p.offers.asked == asked
+    if !is_known { p.offers = Offers { asked } }
+    p.edit = .Some(edit)
+    p.menu = .None
+    p.laid = .None
+    offer(mut p, m)
+    let wishes: Vec<Wish> = [.Attend(.Write(slot))]
+    if !is_known && p.offers.asked is .Some(_) { wishes.push(.Ask) }
+    wishes
+}
+
+priv fn stay(mut p: Panel) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    let slot = edit.slot
+    edit.has_come = false
+    p.edit = .Some(edit)
+    [.Attend(.Write(slot))]
+}
+
+priv fn begin_name(mut p: Panel, mut page: focus.page.Page, row: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled || row >= p.rows.len() { return [] }
+    let prop: view focus.core.NotedProperty = p.rows[row].prop
+    let _ = page
+    let field = ui.TextField {}
+    field.set(prop.name)
+    field.select_all()
+    open(mut p, Editing { slot: .Name(row), name: prop.name.clone(), field, head: p.head.clone() }, m)
+}
+
+priv fn begin_value(mut p: Panel, mut page: focus.page.Page, row: u64, move begins: Option<str>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled || row >= p.rows.len() { return [] }
+    let one: view Row = p.rows[row]
+    let kind = written_kind(one)
+    if one.prop.form == .Odd || !kind.fits(one.prop.value) || one.prop.value is .Map(_) { return as_text(mut p, mut page, row) }
+    if kind == .Checkbox {
+        let is_on = one.prop.value == .Bool(true)
+        return set_row(mut p, mut page, row, .Some(.Bool(!is_on)), m)
+    }
+    if is_list(kind) {
+        let last = items_at(p, row).len()
+        let wishes = begin_item(mut p, mut page, row, last, .Gap, m)
+        if begins is .Some(text) { wishes.append_move(put_words(mut p, mut page, text, m)) }
+        return wishes
+    }
+    if begins is .Some(text) && !kind.accepts_typing(text) { return [] }
+    let field = ui.TextField {}
+    field.set(typed(.Some(one.prop.value.clone())))
+    field.select_all()
+    let day: Option<std.time.Date> = if kind is .Date | .Datetime { .Some(day_in(field.value) ?? p.today) } else { .None }
+    let edit = Editing { slot: .Value(row), name: one.prop.name.clone(), kind, field, seen: .Some(one.prop.value.clone()), day, height: one.height, head: p.head.clone() }
+    let wishes = open(mut p, edit, m)
+    if begins is .Some(text) { wishes.append_move(put_words(mut p, mut page, text, m)) }
+    wishes
+}
+
+priv fn begin_item(mut p: Panel, mut page: focus.page.Page, row: u64, at: u64, place: Place, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled || row >= p.rows.len() { return [] }
+    let kind = written_kind(p.rows[row])
+    if p.rows[row].prop.form == .Odd || !kind.fits(p.rows[row].prop.value) { return as_text(mut p, mut page, row) }
+    let items = items_at(p, row)
+    let from = std.num.min(at, items.len())
+    let held: u64 = if place == .Item && from < items.len() { 1 } else { 0 }
+    let field = ui.TextField {}
+    if held == 1 {
+        field.set(typed_item(typed(.Some(items[from].clone()))))
+        field.select_all()
+    }
+    open(mut p, Editing {
+        slot: .Item(row), name: p.rows[row].prop.name.clone(), kind, field, head: p.head.clone(), count: held
+        before: [items[i].clone() for i in 0..from], after: [items[i].clone() for i in from + held..items.len()]
+        seen: if held == 1 { .Some(items[from].clone()) } else { .None }
+    }, m)
+}
+
+priv fn day_in(text: str) -> Option<std.time.Date> { if (try focus.core.property_date(text.trim())) is .Ok(at) { .Some(at.date) } else { .None } }
+
+priv fn place_field(mut p: Panel, slot: Slot, at: ui.Rect) {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return }
+    if edit.slot == slot {
+        edit.has_come = true
+        edit.from = at
+        edit.top = p.top
+    }
+    p.edit = .Some(edit)
+}
+
+priv fn put_words(mut p: Panel, mut page: focus.page.Page, text: str, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    edit.field.set(text)
+    edit.field.select(text.len(), text.len())
+    p.edit = .Some(edit)
+    wrote(mut p, mut page, m)
+}
+
+priv fn type_in(mut p: Panel, mut page: focus.page.Page, change: ui.FieldChange, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    let before = edit.field.clone()
+    let _ = edit.field.apply_change(change)
+    let is_same = edit.field.value == before.value
+    let is_refused = !is_same && edit.slot is .Value(_) && !edit.kind.accepts_typing(edit.field.value)
+    if is_refused { edit.field = before }
+    let ends_item = !is_same && edit.slot is .Item(_) && edit.field.value.ends_with(",") && !edit.field.value.starts_with("\"")
+    if ends_item { edit.field.set(edit.field.value[..edit.field.value.len() - 1].clone()) }
+    p.edit = .Some(edit)
+    if is_same || is_refused { return [] }
+    let wishes = wrote(mut p, mut page, m)
+    if ends_item && p.edit is .Some(now) && now.field.value.trim() != "" { wishes.append_move(done(mut p, mut page, m)) }
+    wishes
+}
+
+priv fn wrote(mut p: Panel, mut page: focus.page.Page, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    edit.pace = .Typed
+    edit.wrong = ""
+    if edit.day is .Some(day) { edit.day = .Some(day_in(edit.field.value) ?? day) }
+    if value_of(edit) is .Some(value) { store(mut p, mut page, mut edit, value, m) }
+    p.edit = .Some(edit)
+    offer(mut p, m)
+}
+
+priv fn value_of(edit: Editing) -> Option<focus.core.PropValue> {
+    match edit.slot {
+        .Name(_) | .New => .None
+        .Value(_) => (try read_value(edit.kind, edit.field.value, edit.seen)).ok()
+        .Item(_) => {
+            let items = new_items(edit)
+            if edit.kind == .Tags && items.any({ item => !focus.core.is_tag(item) }) { return .None }
+            let all = edit.before.clone()
+            for item in items { all.push(if edit.seen is .Some(seen) && typed(.Some(seen.clone())) == item { seen.clone() } else { .Text(item.clone()) }) }
+            for item in edit.after { all.push(item.clone()) }
+            .Some(as_list(all))
+        }
+    }
+}
+
+priv fn as_list(move items: Vec<focus.core.PropValue>) -> focus.core.PropValue { if items.is_empty() { .Null } else { .List(items) } }
+
+priv fn new_items(edit: Editing) -> Vec<str> {
+    let said = items_of(edit.field.value.trim(), edit.kind)
+    if edit.kind == .Multitext { return said }
+    let has: Set<str> = Set.new()
+    for item in edit.before { let _ = has.insert(typed(.Some(item.clone()))) }
+    for item in edit.after { let _ = has.insert(typed(.Some(item.clone()))) }
+    let out: Vec<str> = []
+    for item in said { if has.insert(item.clone()) { out.push(item.clone()) } }
+    out
+}
+
+priv fn store(mut p: Panel, mut page: focus.page.Page, mut edit: Editing, value: focus.core.PropValue, m: focus.i18n.Messages) {
+    match (try focus.core.property_edits(p.head, edit.name, .Some(value.clone()))) {
+        .Ok(edits) => {
+            put(mut p, mut page, edits, edit.tie)
+            if p.head != edit.head { edit.tie = .Last }
+            if edit.slot is .Item(_) { edit.count = new_items(edit).len() }
+        }
+        .Err(_) => edit.wrong = m.text(.ReadingPropOdd).to_owned()
+    }
+}
+
+priv fn wrong_in(edit: Editing, m: focus.i18n.Messages) -> str {
+    if edit.wrong != "" { return edit.wrong.clone() }
+    match edit.slot {
+        .Name(_) | .New => ""
+        .Value(_) => match (try read_value(edit.kind, edit.field.value, edit.seen)) {
+            .Ok(_) => ""
+            .Err(error) => told_value(m, error)
+        }
+        .Item(_) => {
+            if edit.kind != .Tags { return "" }
+            for item in new_items(edit) { if !focus.core.is_tag(item) { return wrong_tag(item, m) } }
+            ""
+        }
+    }
+}
+
+priv fn wrong_tag(tag: str, m: focus.i18n.Messages) -> str {
+    if tag.contains(" ") { return m.text(.ReadingPropErrorTagSpace).to_owned() }
+    for c in tag.chars() {
+        let one = ""
+        one.push_char(c)
+        if !focus.core.is_tag("a${one}a") { return m.format(.ReadingPropErrorTagChar(one)) }
+    }
+    m.text(.ReadingPropErrorTagNumber).to_owned()
+}
+
+priv fn finish(mut p: Panel, mut page: focus.page.Page, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    let wrong = match edit.slot {
+        .Name(_) | .New if edit.field.value.trim() == "" => ""
+        .Name(_) => rename(mut p, mut page, edit, m)
+        .New => add_named(mut p, mut page, edit, m)
+        .Value(_) | .Item(_) => wrong_in(edit, m)
+    }
+    shut(mut p)
+    if wrong == "" { [] } else { [.Say(wrong)] }
+}
+
+priv fn shut(mut p: Panel) {
+    p.edit = .None
+    p.offers = Offers {}
+    p.links = focus.view.suggest.Suggestions.new()
+    p.laid = .None
+}
+
+priv fn rename(mut p: Panel, mut page: focus.page.Page, edit: Editing, m: focus.i18n.Messages) -> str {
+    match (try focus.core.renaming_edits(p.head, edit.name, edit.field.value)) {
+        .Ok(edits) => put(mut p, mut page, edits.clone(), .Apart)
+        .Err(.Empty) => ()
+        .Err(.Taken) => return m.text(.ReadingPropNameTaken).to_owned()
+        .Err(.Odd) => return m.text(.ReadingPropOdd).to_owned()
+    }
+    ""
+}
+
+priv fn add_named(mut p: Panel, mut page: focus.page.Page, edit: Editing, m: focus.i18n.Messages) -> str {
+    let name = edit.field.value.trim()
+    if row_named(p, name) is .Some(_) { return m.text(.ReadingPropNameTaken).to_owned() }
+    let kind = focus.core.property_kind(name, .Null, focus.core.type_named(p.kinds.chosen, name), focus.core.type_named(p.kinds.obsidian, name)).kind
+    let begins: focus.core.PropValue = if kind == .Checkbox { .Bool(false) } else { .Null }
+    let .Ok(edits) = (try focus.core.property_edits(p.head, name, .Some(begins))) else { return m.text(.ReadingPropOdd).to_owned() }
+    put(mut p, mut page, edits, .Apart)
+    ""
+}
+
+priv fn row_named(p: Panel, name: str) -> Option<u64> { p.rows.find_index { row => row.prop.name.eq_fold(name) } }
+
+priv fn done(mut p: Panel, mut page: focus.page.Page, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.links.is_open() { return take_link(mut p, .None) }
+    if p.offers.choice.cursor() is .Some(at) { return take_choice(mut p, mut page, at, m) }
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    let slot = edit.slot
+    let said = edit.field.value.trim()
+    let wrong = match slot {
+        .Name(_) => rename(mut p, mut page, edit, m)
+        .New => if said == "" { "" } else { add_named(mut p, mut page, edit, m) }
+        .Value(_) | .Item(_) => wrong_in(edit, m)
+    }
+    if wrong != "" {
+        edit.wrong = wrong
+        p.edit = .Some(edit)
+        return []
+    }
+    match slot {
+        .Item(row) if said != "" => begin_item(mut p, mut page, row, items_at(p, row).len(), .Gap, m)
+        .New if said != "" => {
+            shut(mut p)
+            let .Some(row) = row_named(p, said) else { return [.Attend(.Add)] }
+            if written_kind(p.rows[row]) == .Checkbox { [.Attend(.At { row, column: .Value })] } else { begin_value(mut p, mut page, row, .None, m) }
+        }
+        _ => {
+            shut(mut p)
+            [.Attend(match slot {
+                .Name(row) => .At { row, column: .Value }
+                .Value(row) | .Item(row) => below(p, row, .Value)
+                .New => if p.rows.is_empty() { .Page } else { .Add }
+            })]
+        }
+    }
+}
+
+priv fn back(mut p: Panel, mut page: focus.page.Page) -> Vec<Wish> {
+    if p.links.is_open() {
+        p.links.dismiss()
+        return []
+    }
+    if p.offers.choice.cursor() is .Some(_) {
+        p.offers.choice.leave()
+        return []
+    }
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [] }
+    if edit.tie == .Last { page.put_head(p.head.len(), edit.head, .Last) }
+    shut(mut p)
+    read(mut p, page)
+    [.Attend(match edit.slot {
+        .Name(row) => .At { row, column: .Name }
+        .Value(row) | .Item(row) => .At { row, column: .Value }
+        .New => if p.rows.is_empty() { .Page } else { .Add }
+    })]
+}
+
+priv fn take_stroke(mut p: Panel, mut page: focus.page.Page, stroke: Stroke, m: focus.i18n.Messages) -> Vec<Wish> {
+    match stroke {
+        .Done => done(mut p, mut page, m)
+        .Back => back(mut p, mut page)
+        .ItemBefore | .ItemAfter => turn_item(mut p, mut page, stroke, m)
+        .Previous | .Next | .PageUp | .PageDown => step(mut p, mut page, stroke, m)
+    }
+}
+
+priv fn step(mut p: Panel, mut page: focus.page.Page, stroke: Stroke, m: focus.i18n.Messages) -> Vec<Wish> {
+    let by: focus.view.suggest.Step = match stroke { .Previous => .Previous, .PageUp => .PageUp, .PageDown => .PageDown, _ => .Next }
+    if p.links.is_open() {
+        p.links.step(by)
+        return []
+    }
+    if p.offers.choice.is_open() {
+        p.offers.choice.step(by)
+        return []
+    }
+    let .Some(edit) = p.edit else { return [] }
+    if edit.day is .Some(_) {
+        turn_days(mut p, mut page, match stroke { .Previous => .Days(-1), .PageUp => .Months(-1), .PageDown => .Months(1), _ => .Days(1) }, m)
+        return []
+    }
+    let slot = edit.slot
+    let wishes = finish(mut p, mut page, m)
+    let (row, column) = match slot { .Name(row) => (row, Column.Name), .Value(row) | .Item(row) => (row, Column.Value), .New => (p.rows.len(), Column.Value) }
+    if stroke is .Next | .PageDown { wishes.push(.Attend(below(p, row, column))) } else if row > 0 { wishes.push(.Attend(.At { row: row - 1, column })) } else { wishes.push(.Attend(.At { row, column })) }
+    wishes
+}
+
+priv fn turn_item(mut p: Panel, mut page: focus.page.Page, stroke: Stroke, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(edit) = p.edit else { return [] }
+    let .Item(row) = edit.slot else { return [] }
+    let (first, count) = (edit.before.len(), edit.count)
+    if stroke == .ItemBefore && first == 0 { return [] }
+    if stroke == .ItemAfter && edit.field.value.trim() == "" && edit.after.is_empty() { return [] }
+    if wrong_in(edit, m) != "" { return done(mut p, mut page, m) }
+    let wishes = begin_item(mut p, mut page, row, if stroke == .ItemBefore { first - 1 } else { first + count }, .Item, m)
+    if stroke == .ItemBefore && p.edit is .Some(_) {
+        let .Some(now) = std.mem.take(mut p.edit) else { return wishes }
+        now.field.select(now.field.value.len(), now.field.value.len())
+        p.edit = .Some(now)
+    }
+    wishes
+}
+
+priv fn turn_days(mut p: Panel, mut page: focus.page.Page, by: focus.view.calendar.Step, m: focus.i18n.Messages) {
+    let .Some(edit) = p.edit else { return }
+    let .Some(day) = edit.day else { return }
+    let there = if day_in(edit.field.value) is .None && by is .Days(_) { day } else { focus.view.calendar.Picking { day, today: p.today, first: p.first }.after(by) }
+    put_day(mut p, mut page, there, m)
+}
+
+priv fn put_day(mut p: Panel, mut page: focus.page.Page, date: std.time.Date, m: focus.i18n.Messages) {
+    let .Some(edit) = p.edit else { return }
+    let is_whole = (try focus.core.property_date(edit.field.value.trim())) is .Ok(at) && at.time is .Some(_)
+    let day = "$date"
+    let hour = if edit.kind != .Datetime { "" } else if is_whole { edit.field.value.trim()[day.len()..].clone() } else { "T00:00" }
+    let _ = put_words(mut p, mut page, "$day$hour", m)
+    let .Some(now) = std.mem.take(mut p.edit) else { return }
+    now.field.select(if hour == "" { 0 } else { day.len() + 1 }, now.field.value.len())
+    p.edit = .Some(now)
+}

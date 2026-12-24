@@ -1,0 +1,156 @@
+namespace focus.view.assistant
+
+priv struct Composer {
+    priv page: focus.page.Page
+    priv height: f32 = COMPOSER_MIN
+    priv mention: Option<Mention> = .None
+    priv dismissed: Option<u64> = .None
+    priv version: u64 = 0
+    priv waits: Vec<Waiting> = []
+}
+
+priv enum Waiting {
+    Input(ui.InputEvent)
+    Then(Msg)
+}
+
+priv fn acts_on_question(msg: Msg) -> bool { msg is .Send | .Recall | .Mention(_) | .Mentioned(_) | .AddNote }
+
+priv fn take_in(mut p: Panel, m: focus.i18n.Messages, lay: (mut focus.page.Page) -> ()) -> Vec<Wish> needs { std.sys.Clock } {
+    let wishes: Vec<Wish> = []
+    let waits = std.mem.take(mut p.composer.waits)
+    for one in move waits {
+        match move one {
+            .Input(event) => take_input(mut p.composer, event)
+            .Then(msg) => {
+                lay(mut p.composer.page)
+                wishes.append_move(p.update(msg, m))
+            }
+        }
+    }
+    wishes
+}
+
+priv const COMPOSER_MIN: f32 = 40.0
+priv const COMPOSER_MAX: f32 = 200.0
+priv const NAME: u64 = 80
+
+priv struct Mention {
+    priv from: u64
+    priv words: str
+    priv found: Vec<Candidate> = []
+    priv cursor: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Candidate {
+    pub path: str
+    pub title: str
+    pub marks: Vec<focus.kit.Marked> = []
+}
+
+priv const QUESTION: f32 = 14.0
+priv const QUESTION_LINE: f32 = 21.0
+
+priv fn new_composer() -> Composer {
+    let margins = focus.page.Margins { side: focus.kit.S3, top: focus.kit.S2, bottom: .Some(focus.kit.S2) }
+    let type = focus.page.Typesetting { size: QUESTION, leading: QUESTION_LINE / QUESTION, measure: 2000.0, margins }
+    let page = focus.page.Page.new("", .Kept, type, .Write)
+    page.set_aids(focus.page.Aids { handles: .Off })
+    Composer { page }
+}
+
+priv fn question_text(c: Composer) -> str { c.page.text().to_owned() }
+
+priv fn has_no_question(c: Composer) -> bool { c.page.text().trim_view().is_empty() }
+
+priv fn take_input(mut c: Composer, move event: ui.InputEvent) {
+    if event.kind is .Focus { c.page.enter() }
+    c.page.take(event)
+}
+
+priv fn write_question(mut c: Composer, text: str) {
+    c.page.replace(text)
+    c.page.select(focus.page.Selection.at(text.len()))
+    c.mention = .None
+}
+
+priv fn clear_question(mut c: Composer) {
+    write_question(mut c, "")
+    c.dismissed = .None
+}
+
+priv fn open_mention(mut c: Composer) {
+    let text = c.page.text()
+    let before = if text.is_empty() || text.ends_with(" ") || text.ends_with("\n") { "" } else { " " }
+    let words = "$text$before@"
+    c.dismissed = .None
+    write_question(mut c, words)
+}
+
+priv fn mention_at(text: str, caret: u64) -> Option<(u64, str)> {
+    let line = std.num.max((std.bytes.rfind_byte(text[..caret], '\n') ?? 0), caret.saturating_sub(NAME))
+    let floor = std.text.floor_char_boundary(text, line)
+    let at = floor + std.bytes.rfind_byte(text[floor..caret], '@')?
+    if at > 0 && !std.text.is_ascii_space(text.byte(at - 1)) && text.byte(at - 1) != '(' { return .None }
+    .Some((at, text[at + 1..caret].clone()))
+}
+
+priv fn follow_mention(mut c: Composer) -> Option<str> {
+    let selection = c.page.selection()
+    let named = if selection.is_empty() && c.page.is_written() { mention_at(c.page.text().to_owned(), selection.caret) } else { Option<(u64, str)>.None }
+    let .Some((from, words)) = named else {
+        c.mention = .None
+        c.dismissed = .None
+        return .None
+    }
+    if c.dismissed == .Some(from) { return .None }
+    if c.mention is .Some(mention) && mention.from == from {
+        if mention.words == words { return .None }
+        if mention.found.is_empty() && words.ends_with(" ") {
+            c.mention = .None
+            c.dismissed = .Some(from)
+            return .None
+        }
+        let found = mention.found.clone()
+        c.mention = .Some(Mention { from, words: words.clone(), found })
+    } else {
+        c.mention = .Some(Mention { from, words: words.clone() })
+    }
+    .Some(words)
+}
+
+priv fn offers_notes(c: Composer) -> bool { c.mention is .Some(mention) && !mention.found.is_empty() }
+
+pub fn Panel.name(mut p: Panel, words: str, notes: Vec<Candidate>) {
+    let .Some(mention) = p.composer.mention else { return }
+    if mention.words != words { return }
+    p.composer.mention = .Some(Mention { from: mention.from, words: words.clone(), found: notes.clone() })
+}
+
+pub fn Panel.give(mut p: Panel, note: NearNote) { add_note(mut p.context, note) }
+
+priv fn step_mention(mut p: Panel, step: MentionStep) -> Vec<Wish> {
+    let .Some(mention) = std.mem.take(mut p.composer.mention) else { return [] }
+    let count = mention.found.len()
+    let cursor = mention.cursor
+    match step {
+        .Next => if count > 0 { mention.cursor = (mention.cursor + 1) % count }
+        .Previous => if count > 0 { mention.cursor = (mention.cursor + count - 1) % count }
+        .Take | .Dismiss => ()
+    }
+    if step == .Dismiss {
+        p.composer.dismissed = .Some(mention.from)
+        return []
+    }
+    p.composer.mention = .Some(mention)
+    if step == .Take { take_mention(mut p, cursor) } else { [] }
+}
+
+priv fn take_mention(mut p: Panel, at: u64) -> Vec<Wish> {
+    let .Some(mention) = std.mem.take(mut p.composer.mention) else { return [] }
+    if at >= mention.found.len() { return [] }
+    let caret = p.composer.page.selection().caret
+    p.composer.page.fill(focus.md.Span { start: mention.from, end: std.num.max(caret, mention.from + 1) }, "", 0)
+    [.Read(mention.found[at].path.clone()), .Attend(.Composer)]
+}

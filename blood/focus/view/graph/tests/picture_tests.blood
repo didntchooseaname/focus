@@ -1,0 +1,94 @@
+namespace focus.view.graph
+
+priv fn segment(cover: f32, weight: f32) -> Segment { Segment { from: at(0.0, 0.0), to: at(1.0, 1.0), edge: 0, is_hot: false, cover, cost: cost_of(cover, weight) } }
+
+test "lines that cover too much are left out from the longest, and those near the limit are faint" {
+    let few = [segment(1000.0, 1.0), segment(400_000.0, 1.0)]
+    let free = limit_of(few, COVER, MOST_LINES)
+    assert share_of(free, few[0]) == 1.0 && share_of(free, few[1]) == 1.0
+    let many = [segment(100.0 * std.f32.exp2((i % 53).to_f32() * 0.25), 1.0) for i in 0..5000]
+    let limit = limit_of(many, COVER, MOST_LINES)
+    let (cover, faint): (f32, u64) = (0.0, 0)
+    for line in many {
+        let share = share_of(limit, line)
+        if share > 0.0 { cover += line.cover }
+        if share > 0.0 && share < 1.0 { faint += 1 }
+        assert share == 0.0 || line.cost < limit.cost
+    }
+    assert cover > COVER * 0.4 && cover <= COVER && faint > 50
+    assert share_of(limit, segment(std.f32.exp2(limit.cost), 1.0)) == 0.0 && share_of(limit, segment(std.f32.exp2(limit.cost), 16.0)) == 1.0
+}
+
+test "no frame has more than a number of lines, however short they are" {
+    let many = [segment(20.0 + (i % 40).to_f32() * 10.0, 1.0) for i in 0..60_000]
+    let limit = limit_of(many, COVER, MOST_LINES)
+    let shown = many.count { line => share_of(limit, line) > 0.0 }
+    assert shown > MOST_LINES / 3 && shown <= MOST_LINES
+}
+
+test "a line ends at the edge of the area, and one outside is none" {
+    let .Some((from, to)) = clipped(at(-1000.0, 300.0), at(5000.0, 300.0), ROOM) else { fail NotFound {} }
+    assert is_near(from, at(-4.0, 300.0)) && is_near(to, at(804.0, 300.0))
+    assert clipped(at(10.0, 10.0), at(20.0, 30.0), ROOM) == .Some((at(10.0, 10.0), at(20.0, 30.0)))
+    assert clipped(at(-10.0, -50.0), at(900.0, -20.0), ROOM) == .None && clipped(at(-50.0, 10.0), at(-50.0, 400.0), ROOM) == .None
+    assert clipped(at(-200.0, 100.0), at(100.0, -200.0), ROOM) == .None
+}
+
+test "no name is over another, and the largest have theirs first" {
+    provide { Hours } {
+        let d = desk()
+        let names = d.p.picture.names
+        assert names.len() == 9 && names[0].node == 0
+        for a in names { for b in names { assert a.node == b.node || a.at.x + a.at.w <= b.at.x || b.at.x + b.at.w <= a.at.x || a.at.y + a.at.h <= b.at.y || b.at.y + b.at.h <= a.at.y } }
+        d.p.framing = .Free
+        d.p.camera = Camera { zoom: 0.1 }
+        d.p.goal = d.p.camera
+        d.p.touched = .Yes
+        d.p.settle(ROOM, .Dark)
+        assert d.p.picture.names.len() < 5
+    }
+}
+
+test "a name stays inside the area, on the first side of its node that has room" {
+    let size = ui.Size { w: 300.0, h: 200.0 }
+    for node in [at(4.0, 4.0), at(298.0, 100.0), at(150.0, 198.0), at(150.0, 100.0)] {
+        let places = places_around(size, node, 120.0, 10.0)
+        assert !places.is_empty()
+        for place in places { assert place.x >= 0.0 && place.y >= 0.0 && place.right() <= size.w && place.y + place.h <= size.h }
+    }
+    assert places_around(size, at(150.0, 100.0), 120.0, 10.0)[0] == ui.Rect { x: 90.0, y: 110.0, w: 120.0, h: NAME_LINE }
+    let taken = nothing_taken(size)
+    let place = ui.Rect { x: 90.0, y: 110.0, w: 120.0, h: NAME_LINE }
+    for cell in cells_of(taken, place) { taken.cells[cell] = .Mark }
+    assert !take_room(mut taken, place, .Nothing) && take_room(mut taken, place, .Marks) && !take_room(mut taken, place, .Marks)
+}
+
+test "names wait until the reader is near, as far as the setting says" {
+    let p = Panel.new(.Whole)
+    p.whole = 0.2
+    p.camera = Camera { zoom: 0.2 }
+    assert names_allowed(p) == USUAL_NAMES
+    p.camera = Camera { zoom: 0.4 }
+    assert names_allowed(p) == USUAL_NAMES * 4.0
+    p.options.labels = focus.settings.LabelScale(240.0)
+    assert names_allowed(p) == USUAL_NAMES
+    p.options.labels = focus.settings.LabelScale(0.0)
+    assert names_allowed(p) == std.f32.INFINITY
+}
+
+test "a long name is cut, and letters of every script have their room" {
+    let label = label_of(focus.graph.Node { kind: .Note(note(1)), label: "A name that goes on and on and says it all twice" })
+    assert label.text == "A name that goes on and on and…"
+    let (latin, wide) = (label_of(focus.graph.Node { kind: .Note(note(1)), label: "abcd" }), label_of(focus.graph.Node { kind: .Note(note(1)), label: "读书笔记" }))
+    assert wide.wide > latin.wide * 1.5 && label_of(focus.graph.Node { kind: .Tag("a/b"), label: "b" }).text == "#a/b"
+}
+
+priv fn group(name: str) -> focus.graph.Group { focus.graph.Group { name: name.clone(), notes: 1 } }
+
+test "a group keeps its color as others come, go and grow" {
+    let first = series_of(no_series(), [group("a"), group("b"), group("c")])
+    assert first == [.Some("a"), .Some("b"), .Some("c"), .None, .None]
+    let second = series_of(first, [group("d"), group("c"), group("a"), group("e"), group("f"), group("g")])
+    assert second == [.Some("a"), .Some("d"), .Some("c"), .Some("e"), .Some("f")]
+    assert series_of(second, []) == no_series()
+}

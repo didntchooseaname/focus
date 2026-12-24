@@ -1,0 +1,223 @@
+namespace focus.view.marking
+
+priv const NO_WINDOW: u64 = 0
+priv const BARE: ui.Mods = ui.Mods {}
+
+priv fn page_of(text: str) -> focus.page.Page {
+    let p = focus.page.Page.new(text.clone(), .Kept, focus.page.Typesetting {}, .Write)
+    p.resize(ui.Size { w: 800.0, h: 600.0 })
+    p.put_at(200.0, 80.0)
+    p.enter()
+    p
+}
+
+priv fn select(mut p: focus.page.Page, anchor: u64, caret: u64) needs { ui.WindowHost } {
+    p.select(focus.page.Selection { anchor, caret })
+    let _ = p.settle(NO_WINDOW)
+}
+
+priv fn strike(mut b: Bar, key: ui.KeyIn) -> Heard { b.hear(.Key { key, repeat: false }, BARE, .Ltr) }
+
+priv fn tool_here(b: Bar) -> Option<Tool> { if b.cursor is .Some(at) { .Some(b.tools[at]) } else { .None } }
+
+priv fn chosen_at(first: Option<ui.Rect>, last: Option<ui.Rect>) -> focus.page.Chosen {
+    focus.page.Chosen { span: focus.md.Span { start: 0, end: 1 }, first, last, room: ui.Rect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 } }
+}
+
+priv fn follows(mut b: Bar, p: focus.page.Page, assistant: Assistant) {
+    let line: Option<ui.Rect> = .Some(ui.Rect { x: 300.0, y: 300.0, w: 100.0, h: 20.0 })
+    let chosen = focus.page.Chosen { span: p.selection().span(), ..chosen_at(line, line) }
+    stand_by(mut b, p, if chosen.span.is_empty() { .None } else { .Some(chosen) }, 1, assistant)
+}
+
+test "the bar is there for what is selected, and says what it has" {
+    provide { ui.WindowHost } {
+        let p = page_of("# Title\n\nSome **bold** words.\n")
+        let b = Bar.new()
+        let _ = p.settle(NO_WINDOW)
+        follows(mut b, p, .Off)
+        assert !b.is_shown() && b.tools.is_empty()
+        select(mut p, 16, 20)
+        follows(mut b, p, .Off)
+        assert b.is_shown() && is_on(b, .Mark(.Strong)) && !is_on(b, .Mark(.Emphasis))
+        assert b.kind() == .Some(.Paragraph)
+        assert !b.tools.contains(.Ask)
+        select(mut p, 2, 7)
+        follows(mut b, p, .On)
+        assert b.kind() == .Some(.Heading(1)) && b.tools.contains(.Ask)
+        select(mut p, 7, 7)
+        follows(mut b, p, .On)
+        assert !b.is_shown()
+    }
+}
+
+test "it stands over the first line, else under the last one, else nowhere" {
+    let size = ui.Size { w: 200.0, h: 30.0 }
+    let line = ui.Rect { x: 300.0, y: 300.0, w: 100.0, h: 20.0 }
+    assert placed_by(chosen_at(.Some(line), .Some(line)), size) == .Some(ui.Rect { x: 250.0, y: 262.0, w: 200.0, h: 30.0 })
+    let high = ui.Rect { y: 110.0, ..line }
+    assert placed_by(chosen_at(.Some(high), .Some(line)), size) == .Some(ui.Rect { x: 250.0, y: 328.0, w: 200.0, h: 30.0 })
+    assert placed_by(chosen_at(.Some(high), .Some(ui.Rect { y: 470.0, ..line })), size) is .None
+    assert placed_by(chosen_at(.None, .None), size) is .None
+}
+
+priv fn is_clear(place: ui.Rect, first: ui.Rect, last: ui.Rect) -> bool {
+    let is_beside = place.y + place.h <= first.y || place.y >= last.y + last.h
+    is_beside && place.x >= 100.0 && place.x + place.w <= 700.0 && place.y >= 100.0 && place.y + place.h <= 500.0
+}
+
+test "it never covers what is selected and never leaves the page" {
+    let (clear, found): (u64, u64) = (0, 0)
+    for w in [80.0f32, 300.0, 590.0] {
+        for step in 0..60 {
+            let at = 100.0 + step.to_f32() * 6.0
+            for x in [100.0f32, 340.0, 690.0] {
+                for tall in [20.0f32, 160.0] {
+                    let first = ui.Rect { x, y: at, w: std.f32.min(120.0, 700.0 - x), h: 20.0 }
+                    let last = ui.Rect { y: std.f32.min(at + tall, 480.0), ..first }
+                    if placed_by(chosen_at(.Some(first), .Some(last)), ui.Size { w, h: 34.0 }) is .Some(place) {
+                        found += 1
+                        if is_clear(place, first, last) { clear += 1 }
+                    }
+                }
+            }
+        }
+    }
+    assert found > 900 && clear == found
+}
+
+test "the keys go through what can be used, and Enter presses it" {
+    provide { ui.WindowHost } {
+        let p = page_of("Some words.\n")
+        select(mut p, 0, 4)
+        let b = Bar.new()
+        follows(mut b, p, .Off)
+        assert strike(mut b, .Right) == .Passed
+        b.enter()
+        follows(mut b, p, .Off)
+        assert tool_here(b) == .Some(.Kind)
+        assert strike(mut b, .Down) == .Pressed(.Kind)
+        assert strike(mut b, .Right) == .Taken && tool_here(b) == .Some(.Mark(.Strong))
+        assert strike(mut b, .Enter) == .Pressed(.Mark(.Strong))
+        p.toggle(.Strong)
+        let _ = p.settle(NO_WINDOW)
+        follows(mut b, p, .Off)
+        assert tool_here(b) == .Some(.Mark(.Strong)) && is_on(b, .Mark(.Strong))
+        assert strike(mut b, .End) == .Taken && tool_here(b) == .Some(.Extract)
+        assert strike(mut b, .Tab) == .Taken && tool_here(b) == .Some(.Kind)
+        assert strike(mut b, .Left) == .Taken && tool_here(b) == .Some(.Extract)
+        assert b.hear(.Key { key: .Left, repeat: false }, BARE, .Rtl) == .Taken && tool_here(b) == .Some(.Kind)
+        assert strike(mut b, .Escape) == .Taken && b.is_shown() && b.cursor is .None
+        assert strike(mut b, .Escape) == .Taken && !b.is_shown()
+    }
+}
+
+test "in a block of code, only what is for any words can be used" {
+    provide { ui.WindowHost } {
+        let p = page_of("```\ncode\n```\n\n| a | b |\n| --- | --- |\n| c | d |\n")
+        select(mut p, 4, 8)
+        let b = Bar.new()
+        follows(mut b, p, .Off)
+        assert can_use(b, .Kind) && !can_use(b, .Mark(.Strong)) && !can_use(b, .Link) && can_use(b, .Extract)
+        b.enter()
+        follows(mut b, p, .Off)
+        assert strike(mut b, .Right) == .Taken && tool_here(b) == .Some(.Extract)
+        select(mut p, 16, 17)
+        follows(mut b, p, .Off)
+        assert !can_use(b, .Kind) && can_use(b, .Mark(.Strong))
+    }
+}
+
+test "what Escape or a letter sends away comes back for other words only" {
+    provide { ui.WindowHost } {
+        let p = page_of("One two three.\n")
+        select(mut p, 0, 3)
+        let b = Bar.new()
+        follows(mut b, p, .Off)
+        assert strike(mut b, .Escape) == .Taken
+        follows(mut b, p, .Off)
+        assert !b.is_shown()
+        assert strike(mut b, .Escape) == .Passed
+        select(mut p, 4, 7)
+        follows(mut b, p, .Off)
+        assert b.is_shown()
+        assert b.hear(.Text { text: "(" }, BARE, .Ltr) == .Passed
+        follows(mut b, p, .Off)
+        assert !b.is_shown()
+        b.enter()
+        follows(mut b, p, .Off)
+        assert b.is_shown()
+        assert strike(mut b, .Escape) == .Taken && strike(mut b, .Escape) == .Taken
+        select(mut p, 7, 7)
+        follows(mut b, p, .Off)
+        select(mut p, 4, 7)
+        follows(mut b, p, .Off)
+        assert b.is_shown()
+    }
+}
+
+@derive(Copy)
+priv struct Desk { priv dir: ui.Dir, priv w: f32 }
+
+priv struct Seat { priv desk: Desk, priv bar: Bar, priv texts: focus.i18n.Messages, priv came: Vec<Option<Tool>> = [] }
+
+priv fn seat_draw(s: Seat, mut v: ui.View<Option<Tool>>) {
+    v.stack("root", ui.Box { h: .Fill, dir: s.desk.dir }) { mut v => over(mut v, focus.kit.Mode.Dark.tokens(), s.texts, s.bar, { _tool => "" }, { on => on }) }
+}
+
+test "the buttons fill the bar, inside a window that is too narrow for the page too" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let texts = (focus.i18n.Messages.load(.None)?).messages
+        let p = page_of("Some words.\n")
+        select(mut p, 0, 4)
+        for desk in [Desk { dir: .Ltr, w: 1000.0 }, Desk { dir: .Rtl, w: 1000.0 }, Desk { dir: .Ltr, w: 420.0 }] {
+            let bar = Bar.new()
+            follows(mut bar, p, .On)
+            let count = bar.tools.len()
+            let w = ui.Scene.open<Option<Tool>>(64, desk.w, 700.0)
+            w.prefer(.Instant)
+            let shell = ui.Window.headless(.Dark)
+            let _ = w.step_with(Seat { desk, bar, texts: texts.clone() }, mut shell, ui.OutlineText {}, seat_draw)
+            let card = ui.key("root").child("marking").child("card")
+            let .Some(whole) = w.rect_of(card) else { return assert false }
+            let ends = [w.rect_of(card.child("tool0")), w.rect_of(card.child("tool${count - 1}"))]
+            let (.Some(first), .Some(last)) = (ends[0], ends[1]) else { return assert false }
+            let (left, right) = if desk.dir == .Ltr { (first, last) } else { (last, first) }
+            assert left.x == whole.x + PAD && right.right() == whole.right() - PAD
+            assert whole.x >= 0.0 && whole.right() <= desk.w
+        }
+    }
+}
+
+priv fn seat_update(mut s: Seat, move on: Option<Tool>, move cmds: ui.Cmds<Option<Tool>>) -> ui.Cmds<Option<Tool>> {
+    s.came.push(on)
+    cmds
+}
+
+test "a press comes as it goes down, once, and says None beside the tools and on one that is grey" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let p = page_of("```\ncode\n```\n")
+        select(mut p, 4, 8)
+        let bar = Bar.new()
+        follows(mut bar, p, .Off)
+        let s = Seat { desk: Desk { dir: .Ltr, w: 1000.0 }, bar, texts: (focus.i18n.Messages.load(.None)?).messages }
+        let w = ui.Scene.open<Option<Tool>>(64, s.desk.w, 700.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, seat_draw)
+        let card = ui.key("root").child("marking").child("card")
+        let .Some(at) = w.rect_of(card) else { return assert false }
+        for i in [0u64, 1, s.bar.tools.len() - 1] {
+            let .Some(tool) = w.rect_of(card.child("tool$i")) else { return assert false }
+            let (x, y) = (tool.x + tool.w * 0.5, tool.y + tool.h * 0.5)
+            for event in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+                w.input_with(mut s, event, seat_draw, seat_update)
+                w.invalidate()
+                let _ = w.step_with(s, mut shell, ui.OutlineText {}, seat_draw)
+            }
+        }
+        assert s.came == [.Some(.Kind), .None, .Some(.Extract)]
+        w.input_with(mut s, .Down { x: at.x + 1.0, y: at.y + 1.0 }, seat_draw, seat_update)
+        assert s.came.len() == 4 && s.came[3] is .None
+    }
+}

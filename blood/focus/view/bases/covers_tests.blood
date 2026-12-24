@@ -1,0 +1,97 @@
+namespace focus.view.bases
+
+priv const COVERS: str = "filters: 'cover'\nviews:\n  - type: cards\n    image: note.cover\n    order: [file.name]\n    sort:\n      - property: file.name\n        direction: ASC\n"
+
+priv const COVERED: [(str, str); 6] = [
+    ("a.md", "\"[[wide.png]]\""), ("b.md", "tall.png"), ("c.md", "\"#ff8800\""), ("d.md", "https://example.org/far.png"), ("e.md", "\"[[gone.png]]\""), ("f.md", "\"[[wide.png]]\"")
+]
+
+priv const SEAT: u32 = 5
+priv const LATER: std.time.Timestamp = std.time.Timestamp { ns: 4_000_000_000_000_000_000 }
+
+priv fn covered(mut vault: focus.core.Vault, look: str) -> Desk
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { Silence, std.os.Errno, std.sys.IoError, focus.i18n.UnknownLanguage }
+{
+    for (name, value) in COVERED { std.sys.Fs.write("${vault.root()}/$name", std.bytes.of_str("---\ncover: $value\n---\n"))? }
+    for name in ["wide.png", "tall.png"] { std.sys.Fs.write("${vault.root()}/$name", std.bytes.of_str("a picture"))? }
+    let _ = vault.scan()
+    let d = desk("en", mut vault, "Cards")?
+    d.p = Panel.new(8, .Block { note: "One.md", text: "$COVERS$look" }, .None)
+    d.p.resize(ui.Size { w: 700.0, h: 500.0 }, .Comfortable, d.m)
+    settle(mut d, mut vault)?
+    d
+}
+
+priv fn wall_in(root: str, remote: bool) -> CoverPlace { CoverPlace { root: root.clone(), remote, scale: 2.0, seat: SEAT, window: 0 } }
+
+priv fn picture_in(root: str, path: str) -> focus.pictures.Source { .File { root: root.clone(), path: path.clone() } }
+
+priv fn name_of(source: focus.pictures.Source) -> str { match source { .File { path, .. } => path.clone(), .Address(url) => url.clone() } }
+
+priv fn wished(wishes: Vec<CoverWish>) -> str {
+    std.text.join([match wish {
+        .Measure(source) => "measure ${name_of(source)}"
+        .Want(want) => "want ${name_of(want.source)} ${want.w} ${want.h}"
+        .Keep(sources) => "keep ${std.text.join([name_of(source) for source in sources], " ")}"
+    } for wish in wishes], ", ")
+}
+
+priv fn painted(root: str, path: str, w: u32, h: u32, seat: u32) -> focus.pictures.News {
+    .Pixels { source: picture_in(root, path), w, h, rgba: [0 for _ in 0..w.to_u64() * h.to_u64() * 4], quarter: .Upright, seat }
+}
+
+test "a picture is measured, then asked for in the form that fills its card, then shown" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("covers")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = covered(mut vault, "")?
+        let root = "${vault.root()}"
+        let place = wall_in(root, false)
+        assert wished(d.p.tend_covers(place)) == "keep wide.png tall.png, measure wide.png, measure tall.png"
+        assert wished(d.p.tend_covers(place)) == ""
+        assert d.p.take_cover(.Size { source: picture_in(root, "wide.png"), w: 400, h: 100, seat: SEAT }, 0)
+        assert !d.p.take_cover(.Size { source: picture_in(root, "wide.png"), w: 400, h: 100, seat: SEAT }, 0)
+        assert d.p.take_cover(.Size { source: picture_in(root, "tall.png"), w: 100, h: 400, seat: SEAT }, 0)
+        let (w, h) = (pixels(card_room(d.p), 2.0), pixels(picture_height(d.p, card_room(d.p)), 2.0))
+        assert wished(d.p.tend_covers(place)) == "want wide.png $LONGEST $h, want tall.png $w $LONGEST"
+        assert !d.p.take_cover(painted(root, "wide.png", 40, 10, SEAT + 1), 0) && d.p.take_cover(painted(root, "wide.png", 40, 10, SEAT), 0)
+        assert d.p.take_cover(.Refused { source: picture_in(root, "tall.png"), why: .Damaged, seat: SEAT }, 0)
+        assert wished(d.p.tend_covers(place)) == ""
+        let stage = staged(d)
+        assert ["${finding.rule.slug()} ${finding.detail}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})] == []
+        assert wished(d.p.tend_covers(wall_in(root, true))) == "keep wide.png tall.png https://example.org/far.png, measure https://example.org/far.png"
+        d.p.rest_covers(0)
+        assert wished(d.p.tend_covers(place)) == "keep wide.png tall.png, measure wide.png, measure tall.png"
+    }
+}
+
+test "a picture that is written again is asked for again, and the one before shows until then" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("covers")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = covered(mut vault, "    imageFit: contain\n")?
+        let root = "${vault.root()}"
+        let place = wall_in(root, false)
+        let (w, h) = (pixels(card_room(d.p), 2.0), pixels(picture_height(d.p, card_room(d.p)), 2.0))
+        assert wished(d.p.tend_covers(place)) == "keep wide.png tall.png, want wide.png $w $h, want tall.png $w $h"
+        assert d.p.take_cover(painted(root, "wide.png", 40, 10, SEAT), 0) && wished(d.p.tend_covers(place)) == ""
+        let .Some(table) = std.mem.take(mut d.p.table) else { fail Silence {} }
+        for row in mut table.rows { if row.cover is .File { path: "wide.png", .. } { row.cover = .File { path: "wide.png", modified: LATER } } }
+        d.p.table = .Some(table)
+        assert wished(d.p.tend_covers(place)) == "want wide.png $w $h"
+        assert print_of(d.p, .File { path: "wide.png", modified: LATER }) is .Some(print) && print.shot is .Some(shot) && shot.w == 40
+    }
+}
+
+test "a cover fills its box and goes over its edges, and one that shows whole is no larger than it is" {
+    let shot = Shot { parts: [], w: 400, h: 100, asked: (0, 0) }
+    let box = ui.Size { w: 200.0, h: 100.0 }
+    assert size_shown(shot, .Cover, box, 2.0) == ui.Size { w: 400.0, h: 100.0 }
+    assert size_shown(shot, .Contain, box, 2.0) == ui.Size { w: 200.0, h: 50.0 }
+    let small = Shot { parts: [], w: 40, h: 40, asked: (0, 0) }
+    assert size_shown(small, .Contain, box, 2.0) == ui.Size { w: 20.0, h: 20.0 } && size_shown(small, .Cover, box, 2.0) == ui.Size { w: 200.0, h: 200.0 }
+}

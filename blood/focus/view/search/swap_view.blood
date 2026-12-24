@@ -1,0 +1,192 @@
+namespace focus.view.search
+
+priv fn with_room(p: Panel) -> f32 { if is_replacing(p) { focus.kit.CONTROL + focus.kit.S1 } else { 0.0 } }
+
+priv fn replace_keys(mut v: ui.View<Msg>, p: Panel) {
+    v.on_key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .TurnReplace)
+    if !is_replacing(p) { return }
+    v.on_key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .LeaveOutHere)
+    v.on_key(.Enter, ui.Mods { cmd: true, opt: true }, .Replace)
+}
+
+priv fn with_field(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel) {
+    let hint = if p.reading == .Regex { m.text(.PanelsReplaceGroups).to_owned() } else { "" }
+    let look = focus.kit.FieldLook { icon: .Some(.Replace), hint }
+    focus.kit.keyed_field(mut v, t, "with", m.text(.SearchReplacePlaceholder), p.swap.field, "", look, { move change => .With(change) }, { mut v =>
+        v.on_key(.Down, ui.Mods {}, .Move(.Next))
+        v.on_key(.Up, ui.Mods {}, .Move(.Previous))
+        v.on_key(.Enter, ui.Mods {}, .Open(.Here))
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Open(.NewTab))
+        v.on_key(.Escape, ui.Mods {}, .TurnReplace)
+        replace_keys(mut v, p)
+    }) { mut _v => }
+}
+
+priv fn said_of_changes(m: focus.i18n.Messages, p: Panel) -> str {
+    if p.swap.waits != .Nothing { return m.text(.SearchReplaceReading).to_owned() }
+    if p.swap.notes.is_empty() { return "" }
+    if p.width < NARROW_HEAD { return m.format(.SearchResultsCount { count: p.swap.chosen.matches.to_i64(), files: p.swap.chosen.notes.to_i64() }) }
+    m.format(.SearchReplaceSummary { lines: p.swap.chosen.lines.to_i64(), files: p.swap.chosen.notes.to_i64() })
+}
+
+priv fn nothing_to_change(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel) {
+    if !p.query.is_empty() && p.swap.waits != .Nothing { return v.spacer("wait", .Fill, .Fill) }
+    v.col("nothing", ui.Box { h: .Fill, gap: focus.kit.S1, pad: ui.Insets.all(focus.kit.S3) }) { mut v =>
+        let ink = v.style(focus.kit.Type.UiSm.ink(t.ink_3))
+        if p.query.is_empty() { return v.text("hint", m.text(.PanelsReplaceStart), ink) }
+        if !focus.search.has_words(p.query.root) { return v.text("hint", m.text(.SearchReplaceNoTerms), ink) }
+        v.text("title", m.text(.SearchNoResults), v.style(focus.kit.Type.UiStrong.ink(t.ink)))
+        if p.swap.kept > 0 { v.text("kept", m.format(.PanelsReplaceKept { count: p.swap.kept.to_i64() }), ink) }
+        if has_row(p.query.root) { v.text("row", m.text(.PanelsReplaceInARow), ink) }
+    }
+}
+
+priv fn has_row(query: focus.search.Node) -> bool {
+    match query {
+        .And(items) | .Or(items) => {
+            let words: u64 = 0
+            for item in items {
+                if item is .Term { field: .Any, pattern: .Text(_) } { words += 1 }
+                if has_row(item) { return true }
+            }
+            query is .And(_) && words > 1
+        }
+        .Not(_) | .Term { .. } | .Empty => false
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, i: u64, state: focus.kit.Check) {
+    focus.kit.checkbox(mut v, t, "take", "", state, .Enabled, .LeaveOut(i))
+    v.skip_tab()
+    v.describe(if state == .On { ui.CHECKED } else { 0 }, m.text(.PanelsReplaceTake))
+    v.stands_as(ui.Standing { part: .CheckBox })
+}
+
+priv fn changed_row(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, i: u64, p: Panel, at: u64, is_on: bool, density: focus.kit.Density) {
+    let note = p.swap.notes[at]
+    let folded = p.folded.contains(note.id.raw)
+    let lines = note.change.lines.len()
+    v.row_ix(i, ui.Box { h: .Fixed(density.row()), gap: focus.kit.S2, align: .Center, style: v.style(row_style(t, is_on)) }) { mut v =>
+        v.on_click(.Press { row: i, place: .Here })
+        v.skip_tab()
+        v.describe(if is_on { ui.SELECTED } else { 0 }, "")
+        choice(mut v, t, m, i, if note.left.len() < lines { .On } else { .Off })
+        v.row("fold", ui.Box { w: .Fixed(focus.kit.ICON_DENSE), h: .Fill, align: .Center }) { mut v =>
+            v.on_click(.Fold(at))
+            v.skip_tab()
+            focus.kit.icon(mut v, "sign", if folded { .ChevronRight } else { .ChevronDown }, focus.kit.ICON_DENSE, t.ink_3)
+        }
+        focus.kit.marked_text(mut v, "title", note.title, [], focus.kit.MarkedLook { ink: t.ink, marked: t.ink })
+        let count = if note.left.is_empty() { m.number(lines.to_i64()) } else { "${m.number((lines - note.left.len()).to_i64())}/${m.number(lines.to_i64())}" }
+        folder_words(mut v, t, note.title, note.folder, p.width - focus.kit.CHECKBOX - focus.kit.ICON_DENSE - focus.kit.S2 * 2.0, count)
+        v.text("count", count, v.style(focus.kit.Type.MonoSm.ink(t.ink_3)))
+    }
+}
+
+priv fn change_row(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, i: u64, note: SwapNote, at: u64, is_on: bool, width: f32) {
+    let change = note.change.lines[at]
+    let is_left = (try note.left.binary_search(at)) is .Ok(_)
+    let (before, after) = (on_one_line(Excerpt.of(change.before)), on_one_line(Excerpt.of(change.after)))
+    let warns = !is_left && change.links == .LeadsElsewhere
+    let room = room_of_line(width) - focus.kit.CHECKBOX - focus.kit.S2 - SIGN - focus.kit.S1 - if warns { focus.kit.ICON_DENSE + focus.kit.S2 } else { 0.0 }
+    let kept = std.num.min(kept_within(before, room), kept_within(after, room))
+    v.row_ix(i, ui.Box { h: .Fixed(height_of(.Change { note: 0, line: 0 }, .Comfortable)), gap: focus.kit.S2, align: .Center, style: v.style(row_style(t, is_on)) }) { mut v =>
+        v.on_click(.Press { row: i, place: .Here })
+        v.skip_tab()
+        v.describe(if is_on { ui.SELECTED } else { 0 }, "")
+        choice(mut v, t, m, i, if is_left { .Off } else { .On })
+        v.text_box("line", "${change.before.line + 1}", .Fixed(NUMBER), .Fixed(focus.kit.Type.MonoSm.line()), v.style(ui.Style { text_align: .Some(.Right), ..focus.kit.Type.MonoSm.ink(t.ink_3) }))
+        v.col("sides", ui.Box { h: .Hug }) { mut v =>
+            if is_left { side(mut v, "stays", "", shown_from(before, start_for(before, kept), room), t.ink_3, t.ink_3) } else {
+                side(mut v, "goes", "−", shown_from(before, start_for(before, kept), room), t.ink_3, t.danger)
+                side(mut v, "comes", "+", shown_from(after, start_for(after, kept), room), t.ink_2, t.ok)
+            }
+        }
+        if warns {
+            focus.kit.icon(mut v, "link", .Unlink, focus.kit.ICON_DENSE, t.warn)
+            v.describe(0, m.text(.PanelsReplaceLeads))
+        }
+    }
+}
+
+priv fn kept_within(e: Excerpt, room: f32) -> u64 { if e.marks.is_empty() { u64.MAX } else { e.marks[0].from - start_within(e, room) } }
+
+priv fn start_for(e: Excerpt, kept: u64) -> u64 {
+    if e.marks.is_empty() || e.marks[0].from <= kept { return 0 }
+    e.text.floor_char_boundary(e.marks[0].from - kept)
+}
+
+priv fn side(mut v: ui.View<Msg>, key: str, sign: str, shown: Excerpt, ink: ui.Color, marked: ui.Color) {
+    v.row(key, ui.Box { h: .Fixed(focus.kit.Type.UiSm.line()), gap: focus.kit.S1, align: .Center }) { mut v =>
+        if sign != "" { v.text_box("sign", sign, .Fixed(SIGN), .Fixed(focus.kit.Type.MonoSm.line()), v.style(focus.kit.Type.MonoSm.ink(marked))) }
+        focus.kit.marked_text(mut v, "text", shown.text, shown.marks, focus.kit.MarkedLook { type: .UiSm, ink, marked })
+    }
+}
+
+priv const SIGN: f32 = 10.0
+
+priv fn on_one_line(move e: Excerpt) -> Excerpt {
+    if !e.text.contains("\n") { return e }
+    let marks = [focus.kit.Marked { from: moved(e.text, mark.from), to: moved(e.text, mark.to) } for mark in e.marks]
+    Excerpt { line: e.line, text: e.text.replace("\n", END_OF_LINE), marks }
+}
+
+priv const END_OF_LINE: str = "↵"
+
+priv fn moved(text: str, at: u64) -> u64 { at + text[..at].count("\n") * (END_OF_LINE.len() - 1) }
+
+@derive(Copy)
+priv enum Remark { LeftOut, Links, Kept, More }
+
+priv fn remarks(s: Swap) -> Vec<Remark> {
+    let out: Vec<Remark> = []
+    if s.chosen.left > 0 { out.push(.LeftOut) }
+    if s.chosen.links > 0 { out.push(.Links) }
+    if s.kept > 0 { out.push(.Kept) }
+    if s.extent != .Whole { out.push(.More) }
+    out
+}
+
+priv fn words_of_remark(m: focus.i18n.Messages, s: Swap, remark: Remark) -> str {
+    match remark {
+        .LeftOut => m.format(.PanelsReplaceLeftOut { count: s.chosen.left.to_i64() })
+        .Links => m.format(.PanelsReplaceLinks { count: s.chosen.links.to_i64() })
+        .Kept => m.format(.PanelsReplaceKept { count: s.kept.to_i64() })
+        .More => m.text(.PanelsReplaceMore).to_owned()
+    }
+}
+
+priv const ONE_LINE: f32 = 480.0
+
+priv fn remark_room(p: Panel) -> f32 { focus.kit.Type.UiSm.line() * if p.width < ONE_LINE { 2.0 } else { 1.0 } + focus.kit.S1 }
+
+priv fn foot_room(p: Panel) -> f32 {
+    if p.rows.is_empty() { return 0.0 }
+    focus.kit.CONTROL + focus.kit.S2 * 2.0 + remarks(p.swap).len().to_f32() * remark_room(p)
+}
+
+priv fn foot(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel) {
+    if p.rows.is_empty() { return }
+    v.col("foot", ui.Box { h: .Fixed(foot_room(p)), pad: ui.Insets.all(focus.kit.S2), style: v.style(ui.Style { bg: .Some(t.card) }) }) { mut v =>
+        let at: u64 = 0
+        for remark in remarks(p.swap) {
+            v.text_box("said$at", words_of_remark(m, p.swap, remark), .Fill, .Fixed(remark_room(p)), v.style(focus.kit.Type.UiSm.ink(t.ink_2)))
+            at += 1
+        }
+        v.row("do", ui.Box { h: .Fixed(focus.kit.CONTROL), gap: focus.kit.S2, align: .Center }) { mut v =>
+            if p.swap.stage == .Writing { return v.text("writing", m.text(.PanelsReplaceWriting), v.style(focus.kit.Type.UiSm.ink(t.ink_2))) }
+            all_button(mut v, t, m, p)
+            v.spacer("push", .Fill, .Fill)
+            let count = p.swap.chosen.matches.to_i64()
+            if count == 0 { return }
+            let label = if p.swap.field.value == "" { m.format(.PanelsReplaceDelete { count }) } else { m.format(.PanelsReplaceApply { count }) }
+            focus.kit.button(mut v, t, "apply", label, focus.kit.ButtonLook { kind: .Primary, access: if can_replace(p) { .Enabled } else { .Disabled } }, .Replace)
+        }
+    }
+}
+
+priv fn all_button(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel) {
+    let (label, icon): (focus.i18n.Text, focus.kit.Icon) = if p.swap.chosen.left > 0 { (.PanelsReplaceTakeAll, .ListChecks) } else { (.PanelsReplaceLeaveAll, .List) }
+    if p.width < NARROW_HEAD { return focus.kit.icon_button(mut v, t, "all", m.text(label), focus.kit.IconLook { icon }, .LeaveAllOut) }
+    focus.kit.button(mut v, t, "all", m.text(label), focus.kit.ButtonLook { kind: .Ghost }, .LeaveAllOut)
+}

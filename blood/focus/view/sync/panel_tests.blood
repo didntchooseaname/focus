@@ -1,0 +1,153 @@
+namespace focus.view.sync
+
+priv const AT: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000 * 1_000_000_000 }
+
+priv fn with_panel(body: (mut Panel, focus.i18n.Messages) -> ()) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let texts = focus.i18n.Messages.load(.None)?.messages
+    let p = Panel.new()
+    body(mut p, texts)
+}
+
+priv fn ended(reason: focus.syncing.Reason, did: focus.syncing.Did, trouble: Option<focus.syncing.Trouble>) -> focus.syncing.News {
+    .Ended(focus.syncing.Ending { at: AT, reason, did: did.clone(), trouble: trouble.clone() })
+}
+
+priv fn deletions(side: focus.sync.Side, count: u64) -> focus.sync.Deletions {
+    focus.sync.Deletions { side, paths: [std.path.OsPath.from_str("Note $i.md") for i in 0..count], device: .Some("laptop") }
+}
+
+priv fn said(wishes: Vec<Wish>) -> Vec<str> {
+    [match wish { .Say(notice) => notice.words.clone(), other => "$other" } for wish in wishes]
+}
+
+test "the panel tells what the last synchronization did" {
+    provide { std.sys.Host } {
+        let seen: Vec<str> = []
+        with_panel { mut p, m =>
+            seen.append_move(said(p.hear(.Due, m)))
+            seen.append_move(said(p.hear(.Began, m)))
+            seen.push(if p.pace == .Running { "runs" } else { "rests" })
+            let did = focus.syncing.Did { sent: 2, received: 1, conflicts: ["Plan.md"], too_large: 1, limit: 52_428_800, started_repository: true }
+            seen.append_move(said(p.hear(ended(.Regular, did, .None), m)))
+            seen.push(if p.last is .Done(words) { words.clone() } else { "nothing" })
+        }?
+        assert seen[0].ends_with("SaveNotes")
+        assert seen[1] == "runs"
+        assert seen[2].contains("changed here and on another device")
+        assert seen[3].contains("larger than")
+        assert seen.len() == 5
+        assert seen[4].contains("Files sent: 2. Received: 1.")
+    }
+}
+
+test "the same trouble is told once, unless the reader asked" {
+    provide { std.sys.Host } {
+        let counts: Vec<u64> = []
+        let acts: Vec<bool> = []
+        with_panel { mut p, m =>
+            let network: focus.syncing.Trouble = .Failed { cause: .Network("no route"), repository: "me/notes", branch: "main" }
+            let auth: focus.syncing.Trouble = .Failed { cause: .Auth("401"), repository: "me/notes", branch: "main" }
+            for (reason, trouble) in [(focus.syncing.Reason.Regular, network.clone()), (.Regular, network.clone()), (.Asked, network.clone()), (.Changed, auth)] {
+                let wishes = p.hear(ended(reason, focus.syncing.Did {}, .Some(trouble.clone())), m)
+                counts.push(wishes.len())
+                for wish in wishes { acts.push(wish is .Say(notice) && notice.act is .Some(_)) }
+            }
+            let _ = p.hear(ended(.Regular, focus.syncing.Did {}, .None), m)
+            counts.push(p.hear(ended(.Regular, focus.syncing.Did {}, .Some(network)), m).len())
+        }?
+        assert counts == [1, 0, 1, 1, 1]
+        assert acts == [false, false, true]
+    }
+}
+
+test "deletions open the card, and are answered once" {
+    provide { std.sys.Host } {
+        let wishes: Vec<Vec<Wish>> = []
+        let names: Vec<u64> = []
+        with_panel { mut p, m =>
+            for count in [2u64, 40] {
+                wishes.push(p.hear(ended(.Regular, focus.syncing.Did {}, .Some(.Held(deletions(.Server, count)))), m))
+                names.push(if p.question is .Some(question) && p.card == .Open { question.names.len() } else { 999 })
+                wishes.push(p.update(.Answer(.Keep)))
+                wishes.push(p.update(.Answer(.Apply)))
+            }
+        }?
+        assert wishes == [[], [.Answer(.Keep)], [], [], [.Answer(.Keep)], []]
+        assert names == [0, 40]
+    }
+}
+
+test "a copy is compared with the note it is of" {
+    provide { std.sys.Host } {
+        let wishes: Vec<Wish> = []
+        with_panel { mut p, m =>
+            let _ = p.hear(.Copies(["deep/Plan (Sync conflict laptop 20261218193000).md"]), m)
+            let _ = p.update(.Turn)
+            wishes = p.update(.Compare(0))
+            wishes.append_move(p.update(.Compare(1)))
+        }?
+        assert wishes == [.Compare { note: "deep/Plan.md", copy: "deep/Plan (Sync conflict laptop 20261218193000).md" }]
+    }
+}
+
+test "opening the card gives it the keyboard, and closing gives it back" {
+    let p = Panel.new()
+    assert p.update(.Turn) == [.Attend(.Card)]
+    assert p.update(.Close) == [.Attend(.Line)]
+    assert p.update(.Turn) == [.Attend(.Card)]
+    assert p.update(.Turn) == [.Attend(.Line)]
+    assert p.update(.Now) == [.Sync]
+    assert p.update(.Settings) == [.OpenSettings]
+}
+
+priv struct Stage {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv wishes: Vec<Wish> = []
+}
+
+priv fn stage_draw(s: Stage, mut v: ui.View<Msg>) {
+    let t = focus.kit.Mode.Dark.tokens()
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(focus.kit.STATUS_BAR) }) { mut v => line(mut v, t, s.m, "sync", s.p) }
+        over(mut v, t, s.m, s.p, focus.kit.STATUS_BAR)
+    }
+}
+
+priv fn stage_on(mut s: Stage, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let root = ui.key("root")
+    for wish in move s.p.update(msg) {
+        if wish is .Attend(spot) { cmds.focus(spot.id(root.child("bar").child("sync"), root)) } else { s.wishes.push(wish.clone()) }
+    }
+    cmds
+}
+
+priv fn play(mut s: Stage, inputs: [ui.Input]) {
+    let w = ui.Scene.open<Msg>(256, 900.0, 600.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut shell, text, stage_draw)
+    w.input_with(mut s, .Focus { id: ui.key("root").child("bar").child("sync") }, stage_draw, stage_on)
+    for input in inputs {
+        w.input_with(mut s, input, stage_draw, stage_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stage_draw) }
+    }
+}
+
+test "all of it is done with the keyboard" {
+    provide { std.sys.Host } {
+        let texts = focus.i18n.Messages.load(.None)?.messages
+        let s = Stage { p: Panel.new(), m: texts }
+        play(mut s, [.Key { key: .Enter }, .Key { key: .Enter }, .Key { key: .Escape }])
+        assert s.wishes == [.Sync]
+        assert s.p.card == .Closed
+        let _ = s.p.hear(ended(.Regular, focus.syncing.Did {}, .Some(.Held(deletions(.Here, 12)))), s.m)
+        play(mut s, [.Key { key: .Escape }, .Key { key: .Enter }, .Key { key: .Tab }, .Key { key: .Enter }])
+        assert s.wishes == [.Sync, .Answer(.Send)]
+        let _ = s.p.hear(.Copies(["Plan (Sync conflict laptop 20261218193000).md"]), s.m)
+        play(mut s, [.Key { key: .Enter }, .Key { key: .Tab, mods: ui.Mods { shift: true } }, .Key { key: .Tab, mods: ui.Mods { shift: true } }, .Key { key: .Enter }])
+        assert s.wishes.len() == 3
+        assert s.wishes[2] is .Compare { .. }
+    }
+}

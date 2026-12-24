@@ -1,0 +1,190 @@
+namespace focus.view.files
+
+@derive(Copy, Eq, Show)
+priv enum Deed {
+    OpenTab
+    Versions
+    OpenSystem
+    NewNote
+    NewFolder
+    NewTable
+    Rename
+    Duplicate
+    Move
+    Merge
+    CopyPath
+    CopyLink
+    CopyFile
+    Paste
+    Bookmark
+    Import
+    Export
+    Trash
+    Filter
+}
+
+priv struct OpenMenu {
+    priv menu: focus.kit.Menu
+    priv lines: Vec<Option<Deed>>
+}
+
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+priv const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+priv const CTRL_ALT: ui.Mods = ui.Mods { cmd: true, opt: true }
+
+priv fn keys_of(deed: Deed) -> str {
+    match deed {
+        .NewNote => "ctrl-n"
+        .NewFolder => "ctrl-shift-n"
+        .Rename => "f2"
+        .Duplicate => "ctrl-d"
+        .Move => "ctrl-m"
+        .CopyPath => "ctrl-shift-c"
+        .CopyLink => "ctrl-alt-c"
+        .CopyFile => "ctrl-c"
+        .Paste => "ctrl-v"
+        .Trash => "delete"
+        .Filter => "ctrl-f"
+        .NewTable | .OpenTab | .Versions | .OpenSystem | .Merge | .Bookmark | .Import | .Export => ""
+    }
+}
+
+priv fn deed_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Deed> {
+    match key {
+        .F { n: 2 } if mods == ui.Mods {} => .Some(.Rename)
+        .Delete if mods == ui.Mods {} => .Some(.Trash)
+        .Char { ch } => {
+            let letter = if ch < 128 { std.text.ascii_lower(ch.to_u8()) } else { 0 }
+            if mods == CTRL {
+                return match letter {
+                    'n' => .Some(.NewNote)
+                    'd' => .Some(.Duplicate)
+                    'm' => .Some(.Move)
+                    'f' => .Some(.Filter)
+                    'c' => .Some(.CopyFile)
+                    'v' => .Some(.Paste)
+                    _ => .None
+                }
+            }
+            if mods == CTRL_SHIFT { return match letter { 'n' => .Some(.NewFolder), 'c' => .Some(.CopyPath), _ => .None } }
+            if mods == CTRL_ALT && letter == 'c' { .Some(.CopyLink) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn label_of(deed: Deed) -> focus.i18n.Text {
+    match deed {
+        .OpenTab => .VaultMenuOpenTab
+        .Versions => .VaultMenuVersions
+        .OpenSystem => .UiCmdOpenSystem
+        .NewNote => .VaultMenuNewNote
+        .NewFolder => .VaultMenuNewFolder
+        .NewTable => .BasesNew
+        .Rename => .VaultMenuRename
+        .Duplicate => .VaultMenuDuplicate
+        .Move => .VaultMenuMove
+        .Merge => .VaultMenuMerge
+        .CopyPath => .VaultMenuCopyPath
+        .CopyLink => .VaultMenuCopyLink
+        .CopyFile => .VaultMenuCopy
+        .Paste => .VaultMenuPaste
+        .Bookmark => .VaultMenuBookmark
+        .Import => .ImportTitle
+        .Export => .ExportTitle
+        .Trash => .VaultMenuTrash
+        .Filter => .VaultFilterPlaceholder
+    }
+}
+
+priv fn lines_for(row: Option<Row>) -> Vec<Option<Deed>> {
+    let make: Vec<Option<Deed>> = [.Some(.NewNote), .Some(.NewFolder), .Some(.NewTable), .Some(.Paste), .Some(.Import)]
+    let .Some(file) = row else { return make }
+    let lines: Vec<Option<Deed>> = []
+    let is_note = file.note is .Some(_)
+    if is_note { for deed in [Deed.OpenTab, .Versions] { lines.push(.Some(deed)) } } else if file.kind != .Folder { lines.push(.Some(.OpenSystem)) }
+    if !lines.is_empty() { lines.push(.None) }
+    for deed in make { lines.push(deed) }
+    if file.reach == .NotFollowed { return lines }
+    lines.push(.None)
+    lines.push(.Some(.Rename))
+    if is_note { lines.push(.Some(.Duplicate)) }
+    lines.push(.Some(.Move))
+    if is_note { lines.push(.Some(.Merge)) }
+    lines.push(.None)
+    for deed in [Deed.CopyFile, .CopyPath] { lines.push(.Some(deed)) }
+    if is_note { for deed in [Deed.CopyLink, .Bookmark] { lines.push(.Some(deed)) } }
+    if is_note || file.kind == .Folder { lines.push(.Some(.Export)) }
+    lines.push(.None)
+    lines.push(.Some(.Trash))
+    lines
+}
+
+priv fn items_of(menu: OpenMenu, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    [if line is .Some(deed) {
+        focus.kit.MenuItem.Row(focus.kit.MenuRow {
+            label: m.text(label_of(deed)).to_owned()
+            keys: if keys_of(deed) == "" { "" } else { m.keys(keys_of(deed)) }
+            kind: if deed == .Trash { .Danger } else { .Plain }
+        })
+    } else { focus.kit.MenuItem.Line } for line in menu.lines]
+}
+
+priv fn open_menu(mut p: Panel, from: ui.Rect) {
+    let row: Option<Row> = if p.cursor is .Some(at) && at < p.rows.len() { .Some(p.rows[at].clone()) } else { .None }
+    p.menu = .Some(OpenMenu { menu: focus.kit.Menu { from }, lines: lines_for(row) })
+}
+
+priv fn steer(mut p: Panel, move to: focus.kit.MenuMove, m: focus.i18n.Messages) {
+    let .Some(open) = std.mem.take(mut p.menu) else { return }
+    let items = items_of(open, m)
+    open.menu.move_by(items, to)
+    p.menu = .Some(open)
+}
+
+priv fn pick(mut p: Panel, at: u64, m: focus.i18n.Messages, habits: Habits) -> Vec<Wish> {
+    let .Some(open) = std.mem.take(mut p.menu) else { return [] }
+    let line: Option<Deed> = if at < open.lines.len() { open.lines[at] } else { .None }
+    let .Some(deed) = line else { return [] }
+    let wishes = do_deed(mut p, deed, m, habits)
+    if !wishes.any({ wish => wish is .Attend(_) }) && p.leaving is .None { wishes.push(.Attend(.Rows)) }
+    wishes
+}
+
+priv fn do_deed(mut p: Panel, deed: Deed, m: focus.i18n.Messages, habits: Habits) -> Vec<Wish> {
+    match deed {
+        .NewNote => return [.Act(.Create { path: in_folder(folder_here(p), "${m.text(.VaultNewNoteName)}.md"), text: "", clash: .Number })]
+        .NewFolder => return [.Act(.CreateFolder { path: in_folder(folder_here(p), m.text(.VaultNewFolderName).to_owned()), clash: .Number })]
+        .NewTable => return [.NewTable(folder_here(p))]
+        .Filter => return [.Attend(.Filter)]
+        .Import => return [.Import(folder_here(p))]
+        .Paste => return [.Paste(folder_here(p))]
+        _ => ()
+    }
+    let .Some(at) = p.cursor else { return [] }
+    if at >= p.rows.len() || p.rows[at].reach == .NotFollowed { return [] }
+    let path = p.rows[at].path.clone()
+    if deed == .Rename { return start_naming(mut p, at) }
+    if deed == .Trash {
+        if habits.trash == .Now { return [.Act(.Trash(path))] }
+        p.leaving = .Some(Leaving { path, place: habits.place })
+        return []
+    }
+    if deed == .Move { return [.MoveTo(path)] }
+    if deed == .CopyPath { return [.Copy(path)] }
+    if deed == .CopyFile { return [.CopyFile(path)] }
+    if deed == .OpenSystem { return [.OpenSystem(path)] }
+    if deed == .Export { return [.Export { path, note: p.rows[at].note }] }
+    let .Some(note) = p.rows[at].note else { return [] }
+    match deed {
+        .OpenTab => [.Open(focus.view.Opening { note, place: .NewTab })]
+        .Versions => [.Versions(note)]
+        .Duplicate => [.Act(.Duplicate(note))]
+        .Merge => [.Merge(note)]
+        .CopyLink => [.Copy("[[${path[..path.len() - (if focus.core.is_markdown(path) { 3 } else { 0 })]}]]")]
+        .Bookmark => [.Bookmark(path)]
+        _ => []
+    }
+}
+
+priv fn in_folder(folder: str, name: str) -> str { if folder == "" { name.clone() } else { "$folder/$name" } }

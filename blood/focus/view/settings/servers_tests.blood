@@ -1,0 +1,178 @@
+namespace focus.view.settings
+
+priv fn some_server() -> focus.ai.McpServer.Config {
+    let env: Map<str, str> = Map.new()
+    env.insert("TOKEN", "")
+    env.insert("REGION", "")
+    focus.ai.McpServer.Config { name: "tickets", command: "npx", args: ["-y", "tickets server"], env, allowed_tools: ["list"] }
+}
+
+priv fn served() -> Desk fails { std.sys.IoError } {
+    let d = desk("en", .General)?
+    d.settings.ai.servers = [some_server()]
+    d.p.refresh(d.settings, d.vault, d.m)
+    let _ = act(mut d, .Show(.Ai))
+    d
+}
+
+priv fn tap(mut d: Desk, key: str, label: str) -> Vec<Wish> {
+    let at = place(d, key)
+    act(mut d, .Press { at, act: acts_in(d.p.lines[at].body).find_index({ one => one.label == label }) ?? 99 })
+}
+
+priv fn value(server: str, variable: str) -> focus.ai.Secret { .ServerVariable { server: server.clone(), variable: variable.clone() } }
+
+priv fn focused(wishes: [Wish]) -> str {
+    for wish in wishes { if wish is .Attend(.Control { key, .. }) { return key.clone() } }
+    ""
+}
+
+priv const TICKETS: str = "ai.server.tickets"
+priv const NEW: str = "ai.servers new "
+
+test "a server is added with its variables, and the first of them is asked for its value" {
+    let d = desk("en", .Ai)?
+    assert said_in(d, SERVERS) == ["No server declared."]
+    assert focused(tap(mut d, SERVERS, "Add a server")) == slot_key(NEW, .Name)
+    for (slot, text) in [(Slot.Name, "tickets"), (.Command, "npx"), (.Arguments, "-y 'tickets server'"), (.Variables, "TOKEN, REGION"), (.Allowed, "list")] {
+        assert type_in(mut d, slot_key(NEW, slot), text).is_empty()
+    }
+    assert d.settings.ai.servers.is_empty()
+    let wishes = act(mut d, .Submit(place(d, slot_key(NEW, .Allowed))))
+    assert d.settings.ai.servers == [some_server()] && wishes.contains(.Save(.Settings))
+    assert focused(wishes) == "ai.server.tickets $$TOKEN" && place(d, slot_key(NEW, .Name)) == 9999
+    assert wishes.contains(.Look(value("tickets", "TOKEN"))) && wishes.contains(.Look(value("tickets", "REGION")))
+}
+
+test "what is missing is told when the form is saved, then until it is right" {
+    let d = served()?
+    let _ = tap(mut d, SERVERS, "Add a server")
+    assert written(d, slot_key(NEW, .Name)).1 == ""
+    assert focused(tap(mut d, "ai.servers new  end", "Save")) == slot_key(NEW, .Name)
+    assert written(d, slot_key(NEW, .Name)).1 == "The name needs a letter or a digit."
+    let _ = type_in(mut d, slot_key(NEW, .Name), "tickets")
+    assert written(d, slot_key(NEW, .Name)).1 == "Another server has this name."
+    let _ = type_in(mut d, slot_key(NEW, .Name), "other")
+    assert written(d, slot_key(NEW, .Name)).1 == "" && written(d, slot_key(NEW, .Command)).1 == "The command is empty."
+    assert d.settings.ai.servers.len() == 1
+    assert focused(tap(mut d, "ai.servers new  end", "Cancel")) == SERVERS && place(d, slot_key(NEW, .Name)) == 9999
+}
+
+test "a value that is typed among the names is taken away, from the field and from the form" {
+    let d = served()?
+    let _ = tap(mut d, TICKETS, "Edit")
+    let _ = type_in(mut d, slot_key(TICKETS, .Variables), "TOKEN=made-up-1 KEY=made-up-2")
+    assert written(d, slot_key(TICKETS, .Variables)).0 == "TOKEN KEY" && written(d, slot_key(TICKETS, .Variables)).1.starts_with("Only names here.")
+    let _ = act(mut d, .Write { at: place(d, slot_key(TICKETS, .Variables)), change: ui.FieldChange { operation: .Undo, selection: ui.FieldSelection { anchor: 0, caret: 0 } } })
+    assert written(d, slot_key(TICKETS, .Variables)).0 == "TOKEN KEY"
+    let wishes = tap(mut d, "$TICKETS end", "Save")
+    assert wishes.contains(.Forget(value("tickets", "REGION"))) && focused(wishes) == "$TICKETS $$KEY"
+    assert !"${d.settings.ai.servers[0].env.entries()}".contains("made-up")
+}
+
+test "the values follow the name of a server, and go with it" {
+    let d = served()?
+    let _ = hear(mut d, .Secret { secret: value("tickets", "TOKEN"), standing: .Held(.Keyring) })
+    assert said_in(d, "$TICKETS $$TOKEN") == ["Stored in the system keyring"]
+    let _ = tap(mut d, TICKETS, "Edit")
+    let _ = type_in(mut d, slot_key(TICKETS, .Name), "issues")
+    let _ = type_in(mut d, slot_key(TICKETS, .Variables), "TOKEN")
+    let wishes = tap(mut d, "$TICKETS end", "Save")
+    assert wishes.contains(.Move { from: value("tickets", "TOKEN"), to: value("issues", "TOKEN") })
+    assert wishes[2] == .Save(.Settings) && wishes.contains(.Forget(value("tickets", "REGION")))
+    assert !wishes.contains(.Look(value("issues", "TOKEN"))) && said_in(d, "ai.server.issues $$TOKEN") == ["Checking…"]
+    let _ = hear(mut d, .NotKept(value("issues", "TOKEN")))
+    assert said_in(d, "ai.server.issues $$TOKEN")[0] == "The value could not be stored in the keyring."
+    assert tap(mut d, "ai.server.issues", "Remove").is_empty() && d.settings.ai.servers.len() == 1
+    let at = place(d, "ai.server.issues")
+    let gone = act(mut d, .Press { at, act: 2 })
+    assert gone[..2] == [.Forget(value("issues", "TOKEN")), .Save(.Settings)] && d.settings.ai.servers.is_empty() && focused(gone) == SERVERS
+}
+
+test "a value is typed like a key, and kept before the server is checked" {
+    let d = served()?
+    type_secret(mut d, "$TICKETS $$TOKEN", "made-up-1")
+    let wishes = tap(mut d, TICKETS, "Check")
+    assert wishes[0] is .Keep(typed) && typed.secret == value("tickets", "TOKEN") && typed.text.eq_str("made-up-1")
+    assert wishes[1] == .CheckServer(some_server())
+    assert said_in(d, TICKETS) == ["Starting…", "Allowed tools: 1"] && tap(mut d, TICKETS, "Check").is_empty()
+}
+
+test "a value that is typed takes the place of the one that the file still held" {
+    let d = served()?
+    d.settings.ai.servers[0].env.insert("TOKEN", "made-up-old")
+    d.settings.ai.servers[0].env.insert("REGION", "made-up-old")
+    d.p.refresh(d.settings, d.vault, d.m)
+    type_secret(mut d, "$TICKETS $$TOKEN", "made-up-1")
+    let _ = act(mut d, .Settle(place(d, "$TICKETS $$TOKEN")))
+    assert hear(mut d, .Secret { secret: value("tickets", "REGION"), standing: .Nowhere }).is_empty()
+    assert d.settings.ai.servers[0].env.get_cloned("TOKEN") == .Some("made-up-old")
+    assert hear(mut d, .Secret { secret: value("tickets", "TOKEN"), standing: .Held(.Keyring) }) == [.Save(.Settings)]
+    assert d.settings.ai.servers[0].env.get_cloned("TOKEN") == .Some("") && d.settings.ai.servers[0].env.get_cloned("REGION") == .Some("made-up-old")
+}
+
+test "a check gives the tools to allow one by one, and the list is the same as the one that is typed" {
+    let d = served()?
+    let _ = tap(mut d, TICKETS, "Check")
+    let tools = [focus.ai.McpServer.Tool { name: "list", description: "Lists the tickets.\nIn order.", parameters: "{}" }, focus.ai.McpServer.Tool { name: "close", description: "", parameters: "{}" }]
+    let _ = hear(mut d, .Tools { server: "tickets", found: .Ok(tools.to_vec()) })
+    assert said_in(d, TICKETS) == ["Tools: 2", "Allowed tools: 1"]
+    let _ = tap(mut d, TICKETS, "Edit")
+    let (list, close) = (place(d, slot_key(TICKETS, .Tool(0))), place(d, slot_key(TICKETS, .Tool(1))))
+    assert d.p.lines[list].detail == "Lists the tickets." && d.p.lines[list].body is .Switch(true) && d.p.lines[close].body is .Switch(false)
+    assert act(mut d, .Flip(close)).is_empty() && written(d, slot_key(TICKETS, .Allowed)).0 == "list close"
+    let _ = act(mut d, .Flip(list))
+    let _ = act(mut d, .Submit(place(d, slot_key(TICKETS, .Name))))
+    assert d.settings.ai.servers[0].allowed_tools == ["close"] && said_in(d, TICKETS) == ["Allowed tools: 1"]
+}
+
+test "a server that does not answer says why, with its last words" {
+    let refusals: Vec<(focus.ai.McpError.Problem, Vec<str>)> = [
+        (.NotStarted { command: "npx", reason: "not found" }, ["Cannot start npx.", "not found"])
+        (.Exited { status: .None, said: "starting\nno token\n\n" }, ["The server stopped at startup.", "no token"])
+        (.Protocol("no version"), ["The server does not speak MCP.", "no version"])
+        (.Cancelled, [])
+    ]
+    for (problem, words) in refusals {
+        let d = served()?
+        let _ = tap(mut d, TICKETS, "Check")
+        let _ = hear(mut d, .Tools { server: "tickets", found: .Err(focus.ai.McpError { server: "tickets", problem: problem.clone() }) })
+        let said = said_in(d, TICKETS)
+        assert said[..said.len() - 1] == words && said[said.len() - 1] == "Allowed tools: 1"
+    }
+}
+
+test "a server that is put aside is kept, and the answer of an older check says nothing of it" {
+    let d = served()?
+    let _ = tap(mut d, TICKETS, "Check")
+    assert act(mut d, .Flip(place(d, TICKETS))) == [.Save(.Settings)] && !d.settings.ai.servers[0].enabled
+    let _ = hear(mut d, .Tools { server: "tickets", found: .Ok([]) })
+    assert said_in(d, TICKETS) == ["Disabled", "Allowed tools: 1"] && buttons_in(d, TICKETS) == ["(Check)", "Edit", "Remove"]
+    d.settings.ai.servers[0].allowed_tools.clear()
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert said_in(d, TICKETS) == ["Disabled", "Every tool asks first"]
+}
+
+test "what is typed in a form stays while another page shows, and two forms can be open" {
+    let d = served()?
+    let _ = tap(mut d, TICKETS, "Edit")
+    let _ = type_in(mut d, slot_key(TICKETS, .Command), "uvx")
+    let _ = tap(mut d, SERVERS, "Add a server")
+    let _ = act(mut d, .Show(.General))
+    let _ = act(mut d, .Close)
+    let _ = act(mut d, .Show(.Ai))
+    assert written(d, slot_key(TICKETS, .Command)).0 == "uvx" && place(d, slot_key(NEW, .Name)) != 9999
+    assert focused(tap(mut d, SERVERS, "Add a server")) == slot_key(NEW, .Name)
+    d.settings.ai.servers.clear()
+    d.p.refresh(d.settings, d.vault, d.m)
+    let _ = tap(mut d, "ai.servers new tickets end", "Save")
+    assert d.settings.ai.servers.len() == 1 && d.settings.ai.servers[0].command == "uvx"
+}
+
+test "the arguments that are written read back as they were" {
+    let read: Vec<(str, Vec<str>)> = [("-y  one", ["-y", "one"]), ("--at='a b' \"\"", ["--at=a b", ""]), ("a'b c'd", ["ab cd"])]
+    for (text, arguments) in read { assert split_arguments(text) == arguments }
+    for one in ["plain", "", "two words", "it's", "say \"yes\"", "both ' and \"", "\"", "tab\there"] {
+        assert split_arguments(join_arguments([one.clone(), "last"])) == [one.clone(), "last"]
+    }
+}

@@ -1,0 +1,299 @@
+namespace focus.view.settings
+
+priv struct ServerDraft {
+    priv name: str = ""
+    priv command: str = ""
+    priv arguments: str = ""
+    priv variables: str = ""
+    priv allowed: str = ""
+    priv has_cut: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ServerDeed {
+    Add
+    Edit(u64)
+    Remove(u64)
+    Check(u64)
+}
+
+priv struct Checked { priv server: str, priv found: Option<Result<Vec<focus.ai.McpServer.Tool>, focus.ai.McpError>> = .None }
+
+priv const SERVERS: str = "ai.servers"
+
+priv fn server_key(servers: [focus.ai.McpServer.Config], at: u64) -> str {
+    let name = servers[at].name
+    let before = [i for i in 0..at if servers[i].name == name].len()
+    if before == 0 { "ai.server.$name" } else { "ai.server.$name.$before" }
+}
+
+priv fn checked(k: Known, server: str) -> Option<Checked> {
+    for one in k.checks { if one.server == server { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn tools_of(k: Known, server: Option<str>) -> Vec<focus.ai.McpServer.Tool> {
+    let .Some(name) = server else { return [] }
+    if checked(k, name) is .Some(one) && one.found is .Some(.Ok(tools)) { tools } else { [] }
+}
+
+priv fn tool_named(k: Known, d: Draft, at: u64) -> Option<str> {
+    let tools = tools_of(k, d.of)
+    if at < tools.len() { .Some(tools[at].name.clone()) } else { .None }
+}
+
+priv fn names_only(text: str) -> str {
+    if !text.contains("=") { return text.clone() }
+    let out: Vec<str> = []
+    for word in text.split(" ") {
+        let name: view str = word[..word.find("=") ?? word.len()]
+        if name != "" { out.push(name.to_owned()) }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn split_arguments(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    let is_open = false
+    let quote: Option<u32> = .None
+    for (_, c) in text.char_indices() {
+        if quote is .Some(end) {
+            if c == end { quote = .None } else { one.push_char(c) }
+        } else if c == '"' || c == '\'' {
+            quote = .Some(c)
+            is_open = true
+        } else if std.text.is_whitespace(c) {
+            if is_open { out.push(std.mem.take(mut one)) }
+            is_open = false
+        } else {
+            one.push_char(c)
+            is_open = true
+        }
+    }
+    if is_open { out.push(one) }
+    out
+}
+
+priv fn join_arguments(arguments: [str]) -> str { std.text.join([quoted(one) for one in arguments], " ") }
+
+priv fn quoted(argument: str) -> str {
+    let is_special = for (_, c) in argument.char_indices() { if c == '"' || c == '\'' || std.text.is_whitespace(c) { break true } } else { false }
+    if argument != "" && !is_special { return argument.clone() }
+    "\"${argument.replace("\"", "\"'\"'\"")}\""
+}
+
+priv fn command_line(server: focus.ai.McpServer.Config) -> str {
+    let arguments = join_arguments(server.args)
+    if arguments == "" { server.command.clone() } else { "${server.command} $arguments" }
+}
+
+priv fn server_lines(known: Known, settings: focus.settings.Settings, m: focus.i18n.Messages) -> Vec<Extra> {
+    let access: focus.kit.Use = if settings.ai.enabled { .Enabled } else { .Disabled }
+    let servers = settings.ai.servers
+    let add = Act { label: m.text(.SettingsAiMcpServersAction).to_owned(), does: .Server(.Add), icon: .Some(.Plus), access }
+    let said: Vec<Said> = if servers.is_empty() { [quiet(m.text(.SettingsMcpNone))] } else { [] }
+    let out: Vec<Extra> = [extra(AFTER_LISTS, SERVERS, .Ai, m.text(.SettingsAiMcpServersLabel), m.text(.SettingsAiMcpServersDesc), .Told { said, acts: [add] }, access, m)]
+    for of in 0..known.drafts.len() {
+        if !(known.drafts[of].form is .Server(_)) { continue }
+        let name = known.drafts[of].of ?? ""
+        if !servers.any({ server => server.name == name }) { out.append_move(server_form(known, of, "$SERVERS new $name", 1, settings, access, m)) }
+    }
+    for i in 0..servers.len() {
+        let server = servers[i]
+        let key = server_key(servers, i)
+        let form = known.drafts.find_index({ d => is_of_server(d, server.name) })
+        let one = extra(AFTER_LISTS, key, .Ai, server.name, command_line(server), server_body(known, server, i, form is .Some(_), access, m), access, m)
+        one.line.setting = .Server(i)
+        one.line.depth = 1
+        out.push(one)
+        for variable in server.env.keys() {
+            let secret: focus.ai.Secret = .ServerVariable { server: server.name.clone(), variable: variable.clone() }
+            let (said, acts) = place_of(known, secret, access, m)
+            let one = extra(AFTER_LISTS, "$key $$$variable", .Ai, variable, "", .Secret { secret, hint: "", said, acts }, access, m)
+            one.line.depth = 2
+            out.push(one)
+        }
+        if form is .Some(of) { out.append_move(server_form(known, of, key, 2, settings, access, m)) }
+    }
+    out
+}
+
+priv fn server_body(known: Known, server: focus.ai.McpServer.Config, at: u64, is_edited: bool, access: focus.kit.Use, m: focus.i18n.Messages) -> Body {
+    let said: Vec<Said> = []
+    let is_running = false
+    if !server.enabled { said.push(quiet(m.text(.SettingsMcpDisabled))) } else if checked(known, server.name) is .Some(one) {
+        match one.found {
+            .None => {
+                is_running = true
+                said.push(quiet(m.text(.SettingsMcpChecking)))
+            }
+            .Some(.Ok(tools)) => said.push(Said { text: m.format(.SettingsMcpTools(tools.len().to_i64())), tone: .Good })
+            .Some(.Err(why)) => said.append_move(server_refusal(why, m))
+        }
+    }
+    said.push(quiet(if server.allowed_tools.is_empty() { m.text(.SettingsMcpAsksFirst).to_owned() } else { m.format(.SettingsMcpAllowedCount(server.allowed_tools.len().to_i64())) }))
+    if server.env.values().any({ value => value != "" }) { said.push(Said { text: m.text(.SettingsMcpPlaintextWarning).to_owned(), tone: .Warning }) }
+    let acts: Vec<Act> = [Act { label: m.text(.SettingsMcpCheck).to_owned(), does: .Server(.Check(at)), access: if server.enabled && !is_running { access } else { .Disabled } }]
+    if !is_edited { acts.push(Act { label: m.text(.SettingsMcpEdit).to_owned(), does: .Server(.Edit(at)), kind: .Ghost, access }) }
+    acts.push(asking(Act { label: m.text(.SettingsMcpRemove).to_owned(), does: .Server(.Remove(at)), kind: .Ghost, icon: .Some(.Trash), access }, known, m))
+    .Toggled { is_on: server.enabled, said, acts }
+}
+
+priv fn server_refusal(why: focus.ai.McpError, m: focus.i18n.Messages) -> Vec<Said> {
+    let (text, detail): (str, str) = match why.problem {
+        .BadConfig(reason) => (m.text(.SettingsMcpErrorConfig).to_owned(), reason.clone())
+        .NotStarted { command, reason } => (m.format(.SettingsMcpErrorSpawn(command)), reason.clone())
+        .NoAnswer { said, .. } => (m.text(.SettingsMcpErrorTimeout).to_owned(), last_line(said))
+        .Exited { said, .. } => (m.text(.SettingsMcpErrorExited).to_owned(), last_line(said))
+        .Protocol(reason) => (m.text(.SettingsMcpErrorProtocol).to_owned(), reason.clone())
+        .Cancelled => return []
+    }
+    let out = [Said { text, tone: .Bad }]
+    if detail != "" { out.push(Said { text: short(detail), tone: .Quiet, is_code: true }) }
+    out
+}
+
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.split("\n") { if line.trim() != "" { last = line.trim().clone() } }
+    last
+}
+
+priv const MOST_SAID: u64 = 160
+
+priv fn short(text: str) -> str {
+    let line: view str = text[..text.find("\n") ?? text.len()]
+    let taken: u64 = 0
+    for (at, _) in line.char_indices() {
+        if taken == MOST_SAID { return "${line[..at]}…" }
+        taken += 1
+    }
+    line.to_owned()
+}
+
+priv fn server_form(known: Known, of: u64, key: str, depth: u64, settings: focus.settings.Settings, access: focus.kit.Use, m: focus.i18n.Messages) -> Vec<Extra> {
+    let d = known.drafts[of]
+    let .Server(server) = d.form else { return [] }
+    let missing: Option<(Slot, focus.i18n.Text)> = if d.is_told { missing_in(d, settings) } else { .None }
+    let cut: Option<focus.i18n.Text> = if server.has_cut { .Some(.SettingsMcpNamesOnly) } else { .None }
+    let out: Vec<Extra> = [
+        draft_line(key, depth, of, .Name, m.text(.SettingsMcpFieldName), "", draft_field(known, of, .Name, error_at(missing, .Name), "", m), access, m)
+        draft_line(key, depth, of, .Command, m.text(.SettingsMcpFieldCommand), "", draft_field(known, of, .Command, error_at(missing, .Command), m.text(.SettingsMcpCommandPlaceholder), m), access, m)
+        draft_line(key, depth, of, .Arguments, m.text(.SettingsMcpFieldArgs), "", draft_field(known, of, .Arguments, .None, "", m), access, m)
+        draft_line(key, depth, of, .Variables, m.text(.SettingsMcpFieldEnv), m.text(.SettingsMcpEnvHelp), draft_field(known, of, .Variables, cut, "", m), access, m)
+        draft_line(key, depth, of, .Allowed, m.text(.SettingsMcpFieldAllowed), m.text(.SettingsMcpAllowedHelp), draft_field(known, of, .Allowed, .None, m.text(.SettingsMcpAllowedPlaceholder), m), access, m)
+    ]
+    let tools = tools_of(known, d.of)
+    for i in 0..tools.len() {
+        out.push(draft_line(key, depth + 1, of, .Tool(i), tools[i].name, short(tools[i].description), .Switch(drafted(known, of, .Tool(i)) == .Toggle(true)), access, m))
+    }
+    out.push(draft_end(key, depth, of, access, m))
+    out
+}
+
+priv fn error_at(missing: Option<(Slot, focus.i18n.Text)>, slot: Slot) -> Option<focus.i18n.Text> {
+    if missing is .Some((at, why)) && at == slot { .Some(why) } else { .None }
+}
+
+priv fn missing_in_server(of: Option<str>, d: ServerDraft, settings: focus.settings.Settings) -> Option<(Slot, focus.i18n.Text)> {
+    let name = d.name
+    if focus.ai.tool_prefix(name) is .None { return .Some((.Name, .SettingsMcpErrorName)) }
+    if of != .Some(name.clone()) && settings.ai.servers.any({ server => server.name == name }) { return .Some((.Name, .SettingsMcpErrorDuplicate)) }
+    if d.command == "" { return .Some((.Command, .SettingsMcpErrorCommand)) }
+    .None
+}
+
+priv fn do_server(mut p: Panel, deed: ServerDeed, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    match deed {
+        .Add => write_server(mut p, .None, ServerDraft {}, mut wishes, settings, vault, m)
+        .Edit(i) if i < settings.ai.servers.len() => {
+            let server = settings.ai.servers[i]
+            let draft = ServerDraft {
+                name: server.name.clone(), command: server.command.clone(), arguments: join_arguments(server.args)
+                variables: std.text.join(server.env.keys(), " "), allowed: std.text.join(server.allowed_tools, " ")
+            }
+            write_server(mut p, .Some(server.name.clone()), move draft, mut wishes, settings, vault, m)
+        }
+        .Check(i) if i < settings.ai.servers.len() => {
+            let _ = keep_secret(mut p, mut wishes, settings, vault, m)
+            let server = settings.ai.servers[i].clone()
+            forget_check(mut p, server.name)
+            p.known.checks.push(Checked { server: server.name.clone() })
+            wishes.push(.CheckServer(server))
+        }
+        .Remove(i) if i < settings.ai.servers.len() => {
+            let server = settings.ai.servers.remove(i) catch { NotFound => return [] }
+            for variable in server.env.keys() { forget_value(mut p, server.name, variable, mut wishes) }
+            forget_check(mut p, server.name)
+            p.known.drafts.retain { d => !is_of_server(d, server.name) }
+            wishes.push(.Save(.Settings))
+            p.refresh(settings, vault, m)
+            attend(p, SERVERS, mut wishes)
+        }
+        _ => ()
+    }
+    p.refresh(settings, vault, m)
+    wishes
+}
+
+priv fn write_server(mut p: Panel, of: Option<str>, move draft: ServerDraft, mut wishes: Vec<Wish>, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) {
+    let at = p.known.drafts.find_index({ d => d.form is .Server(_) && d.of == of }) ?? p.known.drafts.len()
+    if at == p.known.drafts.len() { p.known.drafts.push(Draft { of: of.clone(), form: .Server(move draft) }) }
+    p.refresh(settings, vault, m)
+    attend_draft(p, at, .Name, mut wishes)
+}
+
+priv fn forget_check(mut p: Panel, server: str) { p.known.checks.retain { one => one.server != server } }
+
+priv fn forget_value(mut p: Panel, server: str, variable: str, mut wishes: Vec<Wish>) {
+    let secret: focus.ai.Secret = .ServerVariable { server: server.clone(), variable: variable.clone() }
+    p.known.places.retain { held => held.secret != secret }
+    p.known.looked.retain { looked => looked != secret }
+    wishes.push(.Forget(secret))
+}
+
+priv fn save_server(mut p: Panel, of: Option<str>, d: ServerDraft, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let at: Option<u64> = if of is .Some(name) { settings.ai.servers.find_index { server => server.name == name } } else { .None }
+    let had: Option<focus.ai.McpServer.Config> = if at is .Some(i) { .Some(settings.ai.servers[i].clone()) } else { .None }
+    let made = focus.ai.McpServer.Config { name: d.name.clone(), command: d.command.clone(), args: split_arguments(d.arguments), allowed_tools: listed(d.allowed) }
+    let wishes: Vec<Wish> = []
+    let fresh: Option<str> = .None
+    for variable in listed(d.variables) {
+        let held = if had is .Some(server) { server.env.get(variable) ?? "" } else { "" }
+        if fresh is .None && !(had is .Some(server) && server.env.contains(variable)) { fresh = .Some(variable.clone()) }
+        made.env.insert(variable.clone(), held.clone())
+    }
+    if had is .Some(server) {
+        made.enabled = server.enabled
+        forget_check(mut p, server.name)
+        for variable in server.env.keys() {
+            if !made.env.contains(variable) { forget_value(mut p, server.name, variable, mut wishes) } else if server.name != made.name {
+                let from: focus.ai.Secret = .ServerVariable { server: server.name.clone(), variable: variable.clone() }
+                let to: focus.ai.Secret = .ServerVariable { server: made.name.clone(), variable: variable.clone() }
+                p.known.places.retain { held => held.secret != from && held.secret != to }
+                p.known.looked.retain { looked => looked != from && looked != to }
+                p.known.looked.push(to.clone())
+                wishes.push(.Move { from, to })
+            }
+        }
+    }
+    let i = at ?? settings.ai.servers.len()
+    if at is .Some(_) { settings.ai.servers[i] = made } else { settings.ai.servers.push(made) }
+    wishes.push(.Save(.Settings))
+    p.refresh(settings, vault, m)
+    let key = server_key(settings.ai.servers, i)
+    if fresh is .Some(variable) { attend(p, "$key $$$variable", mut wishes) } else if settings.ai.servers[i].enabled {
+        wishes.push(.Attend(.Control { list: list_of(p), key, part: .Act(0) }))
+    } else { attend(p, key, mut wishes) }
+    wishes
+}
+
+priv fn flip_server(mut p: Panel, i: u64, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if i >= settings.ai.servers.len() { return [] }
+    settings.ai.servers[i].enabled = !settings.ai.servers[i].enabled
+    forget_check(mut p, settings.ai.servers[i].name)
+    p.refresh(settings, vault, m)
+    [.Save(.Settings)]
+}

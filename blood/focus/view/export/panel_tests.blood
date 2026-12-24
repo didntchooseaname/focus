@@ -1,0 +1,204 @@
+namespace focus.view.export
+
+priv const VAULT: str = "/home/me/Notes"
+
+priv fn origin() -> Origin { Origin { note: .Some((focus.core.NoteId { raw: 1 }, "Box")), folder: .Some("Red"), vault: VAULT.clone() } }
+
+priv fn defaults() -> Defaults { Defaults { place: "/home/me/Documents", home: "/home/me", look: focus.transfer.Look { theme: .Dark } } }
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv fn news(move what: focus.transfer.Told) -> focus.transfer.News { focus.transfer.News { number: 7, what } }
+
+priv fn only(move wishes: Vec<Wish>) -> Option<Wish> { if wishes.len() == 1 { wishes.try_pop() } else { .None } }
+
+priv fn working(m: focus.i18n.Messages) -> Panel {
+    let p = Panel.new()
+    p.resize(ui.Size { w: 900.0, h: 700.0 })
+    let _ = p.open(origin(), .Note, defaults())
+    let _ = p.update(.Export, m)
+    p.started(7)
+    p
+}
+
+test "an export takes what was chosen, to the folder that is written" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = Panel.new()
+        assert only(p.open(origin(), .Folder, defaults())) is .Some(.Attend(.Go))
+        let _ = p.update(.Format(2), m)
+        let _ = p.update(.Code(.Mono), m)
+        p.place.set("~/Out")
+        let wishes = p.update(.Export, m)
+        assert wishes.len() == 1 && wishes[0] is .Export(what) && what.extent == .Folder("Red") && what.format == .Pdf && what.folder == "/home/me/Out" && what.look.code == .Mono && what.look.theme == .Dark
+        assert p.update(.Export, m).is_empty()
+        let _ = p.update(.Close, m)
+        let _ = p.open(origin(), .Vault, defaults())
+        assert p.stage is .Working { .. }
+        assert p.reach == .Folder
+    }
+}
+
+test "what cannot leave from where the reader is has no button" {
+    let p = Panel.new()
+    let _ = p.open(Origin { vault: VAULT.clone() }, .Note, defaults())
+    assert p.reaches() == [.Vault]
+    assert p.reach == .Vault
+    let _ = p.open(Origin { note: origin().note, folder: .Some(""), vault: VAULT.clone() }, .Note, defaults())
+    assert p.reaches() == [.Note, .Vault]
+    assert p.reach == .Note
+}
+
+test "what the reader chose stays until the settings say something else" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = Panel.new()
+        let _ = p.open(origin(), .Note, defaults())
+        let _ = p.update(.Pictures, m)
+        let _ = p.choose("/mnt/key")
+        p.choose_format(.Pdf)
+        assert p.format == .Pdf
+        let _ = p.update(.Close, m)
+        let _ = p.open(origin(), .Note, defaults())
+        assert p.look.pictures == .Beside
+        assert p.place.value == "/mnt/key"
+        let _ = p.open(origin(), .Note, Defaults { look: focus.transfer.Look { theme: .Light }, ..defaults() })
+        assert p.look.pictures == .Inside
+        assert p.look.theme == .Light
+        assert p.place.value == "/mnt/key"
+    }
+}
+
+test "a place that cannot be used is said, and one in the vault too" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = Panel.new()
+        let _ = p.open(origin(), .Note, defaults())
+        for place in ["", "  ", "Documents", "./out", "~other"] {
+            p.place.set(place)
+            assert only(p.update(.Export, m)) is .Some(.Attend(.Place))
+            assert !p.trouble.is_empty()
+            assert p.stage is .Choosing
+        }
+        for (place, inside) in [("/home/me/Notes", true), ("~/Notes/Out", true), ("/home/me/Notes 2", false), ("~", false), ("Notes", false)] {
+            p.place.set(place)
+            assert is_inside_vault(p) == inside
+        }
+    }
+}
+
+test "what is missing is told under each note, and copied whole" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = working(m)
+        let _ = p.hear(news(.Reached(focus.transfer.Stage { phase: .Files, done: 3, total: 4 })), m)
+        assert p.stage is .Working { words, share } && share == 0.75 && words.contains("3") && words.contains("4")
+        let missing: Vec<focus.transfer.Missing> = [
+            focus.transfer.Missing { path: "Red/Box.md", why: .Without(.Picture { address: "gone.png", why: .NotFound }) }
+            focus.transfer.Missing { path: "Red/Box.md", why: .Reaches("up.pdf") }
+            focus.transfer.Missing { path: "Map.canvas", why: .Canvas }
+        ]
+        assert only(p.hear(news(.Sent(.Ok(focus.transfer.Shipped { notes: 1, files: 2, bytes: 2048, path: "/out/Box.html", missing }))), m)) is .Some(.Attend(.Go))
+        assert only(p.update(.Show, m)) is .Some(.ShowFile("/out/Box.html"))
+        let copied = p.update(.Copy, m)
+        assert copied.len() == 1
+        assert copied[0] is .Copy(_)
+        let .Copy(text) = copied[0] else { return }
+        for part in ["/out/Box.html", "\nRed/Box.md\n- ", "gone.png", "up.pdf", "- Map.canvas: "] { assert text.contains(part) }
+        assert only(p.update(.Back, m)) is .Some(.Attend(.Go))
+        assert p.stage is .Choosing
+    }
+}
+
+test "an export that ends once the card is away is told in a message" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = working(m)
+        let _ = p.update(.Close, m)
+        let said = p.hear(news(.Sent(.Err(.NoNote))), m)
+        assert said.len() == 1 && said[0] is .Say(notice) && notice.tone == .Danger && notice.file is .None
+        let _ = p.open(origin(), .Note, defaults())
+        let _ = p.update(.Export, m)
+        p.started(8)
+        assert p.hear(news(.Sent(.Err(.Stopped))), m).is_empty()
+        assert p.stage is .Working { .. }
+        assert only(p.update(.Stop, m)) is .Some(.Stop(8))
+        p.started(7)
+        assert only(p.hear(news(.Sent(.Err(.Stopped))), m)) is .Some(.Attend(.Go))
+        assert p.stage is .Refused { tone: .Neutral, .. }
+    }
+}
+
+test "every reason has words" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let disk = std.sys.IoError { kind: .Denied, path: "/out" }
+        let printing: [focus.md.PrintError; 4] = [.NoBrowser, .Slow { seconds: 60 }, .NoFile { said: "no display" }, .System(disk.clone())]
+        for why in printing { assert !print_words(why, m).is_empty() && failure_words(.Print(why.clone()), m).contains(print_words(why, m)) }
+        let failures: [focus.transfer.ExportError; 6] = [.NoNote, .Unread(.NotText("a.md")), .NoBrowser, .Stopped, .Disk(disk), .NoPdf(.NoFont)]
+        let known: Vec<str> = []
+        for why in failures {
+            let words = failure_words(why, m)
+            assert !words.is_empty()
+            assert !known.contains(words)
+            known.push(words)
+        }
+        let parts: [focus.md.LeftOut; 5] = [
+            .Note { name: "n", why: .NotFound }, .Note { name: "n", why: .NoSuchPart }, .Note { name: "n", why: .TooDeep }, .Note { name: "n", why: .TooLarge }, .Picture { address: "n", why: .Elsewhere }
+        ]
+        for part in parts { assert left_out_words(part, m).contains("n") }
+        assert left_out_words(.Letters("\u{13000}"), m).contains("\u{13000}")
+        assert left_out_words(.Columns { count: 3 }, m).contains("3")
+        assert page_labels(m).callouts.len() == 27
+    }
+}
+
+priv struct Stand {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv wishes: Vec<Wish> = []
+}
+
+priv fn stand_draw(s: Stand, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v => over(mut v, focus.kit.Mode.Dark.tokens(), s.m, s.p) }
+}
+
+priv fn stand_on(mut s: Stand, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.wishes.append_move(s.p.update(move msg, s.m))
+    cmds
+}
+
+priv fn play(mut s: Stand, spot: Spot, inputs: [(ui.KeyIn, bool)]) {
+    let w = ui.Scene.open<Msg>(512, 900.0, 700.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut shell, text, stand_draw)
+    w.input_with(mut s, .Focus { id: spot.id(ui.key("root")) }, stand_draw, stand_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+    for (key, shift) in inputs {
+        w.input_with(mut s, .Key { key, mods: ui.Mods { shift } }, stand_draw, stand_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+    }
+}
+
+test "all of it is done with the keyboard" {
+    provide { std.sys.Host } {
+        let s = Stand { p: Panel.new(), m: messages()? }
+        s.p.resize(ui.Size { w: 900.0, h: 700.0 })
+        let _ = s.p.open(origin(), .Note, defaults())
+        play(mut s, .Go, [(.Tab, true), (.Enter, false), (.Tab, true), (.Tab, true), (.Space, false)])
+        assert s.wishes.len() == 1
+        assert s.wishes[0] is .ChooseFolder("/home/me/Documents")
+        assert s.p.look.drawings == .AsCode
+        play(mut s, .Place, [(.Enter, false)])
+        play(mut s, .Go, [(.Enter, false), (.Tab, true), (.Enter, false)])
+        assert s.wishes.len() == 3
+        assert s.wishes[1] is .Export(_)
+        assert s.wishes[2] is .Stop(0)
+        play(mut s, .Go, [(.Escape, false)])
+        assert s.wishes.len() == 4
+        assert s.wishes[3] is .LeaveKeyboard
+        assert !s.p.is_open()
+    }
+}

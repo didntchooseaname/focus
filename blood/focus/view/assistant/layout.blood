@@ -1,0 +1,103 @@
+namespace focus.view.assistant
+
+priv const BAR: f32 = 36.0
+priv const CHIP: f32 = 24.0
+priv const CHIPS: u64 = 4
+
+pub fn Panel.resize(mut p: Panel, size: ui.Size) {
+    if size == p.size { return }
+    p.size = size
+    if move std.mem.take(mut p.past) is .Some(list) {
+        list.resize(thread_h(p), PAST_ROW)
+        p.past = .Some(list)
+    }
+    p.composer.page.resize(ui.Size { w: size.w - focus.kit.S2 * 2.0, h: p.composer.height })
+    lay_rows(mut p)
+}
+
+priv fn chips_h(p: Panel) -> f32 { CHIP * std.num.min(p.context.chips.len(), CHIPS).to_f32() }
+
+priv fn notes_of(p: Panel, m: focus.i18n.Messages) -> Vec<str> {
+    let notes: Vec<str> = []
+    if p.manner.ai.provider is .Some(provider) && p.manner.mode == .Ops {
+        let (name, url) = (provider.spec().label, p.manner.ai.endpoint(provider).address())
+        notes.push(if focus.ai.is_loopback(url) { m.format(.AiOpsReminderLocal { provider: name, url }) } else { m.format(.AiOpsReminder(name)) })
+    }
+    if p.manner.vault == .Restricted { notes.push(m.text(.AiRestricted).to_owned()) }
+    notes
+}
+
+priv fn note_count(p: Panel) -> u64 {
+    (if p.manner.mode == .Ops && p.manner.ai.provider is .Some(_) { 1u64 } else { 0u64 }) + (if p.manner.vault == .Restricted { 1u64 } else { 0u64 })
+}
+
+priv fn foot_h(p: Panel) -> f32 {
+    NOTE_H * note_count(p).to_f32() + chips_h(p) + p.composer.height + BAR + focus.kit.S2 * 2.0
+}
+
+priv const NOTE_H: f32 = 34.0
+
+priv fn thread_h(p: Panel) -> f32 { std.f32.max(p.size.h - focus.kit.SIDEBAR_HEADER - foot_h(p), 0.0) }
+
+pub struct Settled {
+    pub picture: focus.page.Outcome
+    pub wishes: Vec<Wish>
+}
+
+pub fn Panel.settle(mut p: Panel, handle: u64, m: focus.i18n.Messages) -> Settled needs { std.sys.Clock, ui.WindowHost } {
+    let foot = foot_h(p)
+    let wishes = take_in(mut p, m) { mut page => { let _ = page.settle(handle) } }
+    let settled = Settled { picture: if wishes.is_empty() { .Same } else { .Changed }, wishes }
+    if settle_composer(mut p.composer, p.size.w - focus.kit.S2 * 2.0, handle) == .Changed { settled.picture = .Changed }
+    if follow_mention(mut p.composer) is .Some(words) { settled.wishes.push(.Names(words)) }
+    if foot_h(p) != foot || p.list.len() != p.rows.len() || ui.engine.points(p.list.view) != thread_h(p) { lay_rows(mut p) }
+    for _ in 0..8 {
+        if settle_shown(mut p, handle, mut settled) == .Same { break }
+        settled.picture = .Changed
+        lay_rows(mut p)
+    }
+    settled
+}
+
+priv fn settle_shown(mut p: Panel, handle: u64, mut settled: Settled) -> focus.page.Outcome needs { ui.WindowHost } {
+    let outcome: focus.page.Outcome = .Same
+    let shown = p.list.shown()
+    for i in shown.first..shown.end {
+        let row = p.rows[i]
+        let .Some(text) = text_of(p.thread.all, row) else { continue }
+        let result = settle_text(mut p.thread.all[row.x], text, handle)
+        if result.height == .Changed { outcome = .Changed }
+        if result.picture == .Changed { settled.picture = .Changed }
+        for errand in move result.errands { settled.wishes.push(.Follow(errand)) }
+    }
+    outcome
+}
+
+priv struct TextSettled { priv height: focus.page.Outcome = .Same, priv picture: focus.page.Outcome = .Same, priv errands: Vec<focus.page.Errand> = [] }
+
+priv fn settle_text(mut x: Exchange, text: Text, handle: u64) -> TextSettled needs { ui.WindowHost } {
+    match text {
+        .Question => settle_said(mut x.asked.said, handle)
+        .Thought(i) => settle_said(mut x.thoughts[i].said, handle)
+        .Said(i) => settle_said(mut x.said[i], handle)
+        .Remark(i) => settle_said(mut x.remarks[i].said, handle)
+        .Trouble => {
+            let .Some(trouble) = std.mem.take(mut x.trouble) else { return TextSettled {} }
+            let settled = settle_said(mut trouble.said, handle)
+            x.trouble = .Some(trouble)
+            settled
+        }
+    }
+}
+
+priv fn settle_composer(mut c: Composer, width: f32, handle: u64) -> focus.page.Outcome needs { ui.WindowHost } {
+    c.page.resize(ui.Size { w: width, h: c.height })
+    let settled = c.page.settle(handle)
+    let _ = c.page.errands()
+    let height = std.f32.max(std.f32.min(c.page.whole_height(handle), COMPOSER_MAX), COMPOSER_MIN)
+    if height == c.height { return settled.picture }
+    c.height = height
+    c.page.resize(ui.Size { w: width, h: height })
+    let _ = c.page.settle(handle)
+    .Changed
+}

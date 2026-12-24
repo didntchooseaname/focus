@@ -1,0 +1,239 @@
+namespace focus.view.ops
+
+priv struct Hosts {
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv order: Vec<u64> = []
+    priv ports: Vec<str> = []
+    priv by: HostColumn = .Address
+    priv way: Way = .Up
+    priv chosen: str = ""
+    priv beside: HostsAside = .Nothing
+    priv proofs: Vec<focus.ops.Proof> = []
+    priv cover: Cover = .On
+    priv proof_name: ui.TextField = ui.TextField {}
+    priv proof_value: ui.TextField = ui.TextField {}
+    priv proof_pace: Pace = .Rest
+    priv machine: Option<u64> = .None
+    priv import_pace: Pace = .Rest
+    priv import_error: str = ""
+    priv targets: Targets = Targets {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostColumn { Address, Name, System, Status, Ports }
+
+@derive(Copy, Eq, Show)
+pub enum HostsAside { Nothing, Host, Targets, Import }
+
+@derive(Copy, Eq, Show)
+priv enum Cover { On, Off }
+
+@derive(Copy, Eq, Show)
+pub enum Errand { Scan, Targets }
+
+pub enum HostsMsg {
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Press(u64)
+    Sort(HostColumn)
+    Show(HostsAside)
+    Aim
+    Reveal
+    ProofName(ui.FieldChange)
+    OfferName(str)
+    ProofValue(ui.FieldChange)
+    Machine(u64)
+    AddProof
+    Line { at: u64, input: focus.kit.LineInput }
+    AddTargets
+    Paste(Errand)
+    Choose(Errand)
+}
+
+priv fn chosen_host(h: Hosts, board: focus.operating.Board) -> Option<focus.ops.Host> {
+    if h.chosen == "" { return .None }
+    board.contents.hosts.find { host => host.path == h.chosen }
+}
+
+priv fn settle_hosts(mut h: Hosts, board: focus.operating.Board, size: ui.Size) {
+    let hosts = board.contents.hosts
+    h.ports = [ports_of(host) for host in hosts]
+    let keys = [HostKey.of(host, h.by) for host in hosts]
+    let order = [i for i in 0..hosts.len()]
+    let way = h.way
+    order.sort_by { a, b => compare(keys[a], keys[b], way) }
+    let place = order.find_index { at => hosts[at].path == h.chosen }
+    if place is .None {
+        h.chosen = ""
+        h.proofs = []
+        if h.beside == .Host { h.beside = .Nothing }
+    }
+    h.order = order
+    h.list.fill(hosts.len(), place)
+    h.list.resize(size.h - HEAD - COLUMNS - 1.0, ROW)
+}
+
+priv struct HostKey {
+    priv is_missing: bool
+    priv rank: u64
+    priv text: str
+    priv address: Option<std.sys.IpAddr>
+    priv name: str
+}
+
+priv fn HostKey.of(host: focus.ops.Host, by: HostColumn) -> HostKey {
+    let text = match by {
+        .Name => std.text.ascii_lower_str(host.hostname ?? "")
+        .System => std.text.ascii_lower_str(host.os ?? "")
+        .Address | .Status | .Ports => ""
+    }
+    let rank: u64 = match by { .Status => status_rank(host.status), .Ports => host.services.len(), .Address | .Name | .System => 0 }
+    HostKey {
+        is_missing: text == "" && by is .Name | .System
+        rank, text, address: address_in(host.ip), name: host.ip.clone()
+    }
+}
+
+priv fn address_in(text: str) -> Option<std.sys.IpAddr> { (try std.sys.IpAddr.parse(text[..text.find_byte_in(0, text.len(), '/')])).ok() }
+
+priv fn compare(a: HostKey, b: HostKey, way: Way) -> Ordering {
+    if a.is_missing != b.is_missing { return if a.is_missing { .Greater } else { .Less } }
+    let order = a.rank.cmp(b.rank).then(a.text.cmp(b.text)).then(by_address(a.address, b.address)).then(a.name.cmp(b.name))
+    if way == .Up { order } else { order.reverse() }
+}
+
+priv fn by_address(a: Option<std.sys.IpAddr>, b: Option<std.sys.IpAddr>) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn status_rank(status: focus.ops.Host.Status) -> u64 { HOST_STATUSES.find_index({ one => one == status }) ?? 0 }
+
+priv const HOST_STATUSES: Vec<focus.ops.Host.Status> = [.New, .Enum, .Foothold, .User, .Owned]
+
+priv const MOST_PORTS: u64 = 6
+
+priv fn ports_of(host: focus.ops.Host) -> str {
+    let open = ["${s.port}" for s in host.services if s.state == "open" || s.state == ""]
+    let more = open.len() - std.num.min(open.len(), MOST_PORTS)
+    open.truncate(MOST_PORTS)
+    if more > 0 { open.push("+$more") }
+    std.text.join(open, " ")
+}
+
+priv fn update_hosts(mut p: Panel, move msg: HostsMsg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Open(board) = p.stage else { return [] }
+    match move msg {
+        .Input(event) => return take_input(mut p, event, board)
+        .Slide(pull) => p.hosts.list.slide(pull)
+        .Press(row) => {
+            p.hosts.list.put(row)
+            p.hosts.beside = .Host
+            return with_rows(choose_row(mut p.hosts, board), .Hosts)
+        }
+        .Sort(by) => {
+            p.hosts.way = if p.hosts.by == by { other_way(p.hosts.way) } else { .Up }
+            p.hosts.by = by
+            settle_hosts(mut p.hosts, board, p.size)
+        }
+        .Show(beside) => return show_aside(mut p.hosts, beside)
+        .Aim => {
+            let is_target = board.target() is .Some(host) && host.path == p.hosts.chosen
+            return [do(.Target(if is_target { .None } else { .Some(p.hosts.chosen.clone()) }))]
+        }
+        .Reveal => p.hosts.cover = if p.hosts.cover == .On { .Off } else { .On }
+        .ProofName(change) => { let _ = p.hosts.proof_name.apply_change(change) }
+        .OfferName(name) => {
+            p.hosts.proof_name.set(name)
+            return [.Attend(.ProofValue)]
+        }
+        .ProofValue(change) => { let _ = p.hosts.proof_value.apply_change(change) }
+        .Machine(at) => p.hosts.machine = if p.hosts.machine == .Some(at) { Option<u64>.None } else { .Some(at) }
+        .AddProof => return add_proof(mut p.hosts)
+        .Line { at, input } => return write_line(mut p.hosts.targets, at, input)
+        .AddTargets => return add_targets(mut p.hosts.targets)
+        .Paste(errand) => return [.ReadClipboard(errand)]
+        .Choose(errand) => return [.ChooseFile(errand)]
+    }
+    []
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, board: focus.operating.Board) -> Vec<Wish> {
+    match event.kind {
+        .Key { key: .Enter, .. } => return if p.hosts.chosen == "" { [] } else { [.Open(p.hosts.chosen.clone())] }
+        .Key { key: .Escape, .. } => return show_aside(mut p.hosts, .Nothing)
+        .Key { key: .Char { .. }, .. } => return [.ReadClipboard(.Scan)]
+        .Text { text } => {
+            let names = [board.contents.hosts[at].ip.clone() for at in p.hosts.order]
+            p.hosts.list.reach(text, event.time_ns, names)
+        }
+        _ => p.hosts.list.take(event)
+    }
+    choose_row(mut p.hosts, board)
+}
+
+priv fn choose_row(mut h: Hosts, board: focus.operating.Board) -> Vec<Wish> {
+    let .Some(row) = h.list.cursor() else { return [] }
+    let path = board.contents.hosts[h.order[row]].path.clone()
+    if path == h.chosen { return [] }
+    h.chosen = path
+    h.proofs = []
+    h.cover = .On
+    h.machine = .None
+    h.proof_name.set("")
+    h.proof_value.set("")
+    if h.beside == .Nothing { h.beside = .Host }
+    read_proofs(h)
+}
+
+priv fn read_proofs(h: Hosts) -> Vec<Wish> {
+    if h.chosen == "" { return [] }
+    [.Do { deed: .ReadProofs(h.chosen.clone()), about: .Proofs(h.chosen.clone()) }]
+}
+
+priv fn show_aside(mut h: Hosts, beside: HostsAside) -> Vec<Wish> {
+    h.beside = if h.beside == beside { .Nothing } else { beside }
+    match h.beside {
+        .Targets => [.Attend(.TargetLine(0))]
+        .Nothing => [.Attend(.Hosts)]
+        .Host | .Import => []
+    }
+}
+
+priv fn add_proof(mut h: Hosts) -> Vec<Wish> {
+    let (name, value) = (h.proof_name.value.trim(), h.proof_value.value.trim())
+    if h.chosen == "" || h.proof_pace == .Making { return [] }
+    if name == "" { return [.Attend(.ProofName)] }
+    if value == "" { return [.Attend(.ProofValue)] }
+    h.proof_pace = .Making
+    [.Do { deed: .Proof { path: h.chosen.clone(), proof: focus.ops.Proof { name, value }, machine: h.machine }, about: .Proof }]
+}
+
+pub fn Panel.take_source(mut p: Panel, errand: Errand, move source: focus.operating.Source) -> Vec<Wish> {
+    if source is .Text(text) && text.trim_view() == "" { return [] }
+    match errand {
+        .Scan => {
+            p.hosts.beside = .Import
+            p.hosts.import_pace = .Making
+            p.hosts.import_error = ""
+            [.Do { deed: .Import(source), about: .Import }]
+        }
+        .Targets => {
+            p.hosts.beside = .Targets
+            p.hosts.targets.lines = focus.kit.Lines.of("")
+            [.Do { deed: .ReadTargets(source), about: .Targets }]
+        }
+    }
+}
+
+priv fn imported_in_words(answer: focus.operating.Answer, m: focus.i18n.Messages) -> str {
+    match answer {
+        .Hosts(done) => m.format(.OpsHostsImportReport { created: count(done.created.len(), m), updated: count(done.updated.len(), m), services: count(done.services, m) })
+        .Issues(done) => m.format(.OpsHostsImportBurpReport { created: count(done.created.len(), m), extended: count(done.extended.len(), m), skipped: count(done.known, m), ignored: count(done.false_positives, m) })
+        _ => ""
+    }
+}

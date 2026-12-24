@@ -1,0 +1,259 @@
+namespace focus.view.album
+
+pub struct Album {
+    priv seat: u32
+    priv entries: Vec<Entry> = []
+    priv shown: Vec<u32> = []
+    priv numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv stands: Vec<Stand> = []
+    priv kept: Vec<u32> = []
+    priv leaving: Vec<Shot> = []
+    priv shots: u64 = 0
+    priv beats: u64 = 0
+    priv changes: u64 = 0
+    priv letters: Letters = .Unread
+    priv texts: Vec<GuestText> = []
+    priv look: Option<focus.view.drawing.Look> = .None
+}
+
+priv struct Entry {
+    priv source: focus.pictures.Source
+    priv stamp: Option<Stamp> = .None
+    priv is_measured: bool = false
+    priv size: Option<(u32, u32)> = .None
+    priv refusal: Option<focus.pictures.Refusal> = .None
+    priv asked: Option<u32> = .None
+    priv shot: Option<Shot> = .None
+    priv seen: u64 = 0
+    priv changed: u64 = 0
+    priv nature: focus.pictures.Nature = .Still
+}
+
+@derive(Copy, Eq, Show)
+priv struct Stamp { priv size: u64, priv modified: std.time.Timestamp }
+
+priv struct Shot {
+    priv number: u64
+    priv asked: u32
+    priv w: u32
+    priv bytes: u64
+    priv parts: Vec<focus.view.picture.Part>
+}
+
+priv struct Stand {
+    priv number: u64
+    priv terms: Terms
+    priv is_allowed: bool = false
+    priv numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv links: Vec<Link> = []
+    priv heard: Option<u64> = .None
+    priv waits: Vec<u32> = []
+    priv wants: Vec<(u32, u32)> = []
+    priv hosts: Vec<Host> = []
+    priv guest_terms: Option<GuestTerms> = .None
+    priv sight: Vec<u32> = []
+}
+
+@derive(Eq)
+priv struct Terms {
+    priv note: str
+    priv vault: u64
+    priv texts: u64
+    priv remote: Remote
+    priv is_allowed: bool
+}
+
+priv struct Link {
+    priv called: focus.page.PictureCalled
+    priv lead: Lead
+    priv told: Option<u64> = .None
+    priv shot: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Lead {
+    Entry(u32)
+    Missing
+    Outside
+}
+
+@derive(Copy, Eq, Show)
+pub enum Remote {
+    Never
+    OnPress
+    Always
+}
+
+pub struct Place {
+    pub root: str
+    pub note: str
+    pub remote: Remote
+    pub scale: f32
+    pub window: u64
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Measure(focus.pictures.Source)
+    Want(focus.pictures.Want)
+    Keep(Vec<focus.pictures.Source>)
+}
+
+pub struct Tended {
+    pub page: News
+    pub wishes: Vec<Wish>
+    pub texts: Vec<focus.core.NoteId>
+}
+
+@derive(Copy, Eq, Show)
+pub enum News { Nothing, Something }
+
+priv const SPARE: u64 = 33_554_432
+
+priv const MOST: u64 = 201_326_592
+
+priv const MOST_PIXELS: f32 = 12_000_000.0
+
+pub fn Album.new(seat: u32) -> Album { Album { seat } }
+
+pub fn Album.tend(mut a: Album, number: u64, mut page: focus.page.Page, place: Place, r: focus.core.Reader, m: focus.i18n.Messages) -> Tended needs { ui.WindowHost } {
+    let (wanted, asked) = (page.pictures(), page.pictures_asked())
+    let facts = answer(mut a, number, wanted, asked, place, r, m)
+    let news: News = if facts.is_empty() { .Nothing } else { .Something }
+    for (called, fact) in move facts { page.tell_picture(called.note, called.target, move fact) }
+    if set_formulas(mut a, mut page, m) == .Something { news = .Something }
+    if set_drawings(a, mut page, place.window, m) == .Something { news = .Something }
+    let texts: Vec<focus.core.NoteId> = []
+    if page.has_guests() {
+        let at = stand_of(mut a, number)
+        let (told, asked) = set_guests(mut a, at, mut page, place, r, m)
+        drop_texts(mut a)
+        if told == .Something { news = .Something }
+        texts = asked
+    }
+    note_sight(mut a, number, page)
+    let wishes = wishes_of(mut a)
+    sweep(mut a, place.window)
+    Tended { page: news, wishes, texts }
+}
+
+pub fn Wish.grant(wish: Wish, g: focus.pictures.Gallery, a: Album) {
+    match wish {
+        .Measure(source) => g.measure(source, a.seat)
+        .Want(want) => g.want(want)
+        .Keep(sources) => g.keep(sources, a.seat)
+    }
+}
+
+pub fn Album.take(mut a: Album, news: focus.pictures.News, window: u64) -> News needs { ui.WindowHost } {
+    match news {
+        .Size { source, w, h, seat } => {
+            let i = number_known(a, source, seat) ?? return .Nothing
+            if a.entries[i].size == .Some((w, h)) { return .Nothing }
+            a.entries[i].size = .Some((w, h))
+            a.entries[i].refusal = .None
+            note_change(mut a, i)
+        }
+        .Refused { source, why, seat } => {
+            let i = number_known(a, source, seat) ?? return .Nothing
+            a.entries[i].refusal = .Some(why.clone())
+            a.entries[i].asked = .None
+            drop_shot(mut a, i)
+            note_change(mut a, i)
+        }
+        .Pixels { source, w, h, rgba, seat, nature, .. } => {
+            let i = number_known(a, source, seat) ?? return .Nothing
+            let before: Option<u32> = if a.entries[i].shot is .Some(shot) { .Some(shot.asked) } else { .None }
+            a.entries[i].nature = nature
+            drop_shot(mut a, i)
+            a.shots += 1
+            a.entries[i].shot = .Some(Shot { number: a.shots, asked: a.entries[i].asked ?? before ?? w, w, bytes: rgba.len(), parts: focus.view.picture.upload_parts(window, w, h, rgba) })
+            a.entries[i].asked = .None
+            a.shown.push(i.to_u32())
+            note_change(mut a, i)
+        }
+        .Copied { .. } => return .Nothing
+    }
+    .Something
+}
+
+pub fn Album.rest(mut a: Album, number: u64, mut page: focus.page.Page, window: u64) needs { ui.WindowHost } {
+    let at = a.stands.find_index { one => one.number == number } ?? return
+    for link in mut a.stands[at].links {
+        if link.shot != 0 { page.tell_picture(link.called.note, link.called.target, .Textures([])) }
+        link.shot = 0
+    }
+    a.stands[at].waits.clear()
+    a.stands[at].wants.clear()
+    rest_guests(mut a.stands[at])
+    a.stands[at].sight.clear()
+    for one in a.shown.clone() { if a.entries[one.to_u64()].shot is .Some(shot) && !is_on_a_page(a, shot.number) { drop_shot(mut a, one.to_u64()) } }
+    sweep(mut a, window)
+}
+
+pub fn Album.films(a: Album) -> Vec<focus.pictures.Want> {
+    let numbers: Vec<u32> = []
+    for stand in a.stands { for number in stand.sight { if !numbers.contains(number) { numbers.push(number) } } }
+    let films: Vec<focus.pictures.Want> = []
+    for number in numbers {
+        let entry: view Entry = a.entries[number.to_u64()]
+        if entry.shot is .Some(shot) { films.push(focus.pictures.Want { source: entry.source.clone(), w: shot.asked, h: 0, seat: a.seat }) }
+    }
+    films
+}
+
+priv fn note_sight(mut a: Album, number: u64, page: focus.page.Page) {
+    let at = a.stands.find_index { one => one.number == number } ?? return
+    let has_films = a.stands[at].wants.any { want => a.entries[want.0.to_u64()].nature == .Moving }
+    let seen: Vec<focus.page.PictureCalled> = if has_films { page.pictures_in_sight() } else { [] }
+    see(mut a, at, seen)
+}
+
+priv fn see(mut a: Album, at: u64, seen: Vec<focus.page.PictureCalled>) {
+    let sight: Vec<u32> = []
+    for one in seen {
+        let .Some(link) = a.stands[at].numbers.get_cloned(key_called(one)) else { continue }
+        if a.stands[at].links[link.to_u64()].lead is .Entry(i) && a.entries[i.to_u64()].nature == .Moving { sight.push(i) }
+    }
+    a.stands[at].sight = sight
+}
+
+pub fn Album.leave(mut a: Album, number: u64) { a.stands.retain { one => one.number != number } }
+
+pub fn Album.close(mut a: Album, window: u64) needs { ui.WindowHost } {
+    a.stands.clear()
+    for number in a.shown.clone() { drop_shot(mut a, number.to_u64()) }
+    sweep(mut a, window)
+    a.entries.clear()
+    a.numbers.clear()
+    a.kept.clear()
+    a.texts.clear()
+}
+
+priv fn number_known(a: Album, source: focus.pictures.Source, seat: u32) -> Option<u64> {
+    if seat != a.seat { return .None }
+    .Some(a.numbers.get_cloned(key_of(source))?.to_u64())
+}
+
+priv fn key_of(source: focus.pictures.Source) -> str { match source { .File { root, path } => "f$root\n$path", .Address(url) => "a$url" } }
+
+priv fn note_change(mut a: Album, i: u64) {
+    a.changes += 1
+    a.entries[i].changed = a.changes
+}
+
+priv fn drop_shot(mut a: Album, i: u64) {
+    let .Some(shot) = move std.mem.take(mut a.entries[i].shot) else { return }
+    a.leaving.push(shot)
+    a.shown.retain { number => number != i.to_u32() }
+    a.changes += 1
+}
+
+priv fn is_on_a_page(a: Album, shot: u64) -> bool { a.stands.any { stand => stand.links.any { link => link.shot == shot } } }
+
+priv fn sweep(mut a: Album, window: u64) needs { ui.WindowHost } {
+    if a.leaving.is_empty() { return }
+    let left: Vec<Shot> = []
+    for shot in move std.mem.take(mut a.leaving) { if is_on_a_page(a, shot.number) { left.push(shot) } else { focus.view.picture.release_parts(window, shot.parts) } }
+    a.leaving = move left
+}

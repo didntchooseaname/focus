@@ -1,0 +1,144 @@
+namespace focus.view.graph
+
+priv const PACE: f32 = 0.06
+priv const FADE_PACE: f32 = 0.05
+priv const LONGEST_FRAME: f32 = 0.05
+
+priv fn go_on(mut p: Panel) -> Vec<Wish> needs { std.sys.Clock } {
+    if p.sight == .Hidden || p.clock.asked == .Yes { return [] }
+    if !is_moving(p) {
+        p.clock.last = .None
+        return []
+    }
+    if p.clock.last is .None { p.clock.last = .Some(std.sys.Clock.now()) }
+    p.clock.asked = .Yes
+    [.Again]
+}
+
+priv fn is_moving(p: Panel) -> bool {
+    p.camera != p.goal || p.fade != fade_goal(p) || is_playing(p.film) || !is_there(p)
+}
+
+priv fn is_there(p: Panel) -> bool { p.film is .Shown(_) || p.spots == p.aims }
+
+priv fn advance(mut p: Panel) needs { std.sys.Clock } {
+    p.clock.asked = .No
+    let now = std.sys.Clock.now()
+    let since = if p.clock.last is .Some(last) { (now - last).to_f32() / 1e9 } else { 0.0 }
+    p.clock.last = .Some(now)
+    advance_by(mut p, std.f32.min(since, LONGEST_FRAME))
+}
+
+priv fn advance_by(mut p: Panel, seconds: f32) needs { std.sys.Clock } {
+    if p.film is .Shown(_) { advance_film(mut p, seconds) } else { advance_spots(mut p, part_of(p.motion, seconds, PACE)) }
+    aim_camera(mut p)
+    let camera = on_the_way(p.camera, p.goal, part_of(p.motion, seconds, PACE))
+    p.camera = if is_same_view(camera, p.goal, p.size) { p.goal } else { camera }
+    let (goal, part) = (fade_goal(p), part_of(p.motion, seconds, FADE_PACE))
+    p.fade += (goal - p.fade) * part
+    if std.f32.abs(goal - p.fade) < 0.01 { p.fade = goal }
+}
+
+priv fn part_of(motion: Motion, seconds: f32, pace: f32) -> f32 {
+    match motion {
+        .Full => 1.0 - std.f32.exp(0.0 - seconds / pace)
+        .Reduced => 1.0
+    }
+}
+
+priv fn advance_spots(mut p: Panel, part: f32) {
+    if p.spots == p.aims { return }
+    let farthest: f32 = 0.0
+    for i in 0..p.spots.len() {
+        let left = p.aims[i].minus(p.spots[i])
+        p.spots[i] = p.spots[i].plus(left.times(part))
+        farthest = std.f32.max(farthest, left.length() * (1.0 - part))
+    }
+    if farthest * p.goal.zoom < 0.1 { p.spots = p.aims.clone() }
+}
+
+priv fn aim_camera(mut p: Panel) {
+    if p.size.w <= 0.0 { return }
+    let .Some(bounds) = bounds_shown(p) else { return }
+    let whole = whole_view(bounds, p.size)
+    p.whole = whole.zoom
+    if p.framing == .Whole { p.goal = whole }
+    if p.camera.zoom == 0.0 { p.camera = p.goal }
+}
+
+priv fn bounds_shown(p: Panel) -> Option<focus.graph.Rect> {
+    let out: Option<focus.graph.Rect> = .None
+    let places = if p.film is .Shown(_) { p.spots.view_of() } else { p.aims.view_of() }
+    for i in 0..places.len() {
+        if !is_born(p.film, i) { continue }
+        let at = places[i]
+        out = .Some(match out {
+            .Some(r) => focus.graph.Rect { left: std.f32.min(r.left, at.x), top: std.f32.min(r.top, at.y), right: std.f32.max(r.right, at.x), bottom: std.f32.max(r.bottom, at.y) }
+            .None => focus.graph.Rect { left: at.x, top: at.y, right: at.x, bottom: at.y }
+        })
+    }
+    out
+}
+
+priv fn light_of(p: Panel) -> Light {
+    if p.hover is .Some(node) { return .Node(node) }
+    if p.group is .Some(group) { return .Group(group) }
+    if p.find.query != "" && p.find.only == .Off { return .Matches }
+    if p.chosen is .Some(node) { .Node(node) } else { .All }
+}
+
+priv fn fade_goal(p: Panel) -> f32 { if light_of(p) is .All { 0.0 } else { 1.0 } }
+
+pub fn Panel.settle(mut p: Panel, size: ui.Size, mode: focus.kit.Mode) {
+    if p.sight == .Hidden { return }
+    let is_resized = p.size != size
+    if is_resized {
+        p.size = size
+        p.touched = .Yes
+    }
+    if p.mode != .Some(mode) {
+        p.mode = .Some(mode)
+        p.touched = .Yes
+    }
+    if p.touched == .No { return }
+    p.touched = .No
+    aim_camera(mut p)
+    if is_resized { p.camera = p.goal }
+    let light = light_of(p)
+    if !(light is .All) { p.light = light } else if p.fade == 0.0 { p.light = .All }
+    if p.motion == .Reduced && !is_playing(p.film) { p.camera = p.goal }
+    p.picture = draw(p, mode, p.picture.number + 1)
+}
+
+priv fn take_camera(mut p: Panel, goal: Camera) {
+    p.framing = .Free
+    p.goal = goal
+}
+
+priv const ZOOM_STEP: f32 = 1.5
+
+priv fn zoom_by(mut p: Panel, zoom: Zoom) {
+    let (x, y) = (p.size.w * 0.5, p.size.h * 0.5)
+    match zoom {
+        .In => take_camera(mut p, nearer(p.goal, p.size, ZOOM_STEP, x, y))
+        .Out => take_camera(mut p, nearer(p.goal, p.size, 1.0 / ZOOM_STEP, x, y))
+        .Whole => {
+            p.framing = .Whole
+            aim_camera(mut p)
+        }
+    }
+}
+
+priv const NEAR_ENOUGH: f32 = 0.9
+
+priv fn go_to(mut p: Panel, node: u32) {
+    take_camera(mut p, Camera { at: p.aims[node.to_u64()], zoom: std.f32.max(p.goal.zoom, NEAR_ENOUGH) })
+}
+
+priv fn keep_in_view(mut p: Panel, node: u32) {
+    let at = in_window(p.goal, p.size, p.aims[node.to_u64()])
+    let margin = std.f32.min(MARGIN * 1.5, std.f32.min(p.size.w, p.size.h) * 0.25)
+    let dx = std.f32.clamp(at.x, margin, std.f32.max(p.size.w - margin, margin)) - at.x
+    let dy = std.f32.clamp(at.y, margin, std.f32.max(p.size.h - margin, margin)) - at.y
+    if dx != 0.0 || dy != 0.0 { take_camera(mut p, dragged(p.goal, dx, dy)) }
+}

@@ -1,0 +1,125 @@
+namespace focus.view.ops
+
+priv struct Journal {
+    priv query: ui.TextField = ui.TextField {}
+    priv target: Option<str> = .None
+    priv targets: Vec<str> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv order: Vec<u64> = []
+    priv known: u64 = 0
+    priv beside: JournalAside = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+pub enum JournalAside { Nothing, Entry, New }
+
+pub enum JournalMsg {
+    Query(ui.FieldChange)
+    Step(Way)
+    Leave
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Press(u64)
+    Show(JournalAside)
+    Copy(u64)
+    CopyLink(u64)
+    Export
+}
+
+priv fn settle_journal(mut j: Journal, board: focus.operating.Board, size: ui.Size) {
+    let entries = board.contents.journal
+    let targets: Vec<str> = []
+    for entry in entries { if entry.target is .Some(target) && !targets.contains(target) { targets.push(target.clone()) } }
+    std.slice.sort_by(mut targets) { a, b => by_address(address_in(a), address_in(b)).then(a.cmp(b)) }
+    j.targets = targets
+    if j.target is .Some(target) && !j.targets.contains(target) { j.target = .None }
+    let is_longer = entries.len() > j.known
+    j.known = entries.len()
+    let last: Option<u64> = if j.list.cursor() is .Some(row) { .Some(j.order[row]) } else { .None }
+    let words = plain(j.query.value.trim_view())
+    j.order = [at for at in 0..entries.len() if has_words(entries[at], words, j.target)]
+    let place: Option<u64> = if last is .Some(entry) { j.order.find_index { at => at == entry } } else { .None }
+    if place is .None && j.beside == .Entry { j.beside = .Nothing }
+    j.list.resize(size.h - HEAD - SEARCH - 1.0, ROW)
+    j.list.fill(j.order.len(), place)
+    if place is .None || (is_longer && j.beside != .Entry) { j.list.put(j.order.len()) }
+}
+
+priv fn has_words(entry: focus.ops.JournalEntry, words: str, target: Option<str>) -> bool {
+    if target is .Some(one) && (entry.target ?? "") != one { return false }
+    words == "" || plain(entry.text).contains(words) || plain(entry.target ?? "").contains(words)
+}
+
+priv fn plain(text: str) -> str { focus.text.FoldMode {}.str(text) }
+
+priv fn entry_at(p: Panel, row: u64) -> Option<focus.ops.JournalEntry> {
+    let .Open(board) = p.stage else { return .None }
+    if row < p.journal.order.len() { .Some(board.contents.journal[p.journal.order[row]].clone()) } else { .None }
+}
+
+priv fn update_journal(mut p: Panel, move msg: JournalMsg) -> Vec<Wish> {
+    let .Open(board) = p.stage else { return [] }
+    match move msg {
+        .Query(change) => {
+            let _ = p.journal.query.apply_change(change)
+            settle_journal(mut p.journal, board, p.size)
+        }
+        .Step(way) => {
+            step_rows(mut p.journal.list, way)
+            show_entry(mut p)
+        }
+        .Leave => {
+            if p.journal.query.value == "" { return [.Attend(.Journal)] }
+            p.journal.query.set("")
+            settle_journal(mut p.journal, board, p.size)
+        }
+        .Input(event) => return take_journal_input(mut p, event)
+        .Slide(pull) => p.journal.list.slide(pull)
+        .Press(row) => {
+            p.journal.list.put(row)
+            p.journal.beside = .Entry
+            return [.Attend(.Journal)]
+        }
+        .Show(beside) => {
+            p.journal.beside = if p.journal.beside == beside { .Nothing } else { beside }
+            return match p.journal.beside { .New => [.Attend(.JournalEntry)], .Nothing => [.Attend(.Journal)], .Entry => [] }
+        }
+        .Copy(row) => return copy_entry(p, row)
+        .CopyLink(row) => if entry_at(p, row) is .Some(entry) && entry.anchor is .Some(anchor) { return [.Copy { text: "[[Journal#^$anchor]]", kind: .Plain }] }
+        .Export => {
+            let shown = [board.contents.journal[at].clone() for at in p.journal.order]
+            if !shown.is_empty() { return [.Export { name: "${board.engagement.name()}-journal.csv", text: focus.ops.journal_csv(shown) }] }
+        }
+    }
+    []
+}
+
+priv fn take_journal_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    let .Open(board) = p.stage else { return [] }
+    match event.kind {
+        .Key { key: .Enter, .. } => return [.Open(journal_path(board))]
+        .Key { key: .Escape, .. } => {
+            p.journal.beside = .Nothing
+            return [.Attend(.JournalQuery)]
+        }
+        .Key { key: .Char { ch: 'c' }, .. } => return if p.journal.list.cursor() is .Some(row) { copy_entry(p, row) } else { [] }
+        .Key { key: .Char { .. }, .. } => return []
+        .Text { text } => {
+            append(mut p.journal.query, text)
+            settle_journal(mut p.journal, board, p.size)
+            return [.Attend(.JournalQuery)]
+        }
+        _ => {
+            let before = p.journal.list.cursor()
+            p.journal.list.take(event)
+            if p.journal.list.cursor() != before { show_entry(mut p) }
+        }
+    }
+    []
+}
+
+priv fn show_entry(mut p: Panel) { if p.size.w >= BOTH && p.journal.list.cursor() is .Some(_) { p.journal.beside = .Entry } }
+
+priv fn copy_entry(p: Panel, row: u64) -> Vec<Wish> { if entry_at(p, row) is .Some(entry) { [.Copy { text: entry.text, kind: .Plain }] } else { [] } }
+
+priv fn journal_path(board: focus.operating.Board) -> str { focus.ops.journal_path(board.engagement.folder) }

@@ -1,0 +1,159 @@
+namespace focus.view.graph
+
+priv struct Label {
+    priv text: str
+    priv wide: f32
+}
+
+@derive(Copy)
+priv struct Name {
+    priv node: u32
+    priv at: ui.Rect
+    priv ink: ui.Color
+    priv ground: Ground
+}
+
+@derive(Copy, Eq, Show)
+priv enum Ground { Bare, Card }
+
+priv const LONGEST_NAME: u64 = 30
+priv const NAME_LINE: f32 = 16.0
+priv const MOST_NAMES: u64 = 160
+priv const MOST_NEAR: u64 = 40
+priv const ONE_NAMED_IN: u64 = 25
+priv const ALWAYS_NAMED: u64 = 16
+priv const USUAL_NAMES: f32 = 60.0
+
+priv fn label_of(node: focus.graph.Node) -> Label {
+    let text = cut(name_of(node), LONGEST_NAME)
+    let wide: f32 = 0.0
+    for letter in text.chars() { wide += width_of(letter) }
+    Label { text, wide }
+}
+
+priv fn cut(text: str, most: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for letter in text.chars() {
+        if count == most { return "$out…" }
+        count += 1
+        out.push_char(letter)
+    }
+    out
+}
+
+priv fn width_of(letter: std.text.Char) -> f32 {
+    match letter {
+        0x2026 => 12.0
+        0x20 | 0x21 | 0x27 | 0x28 | 0x29 | 0x2c | 0x2e | 0x3a | 0x3b | 0x49 | 0x66 | 0x69 | 0x6a | 0x6c | 0x72 | 0x74 | 0x7c => 3.8
+        0x4d | 0x57 | 0x6d | 0x77 | 0x40 => 10.2
+        _ => if letter >= 0x2E80 { 12.5 } else if letter >= 0x41 && letter <= 0x5a { 8.0 } else { 6.7 }
+    }
+}
+
+priv struct Taken {
+    priv columns: u64
+    priv cells: Vec<Holds>
+}
+
+@derive(Copy, Eq)
+priv enum Holds { Nothing, Mark, Name }
+
+priv const CELL_W: f32 = 10.0
+priv const CELL_H: f32 = 8.0
+
+priv fn nothing_taken(size: ui.Size) -> Taken {
+    let columns = (size.w / CELL_W).to_u64() + 1
+    Taken { columns, cells: [.Nothing for _ in 0..columns * ((size.h / CELL_H).to_u64() + 1)] }
+}
+
+priv fn cell_at(x: f32, wide: f32) -> u64 { std.f32.max(x / wide, 0.0).to_u64() }
+
+priv fn cells_of(taken: Taken, at: ui.Rect) -> Vec<u64> {
+    let rows = std.num.min(cell_at(at.y + at.h - 1.0, CELL_H) + 1, taken.cells.len() / taken.columns)
+    let end = std.num.min(cell_at(at.x + at.w - 1.0, CELL_W) + 1, taken.columns)
+    let out: Vec<u64> = []
+    for y in cell_at(at.y, CELL_H)..rows { for x in cell_at(at.x, CELL_W)..end { out.push(y * taken.columns + x) } }
+    out
+}
+
+priv fn take_room(mut taken: Taken, at: ui.Rect, over: Over) -> bool {
+    let cells = cells_of(taken, at)
+    for cell in cells { if taken.cells[cell] == .Name || taken.cells[cell] == .Mark && over == .Nothing { return false } }
+    for cell in cells { taken.cells[cell] = .Name }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Over { Nothing, Marks }
+
+priv const LARGE: f32 = 3.0
+
+priv fn names_allowed(p: Panel) -> f32 {
+    let far = p.options.labels.to_f32() / 120.0
+    if far <= 0.01 { return std.f32.INFINITY }
+    let near = p.camera.zoom / std.f32.max(p.whole, FARTHEST)
+    USUAL_NAMES * near * near / (far * far)
+}
+
+priv fn names_of(p: Panel, drawing: focus.arrange.Drawing, f: Frame) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let taken = nothing_taken(p.size)
+    for i in 0..f.at.len() { if f.sizes[i] >= LARGE && is_born(p.film, i) && shows(p, f.at[i], 0.0) { for cell in cells_of(taken, around(f.at[i], f.sizes[i] - 1.0)) { taken.cells[cell] = .Mark } } }
+    let is_named: Vec<bool> = [false for _ in drawing.order]
+    for node in named_first(p, drawing.graph) {
+        if out.len() >= MOST_NEAR { break }
+        add_name(mut out, mut taken, mut is_named, p, f, node, f.t.ink, .Card)
+    }
+    let allowed = names_allowed(p)
+    let always = std.num.min(drawing.order.len() / ONE_NAMED_IN + 1, ALWAYS_NAMED)
+    for rank in 0..drawing.order.len() {
+        let part = std.f32.min((allowed - rank.to_f32()) / std.f32.min(allowed * 0.12 + 1.0, 1e6), 1.0)
+        if part <= 0.05 || out.len() >= MOST_NAMES { break }
+        let node = drawing.order[rank]
+        let ink = if drawing.graph.nodes[node.to_u64()].degree > 4 { f.t.ink_2 } else { f.t.ink_3 }
+        let ink = ui.Color { a: ink.a * part * f.lit[node.to_u64()], ..ink }
+        add_name(mut out, mut taken, mut is_named, p, f, node, ink, if rank < always && p.fade == 0.0 { .Card } else { .Bare })
+    }
+    out
+}
+
+priv fn named_first(p: Panel, graph: focus.graph.Graph) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if p.hover is .Some(node) { out.push(node) }
+    if p.chosen is .Some(node) { out.push(node) }
+    if p.light is .Node(node) && p.fade > 0.5 { out.append_move(graph.neighbours(node)) }
+    if p.light is .Matches && p.fade > 0.5 { out.append_copy(p.find.found) }
+    out
+}
+
+priv fn add_name(mut out: Vec<Name>, mut taken: Taken, mut is_named: Vec<bool>, p: Panel, f: Frame, node: u32, ink: ui.Color, ground: Ground) {
+    let i = node.to_u64()
+    let at = f.at[i]
+    if is_named[i] || !is_born(p.film, i) || !shows(p, at, 0.0) { return }
+    let places = places_around(p.size, at, p.labels[i].wide + 6.0, f.sizes[i] + 3.0)
+    for over in [Over.Nothing, .Marks] {
+        if over == .Marks && ground == .Bare { return }
+        for place in places {
+            if !take_room(mut taken, place, over) { continue }
+            is_named[i] = true
+            out.push(Name { node, at: place, ink, ground })
+            return
+        }
+    }
+}
+
+priv fn places_around(size: ui.Size, at: focus.graph.Point, wide: f32, away: f32) -> Vec<ui.Rect> {
+    let (left, near) = (at.x - wide * 0.5, away * 0.75)
+    let out: Vec<ui.Rect> = []
+    for (x, y) in [
+        (left, at.y + away), (left, at.y - away - NAME_LINE), (at.x + away, at.y - NAME_LINE * 0.5), (at.x - away - wide, at.y - NAME_LINE * 0.5)
+        (at.x + near, at.y + near), (at.x - near - wide, at.y + near), (at.x + near, at.y - near - NAME_LINE), (at.x - near - wide, at.y - near - NAME_LINE)
+    ] {
+        let is_centered = x == left
+        let x = if is_centered { std.f32.clamp(x, 2.0, std.f32.max(size.w - wide - 2.0, 2.0)) } else { x }
+        if y < 0.0 || y + NAME_LINE > size.h || !is_centered && (x < 0.0 || x + wide > size.w) { continue }
+        out.push(ui.Rect { x, y, w: wide, h: NAME_LINE })
+    }
+    out
+}

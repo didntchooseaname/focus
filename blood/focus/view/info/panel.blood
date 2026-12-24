@@ -1,0 +1,179 @@
+namespace focus.view.info
+
+pub struct Panel {
+    priv note: Option<focus.core.NoteId> = .None
+    priv shelf: Option<Shelf> = .None
+    priv awaited: Option<u64> = .None
+    priv lines: Vec<Line> = []
+    priv width: f32 = 0.0
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv density: focus.kit.Density = .Comfortable
+    priv state: State = .Fresh
+}
+
+@derive(Copy, Eq, Show)
+priv struct Shelf {
+    priv versions: u64
+    priv copies: u64
+    priv keeping: focus.versions.Keeping
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+pub enum Msg {
+    Press(u64)
+    Copy(u64)
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Search(str)
+    Versions(focus.core.NoteId)
+    Count(focus.core.NoteId)
+    Copy(str)
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Rows }
+
+pub fn Spot.id(_spot: Spot, panel: ui.Id) -> ui.Id { panel.child("rows") }
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.show(mut p: Panel, note: Option<focus.core.NoteId>) {
+    if note == p.note { return }
+    p.note = note
+    p.shelf = .None
+    p.awaited = .None
+    p.lines = []
+    p.list.fill(0, .None)
+    p.state = .Stale
+}
+
+pub fn Panel.resize(mut p: Panel, size: ui.Size, density: focus.kit.Density) {
+    let is_same = size.w == p.width && density == p.density
+    p.width = size.w
+    p.density = density
+    p.list.resize(size.h, density.row())
+    if !is_same { fill(mut p, p.list.cursor()) }
+}
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale && p.note is .Some(_) }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.look(mut p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    p.state = .Fresh
+    list_lines(mut p, s, m)
+    if p.note is .Some(note) && !p.lines.is_empty() { [.Count(note)] } else { [] }
+}
+
+pub fn Panel.wait_for(mut p: Panel, number: u64) { p.awaited = .Some(number) }
+
+pub fn Panel.take_shelf(mut p: Panel, number: u64, shelf: Result<focus.versions.Shelf, focus.versions.Problem>, s: focus.core.Snapshot, m: focus.i18n.Messages) needs { std.sys.Clock } {
+    if p.awaited != .Some(number) { return }
+    p.awaited = .None
+    p.shelf = if shelf is .Ok(found) {
+        let versions = found.entries.filter({ entry => entry.source is .Version { .. } }).len()
+        .Some(Shelf { versions, copies: found.entries.len() - versions, keeping: found.keeping })
+    } else { .None }
+    list_lines(mut p, s, m)
+}
+
+priv fn list_lines(mut p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages) needs { std.sys.Clock } {
+    let on = line_here(p)
+    let at = p.list.cursor() ?? 0
+    p.lines = []
+    if p.note is .Some(note) && s.note(note) is .Some(found) && s.parsed(note) is .Some(meta) { p.lines = lines_of(found, meta, p.shelf, m) }
+    let cursor: Option<u64> = if on is .Some(line) {
+        let same = p.lines.find_index { one => one == line }
+        if same is .None { same = p.lines.find_index { one => one.kind == line.kind && one.name == line.name } }
+        if same is .None && !p.lines.is_empty() { same = .Some(std.num.min(at, p.lines.len() - 1)) }
+        same
+    } else { .None }
+    fill(mut p, cursor)
+}
+
+priv const MOST_LINES: u64 = 8
+
+priv fn fill(mut p: Panel, cursor: Option<u64>) {
+    let (row, width) = (p.density.row(), p.width - INDENT - NAME - focus.kit.S2 * 2.0)
+    let spans: Vec<f32> = [match line.kind {
+        .Path => 2.0
+        .Property => 1.0 + (focus.view.list.lines_in(line.value, width, MOST_LINES) - 1).to_f32() * focus.kit.Type.UiSm.line() / row
+        _ => 1.0
+    } for line in p.lines]
+    p.list.fill_spans(spans, cursor)
+}
+
+priv fn line_here(p: Panel) -> Option<Line> {
+    let at = p.list.cursor()?
+    if at < p.lines.len() { .Some(p.lines[at].clone()) } else { .None }
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg) -> Vec<Wish> {
+    match msg {
+        .Press(at) => {
+            p.list.put(at)
+            press(p)
+        }
+        .Copy(at) => {
+            p.list.put(at)
+            let wishes = copy(p)
+            wishes.push(.Attend(.Rows))
+            wishes
+        }
+        .Input(event) => take_input(mut p, event)
+        .Slide(pull) => {
+            p.list.slide(pull)
+            []
+        }
+    }
+}
+
+priv fn press(p: Panel) -> Vec<Wish> {
+    let (.Some(line), .Some(note)) = (line_here(p), p.note) else { return [] }
+    match line.kind {
+        .Tag => [.Search(line.value)]
+        .Versions | .Copies => [.Versions(note)]
+        .Path | .Property => copy(p)
+        .Fact | .Head => []
+    }
+}
+
+priv fn copy(p: Panel) -> Vec<Wish> {
+    if line_here(p) is .Some(line) && line.value != "" { [.Copy(line.value)] } else { [] }
+}
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    if focus.view.list.List.wants(event) { return true }
+    match event.kind {
+        .Text { .. } => true
+        .Key { key: .Enter | .Space, .. } => event.mods == PLAIN
+        .Key { key: .Char { ch: 'c' }, .. } => event.mods == CTRL
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    match event.kind {
+        .Text { text } => {
+            let names = [if line.name == "" { line.value.clone() } else { line.name.clone() } for line in p.lines]
+            if text.trim() != "" { p.list.reach(text, event.time_ns, names) }
+            []
+        }
+        .Key { key: .Enter | .Space, .. } => press(p)
+        .Key { key: .Char { .. }, .. } => copy(p)
+        _ => {
+            p.list.take(event)
+            []
+        }
+    }
+}

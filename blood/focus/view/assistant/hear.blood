@@ -1,0 +1,124 @@
+namespace focus.view.assistant
+
+pub fn Panel.hear(mut p: Panel, move news: focus.chat.News, is_note: (view str) -> bool, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    match move news {
+        .Standing { provider, standing } => {
+            if p.manner.ai.provider != .Some(provider) { return [] }
+            let said: Vec<Wish> = if standing == .KeyNotKept { [say(.Warn, m.text(.SettingsAiKeyStoreFailed).to_owned())] } else { [] }
+            p.standing = .Some(standing)
+            said
+        }
+        .Models { provider, models } => take_models(mut p, provider, models, m)
+        .Turn { number, event } => if p.thread.turn == .Some(number) { take_event(mut p, event, is_note, m) } else { [] }
+        .Kept(all) => {
+            p.kept = [Kept { id: one.id.clone(), title: if one.title == "" { m.text(.AiHistoryUntitled).to_owned() } else { one.title.clone() }, day: day_of(one.updated, m) } for one in all]
+            if move std.mem.take(mut p.past) is .Some(list) {
+                let at = list.cursor() ?? 0
+                list.fill(p.kept.len(), .None)
+                list.put(at)
+                p.past = .Some(list)
+            }
+            []
+        }
+        .Opened(conversation) => {
+            if is_running(p.thread) { return [] }
+            p.thread = kept_thread(conversation, std.sys.Clock.wall(), m)
+            for x in mut p.thread.all { link_notes(mut x, is_note) }
+            p.past = .None
+            p.tail = .Followed
+            lay_rows(mut p)
+            [.Attend(.Composer)]
+        }
+        .Removed(conversation) => {
+            let act = (m.text(.UiFixedUndo).to_owned(), Msg.Restore(conversation))
+            [.Say(Notice { tone: .Ok, words: m.format(.SettingsAiCleared(1)), act: .Some(act) })]
+        }
+        .NotDone { why, .. } => [say(.Danger, why)]
+    }
+}
+
+@derive(Eq, Show)
+priv struct Kept { priv id: str, priv title: str, priv day: str }
+
+priv fn day_of(seconds: u64, m: focus.i18n.Messages) -> str needs { std.sys.Clock } {
+    m.date(std.time.Timestamp { ns: std.num.min(seconds, 9_000_000_000).to_i64() * 1_000_000_000 })
+}
+
+priv fn take_models(mut p: Panel, provider: focus.ai.Provider, models: Result<Vec<str>, focus.ai.Error>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if move std.mem.take(mut p.guide) is .Some(guide) {
+        let was = guide.step
+        take_answer(mut guide, provider, models, m)
+        let wishes: Vec<Wish> = if guide.step != was { [.Attend(.GuideModel(chosen_model(guide)))] } else { [] }
+        p.guide = .Some(guide)
+        return wishes
+    }
+    if p.manner.ai.provider != .Some(provider) { return [] }
+    match models {
+        .Ok(all) => {
+            p.models = all.clone()
+            []
+        }
+        .Err(why) => {
+            if p.menu is .Some(open) && open.name == .Models { p.menu = .None }
+            [say(.Danger, failure_words(m, why, provider.spec().label))]
+        }
+    }
+}
+
+priv fn take_event(mut p: Panel, move event: focus.chat.Event, is_note: (view str) -> bool, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if !is_running(p.thread) { return [] }
+    let now = std.sys.Clock.wall()
+    let last = p.thread.all.len() - 1
+    match move event {
+        .Ends(ending) => {
+            let wishes = end_turn(mut p, ending, is_note, m)
+            lay_rows(mut p)
+            return wishes
+        }
+        .ServerFailed(why) => return [say(.Warn, m.format(.AiMcpFailed { server: why.server.clone(), reason: why.message() }))]
+        other => hear_event(mut p.thread.all[last], other, now, m)
+    }
+    lay_rows(mut p)
+    []
+}
+
+priv fn end_turn(mut p: Panel, move ending: focus.chat.Ending, is_note: (view str) -> bool, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let last = p.thread.all.len() - 1
+    end_exchange(mut p.thread.all[last], .Ended, now)
+    p.thread.turn = .None
+    let provider = p.manner.ai.provider ?? .Compatible
+    match move ending {
+        .Finished { usage, said } => {
+            keep_answer(mut p.thread, said, usage)
+            p.thread.all[last].usage = .Some(usage)
+            p.thread.all[last].cost = if provider.list_prices() { focus.ai.cost_usd(model_name(p), usage, now) } else { .None }
+            make_offer(mut p.thread.all[last])
+            link_notes(mut p.thread.all[last], is_note)
+            p.thread.ending = m.text(.AiAnswered).to_owned()
+        }
+        .Failed(why) => {
+            drop_answer(mut p.thread)
+            p.thread.ending = if why is .Cancelled { m.text(.AiStopped).to_owned() } else { failure_words(m, why, provider.spec().label) }
+            if why is .Cancelled { p.thread.all[last].state = .Stopped } else {
+                p.thread.all[last].trouble = .Some(Trouble { said: literal_said(failure_words(m, why, provider.spec().label).replace("\n", "\n\n"), .Plain), cure: cure_of(why) })
+            }
+        }
+        .NotSent { why } => {
+            drop_answer(mut p.thread)
+            p.thread.ending = why.clone()
+            p.thread.all[last].trouble = .Some(Trouble { said: literal_said(why, .Plain), cure: .Again })
+        }
+    }
+    if p.manner.ai.history { [.Keep(to_keep(p.thread, model_name(p), now))] } else { [] }
+}
+
+priv fn make_offer(mut x: Exchange) { if x.asked.run is .Some(run) { x.offer = offer_of(run, answer_of(x)) } }
+
+priv fn link_notes(mut x: Exchange, is_note: (view str) -> bool) {
+    for said in mut x.said {
+        let text = said_text(said)
+        let linked = cited(text, is_note)
+        if linked != text { rewrite(mut said, linked) }
+    }
+}

@@ -1,0 +1,148 @@
+namespace focus.view.calendar
+
+pub struct Panel {
+    priv days: focus.daily.Days
+    priv first: std.time.Weekday
+    priv today: std.time.Date
+    priv cursor: std.time.Date
+    priv notes: Map<i64, DayNote> = Map.new()
+    priv state: State = .Stale
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+@derive(Copy, Eq, Show)
+priv struct DayNote {
+    priv note: focus.core.NoteId
+    priv open: u64
+}
+
+pub enum Msg {
+    Press(u64)
+    Input(ui.InputEvent)
+    Go(Step)
+    Today
+    Make
+}
+
+pub enum Wish {
+    Open(focus.view.Opening)
+    Make { date: std.time.Date, path: str, place: focus.view.Place }
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Days }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id { match spot { .Days => panel.child("month").child("days") } }
+
+pub fn Panel.new(days: focus.daily.Days, first: std.time.Weekday, today: std.time.Date) -> Panel {
+    Panel { days: days.clone(), first, today, cursor: today }
+}
+
+pub fn Panel.arrange(mut p: Panel, days: focus.daily.Days, first: std.time.Weekday) {
+    if days == p.days && first == p.first { return }
+    p.days = days.clone()
+    p.first = first
+    p.notes = Map.new()
+    p.state = .Stale
+}
+
+pub fn Panel.be_on(mut p: Panel, today: std.time.Date) {
+    let was_there = number_of_day(p.cursor) == number_of_day(p.today)
+    p.today = today
+    if was_there { put(mut p, today) }
+}
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.look(mut p: Panel, s: focus.core.Snapshot) {
+    p.notes = Map.new()
+    for i in 0..SHOWN {
+        let date = day_at(p, i)
+        let .Some(note) = s.note_at(p.days.path(date)) else { continue }
+        let open = if s.parsed(note) is .Some(meta) { meta.tasks_open } else { 0 }
+        p.notes.insert(number_of_day(date), DayNote { note, open })
+    }
+    p.state = .Fresh
+}
+
+priv fn day_at(p: Panel, i: u64) -> std.time.Date { std.time.add_days(first_shown(p.cursor, p.first), i.to_i64()) }
+
+priv fn note_on(p: Panel, date: std.time.Date) -> Option<DayNote> { p.notes.get_cloned(number_of_day(date)) }
+
+priv fn put(mut p: Panel, date: std.time.Date) {
+    if !is_same_month(date, p.cursor) { p.state = .Stale }
+    p.cursor = date
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Press(i) => {
+            if i >= SHOWN { return [] }
+            put(mut p, day_at(p, i))
+            if note_on(p, p.cursor) is .Some(day) { return [.Open(focus.view.Opening { note: day.note })] }
+        }
+        .Go(step) => go(mut p, step)
+        .Today => { let today = p.today; put(mut p, today) }
+        .Make => return open_here(p, .Here)
+        .Input(event) => return take_input(mut p, event, m.direction())
+    }
+    [.Attend(.Days)]
+}
+
+priv fn go(mut p: Panel, step: Step) {
+    let there = after(p.cursor, step, p.first)
+    put(mut p, there)
+}
+
+priv fn open_here(p: Panel, place: focus.view.Place) -> Vec<Wish> {
+    if note_on(p, p.cursor) is .Some(day) { return [.Open(focus.view.Opening { note: day.note, place })] }
+    [.Make { date: p.cursor, path: p.days.path(p.cursor), place }]
+}
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    if focus.view.list.opens_a_tab(event) { return true }
+    match event.kind {
+        .Down { button: .Left, clicks } => clicks == 2 && event.mods == ui.Mods {}
+        .Key { key: .PageUp | .PageDown, .. } => event.mods == ui.Mods {} || event.mods == ui.Mods { shift: true }
+        .Key { key: .Home, .. } => event.mods == ui.Mods {} || event.mods == ui.Mods { cmd: true }
+        .Key { key: .Left | .Right | .Up | .Down | .End | .Enter, .. } => event.mods == ui.Mods {}
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, direction: focus.i18n.Direction) -> Vec<Wish> {
+    let months: i64 = if event.mods.shift { 12 } else { 1 }
+    match event.kind {
+        .Down { button: .Left, clicks: 2 } if event.mods == ui.Mods {} => return open_here(p, .Here)
+        .Down { .. } => {
+            put(mut p, day_at(p, cell_under(event, direction)))
+            if note_on(p, p.cursor) is .Some(day) { return [.Open(focus.view.Opening { note: day.note, place: .NewTab })] }
+        }
+        .Key { key: .Enter, .. } => return open_here(p, if focus.view.list.opens_a_tab(event) { .NewTab } else { .Here })
+        .Key { key: .Right, .. } => go(mut p, .Days(1))
+        .Key { key: .Left, .. } => go(mut p, .Days(-1))
+        .Key { key: .Up, .. } => go(mut p, .Days(-7))
+        .Key { key: .Down, .. } => go(mut p, .Days(7))
+        .Key { key: .PageUp, .. } => go(mut p, .Months(-months))
+        .Key { key: .PageDown, .. } => go(mut p, .Months(months))
+        .Key { key: .Home, .. } => if event.mods.cmd { let today = p.today; put(mut p, today) } else { go(mut p, .WeekStart) }
+        .Key { key: .End, .. } => go(mut p, .WeekEnd)
+        _ => ()
+    }
+    []
+}
+
+priv fn cell_under(event: ui.InputEvent, direction: focus.i18n.Direction) -> u64 {
+    let column = part_of(event.x, event.rect.w, 7)
+    part_of(event.y, event.rect.h, WEEKS) * 7 + if direction == .Rtl { 6 - column } else { column }
+}
+
+priv fn part_of(at: f32, length: f32, parts: u64) -> u64 requires parts > 0 {
+    if !(length > 0.0 && at > 0.0) { return 0 }
+    std.num.min((std.num.min(at / length, 1.0) * parts.to_f32()).to_u64(), parts - 1)
+}

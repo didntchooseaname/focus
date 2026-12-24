@@ -1,0 +1,128 @@
+namespace focus.view.pdf
+
+priv struct Quest {
+    priv query: str
+    priv hits: Vec<focus.papers.Hit> = []
+    priv is_all: bool = false
+    priv at: Option<u64> = .None
+    priv waits: bool = true
+    priv reveals: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Found { pub at: Option<u64>, pub count: u64, pub is_all: bool }
+
+pub fn Panel.seek(mut p: Panel, query: str) -> Vec<Wish> {
+    if p.asks_for(query) || (query.is_empty() && p.quest is .None) { return [] }
+    p.quest = if query.trim().is_empty() { .None } else { .Some(Quest { query: query.clone() }) }
+    need(mut p)
+}
+
+priv fn Panel.asks_for(p: Panel, query: str) -> bool { if p.quest is .Some(quest) { quest.query == query } else { false } }
+
+pub fn Panel.found(p: Panel) -> Option<Found> {
+    let .Some(quest) = p.quest else { return .None }
+    .Some(Found { at: if quest.at is .Some(at) { .Some(at + 1) } else { .None }, count: quest.hits.len(), is_all: quest.is_all })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Next, Previous }
+
+pub fn Panel.seek_beside(mut p: Panel, way: Way) -> Vec<Wish> {
+    let .Some(quest) = std.mem.take(mut p.quest) else { return [] }
+    let count = quest.hits.len()
+    if count > 0 {
+        let at = quest.at ?? (if way == .Next { count - 1 } else { 0 })
+        quest.at = .Some(if way == .Next { (at + 1) % count } else { (at + count - 1) % count })
+        quest.reveals = true
+    }
+    p.quest = .Some(quest)
+    reveal_hit(mut p)
+    need(mut p)
+}
+
+priv fn add_hits(mut p: Panel, query: str, hits: Vec<focus.papers.Hit>, is_all: bool) {
+    let .Some(quest) = std.mem.take(mut p.quest) else { return }
+    if quest.query == query {
+        quest.is_all = is_all
+        for hit in hits {
+            let place = std.slice.partition_point(quest.hits, { one => one.page < hit.page || (one.page == hit.page && one.part.from <= hit.part.from) })
+            if (try quest.hits.insert(place, hit)) is .Err(_) { continue }
+            if quest.at is .Some(at) && place <= at { quest.at = .Some(at + 1) }
+            if quest.waits {
+                quest.waits = false
+                quest.at = .Some(place)
+                quest.reveals = true
+            }
+        }
+    }
+    p.quest = .Some(quest)
+    reveal_hit(mut p)
+}
+
+priv fn find_waiting(mut p: Panel, page: u32) { if p.quest is .Some(quest) && quest.reveals && quest.at is .Some(at) && quest.hits[at].page == page { reveal_hit(mut p) } }
+
+priv fn reveal_hit(mut p: Panel) {
+    let .Some(quest) = p.quest else { return }
+    let at = quest.at ?? return
+    let hit = quest.hits[at]
+    if !quest.reveals { return }
+    let words = p.read.get_view(hit.page)
+    let frames: Vec<focus.pdf.Frame> = if words is .Some(reading) { reading.words.frames(hit.part) } else { [] }
+    if frames.is_empty() {
+        if !near_pages(p).contains(hit.page) { go_to(mut p, focus.pdf.Spot { page: hit.page.to_u64(), top: .None }) }
+        return
+    }
+    if std.mem.take(mut p.quest) is .Some(own) { p.quest = .Some(Quest { reveals: false, ..own }) }
+    let place = on_screen(p, hit.page, frames[0])
+    if place.y < GAP || place.y + place.h > p.area.h - GAP { let _ = p.rows.scroll_by(place.y - p.area.h / 3.0) }
+    if place.x < 0.0 || place.x + place.w > p.area.w { p.aside = held_aside(p, p.aside + p.area.w / 2.0 - place.x - place.w / 2.0) }
+}
+
+priv fn on_screen(p: Panel, page: u32, f: focus.pdf.Frame) -> ui.Rect {
+    let frame = frame_of(p, page.to_u64())
+    ui.Rect { x: frame.x + f.x * p.factor, y: frame.y + f.y * p.factor, w: f.w * p.factor, h: f.h * p.factor }
+}
+
+priv fn is_before(a: Place, b: Place) -> bool { a.page < b.page || (a.page == b.page && a.at < b.at) }
+
+priv fn in_order(c: Choice) -> (Place, Place) { if is_before(c.head, c.anchor) { (c.head, c.anchor) } else { (c.anchor, c.head) } }
+
+priv fn chosen_on(p: Panel, page: u32, len: u64) -> Option<focus.pdf.Stretch> {
+    let (from, to) = in_order(p.chosen?)
+    if page < from.page || page > to.page { return .None }
+    .Some(focus.pdf.Stretch { from: if page == from.page { std.num.min(from.at, len) } else { 0 }, to: if page == to.page { std.num.min(to.at, len) } else { len } })
+}
+
+priv fn chosen_words(p: Panel) -> Option<str> {
+    let (from, to) = in_order(p.chosen?)
+    let out = ""
+    for page in from.page..=to.page {
+        let words = p.read.get_view(page)?.words
+        let part = chosen_on(p, page, words.text.len())?
+        if page > from.page { out.push("\n") }
+        out.push(words.text[part.from..part.to])
+    }
+    .Some(out)
+}
+
+priv fn with_copy(mut p: Panel, move wishes: Vec<Wish>) -> Vec<Wish> {
+    if !p.copies { return wishes }
+    if chosen_words(p) is .Some(words) {
+        p.copies = false
+        if !words.is_empty() { wishes.push(.Clip(words)) }
+    }
+    wishes
+}
+
+priv fn place_under(p: Panel, x: f32, y: f32) -> Option<Place> {
+    let (page, u, v) = point_on_page(p, x, y)
+    .Some(Place { page, at: p.read.get_view(page)?.words.place_at(u, v)? })
+}
+
+priv fn link_under(p: Panel, x: f32, y: f32) -> Option<focus.pdf.Target> {
+    let (page, u, v) = point_on_page(p, x, y)
+    let links: [focus.pdf.Link] = p.read.get_view(page)?.links
+    for one in links { if u >= one.x && u <= one.x + one.w && v >= one.y && v <= one.y + one.h { return .Some(one.target.clone()) } }
+    .None
+}

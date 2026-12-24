@@ -1,0 +1,151 @@
+namespace focus.view.pdf
+
+pub fn Panel.place(p: Panel, over: ui.Id, key: str) -> ui.Id {
+    let own = over.child(key)
+    if p.state is .Locked { .. } { own.child("told").child("room").child("password") } else { own.child("pages") }
+}
+
+pub fn view(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, key: str, p: Panel) {
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg), clip_children: true }) }) { mut v =>
+        match p.state {
+            .Refused(words) => told(mut v, words, t.danger)
+            .Locked { is_wrong } => locked(mut v, t, m, p, is_wrong)
+            _ if p.pages.is_empty() => told(mut v, m.text(.ReadingImageLoading), t.ink_3)
+            _ => {
+                pages(mut v, m, p)
+                v.row("side", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v => focus.kit.scrollbar(mut v, t, "bar", track(p), p.area.h) { pull => .Pull(pull) } }
+                tools(mut v, t, m, p)
+            }
+        }
+    }
+}
+
+priv fn told(mut v: ui.View<Msg>, words: str, ink: ui.Color) {
+    v.col("pages", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("room", ui.Box { w: .Fixed(TOLD), h: .Hug }) { mut v => v.text("words", words, v.style(focus.kit.Type.Ui.ink(ink))) }
+    }
+    v.on_input { move _event => .Pass }
+}
+
+priv const TOLD: f32 = 360.0
+
+priv fn locked(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel, is_wrong: bool) {
+    v.col("told", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("room", ui.Box { w: .Fixed(TOLD), h: .Hug, gap: focus.kit.S3 }) { mut v =>
+            v.text("words", m.text(.MediaPdfLocked), v.style(focus.kit.Type.Ui.ink(t.ink_2)))
+            focus.kit.secret_field(
+                mut v, t, "password", m.text(.MediaPdfPassword), p.secret, if is_wrong { m.text(.MediaPdfPasswordWrong).to_owned() } else { "" }, focus.kit.FieldLook {}
+                { move change => .Secret(change) }, { mut v => v.on_key(.Enter, ui.Mods {}, .Unlock) }, { mut _v => () }
+            )
+            v.row("deeds", ui.Box { h: .Hug, justify: .End }) { mut v =>
+                let access: focus.kit.Use = if p.secret.is_empty() { .Disabled } else { .Enabled }
+                focus.kit.button(mut v, t, "open", m.text(.MediaPdfUnlock), focus.kit.ButtonLook { kind: .Primary, access }, .Unlock)
+            }
+        }
+    }
+}
+
+priv fn pages(mut v: ui.View<Msg>, m: focus.i18n.Messages, p: Panel) {
+    let shown = p.rows.shown()
+    let light = focus.kit.Mode.Light.tokens()
+    v.list("pages", ui.Box { h: .Fill, dir: .Ltr }, shown) { mut v =>
+        for i in shown.first..shown.end {
+            let height = p.tops[i + 1] - (if i == 0 { 0.0 } else { p.tops[i] })
+            v.row_ix(i, ui.Box { h: .Fixed(height) }) { mut v => sheet(mut v, light, p, i) }
+            v.stands_as(ui.Standing { part: .Document, at: i.to_u32() + 1, of: p.pages.len().to_u32() })
+            v.describe(0, told_of(m, p, i))
+        }
+    }
+    v.on_input { move event => if is_ours(p, event) { .Send(.Input(move event)) } else { .Pass } }
+    v.cursor(.Text)
+    v.describe(0, m.format(.UiStatusPdfPage { page: m.number(p.page().to_i64()), count: p.pages.len().to_i64() }))
+}
+
+priv const MOST_TOLD: u64 = 8_000
+
+priv fn told_of(m: focus.i18n.Messages, p: Panel, page: u64) -> str {
+    let name = m.format(.UiStatusPdfPage { page: m.number(page.to_i64() + 1), count: p.pages.len().to_i64() })
+    let .Some(reading) = p.read.get_view(page.to_u32()) else { return name }
+    let words = reading.words.text
+    "$name\n${words[..words.floor_char_boundary(MOST_TOLD)]}"
+}
+
+priv fn sheet(mut v: ui.View<Msg>, light: focus.kit.Tokens, p: Panel, page: u64) {
+    let frame = frame_of(p, page)
+    let top: f32 = if page == 0 { GAP } else { 0.0 }
+    v.stack("sheet", ui.Box.fill()) { mut v =>
+        let edge = ui.Rect { x: frame.x - 1.0, y: top - 1.0, w: frame.w + 2.0, h: frame.h + 2.0 }
+        let _ = v.paint_rect(ui.PaintRect { at: edge, fill: PAPER, border_w: 1.0, border_color: light.line_2 })
+        v.stack("prints", ui.Box.fill()) { mut v =>
+            for i in 0..p.prints.len() {
+                let one: view Print = p.prints[i]
+                if one.tile.page.to_u64() != page { continue }
+                let at = frame_of_tile(p, one.tile)
+                put(mut v, i, p, ui.Rect { x: at.x, y: at.y - frame.y + top, w: at.w, h: at.h }) { mut v => v.image("part", ui.Size { w: at.w, h: at.h }, one.image) }
+            }
+        }
+        if p.read.get_view(page.to_u32()) is .Some(reading) {
+            v.stack("marks", ui.Box.fill()) { mut v =>
+                if p.quest is .Some(quest) {
+                    let first = std.slice.partition_point(quest.hits, { one => one.page.to_u64() < page })
+                    for i in first..quest.hits.len() {
+                        if quest.hits[i].page.to_u64() != page { break }
+                        let is_here = quest.at == .Some(i)
+                        let look = ui.PaintRect { at: ui.Rect.zero(), fill: under_ink(if is_here { light.line_2 } else { light.card_3 }), border_w: if is_here { 2.0 } else { 0.0 }, border_color: light.ink }
+                        for f in reading.words.frames(quest.hits[i].part) {
+                            let at = spot_on_sheet(p, f, frame, top)
+                            let _ = v.paint_rect(ui.PaintRect { at, ..look })
+                            if !is_here { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { y: at.y + at.h - 1.0, h: 1.0, ..at }, fill: light.ink_3 }) }
+                        }
+                    }
+                }
+                if chosen_on(p, page.to_u32(), reading.words.text.len()) is .Some(part) {
+                    for f in reading.words.frames(part) { let _ = v.paint_rect(ui.PaintRect { at: spot_on_sheet(p, f, frame, top), fill: light.sel }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn spot_on_sheet(p: Panel, f: focus.pdf.Frame, frame: ui.Rect, top: f32) -> ui.Rect { ui.Rect { x: frame.x + f.x * p.factor, y: top + f.y * p.factor, w: f.w * p.factor, h: f.h * p.factor } }
+
+priv fn under_ink(color: ui.Color) -> ui.Color {
+    let a = 1.0 - std.f32.min(color.r, std.f32.min(color.g, color.b))
+    if a <= 0.0 { return ui.Color.clear() }
+    ui.Color { r: (color.r - 1.0 + a) / a, g: (color.g - 1.0 + a) / a, b: (color.b - 1.0 + a) / a, a }
+}
+
+priv const PAPER: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+priv fn put(mut v: ui.View<Msg>, number: u64, p: Panel, at: ui.Rect, body: (mut ui.View<Msg>) -> ()) {
+    v.col_ix(number, ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: at.y } }) { mut v =>
+        let off = at.x + at.w / 2.0 - p.area.w / 2.0
+        v.col("across", ui.Box { w: .Fixed(at.w + std.f32.abs(off) * 2.0), h: .Fixed(at.h), align: if off > 0.0 { .End } else { .Start } }) { mut v =>
+            v.col("at", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => body(mut v) }
+        }
+    }
+}
+
+priv fn tools(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, p: Panel) {
+    v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(focus.kit.S3), blocks_input: false }) }) { mut v =>
+        let look = ui.Style { bg: .Some(t.card), border_w: 1.0, border: .Some(t.float_border), radius: focus.kit.RADIUS, pad: ui.Insets.all(focus.kit.S1) }
+        v.row("tools", ui.Box { w: .Hug, h: .Hug, align: .Center, style: v.style(look) }) { mut v =>
+            v.col("page", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: focus.kit.S2, right: focus.kit.S2 } }) { mut v =>
+                v.text("words", m.format(.MediaPdfEmbedPage { page: m.number(p.page().to_i64()), count: p.pages.len().to_i64() }), v.style(focus.kit.Type.UiSm.ink(t.ink_2)))
+            }
+            tool(mut v, t, "out", m.text(.ReadingZoomOut), .Minus, "-", .ZoomOut)
+            v.col("level", ui.Box { w: .Fixed(LEVEL), h: .Hug, align: .Center }) { mut v =>
+                v.text("percent", m.format(.ReadingZoomLevel(m.number((p.factor * 100.0).round().to_i64()))), v.style(focus.kit.Type.UiSm.ink(t.ink_2)))
+            }
+            tool(mut v, t, "in", m.text(.ReadingZoomIn), .Plus, "+", .ZoomIn)
+            tool(mut v, t, "fit-page", m.text(.MediaZoomFitPage), .Maximize, "0", .FitPage)
+            tool(mut v, t, "fit-width", m.text(.MediaZoomFitWidth), .FitWidth, "2", .FitWidth)
+        }
+    }
+}
+
+priv const LEVEL: f32 = 56.0
+
+priv fn tool(mut v: ui.View<Msg>, t: focus.kit.Tokens, key: str, label: str, icon: focus.kit.Icon, move keys: str, deed: Deed) {
+    focus.kit.icon_button(mut v, t, key, label, focus.kit.IconLook { icon, keys: move keys, tip: .Above }, .Press(deed))
+}

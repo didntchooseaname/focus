@@ -1,0 +1,262 @@
+namespace focus.view.files
+
+priv fn with_panel(body: (mut Panel, focus.core.Snapshot, focus.i18n.Messages) -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("files")?
+    defer temp.close_quiet()
+    let root = temp.join("vault")?
+    for folder in ["deep", "other"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    for name in ["One.md", "Two.md", "photo.png", "deep/Sub.md"] { std.sys.Fs.write("$root/$name", std.bytes.of_str("words\n"))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    defer vault.release()
+    let _ = vault.scan()
+    let reader = vault.reader()
+    defer reader.release()
+    let loaded = focus.i18n.Messages.load(.None)?
+    reader.read { s =>
+        let p = Panel.new()
+        p.resize(400.0, .Comfortable)
+        p.list_files(s, Habits {}, .Comfortable)
+        body(mut p, s, loaded.messages)
+    }
+}
+
+priv fn names(p: Panel) -> str {
+    let shown = [if p.cursor == .Some(i) { "[${p.rows[i].name}]" } else { p.rows[i].name.clone() } for i in 0..p.rows.len()]
+    std.text.join(shown, " ")
+}
+
+priv fn key(key: ui.KeyIn, mods: ui.Mods) -> Msg {
+    .Input(ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods, time_ns: 0 })
+}
+
+priv fn press_keys(mut p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages, keys: [ui.KeyIn]) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for one in keys {
+        wishes = p.update(key(one, ui.Mods {}), m, Habits {}, .Comfortable)
+        if p.is_stale() { p.list_files(s, Habits {}, .Comfortable) }
+    }
+    wishes
+}
+
+test "the arrows go through the rows, and open and shut the folders" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        with_panel { mut p, s, m =>
+            seen.push(names(p))
+            let _ = press_keys(mut p, s, m, [.Home, .Right])
+            seen.push(names(p))
+            let _ = press_keys(mut p, s, m, [.Right])
+            seen.push(names(p))
+            let _ = press_keys(mut p, s, m, [.Left, .Left])
+            seen.push(names(p))
+        }?
+        assert seen == ["deep other One photo.png Two", "[deep] Sub other One photo.png Two", "deep [Sub] other One photo.png Two", "[deep] other One photo.png Two"]
+    }
+}
+
+test "a filter shows the files that match under their folders, and Escape ends it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        with_panel { mut p, s, m =>
+            p.filter.set("SÙB")
+            p.list_files(s, Habits {}, .Comfortable)
+            seen.push(names(p))
+            let _ = p.update(.EndFilter, m, Habits {}, .Comfortable)
+            p.list_files(s, Habits {}, .Comfortable)
+            seen.push(names(p))
+        }?
+        assert seen == ["deep Sub", "deep other One photo.png Two"]
+    }
+}
+
+test "Enter in the filter opens the first file that it found, and a folder shows all that it has" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        with_panel { mut p, s, m =>
+            for (typed, place) in [("sub", focus.view.Place.Here), ("photo", .NewTab), ("dee", .Here), ("no such file", .Here)] {
+                p.filter.set(typed)
+                p.list_files(s, Habits {}, .Comfortable)
+                let wishes = p.update(.Take(place), m, Habits {}, .Comfortable)
+                let asked = if wishes.is_empty() { "nothing" } else {
+                    match wishes[0] {
+                        .Open(it) => "open ${it.place}"
+                        .OpenFile { path, place } => "file $path $place"
+                        .Attend(spot) => "attend $spot"
+                        _ => "else"
+                    }
+                }
+                if p.is_stale() { p.list_files(s, Habits {}, .Comfortable) }
+                seen.push("$asked: ${names(p)}")
+            }
+        }?
+        assert seen == [
+            "open Place.Here: deep [Sub]", "file photo.png Place.NewTab: [photo.png]", "attend Spot.Rows: [deep] Sub other One photo.png Two", "attend Spot.Rows: "
+        ]
+    }
+}
+
+priv struct Desk { priv p: Panel, priv m: focus.i18n.Messages }
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v => panel(mut v, focus.kit.Mode.Dark.tokens(), d.m, "side", d.p, .Comfortable) }
+}
+
+test "Tab gets past the tree in one step, and the arrow of the field reaches it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (stops, row): (Vec<ui.Id>, Option<u64>) = ([], .None)
+        with_panel { mut p, _, m =>
+            let d = Desk { p: std.mem.replace(mut p, Panel.new()), m: m.clone() }
+            let w = ui.Scene.open<Msg>(1024, 300.0, 440.0)
+            let shell = ui.Window.headless(.Dark)
+            let _ = w.step_with(d, mut shell, ui.OutlineText {}, desk_draw)
+            for input in [ui.Input.Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Tab }, .Key { key: .Down }] {
+                w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+                    let _ = d.p.update(msg, d.m, Habits {}, .Comfortable)
+                    cmds
+                }
+                let _ = w.step_with(d, mut shell, ui.OutlineText {}, desk_draw)
+                stops.push(w.eph.focus)
+            }
+            row = d.p.cursor
+        }?
+        let side = ui.key("root").child("side")
+        let names = [if id == Spot.Filter.id(side) { "filter" } else if id == Spot.Rows.id(side) { "rows" } else { "else" } for id in stops]
+        assert std.text.join(names, " ") == "filter rows filter filter"
+        assert row == .Some(0)
+    }
+}
+
+test "a folder tells how many notes it has, and nothing without any" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let counts: Vec<str> = []
+        with_panel { mut p, _, _ => counts = [p.rows[i].count.clone() for i in 0u64..2] }?
+        assert counts == ["1", ""]
+    }
+}
+
+test "a name that was typed keeps the extension the row does not show" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let asked: Vec<Vec<Wish>> = []
+        with_panel { mut p, s, m =>
+            for (typed, answer) in [("Three", Answer.Yes), ("Three.md", .Yes), ("  ", .Yes), ("One", .Yes), ("Three", .No)] {
+                let _ = press_keys(mut p, s, m, [.Home, .Down, .Down, .F { n: 2 }])
+                if std.mem.take(mut p.naming) is .Some(naming) {
+                    naming.field.set(typed)
+                    p.naming = .Some(naming)
+                }
+                asked.push(p.update(.EndName(answer), m, Habits {}, .Comfortable))
+            }
+        }?
+        let to_three: Vec<Wish> = [.Act(.Rename { from: "One.md", to: "Three.md", links: .Follow }), .Attend(.Rows)]
+        assert asked == [to_three.clone(), to_three.clone(), [.Attend(.Rows)], [.Attend(.Rows)], [.Attend(.Rows)]]
+    }
+}
+
+test "a file goes to the trash once the reader said so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let asked: Vec<Vec<Wish>> = []
+        with_panel { mut p, s, m =>
+            asked.push(press_keys(mut p, s, m, [.End, .Delete]))
+            asked.push(p.update(.Trash(.No), m, Habits {}, .Comfortable))
+            let _ = press_keys(mut p, s, m, [.End, .Delete])
+            asked.push(p.update(.Trash(.Yes), m, Habits {}, .Comfortable))
+            asked.push(p.update(.Trash(.Yes), m, Habits {}, .Comfortable))
+            asked.push(p.update(key(.Delete, ui.Mods {}), m, Habits { trash: .Now }, .Comfortable))
+        }?
+        assert asked == [[], [.Attend(.Rows)], [.Attend(.Rows), .Act(.Trash("Two.md"))], [.Attend(.Rows)], [.Act(.Trash("Two.md"))]]
+    }
+}
+
+test "what is made goes in the folder the keyboard is in" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let asked: Vec<Vec<Wish>> = []
+        with_panel { mut p, s, m =>
+            let _ = press_keys(mut p, s, m, [.Home, .Right, .Right])
+            asked.push(p.update(key(.Char { ch: 'n' }, CTRL), m, Habits {}, .Comfortable))
+            let _ = press_keys(mut p, s, m, [.End])
+            asked.push(p.update(key(.Char { ch: 'N' }, CTRL_SHIFT), m, Habits {}, .Comfortable))
+        }?
+        assert asked == [[.Act(.Create { path: "deep/Untitled.md", text: "", clash: .Number })], [.Act(.CreateFolder { path: "New folder", clash: .Number })]]
+    }
+}
+
+test "a file that is dropped on another goes in its folder, and a folder not in itself" {
+    assert moved_to("One.md", "deep") == .Some("deep/One.md")
+    assert moved_to("deep/Sub.md", "") == .Some("Sub.md")
+    for (path, folder) in [("One.md", ""), ("deep", "deep/er"), ("deep", "deep")] { assert moved_to(path, folder) is .None }
+}
+
+test "a menu has what fits its file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let has: Vec<Vec<bool>> = []
+        with_panel { mut p, s, m =>
+            let _ = s
+            let _ = m
+            for at in [0u64, 2, 3] {
+                let lines = lines_for(.Some(p.rows[at].clone()))
+                has.push([lines.contains(.Some(deed)) for deed in [Deed.OpenTab, .OpenSystem, .Rename, .Merge, .Export]])
+            }
+        }?
+        assert has == [[false, false, true, false, true], [true, false, true, true, true], [false, true, true, false, false]]
+        assert lines_for(.None) == [.Some(Deed.NewNote), .Some(.NewFolder), .Some(.NewTable), .Some(.Paste), .Some(.Import)]
+    }
+}
+
+priv fn drag_asks(mut p: Panel, m: focus.i18n.Messages, from: u64, ways: Vec<f32>) -> Vec<Wish> {
+    let row = focus.kit.Density.Comfortable.row()
+    let rect = ui.Rect { x: 0.0, y: from.to_f32() * row, w: 200.0, h: row }
+    let at = rect.y + 4.0
+    let last = if ways.is_empty() { 0.0 } else { ways[ways.len() - 1] }
+    let event = ui.DragEvent { kind: .Start, x: 10.0, y: at, start_x: 10.0, start_y: at, dx: 0.0, dy: 0.0, rect }
+    let _ = p.update(.Carry { row: from, event }, m, Habits {}, .Comfortable)
+    for down in ways { let _ = p.update(.Carry { row: from, event: ui.DragEvent { kind: .Move, y: at + down * row, ..event } }, m, Habits {}, .Comfortable) }
+    p.update(.Carry { row: from, event: ui.DragEvent { kind: .End, y: at + last * row, ..event } }, m, Habits {}, .Comfortable)
+}
+
+test "a press on a file opens it, and a drag that comes back does nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let opened: Vec<bool> = []
+        with_panel { mut p, _, m =>
+            let all: Vec<Vec<f32>> = [[], [0.2], [1.0, 0.0]]
+            for ways in move all { opened.push(drag_asks(mut p, m, 2, ways).any { wish => wish is .Open(_) }) }
+        }?
+        assert opened == [true, true, false]
+    }
+}
+
+priv fn over_row(move kind: ui.InputKind, row: f32) -> Msg {
+    .Input(ui.InputEvent { kind, x: 20.0, y: focus.kit.Density.Comfortable.row() * (row + 0.5), rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, mods: ui.Mods {}, time_ns: 0 })
+}
+
+test "files of another program go in the folder they are dropped on, and show it before" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (marked, wishes): (Vec<str>, Vec<Vec<Wish>>) = ([], [])
+        with_panel { mut p, s, m =>
+            let _ = press_keys(mut p, s, m, [.Home, .Right])
+            for row in [0.0f32, 1.0, 2.0, 20.0] {
+                let _ = p.update(over_row(.FilesOver, row), m, Habits {}, .Comfortable)
+                marked.push(std.text.join([p.rows[at].name.clone() for at in 0..p.rows.len() if is_landing(p, at)], " "))
+                wishes.push(p.update(over_row(.Files { paths: ["/home/a.png"] }, row), m, Habits {}, .Comfortable))
+                p.list_files(s, Habits {}, .Comfortable)
+            }
+            let _ = p.update(over_row(.FilesOver, 0.0), m, Habits {}, .Comfortable)
+            let _ = p.update(over_row(.FilesLeft, 0.0), m, Habits {}, .Comfortable)
+            marked.push(if is_landing(p, 0) { "still" } else { "none" })
+        }?
+        assert marked == ["deep", "deep", "other", "", "none"]
+        let folders = ["deep", "deep", "other", ""]
+        for n in 0..folders.len() { assert wishes[n] == [.Act(.BringIn { folder: folders[n].clone(), files: ["/home/a.png"] })] }
+    }
+}
+
+test "a file is copied and pasted with the keys of the other programs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let wishes: Vec<Vec<Wish>> = []
+        with_panel { mut p, s, m =>
+            let _ = press_keys(mut p, s, m, [.Home, .Right, .Right])
+            wishes.push(p.update(key(.Char { ch: 'c' }, CTRL), m, Habits {}, .Comfortable))
+            wishes.push(p.update(key(.Char { ch: 'v' }, CTRL), m, Habits {}, .Comfortable))
+        }?
+        assert wishes == [[.CopyFile("deep/Sub.md")], [.Paste("deep")]]
+    }
+}

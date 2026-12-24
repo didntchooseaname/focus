@@ -1,0 +1,173 @@
+namespace focus.view.links
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Part {
+    From
+    Named
+    To
+    Lost
+}
+
+priv const PARTS: [Part; 4] = [.From, .Named, .To, .Lost]
+
+@derive(Copy, Eq, Show)
+priv enum Row {
+    Head(Part)
+    Nothing(Part)
+    LinkAll
+    Partial
+    Note { part: Part, at: u64 }
+    Line { part: Part, at: u64, line: u64 }
+    Way(u64)
+    Lost(u64)
+}
+
+priv struct Here {
+    priv row: Row
+    priv note: Option<focus.core.NoteId>
+    priv line: u64
+    priv name: str
+}
+
+priv const NOTHING: f32 = 3.0
+
+priv fn is_open_part(p: Panel, part: Part) -> bool { !p.shut.contains(part) }
+
+priv fn show_rows(mut p: Panel, on: Option<Here>) {
+    let rows: Vec<Row> = []
+    if p.around is .Some(around) {
+        for part in PARTS {
+            if part == .Lost && around.lost.is_empty() { continue }
+            rows.push(.Head(part))
+            if !is_open_part(p, part) { continue }
+            let before = rows.len()
+            match part {
+                .From => for at in 0..around.from.len() { push_note(mut rows, p, part, at, around.from[at].note, around.from[at].lines.len()) }
+                .Named => if p.mentions is .Some(mentions) {
+                    if mentions.total > 0 { rows.push(.LinkAll) }
+                    for at in 0..mentions.from.len() { push_note(mut rows, p, part, at, mentions.from[at].note, mentions.from[at].places.len()) }
+                    if mentions.extent == .Partial { rows.push(.Partial) }
+                }
+                .To => for at in 0..around.to.len() { rows.push(.Way(at)) }
+                .Lost => for at in 0..around.lost.len() { rows.push(.Lost(at)) }
+            }
+            if rows.len() == before { rows.push(.Nothing(part)) }
+        }
+    }
+    p.rows = move rows
+    p.twins = twins_of(p)
+    fill(mut p, if on is .Some(one) { place_of(p, one) } else { .None })
+}
+
+priv fn fill(mut p: Panel, cursor: Option<u64>) {
+    let more = (focus.view.list.lines_in(p.title, p.width - INDENT * 2.0, 6) - 1).to_f32() * focus.kit.Type.UiSm.line() / p.density.row()
+    let spans: Vec<f32> = [match row { .Nothing(.From) => NOTHING + more, .Nothing(_) => NOTHING, _ => 1.0 } for row in p.rows]
+    p.list.fill_spans(spans, cursor)
+}
+
+priv fn push_note(mut rows: Vec<Row>, p: Panel, part: Part, at: u64, note: focus.core.NoteId, lines: u64) {
+    rows.push(.Note { part, at })
+    if !p.folded.contains(note) { for line in 0..lines { rows.push(.Line { part, at, line }) } }
+}
+
+priv fn twins_of(p: Panel) -> Set<str> {
+    let (seen, twins): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    let known: Set<focus.core.NoteId> = Set.new()
+    for row in p.rows {
+        let .Note { .. } = row else { continue }
+        let .Some(note) = note_of(p, row) else { continue }
+        if known.insert(note) && !seen.insert(title_of(p, row)) { let _ = twins.insert(title_of(p, row)) }
+    }
+    twins
+}
+
+priv fn row_here(p: Panel) -> Option<Row> {
+    let at = p.list.cursor()?
+    if at < p.rows.len() { .Some(p.rows[at]) } else { .None }
+}
+
+priv fn here(p: Panel) -> Option<Here> {
+    let row = row_here(p)?
+    .Some(Here { row, note: note_of(p, row), line: line_of(p, row) ?? 0, name: title_of(p, row) })
+}
+
+priv fn place_of(p: Panel, on: Here) -> Option<u64> {
+    let part = part_of(on.row)
+    if on.row is .Note { .. } | .Line { .. } {
+        let found: Option<u64> = .None
+        for at in 0..p.rows.len() {
+            if !(p.rows[at] is .Note { .. } | .Line { .. }) || part_of(p.rows[at]) != part || note_of(p, p.rows[at]) != on.note { continue }
+            if on.row is .Note { .. } { return .Some(at) }
+            if (line_of(p, p.rows[at]) ?? 0) <= on.line { found = .Some(at) }
+        }
+        if found is .Some(_) { return found }
+    }
+    let same = p.rows.find_index { row => (row is .Way(_) || row is .Lost(_)) && part_of(row) == part && title_of(p, row) == on.name }
+    if same is .Some(_) { return same }
+    if (p.rows.find_index { row => row == on.row }) is .Some(at) { return .Some(at) }
+    p.rows.find_index { row => row == Row.Head(part) }
+}
+
+priv fn part_of(row: Row) -> Part {
+    match row {
+        .Head(part) | .Nothing(part) | .Note { part, .. } | .Line { part, .. } => part
+        .LinkAll | .Partial => .Named
+        .Way(_) => .To
+        .Lost(_) => .Lost
+    }
+}
+
+priv fn note_of(p: Panel, row: Row) -> Option<focus.core.NoteId> {
+    match row {
+        .Note { part, at } | .Line { part, at, .. } => {
+            if part == .From { return .Some(p.around?.from[at].note) }
+            .Some(p.mentions?.from[at].note)
+        }
+        .Way(at) => if p.around?.to[at].end is .Note(note) { .Some(note) } else { .None }
+        .Lost(_) => p.note
+        .Head(_) | .Nothing(_) | .LinkAll | .Partial => .None
+    }
+}
+
+priv fn line_of(p: Panel, row: Row) -> Option<u64> {
+    match row {
+        .Line { part, at, line } => {
+            if part == .From { return .Some(p.around?.from[at].lines[line].line) }
+            .Some(p.mentions?.from[at].places[line].excerpt.line)
+        }
+        .Lost(at) => .Some(p.around?.lost[at].target.places[0].line)
+        _ => .None
+    }
+}
+
+priv fn title_of(p: Panel, row: Row) -> str {
+    match row {
+        .Note { part, at } | .Line { part, at, .. } => {
+            if part == .From { return if p.around is .Some(around) { around.from[at].title.clone() } else { "" } }
+            if p.mentions is .Some(mentions) { mentions.from[at].title.clone() } else { "" }
+        }
+        .Way(at) => if p.around is .Some(around) { around.to[at].name.clone() } else { "" }
+        .Lost(at) => if p.around is .Some(around) { around.lost[at].target.name.clone() } else { "" }
+        .Head(_) | .Nothing(_) | .LinkAll | .Partial => ""
+    }
+}
+
+priv fn path_of(p: Panel, row: Row) -> str {
+    match row {
+        .Note { part, at } | .Line { part, at, .. } => {
+            if part == .From { return if p.around is .Some(around) { around.from[at].path.clone() } else { "" } }
+            if p.mentions is .Some(mentions) { mentions.from[at].path.clone() } else { "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn count_of(p: Panel, part: Part) -> Option<u64> {
+    let around = p.around?
+    match part {
+        .From => .Some(around.from.len())
+        .Named => .Some(p.mentions?.total)
+        .To => .Some(around.to.len())
+        .Lost => .Some(around.lost.len())
+    }
+}

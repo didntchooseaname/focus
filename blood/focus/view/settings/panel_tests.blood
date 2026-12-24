@@ -1,0 +1,181 @@
+namespace focus.view.settings
+
+priv struct Desk {
+    priv p: Panel
+    priv settings: focus.settings.Settings = focus.settings.Settings {}
+    priv vault: Option<focus.settings.VaultSettings> = .None
+    priv m: focus.i18n.Messages
+}
+
+priv fn desk(code: str, page: focus.settings.Page) -> Desk fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let _ = (try m.set_language(code)).ok()
+        let d = Desk { p: Panel.new(), m }
+        let _ = d.p.show(page, d.settings, d.vault, d.m)
+        d
+    }
+}
+
+priv fn act(mut d: Desk, move msg: Msg) -> Vec<Wish> { d.p.update(move msg, mut d.settings, mut d.vault, d.m) }
+
+priv fn place(d: Desk, key: str) -> u64 { d.p.lines.find_index { line => line.key == key } ?? 9999 }
+
+priv fn keys(d: Desk) -> Vec<str> { [d.p.lines[at].key.clone() for at in d.p.shown] }
+
+priv fn type_in(mut d: Desk, key: str, text: str) -> Vec<Wish> {
+    let at = place(d, key)
+    let len = if d.p.lines[at].body is .Field(written) { written.field.value.len() } else { 0 }
+    act(mut d, .Write { at, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: len }, text: text.clone() } })
+}
+
+priv fn written(d: Desk, key: str) -> (str, str) {
+    if d.p.lines[place(d, key)].body is .Field(written) { (written.field.value.clone(), written.error.clone()) } else { ("", "") }
+}
+
+priv fn seek(mut d: Desk, text: str) { let _ = act(mut d, .Filter(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: d.p.filter.value.len() }, text: text.clone() })) }
+
+test "each setting has a control, on the page it belongs to" {
+    let d = desk("en", .Appearance)?
+    assert keys(d).len() == 11 && keys(d)[0] == "appearance.theme"
+    for line in d.p.lines { assert line.title != "" && line.detail != "" }
+    let _ = act(mut d, .Show(.Sync))
+    assert keys(d) == ["sync.vault"]
+    d.vault = .Some(focus.settings.VaultSettings {})
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert keys(d).contains("sync.repository")
+}
+
+test "a switch and a choice change the setting, which is then saved" {
+    let d = desk("en", .Appearance)?
+    let theme = place(d, "appearance.theme")
+    assert act(mut d, .Choose { at: theme, choice: 1 }) == [.Save(.Settings), .Attend(.Control { list: "Page.Appearance", key: "appearance.theme", part: .Word(1) })]
+    assert d.settings.appearance.theme == .Light && d.p.lines[theme].is_changed
+    assert act(mut d, .Flip(place(d, "appearance.reduce_motion"))) == [.Save(.Settings)]
+    assert d.settings.appearance.reduce_motion != focus.settings.Settings {}.appearance.reduce_motion
+}
+
+test "a number is used as soon as it is right, and what is wrong with it is told once it is left" {
+    let d = desk("en", .Appearance)?
+    let key = "appearance.ui_scale_percent"
+    assert type_in(mut d, key, "11").is_empty() && written(d, key) == ("11", "")
+    assert type_in(mut d, key, "110") == [.Save(.Settings)]
+    assert type_in(mut d, key, "500").is_empty() && written(d, key) == ("500", "")
+    assert act(mut d, .Settle(place(d, key))).is_empty()
+    let (text, error) = written(d, key)
+    assert text == "500" && error.contains("120")
+    assert value_of(d.p.rows, d.p.lines[place(d, key)].setting, d.settings, d.vault) == .Number(110.0)
+    let _ = act(mut d, .Restore(place(d, key)))
+    assert written(d, key) == ("110", "")
+}
+
+test "a comma is a decimal point, and a field shows the value as it is kept" {
+    let d = desk("fr", .Appearance)?
+    let key = "appearance.reading_leading"
+    assert type_in(mut d, key, " 1,60 ") == [.Save(.Settings)]
+    assert written(d, key).0 == " 1,60 "
+    assert act(mut d, .Settle(place(d, key))).is_empty()
+    assert written(d, key) == ("1,6", "")
+}
+
+test "what is being typed stays when another setting changes" {
+    let d = desk("en", .Appearance)?
+    let key = "appearance.ui_scale_percent"
+    let _ = type_in(mut d, key, "9")
+    let _ = act(mut d, .Flip(place(d, "appearance.reduce_motion")))
+    assert written(d, key).0 == "9"
+    let _ = type_in(mut d, key, "110")
+    let _ = type_in(mut d, key, "9")
+    let other = focus.settings.Settings {}
+    d.p.refresh(other, d.vault, d.m)
+    assert written(d, key).0 != "9"
+}
+
+test "a list is written on several lines" {
+    let d = desk("en", .Files)?
+    let at = place(d, "files.exclude")
+    let _ = act(mut d, .WriteLine { at, line: 0, input: .Write(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "one\ntwo\n" }) })
+    assert d.settings.files.exclude[..2] == ["one", "two"]
+    assert act(mut d, .WriteLine { at, line: 0, input: .Above(0) }) == [.Attend(.Control { list: "Page.Files", key: "files.update_links", part: .Press })]
+}
+
+test "a reset can be undone until something else changes" {
+    let d = desk("en", .Ai)?
+    let provider = place(d, "ai.provider")
+    let _ = act(mut d, .Choose { at: provider, choice: 0 })
+    assert type_in(mut d, "model", "mine") == [.Save(.Settings)]
+    let _ = act(mut d, .Flip(place(d, "ai.redact")))
+    let before = d.settings.clone()
+    let wishes = act(mut d, .ResetPage)
+    assert wishes == [.Save(.Settings), .Attend(.Page(.Ai))]
+    assert d.settings == focus.settings.Settings {}
+    assert act(mut d, .Undo) == [.Save(.Settings)] && d.settings == before
+    assert act(mut d, .Undo).is_empty()
+    let _ = act(mut d, .Reset(place(d, "ai.redact")))
+    let _ = act(mut d, .Flip(place(d, "ai.history")))
+    assert act(mut d, .Undo).is_empty()
+}
+
+test "the settings of a provider show once it is chosen, and only what it can do" {
+    let d = desk("en", .Ai)?
+    assert !keys(d).contains("base_url") && !keys(d).contains("ai.effort")
+    for i in 0..focus.ai.PROVIDERS.len() {
+        let _ = act(mut d, .Choose { at: place(d, "ai.provider"), choice: i })
+        let provider = d.settings.ai.provider ?? .Compatible
+        assert keys(d).contains("base_url") && keys(d).contains("ai.effort") == provider.spec().effort_levels
+        assert d.p.lines[place(d, "base_url")].body.clone() is .Field(address) && address.hint == provider.spec().base_url && address.field.value == ""
+        assert d.p.lines[place(d, "model")].body.clone() is .Field(model) && model.hint == (provider.default_model() ?? d.m.text(.SettingsAiProviderModelPlaceholder))
+    }
+    let _ = act(mut d, .Flip(place(d, "ai.enabled")))
+    assert d.p.lines[place(d, "ai.provider")].access == .Disabled && d.p.lines[place(d, "ai.agent_socket")].access == .Enabled
+}
+
+test "what is typed for a provider does not follow the reader to another one" {
+    let d = desk("en", .Ai)?
+    let at_provider = place(d, "ai.provider")
+    let _ = act(mut d, .Choose { at: at_provider, choice: 0 })
+    let _ = type_in(mut d, "base_url", "ftp://nowhere")
+    let _ = act(mut d, .Settle(place(d, "base_url")))
+    assert written(d, "base_url").0 == "ftp://nowhere" && written(d, "base_url").1 != ""
+    let _ = act(mut d, .Choose { at: at_provider, choice: 1 })
+    assert written(d, "base_url") == ("", "")
+}
+
+test "the settings that depend on another one are named as they are kept" {
+    let all = every_row()
+    let keys = [row.key.clone() for row in all.app]
+    for key in ["ai.effort", "ai.enabled", "ai.agent_socket", "ai.provider", "search.semantic_url", "search.semantic_model"] { assert keys.contains(key) }
+    assert all.vault.any { row => row.key == "sync.server" }
+}
+
+test "the filter looks in every page, without accents, for all of its words" {
+    let d = desk("fr", .General)?
+    seek(mut d, "theme")
+    assert keys(d).contains("appearance.theme") && keys(d).contains("transfer.html_theme")
+    seek(mut d, "theme html")
+    assert keys(d) == ["transfer.html_theme"]
+    seek(mut d, "zzzz")
+    assert keys(d).is_empty()
+    assert act(mut d, .Back) == [.Attend(.Filter)] && keys(d).contains("general.language")
+    assert act(mut d, .Back) == [.Close]
+}
+
+test "the arrows go through the pages and the controls, over what cannot change" {
+    let d = desk("en", .Search)?
+    assert act(mut d, .Turn(.Forward)) == [.Attend(.Page(.Graph))]
+    assert act(mut d, .Turn(.Back)) == [.Attend(.Page(.Search))]
+    assert act(mut d, .Step { from: .None, way: .Forward }) == [.Attend(.Control { list: "Page.Search", key: "search.accents", part: .Word(0) })]
+    let semantic = place(d, "search.semantic")
+    assert act(mut d, .Step { from: .Some(semantic), way: .Forward }) == [.Attend(.Control { list: "Page.Search", key: "search.semantic", part: .Press })]
+    assert act(mut d, .Step { from: .Some(place(d, "search.accents")), way: .Back }) == [.Attend(.Filter)]
+}
+
+test "every language has its words for each setting" {
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        let d = desk(code, .General)?
+        d.vault = .Some(focus.settings.VaultSettings {})
+        d.p.refresh(d.settings, d.vault, d.m)
+        assert d.p.lines.len() > 90
+        for line in d.p.lines { assert line.title != "" && !line.title.starts_with("settings-") && !line.detail.starts_with("settings-") }
+    }
+}

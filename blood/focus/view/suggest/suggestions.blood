@@ -1,0 +1,346 @@
+namespace focus.view.suggest
+
+pub struct Suggestions {
+    priv cue: Option<Cue> = .None
+    priv closed: Option<u64> = .None
+    priv entries: Vec<Entry> = []
+    priv recent: Vec<str> = []
+    priv offers: Vec<Offer> = []
+    priv cursor: u64 = 0
+}
+
+priv struct Offer {
+    priv text: str
+    priv marks: Vec<focus.kit.Marked> = []
+    priv aside: str = ""
+    priv standing: Standing = .Ready
+    priv icon: focus.kit.Icon
+    priv group: Option<focus.i18n.Text> = .None
+    priv gives: Gives
+}
+
+@derive(Eq, Show)
+priv enum Gives {
+    Entry(u64)
+    Language(focus.md.Language)
+    Target(Target)
+    Tag
+    Callout(str)
+    Itself
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    Note(focus.core.NoteId)
+    Heading { note: focus.core.NoteId, text: str }
+    File(str)
+    New(str)
+}
+
+@derive(Eq, Show)
+pub enum Need {
+    Nothing
+    Targets(str)
+    Headings { of: str }
+    Tags(str)
+    Lent
+}
+
+@derive(Eq, Show)
+pub enum Chosen {
+    Text { span: focus.md.Span, text: str, caret: u64 }
+    Link { span: focus.md.Span, to: Target, words: str, shows: Shows }
+    Told { span: focus.md.Span, what: Told, before: str }
+    Errand { span: focus.md.Span, what: Errand }
+    Language(focus.md.Language)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shows { Link, Content }
+
+@derive(Copy, Eq, Show)
+pub enum Change { Typed, Moved }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Next, Previous, PageDown, PageUp }
+
+priv const VISIBLE: u64 = 9
+priv const MOST_OFFERS: u64 = 50
+priv const NEWEST_FILES: u64 = 4
+priv const MOST_RECENT: u64 = 5
+
+pub fn Suggestions.new() -> Suggestions { Suggestions {} }
+
+pub fn Suggestions.is_open(s: Suggestions) -> bool { s.cue is .Some(_) && !s.offers.is_empty() }
+
+pub fn Suggestions.follow(mut s: Suggestions, text: str, ground: Option<focus.page.Ground>, change: Change, m: focus.i18n.Messages) -> Need {
+    let found: Option<Cue> = if ground is .Some(place) { cue_in(text, place) } else { .None }
+    let .Some(cue) = found else {
+        s.close()
+        s.closed = .None
+        return .Nothing
+    }
+    if s.closed == .Some(cue.span.start) { return .Nothing }
+    s.closed = .None
+    let is_same = s.cue is .Some(open) && open.span.start == cue.span.start && open.kind == cue.kind
+    if is_same && s.cue is .Some(open) && open.asked == cue.asked { return .Nothing }
+    if !is_same && (change == .Moved || (cue.kind == .Insert && cue.asked != "")) {
+        s.close()
+        return .Nothing
+    }
+    s.cursor = 0
+    let need: Need = match cue.kind {
+        .Insert => {
+            if !is_same { s.entries = entries(m) }
+            s.offers = offers_of(s.entries, s.recent, cue.asked)
+            if is_same { .Nothing } else { .Lent }
+        }
+        .Language => {
+            s.offers = languages(cue.asked)
+            .Nothing
+        }
+        .Callout => {
+            s.offers = callouts(cue.asked, m)
+            .Nothing
+        }
+        .Link | .Embed => {
+            s.offers = []
+            if (try std.text.split_once(cue.asked, "#")).ok() is .Some(parts) { .Headings { of: parts.before.clone() } } else { .Targets(cue.asked.clone()) }
+        }
+        .Tag => .Tags(cue.asked.clone())
+    }
+    let is_whole = cue.kind == .Language && s.offers.len() == 1 && s.offers[0].aside == cue.asked
+    s.cue = if is_whole { .None } else { .Some(cue) }
+    need
+}
+
+pub fn Suggestions.give_targets(mut s: Suggestions, notes: [focus.search.Found], files: [str], m: focus.i18n.Messages, folder_of: focus.core.NoteId -> str) {
+    let .Some(cue) = s.cue else { return }
+    let found: Vec<(i64, Offer)> = []
+    for one in notes {
+        let .Some(raw) = one.note else { continue }
+        let note = focus.core.NoteId { raw }
+        found.push((one.score, Offer { text: one.text.clone(), marks: focus.kit.Marked.runs(one.text, one.positions), aside: folder_of(note), icon: .FileText, gives: .Target(.Note(note)) }))
+    }
+    let is_empty = cue.asked.trim_view() == ""
+    let most = if !is_empty { MOST_OFFERS } else if cue.kind == .Embed { NEWEST_FILES } else { 0 }
+    let items = [focus.search.Item { text: focus.core.file_name(files[i]).to_owned(), note: .None, line: .Some(i.to_u32()) } for i in 0..files.len()]
+    for one in focus.search.find_items(items, cue.asked, most) {
+        let path = files[(one.line ?? 0).to_u64()]
+        let marks = focus.kit.Marked.runs(one.text, one.positions)
+        let score = if is_empty { std.i64.MAX } else { one.score }
+        found.push((score, Offer { text: one.text.clone(), marks, aside: focus.core.parent_dir(path).to_owned(), icon: focus.kit.Icon.from_file(path), gives: .Target(.File(path.clone())) }))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    s.offers = []
+    for (_, offer) in move found { s.offers.push(move offer) }
+    if cue.kind == .Link && is_new_name(cue.asked, s.offers) {
+        let name = cue.asked.trim()
+        s.offers.push(Offer { text: name.clone(), aside: m.text(.VaultMenuNewNote).to_owned(), icon: .FilePlus, gives: .Target(.New(name)) })
+    }
+}
+
+priv fn is_new_name(asked: str, offers: [Offer]) -> bool {
+    let name = asked.trim_view()
+    let refused: view str = "\\:*?\"<>|#^[]"
+    let is_whole = name.skip_bytes(0) { b => refused.find_byte_in(0, refused.len(), b) == refused.len() } == name.len()
+    if name == "" || !is_whole || name.starts_with("/") || name.ends_with("/") || name.starts_with(".") { return false }
+    for offer in offers { if offer.text.eq_fold(name) { return false } }
+    true
+}
+
+pub fn Suggestions.give_headings(mut s: Suggestions, note: focus.core.NoteId, headings: [focus.core.Heading]) {
+    let .Some(cue) = s.cue else { return }
+    let words = if (try std.text.split_once(cue.asked, "#")).ok() is .Some(parts) { parts.after.clone() } else { "" }
+    let items = [focus.search.Item { text: headings[i].text.clone(), note: .None, line: .Some(i.to_u32()) } for i in 0..headings.len()]
+    s.offers = []
+    for one in focus.search.find_items(items, words, MOST_OFFERS) {
+        let level = headings[(one.line ?? 0).to_u64()].level
+        let marks = focus.kit.Marked.runs(one.text, one.positions)
+        s.offers.push(Offer { text: one.text.clone(), marks, aside: "H$level", icon: .Heading, gives: .Target(.Heading { note, text: one.text.clone() }) })
+    }
+}
+
+pub fn Suggestions.give_tags(mut s: Suggestions, tags: [focus.search.Found]) {
+    s.offers = [Offer { text: tag.text.clone(), marks: focus.kit.Marked.runs(tag.text, tag.positions), icon: .Tag, gives: .Tag } for tag in tags]
+    if s.cue is .Some(cue) && s.offers.len() == 1 && s.offers[0].text == cue.asked { s.offers = [] }
+}
+
+pub fn Suggestions.leave(mut s: Suggestions) {
+    s.close()
+    s.closed = .None
+}
+
+pub fn Suggestions.dismiss(mut s: Suggestions) {
+    s.closed = if s.cue is .Some(cue) { .Some(cue.span.start) } else { .None }
+    s.close()
+}
+
+priv fn Suggestions.close(mut s: Suggestions) {
+    s.cue = .None
+    s.offers = []
+    s.cursor = 0
+}
+
+pub fn Suggestions.step(mut s: Suggestions, by: Step) {
+    let count = s.offers.len()
+    if count == 0 { return }
+    s.cursor = match by {
+        .Next => (s.cursor + 1) % count
+        .Previous => (s.cursor + count - 1) % count
+        .PageDown => std.num.min(s.cursor + VISIBLE, count - 1)
+        .PageUp => s.cursor - std.num.min(VISIBLE, s.cursor)
+    }
+}
+
+pub fn Suggestions.choose(mut s: Suggestions, at: Option<u64>, text: str) -> Option<Chosen> {
+    let cue = std.mem.take(mut s.cue)?
+    let line = at ?? s.cursor
+    if line >= s.offers.len() { s.close(); return .None }
+    let chosen: Chosen = match s.offers[line].gives {
+        .Entry(place) => {
+            if s.entries[place].standing == .Ready {
+                let name = s.entries[place].label.clone()
+                let recent: Vec<str> = [name.clone()]
+                for one in s.recent { if one != name && recent.len() < MOST_RECENT { recent.push(one.clone()) } }
+                s.recent = recent
+            }
+            put_entry(s.entries[place], cue.span, text)
+        }
+        .Language(language) => .Language(language)
+        .Target(to) => .Link { span: with_closing(cue.span, text, "]]"), to: to.clone(), words: s.offers[line].text.clone(), shows: if cue.kind == .Embed { .Content } else { .Link } }
+        .Callout(kind) => {
+            let words = "[!$kind] "
+            let caret = words.len()
+            .Text { span: with_closing(cue.span, text, "]"), text: words, caret }
+        }
+        .Itself => {
+            let words = s.offers[line].text.clone()
+            let caret = words.len()
+            .Text { span: cue.span, text: words, caret }
+        }
+        .Tag => {
+            let words = "#${s.offers[line].text}"
+            let caret = words.len()
+            .Text { span: cue.span, text: words, caret }
+        }
+    }
+    s.close()
+    s.closed = if cue.kind == .Insert { .None } else { .Some(cue.span.start) }
+    .Some(chosen)
+}
+
+priv fn with_closing(span: focus.md.Span, text: str, closing: str) -> focus.md.Span {
+    if text[span.end..].starts_with(closing) { focus.md.Span { start: span.start, end: span.end + closing.len() } } else { span }
+}
+
+priv fn put_entry(entry: Entry, span: focus.md.Span, text: str) -> Chosen {
+    let line: view str = text[line_start(text, span.start)..span.start]
+    let lead = match entry.room {
+        .Within => ""
+        .Line => if is_blank(line) { "" } else { "\n" }
+        .Block => if !is_blank(line) { "\n\n" } else if is_under_text(text, span.start) { "\n" } else { "" }
+    }
+    match entry.does {
+        .Write => ()
+        .Tell(what) => return .Told { span, what, before: lead.clone() }
+        .Lead(path) => return .Link { span, to: .File(path.clone()), words: entry.label.clone(), shows: .Link }
+        .Have(what) => return .Errand { span, what: what.clone() }
+        .Act { id, on } => {
+            let rest = "${text[..span.start]}${text[span.end..]}"
+            return .Errand { span, what: .Act { id: id.clone(), on: if on == .Block { block_at(rest, span.start) } else { .None } } }
+        }
+    }
+    let rest: view str = text[span.end..]
+    let tail = if entry.room == .Block && rest != "" && !rest.starts_with("\n") { "\n\n" } else { "" }
+    let before = "$lead${entry.before}"
+    let caret = before.len()
+    .Text { span, text: "$before${entry.after}$tail", caret }
+}
+
+priv fn is_blank(line: view str) -> bool {
+    let start = line.skip_bytes(0) { c => c == ' ' || c == '\t' || c == '>' }
+    let number = line.skip_bytes(start) { c => c >= '0' && c <= '9' }
+    let mark = if number > start { number } else { start }
+    let is_bullet = mark < line.len() && (if number > start { line.byte(mark) == '.' || line.byte(mark) == ')' } else { line.byte(mark) == '-' || line.byte(mark) == '*' || line.byte(mark) == '+' })
+    line[if is_bullet { mark + 1 } else { start }..].trim_view() == ""
+}
+
+priv fn is_under_text(text: str, at: u64) -> bool {
+    let start = line_start(text, at)
+    start > 0 && !is_blank(text[line_start(text, start - 1)..start - 1])
+}
+
+priv fn offers_of(all: [Entry], recent: [str], asked: str) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    if asked.trim_view() == "" {
+        for name in recent {
+            let at = all.find_index({ one => one.label == name }) ?? { continue }
+            out.push(entry_offer(all[at], at, [], if out.is_empty() { .Some(.SlashRecent) } else { .None }))
+        }
+        let group: Option<focus.i18n.Text> = .None
+        for i in 0..all.len() {
+            if all[i].listing == .Asked || recent.any({ name => name == all[i].label }) { continue }
+            let is_first = group != .Some(all[i].group)
+            group = .Some(all[i].group)
+            out.push(entry_offer(all[i], i, [], if is_first { group } else { .None }))
+        }
+        return out
+    }
+    let found: Vec<(NamedBy, u64, Vec<focus.kit.Marked>)> = []
+    for names in [NamedBy.Label, .Words] {
+        let items = [focus.search.Item { text: if names == .Label { all[i].label.clone() } else { all[i].words.clone() }, note: .None, line: .Some(i.to_u32()) } for i in 0..all.len()]
+        for one in focus.search.find_items(items, asked, MOST_OFFERS) { found.push((names, (one.line ?? 0).to_u64(), focus.kit.Marked.runs(one.text, one.positions))) }
+    }
+    let taken: Vec<u64> = []
+    for fit in [Fit.Whole, .Apart] {
+        for (names, at, runs) in found {
+            if (runs.len() == 1) != (fit == .Whole) || taken.contains(at) { continue }
+            taken.push(at)
+            out.push(entry_offer(all[at], at, if names == .Label { runs.clone() } else { [] }, .None))
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Fit { Whole, Apart }
+
+priv fn entry_offer(entry: Entry, at: u64, move marks: Vec<focus.kit.Marked>, group: Option<focus.i18n.Text>) -> Offer {
+    Offer { text: entry.label.clone(), marks, aside: entry.about.clone(), standing: entry.standing, icon: entry.icon, group, gives: .Entry(at) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum NamedBy { Label, Words }
+
+priv fn callouts(asked: str, m: focus.i18n.Messages) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    let taken: Vec<u64> = []
+    for names in [NamedBy.Label, .Words] {
+        let items = [focus.search.Item { text: if names == .Label { m.text(CALLOUTS[i].1).to_owned() } else { CALLOUTS[i].0.clone() }, note: .None, line: .Some(i.to_u32()) } for i in 0..CALLOUTS.len()]
+        for one in focus.search.find_items(items, asked, MOST_OFFERS) {
+            let at = (one.line ?? 0).to_u64()
+            if taken.contains(at) { continue }
+            taken.push(at)
+            let marks = if names == .Label { focus.kit.Marked.runs(one.text, one.positions) } else { [] }
+            out.push(Offer { text: m.text(CALLOUTS[at].1).to_owned(), marks, aside: CALLOUTS[at].0.clone(), icon: .Message, gives: .Callout(CALLOUTS[at].0.clone()) })
+        }
+    }
+    out
+}
+
+priv fn languages(asked: str) -> Vec<Offer> {
+    let named = focus.md.language_named(asked)
+    let out: Vec<Offer> = []
+    if named is .Some(language) { out.push(language_offer(language, [])) }
+    let items = [focus.search.Item { text: focus.md.LANGUAGES[i].label(), note: .None, line: .Some(i.to_u32()) } for i in 0..focus.md.LANGUAGES.len()]
+    for one in focus.search.find_items(items, asked, MOST_OFFERS) {
+        let language = focus.md.LANGUAGES[(one.line ?? 0).to_u64()]
+        if named != .Some(language) { out.push(language_offer(language, focus.kit.Marked.runs(one.text, one.positions))) }
+    }
+    out
+}
+
+priv fn language_offer(language: focus.md.Language, move marks: Vec<focus.kit.Marked>) -> Offer {
+    Offer { text: language.label(), marks, aside: language.id(), icon: .Code, gives: .Language(language) }
+}

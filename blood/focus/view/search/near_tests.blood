@@ -1,0 +1,321 @@
+namespace focus.view.search
+
+priv const EASY: focus.kit.Density = .Comfortable
+
+priv fn close_ones(notes: [focus.core.NoteId]) -> Vec<focus.semantic.Near> {
+    [focus.semantic.Near { note, line: 4, excerpt: "It has stripes, lives in the grass and runs from lions, all day long and most of the night, in herds of many families.", score: 0.73 } for note in notes]
+}
+
+priv fn told_rows(p: Panel) -> str {
+    let out: Vec<str> = []
+    for row in p.rows {
+        out.push(match row {
+            .Note(at) => "note ${p.found[at].title}"
+            .Line { .. } => "line"
+            .Meaning => "meaning"
+            .Near(at) => "near ${p.meaning.near[at].title}"
+            .Ask | .Changed(_) | .Change { .. } => "$row"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+test "only words that could be said to somebody are looked for by meaning" {
+    let said = [words_of(focus.search.parse_query(text)) ?? "nothing" for text in ["prune roses", "\"old roses\" OR hedge", "roses tag:garden", "roses -red", "path:garden", ""]]
+    assert said == ["prune roses", "old roses hedge", "nothing", "nothing", "nothing", "nothing"]
+}
+
+test "the task is asked once it can answer, and no more once it is off" {
+    let p = Panel.new()
+    assert p.look_for("zebra") == [.Ask]
+    assert p.hear_meaning(.Loading, EASY).is_empty()
+    assert p.hear_meaning(.Indexing { done: 1, total: 9 }, EASY) == [.AskMeaning] && p.meaning_question() == "zebra"
+    assert p.hear_meaning(.Ready, EASY).is_empty() && p.refresh_meaning() == [.AskMeaning]
+    assert p.look_for("zebra lion") == [.AskMeaning, .Ask]
+    assert p.look_for("tag:zebra") == [.ForgetMeaning, .Ask]
+    assert p.look_for("zebra") == [.AskMeaning, .Ask]
+    assert p.update(.Turn(.Case), EASY) == [.Ask]
+    assert p.update(.Clear, EASY) == [.ForgetMeaning, .Forget]
+    let _ = p.hear_meaning(.Off, EASY)
+    assert p.look_for("zebra") == [.Ask] && p.refresh_meaning().is_empty()
+}
+
+test "a note that the words found is not listed again as close, and the passage of another opens at its line" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let told: Vec<str> = []
+        let (opened, wanted): (Vec<Wish>, Vec<Wish>) = ([], [])
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(400.0, EASY)
+            let _ = p.hear_meaning(.Ready, EASY)
+            let _ = p.look_for("zebra")
+            p.wait_for(1)
+            p.wait_for_meaning(1)
+            p.answer_meaning(1, close_ones(notes), s, EASY)
+            told.push(told_rows(p))
+            p.answer(1, results(notes[..1], [line(0, "zebra", 0, 5)]), s, EASY)
+            told.push(told_rows(p))
+            let _ = p.update(.GoToMeaning, EASY)
+            let _ = p.update(.Move(.Next), EASY)
+            opened = p.update(.Open(.Here), EASY)
+            wanted = [.Open(focus.view.Opening { note: notes[1], line: .Some(4), place: .Here })]
+            p.answer_meaning(7, [], s, EASY)
+            told.push(told_rows(p))
+            let _ = p.update(.FoldMeaning, EASY)
+            told.push(told_rows(p))
+            for wish in move p.update(.FoldMeaning, EASY) { told.push("$wish") }
+        }
+        let all = "note One, line, meaning, near Two"
+        assert told == ["meaning, near One, near Two", all.clone(), all, "note One, line, meaning", "Wish.AskMeaning"]
+        assert opened == wanted
+    }
+}
+
+test "another vault starts with an empty search, and what the task said still shows" {
+    let p = Panel.new()
+    p.resize(400.0, EASY)
+    let _ = p.hear_meaning(.AiOff, EASY)
+    let _ = p.look_for("zebra")
+    p.vault_replaced()
+    assert p.query.is_empty() && p.height == 400.0 - HEAD && strip_of(p) == .Card
+}
+
+test "a question that failed is asked again when the reader says so" {
+    let p = Panel.new()
+    let _ = p.hear_meaning(.Ready, EASY)
+    let _ = p.look_for("zebra")
+    p.wait_for_meaning(3)
+    p.miss_meaning(2, .Refused { why: "late" }, EASY)
+    assert strip_of(p) == .Nothing
+    p.miss_meaning(3, .Unreachable { address: "http://127.0.0.1:1/v1", model: "m" }, EASY)
+    assert strip_of(p) == .Card
+    assert p.update(.Remedy(.TryAgain), EASY) == [.Remedy(.TryAgain), .AskMeaning] && strip_of(p) == .Nothing
+}
+
+test "the keyboard stays in sight among rows of two heights" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let in_sight: Vec<bool> = []
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(HEAD + 90.0, EASY)
+            let _ = p.hear_meaning(.Ready, EASY)
+            let _ = p.look_for("zebra")
+            p.wait_for_meaning(1)
+            p.answer_meaning(1, close_ones(notes), s, EASY)
+            for to in [focus.kit.MenuMove.Next, .Next, .Next, .Previous, .First, .Last] {
+                let _ = p.update(.Move(to.clone()), EASY)
+                let at = p.cursor ?? 0
+                let top: f32 = 0.0
+                for row in p.rows[..at] { top += height_of(row, EASY) }
+                let offset = ui.engine.points(p.list.offset())
+                in_sight.push(top >= offset - 0.5 && top + height_of(p.rows[at], EASY) <= offset + p.height - strip_room(p) + 0.5)
+            }
+        }
+        assert in_sight == [true, true, true, true, true, true]
+    }
+}
+
+test "the panel says where the words go once they can, and asks nothing before the reader said yes" {
+    let settings = focus.settings.Settings {}
+    settings.search.semantic = true
+    settings.search.semantic_service = .Voyage
+    let p = Panel.new()
+    p.resize(400.0, EASY)
+    let _ = p.follow(settings, EASY)
+    let _ = p.look_for("zebra")
+    for state in [focus.semantic.State.Untrusted { service: "Voyage AI" }, .Unasked(focus.semantic.Proposal { service: "Voyage AI", reader: "", notes: 1, words: 2 }), .Declined { service: "Voyage AI" }, .Unfinished] {
+        assert p.hear_meaning(state, EASY).is_empty() && !is_sent_away(p) && strip_of(p) == .Card
+    }
+    assert p.hear_meaning(.Indexing { done: 1, total: 9 }, EASY) == [.AskMeaning] && is_sent_away(p)
+    assert p.hear_meaning(.Waiting { service: "Voyage AI", seconds: 3, done: 1, total: 9 }, EASY).is_empty() && is_sent_away(p)
+    assert p.update(.Remedy(.Stop), EASY) == [.Remedy(.Stop)]
+    assert p.hear_meaning(.Declined { service: "Voyage AI" }, EASY).is_empty() && p.meaning.asked == "" && !is_sent_away(p)
+    settings.search.semantic_service = .Here
+    let _ = p.follow(settings, EASY)
+    let _ = p.hear_meaning(.Ready, EASY)
+    assert !is_sent_away(p)
+}
+
+test "a passage has two lines, cut between words, and says when it has more" {
+    assert lines_of("It has stripes and lives in the grass", 100.0) == ["It has stripes", "and lives in…"]
+    assert lines_of("short", 100.0) == ["short"] && lines_of("", 100.0).is_empty()
+    assert lines_of("语义搜索语义搜索", 52.0) == ["语义搜索", "语义搜索"]
+    assert lines_of("语义搜索语义搜索语", 52.0) == ["语义搜索", "语义搜…"]
+    assert lines_of("语义搜索语义搜索语", 64.0) == ["语义搜索", "语义搜索…"]
+    verify.property(verify.TrialOptions { trials: 300 }) { tape =>
+        let text = std.text.join([["é", "a", "word", "语", " ", "WIDE"][tape.pick(6)].clone() for _ in 0..tape.pick(40)], "")
+        let room = 30.0 + tape.pick(120).to_f32()
+        let lines = lines_of(text, room)
+        lines.len() <= PASSAGE_LINES && !lines.any({ line => line == "" || width_of_text(line) > room })
+    }
+}
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode
+    priv width: f32
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(d.width), h: .Fixed(480.0) }) { mut v => panel(mut v, t, d.m, "search", d.p, EASY) }
+    }
+}
+
+priv fn faults(d: Desk) -> Vec<str> {
+    let w = ui.Scene.open<Msg>(1024, 700.0, 500.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(if d.mode == .Light { .Light } else { .Dark })
+    let _ = w.step_with(d, mut shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if w.wants_frame_now() { let _ = w.step_with(d, mut shell, ui.OutlineText {}, desk_draw) } }
+    let found = ui.lint_layout(w, ui.LayoutLintConfig {})
+    ui.lint_contrast(w, ui.ContrastConfig { theme: if d.mode == .Light { .Light } else { .Dark } }, mut found)
+    ["${finding.rule.slug()} '${text_at(w, finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found if !(is_of_a_note(text_at(w, finding.node.to_u64())) && finding.detail.starts_with("single-line")) && !(finding.rect.h == focus.kit.Type.UiSm.line() && finding.detail.contains("degenerate zero-size"))]
+}
+
+priv fn text_at(w: ui.Scene<Msg>, node: u64) -> str {
+    let d = w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn is_of_a_note(text: str) -> bool { ["red", "blue", "word", "rather long", "stripes", "lions", "herds"].any { word => text.contains(word) } }
+
+test "each state is laid out in every language, in a narrow panel too, and can be read in both themes" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let model = "nomic-embed-text"
+        let service = "vectors.a-rather-long-name.example.org"
+        let states: Vec<focus.semantic.State> = [
+            .Off, .AiOff, .NotLocal { address: "https://embeddings.example.org/some/long/path/v1" }, .Loading, .Indexing { done: 1200, total: 10000 }, .Ready
+            .Fetching { done: 0, total: 0 }, .Fetching { done: 120 << 20, total: 274 << 20 }, .Failed(.Unreachable { address: "http://127.0.0.1:11434/v1", model: model.clone() })
+            .Failed(.NoModel { model: model.clone() }), .Failed(.NotFetched { model, why: "pull model manifest: file does not exist" }), .Failed(.Refused { why: "word ".repeat(60) }), .Failed(.Unreadable { why: "x".repeat(300) })
+            .NotSealed { address: "http://embeddings.example.org/some/long/path/v1" }, .Unfinished, .Untrusted { service: service.clone() }, .Unasked(focus.semantic.Proposal { service: service.clone(), reader: "", notes: 1200, words: 340_000 })
+            .Declined { service: service.clone() }, .Waiting { service: service.clone(), seconds: 90, done: 1200, total: 10000 }, .Spent { service: service.clone(), done: 1200, total: 10000 }
+            .Failed(.Offline { service: service.clone() }), .Failed(.NoKey { service: service.clone() }), .Failed(.KeyRefused { service: service.clone(), why: "word ".repeat(60) })
+            .Failed(.NoCredit { service: service.clone(), why: "" }), .Failed(.Busy { service: service.clone() }), .Failed(.SpentToday { service: service.clone() })
+            .Failed(.UnknownModel { service, model: "openai/text-embedding-3-small" }), .Failed(.SecretsUnread { why: "word ".repeat(60) })
+        ]
+        let panels: Vec<Panel> = []
+        with_vault { s, notes =>
+            for state in states {
+                for asked in ["", "zebra"] {
+                    let p = Panel.new()
+                    p.resize(480.0, EASY)
+                    if !(state is .Off | .AiOff | .NotLocal { .. } | .Fetching { .. } | .Failed(.Unreachable { .. } | .NoModel { .. } | .NotFetched { .. })) { p.meaning.service = "vectors.a-rather-long-name.example.org" }
+                    let _ = p.hear_meaning(state, EASY)
+                    if p.look_for(asked).any({ wish => wish == .AskMeaning }) {
+                        p.wait_for_meaning(1)
+                        p.answer_meaning(1, close_ones(notes), s, EASY)
+                    }
+                    panels.push(p)
+                }
+            }
+            for total in [2u64, 12000] {
+                let p = Panel.new()
+                p.resize(480.0, EASY)
+                let _ = p.look_for("zebra")
+                p.wait_for(1)
+                p.answer(1, focus.search.Results { total_files: total, total_matches: 3_000_000, extent: .Partial, ..results(notes, [line(0, "zebra", 0, 5)]) }, s, EASY)
+                panels.push(p)
+            }
+        }
+        let wrong: Vec<str> = []
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            let texts = focus.i18n.Messages.load(.None)?.messages
+            texts.set_language(code)?
+            for width in [240.0f32, 420.0] {
+                for p in panels {
+                    let drawn = p.clone()
+                    drawn.widen(width)
+                    let d = Desk { p: drawn, m: texts.clone(), mode: if width > 400.0 { .Dark } else { .Light }, width }
+                    for fault in move faults(d) { wrong.push("$code $width '${p.query.source}' ${p.meaning.state}: $fault") }
+                }
+            }
+        }
+        let first = [fault.clone() for fault in wrong[..std.num.min(wrong.len(), 12)]]
+        assert "${wrong.len()} ${std.text.join(first, "\n")}" == "0 "
+    }
+}
+
+test "a note that is far from the best one is no answer, and the first row is a note" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let told = ""
+        let opened: Vec<Wish> = []
+        let wanted: Vec<Wish> = []
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(400.0, EASY)
+            let _ = p.hear_meaning(.Ready, EASY)
+            let _ = p.look_for("zebra")
+            p.wait_for_meaning(1)
+            let found = close_ones(notes)
+            found[1].score = 0.2
+            p.answer_meaning(1, found, s, EASY)
+            told = told_rows(p)
+            opened = p.update(.Open(.Here), EASY)
+            wanted = [.Open(focus.view.Opening { note: notes[0], line: .Some(4), place: .Here })]
+            let _ = p.update(.Move(.Next), EASY)
+            if p.cursor is .Some(at) { told.push(", row $at") }
+        }
+        assert told == "meaning, near One, row 1"
+        assert opened == wanted
+    }
+}
+
+priv fn first_row(p: Panel, m: focus.i18n.Messages, folder: str, width: f32) -> (Option<ui.Rect>, Option<ui.Rect>) {
+    let d = Desk { p: p.clone(), m: m.clone(), mode: .Dark, width }
+    d.p.found[0].folder = folder.clone()
+    d.p.widen(width)
+    let w = scene_of(d)
+    let row = ui.key("root").child("side").child("search").child("rows").index(0)
+    (w.rect_of(row.child("title").child("from-0")), w.rect_of(row.child("folder")))
+}
+
+priv fn scene_of(d: Desk) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, 700.0, 500.0)
+    let shell = ui.Window.headless(.Dark)
+    for _ in 0..3 {
+        w.invalidate()
+        let _ = w.step_with(d, mut shell, ui.OutlineText {}, desk_draw)
+    }
+    w
+}
+
+test "the folder of a note takes nothing from its name" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let p = Panel.new()
+        p.resize(480.0, EASY)
+        let _ = p.look_for("zebra")
+        p.wait_for(1)
+        with_vault { s, notes => p.answer(1, results(notes, [line(0, "zebra", 0, 5)]), s, EASY) }
+        let told: Vec<str> = []
+        for (title, width) in [("One", 280.0f32), ("Minutes of the meeting", 280.0), ("Minutes of the meeting about the orchard", 280.0), ("Minutes of the meeting about the orchard", 480.0)] {
+            p.found[0].title = title.clone()
+            let (alone, _) = first_row(p, m, "", width)
+            let (name, folder) = first_row(p, m, "Clients/2026/Orchard/Minutes", width)
+            assert name is .Some(_) && name == alone
+            told.push(if folder is .Some(_) { "folder" } else { "none" })
+        }
+        assert std.text.join(told, " ") == "folder folder none folder"
+    }
+}
+
+test "what to try when nothing is found is about the switches that are on" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        for (is_exact, is_whole) in [(false, false), (true, false), (false, true)] {
+            let p = Panel.new()
+            p.resize(480.0, EASY)
+            p.how.exact.case = is_exact
+            p.how.whole_word = is_whole
+            let _ = p.look_for("zebra")
+            p.wait_for(1)
+            with_vault { s, _ => p.answer(1, results([], []), s, EASY) }
+            let w = scene_of(Desk { p, m: m.clone(), mode: .Dark, width: 280.0 })
+            let hint = ui.key("root").child("side").child("search").child("nothing").child("hint")
+            assert (w.rect_of(hint) is .Some(_)) == (is_exact || is_whole)
+        }
+    }
+}

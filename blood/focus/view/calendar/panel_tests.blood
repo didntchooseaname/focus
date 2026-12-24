@@ -1,0 +1,320 @@
+namespace focus.view.calendar
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv width: f32 = 300.0
+    priv density: focus.kit.Density = .Comfortable
+    priv opened: Vec<str> = []
+    priv made: Vec<str> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+priv fn made() -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/Journal/Sub")?
+    let notes: [(str, str); 6] = [
+        ("Journal/2026-12-01.md", "# Monday\n")
+        ("Journal/2026-12-17.md", "- [ ] call\n- [x] done\n- [ ] write\n")
+        ("Journal/17 December 2026.md", "of another pattern\n")
+        ("2026-12-02.md", "out of the folder\n")
+        ("Journal/Sub/2026-12-03.md", "below the folder\n")
+        ("Journal/2027-01-02.md", "- [x] finished\n")
+    ]
+    for (path, text) in notes { std.sys.Fs.write("/v/$path", std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open("/v", focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn desk(code: str, vault: focus.core.Vault) -> Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(focus.daily.Days.new("Journal/", ""), .Mon, on(2026, 12, 23)?), m }
+    look(mut d, vault)
+    d
+}
+
+priv fn look(mut d: Desk, vault: focus.core.Vault) {
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => d.p.look(s) }
+}
+
+priv fn Desk.grant(mut d: Desk, move wishes: Vec<Wish>) {
+    for wish in move wishes {
+        match move wish {
+            .Open(opening) => d.opened.push("${opening.place}")
+            .Make { date, path, place } => d.made.push("${iso(date)} $path $place")
+            .Attend(spot) => d.attend = .Some(spot)
+        }
+    }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) { d.grant(d.p.update(move msg, d.m)) }
+
+priv fn Desk.press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) { d.hear(.Input(input_of(.Key { key, repeat: false }, mods))) }
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+
+priv fn input_of(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 210.0, h: 180.0 }, mods, time_ns: 0 }
+}
+
+priv fn seen(d: Desk) -> str {
+    let words: Vec<str> = []
+    for i in 0..SHOWN {
+        let date = day_at(d.p, i)
+        if note_on(d.p, date) is .Some(day) { words.push("${iso(date)}:${day.open}") }
+    }
+    std.text.join(words, " ")
+}
+
+test "the days that have a note are found by its folder and its name, with what is to do in it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("en", vault)?
+        assert seen(d) == "2026-12-01:0 2026-12-17:2 2027-01-02:0"
+        assert !d.p.is_stale()
+        d.p.arrange(focus.daily.Days.new("Journal", "D MMMM YYYY"), .Mon)
+        assert d.p.is_stale()
+        assert seen(d) == ""
+        look(mut d, vault)
+        assert seen(d) == "2026-12-17:0"
+        d.p.arrange(focus.daily.Days.new("", ""), .Sun)
+        look(mut d, vault)
+        assert seen(d) == "2026-12-02:0"
+        d.p.arrange(focus.daily.Days.new("", ""), .Sun)
+        assert !d.p.is_stale()
+    }
+}
+
+test "keys lead to every day" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("fr", vault)?
+        let ways: [(ui.KeyIn, ui.Mods); 11] = [
+            (.Left, PLAIN), (.Right, PLAIN), (.Up, PLAIN), (.Down, PLAIN), (.Home, PLAIN), (.End, PLAIN)
+            (.PageDown, PLAIN), (.PageUp, PLAIN), (.PageDown, SHIFT), (.PageUp, SHIFT), (.Home, CTRL)
+        ]
+        let there: Vec<str> = []
+        for (key, mods) in ways { d.press(key, mods); there.push(iso(d.p.cursor)[5..].clone()) }
+        assert there == ["12-22", "12-23", "12-16", "12-23", "12-21", "12-27", "01-27", "12-27", "12-27", "12-27", "12-23"]
+        assert d.p.cursor.year == 2026
+    }
+}
+
+test "another month asks for its notes, and the days of the month before are not lost on the way" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press(.Up, PLAIN)
+        assert !d.p.is_stale()
+        d.hear(.Go(.Months(1)))
+        assert d.p.is_stale()
+        assert d.attend == .Some(.Days)
+        assert seen(d) == "2027-01-02:0"
+        look(mut d, vault)
+        assert seen(d) == "2027-01-02:0"
+        d.hear(.Press(0))
+        assert iso(d.p.cursor) == "2026-12-28"
+        assert d.p.is_stale()
+        d.hear(.Today)
+        assert iso(d.p.cursor) == "2026-12-23"
+    }
+}
+
+test "a click shows the note of a day, and makes none" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.hear(.Press(17))
+        assert iso(d.p.cursor) == "2026-12-17"
+        assert d.opened == ["Place.Here"]
+        d.hear(.Press(18))
+        assert iso(d.p.cursor) == "2026-12-18"
+        assert d.opened.len() == 1
+        assert d.made.is_empty()
+        d.hear(.Input(input_of(.Down { button: .Left, clicks: 2 }, PLAIN)))
+        d.press(.Enter, CTRL)
+        d.hear(.Make)
+        let path = "2026-12-18 Journal/2026-12-18.md"
+        assert d.made == ["$path Place.Here", "$path Place.NewTab", "$path Place.Here"]
+        let presses: [(ui.Button, ui.Mods, f32); 3] = [(.Middle, PLAIN, 100.0), (.Left, CTRL, 100.0), (.Middle, PLAIN, 130.0)]
+        for (button, mods, x) in presses {
+            d.hear(.Input(ui.InputEvent { x, y: 75.0, ..input_of(.Down { button, clicks: 1 }, mods) }))
+        }
+        assert d.opened == ["Place.Here", "Place.NewTab", "Place.NewTab"]
+        assert d.made.len() == 3
+        assert iso(d.p.cursor) == "2026-12-18"
+    }
+}
+
+test "the day under the pointer is one of those that show, wherever the pointer is" {
+    let places: [(f32, f32, u64); 5] = [(0.0, 0.0, 0), (209.0, 0.0, 6), (0.0, 179.0, 35), (210.0, 180.0, 41), (-5.0, 900.0, 35)]
+    for (x, y, wanted) in places {
+        let event = ui.InputEvent { x, y, ..input_of(.Down { button: .Middle, clicks: 1 }, PLAIN) }
+        assert cell_under(event, .Ltr) == wanted
+        assert cell_under(event, .Rtl) == wanted / 7 * 7 + 6 - wanted % 7
+    }
+    assert part_of(5.0, 0.0, 7) == 0
+}
+
+test "at midnight the reader who is on the day goes with it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.p.be_on(on(2026, 12, 24)?)
+        assert iso(d.p.cursor) == "2026-12-24"
+        d.press(.Left, PLAIN)
+        d.p.be_on(on(2026, 12, 25)?)
+        assert iso(d.p.cursor) == "2026-12-23"
+    }
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(d.width), h: .Fill }) { mut v => panel(mut v, t, d.m, "side", d.p, d.density) }
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("left").child("side") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window, a click goes to the day under it and the keys go on from there, in the direction of the language" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let columns: [(str, f32, ui.KeyIn); 2] = [("en", 4.0, .Right), ("ar", 2.0, .Left)]
+        for (code, column, next) in columns {
+            let d = desk(code, vault)?
+            let stage = staged(d)
+            let x = focus.kit.S2 + (d.width - focus.kit.S2 * 2.0) / 7.0 * (column + 0.5)
+            let top = focus.kit.SIDEBAR_HEADER + focus.kit.Type.UiXs.line() + focus.kit.S1
+            let y = top + (d.density.row() + ROOM) * 2.5
+            for input in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { stage.send(mut d, input) }
+            assert iso(d.p.cursor) == "2026-12-18"
+            assert d.made.is_empty()
+            for key in [next, .Down, .Enter] { stage.send(mut d, .Key { key }) }
+            assert d.made == ["2026-12-26 Journal/2026-12-26.md Place.Here"]
+        }
+    }
+}
+
+test "Tab gets past the days in one step, and the arrows reach each of them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let d = desk("en", vault)?
+        d.press(.Home, PLAIN)
+        let stage = staged(d)
+        let head = side().child("head")
+        let foot = side().child("foot")
+        let stops = [head.child("previous"), head.child("next"), Spot.Days.id(side()), foot.child("day").child("today"), foot.child("make")]
+        let met: Vec<u64> = []
+        for _ in 0..stops.len() {
+            stage.send(mut d, .Key { key: .Tab })
+            met.push(stops.find_index({ stop => stop == stage.w.eph.focus }) ?? 99)
+        }
+        assert met == [0, 1, 2, 3, 4]
+        stage.send(mut d, .Focus { id: Spot.Days.id(side()) })
+        let days: Set<i64> = Set.new()
+        for _ in 0..SHOWN { stage.send(mut d, .Key { key: .Right }); let _ = days.insert(number_of_day(d.p.cursor)) }
+        assert days.len() == SHOWN
+        assert stage.w.eph.focus == Spot.Days.id(side())
+    }
+}
+
+priv fn Desk.go_to(mut d: Desk, step: u64) {
+    match step {
+        0 => ()
+        1 => d.hear(.Press(17))
+        2 => d.hear(.Go(.Months(-3)))
+        _ => d.p.vault_changed()
+    }
+}
+
+test "it is laid out in every language, in a narrow panel too" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        let rooms: [(f32, focus.kit.Density); 2] = [(200.0, .Compact), (300.0, .Comfortable)]
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for (width, density) in rooms {
+                let d = desk(code, vault)?
+                d.width = width
+                d.density = density
+                let stage = staged(d)
+                for step in 0..4 {
+                    d.go_to(step)
+                    stage.draw(d)
+                    let found = ["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})]
+                    assert found == []
+                }
+            }
+        }
+    }
+}
+
+test "what can be read has enough contrast in both themes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let vault = made()?
+        defer vault.release()
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let d = desk("en", vault)?
+            d.mode = mode
+            let stage = staged(d)
+            for step in 0..4 {
+                d.go_to(step)
+                stage.draw(d)
+                let found: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                assert ["$mode $step '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+            }
+        }
+    }
+}

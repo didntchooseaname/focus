@@ -1,0 +1,294 @@
+namespace focus.view.props
+
+pub enum Msg {
+    Input { at: Spot, event: ui.InputEvent, dir: ui.Dir }
+    Press(Spot)
+    Item { row: u64, item: u64 }
+    Cross { row: u64, item: u64 }
+    Follow { target: str, beside: bool }
+    Write(ui.FieldChange)
+    Come { to: Spot, at: ui.Rect }
+    Leave(Spot)
+    Stroke(Stroke)
+    Take(u64)
+    TakeLink(u64)
+    Day(std.time.Date)
+    Month(focus.view.calendar.Step)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stroke {
+    Done
+    Back
+    Previous
+    Next
+    PageUp
+    PageDown
+    ItemBefore
+    ItemAfter
+}
+
+pub fn Panel.update(mut p: Panel, mut page: focus.page.Page, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    read(mut p, page)
+    let wishes = act(mut p, mut page, msg, m)
+    if wishes.contains(.Attend(.Page)) { page.enter() }
+    wishes
+}
+
+priv fn act(mut p: Panel, mut page: focus.page.Page, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Input { at, event, dir } => take_input(mut p, mut page, at, focus.kit.along(event, dir), m)
+        .Press(at) => press(mut p, mut page, at, ui.Rect.zero(), m)
+        .Item { row, item } => {
+            let wishes = finish(mut p, mut page, m)
+            wishes.append_move(begin_item(mut p, mut page, row, item, .Item, m))
+            wishes
+        }
+        .Cross { row, item } => {
+            let wishes = finish(mut p, mut page, m)
+            wishes.append_move(drop_item(mut p, mut page, row, item, m))
+            wishes
+        }
+        .Follow { target, beside } => [.Follow { target, beside }]
+        .Write(change) => type_in(mut p, mut page, change, m)
+        .Come { to, at } => {
+            if to is .Write(slot) { place_field(mut p, slot, at) }
+            show(p, mut page, to)
+            []
+        }
+        .Leave(from) => if p.edit is .Some(edit) && edit.has_come && from == .Write(edit.slot) { finish(mut p, mut page, m) } else { [] }
+        .Stroke(stroke) => take_stroke(mut p, mut page, stroke, m)
+        .Take(at) => take_choice(mut p, mut page, at, m)
+        .TakeLink(at) => take_link(mut p, .Some(at))
+        .Day(date) => {
+            put_day(mut p, mut page, date, m)
+            let .Some(edit) = p.edit else { return [] }
+            let .Value(row) = edit.slot else { return [] }
+            if edit.kind == .Datetime { return stay(mut p) }
+            let wishes = finish(mut p, mut page, m)
+            wishes.push(.Attend(.At { row, column: .Value }))
+            wishes
+        }
+        .Month(step) => {
+            turn_days(mut p, mut page, step, m)
+            stay(mut p)
+        }
+        .Steer(to) => {
+            steer(mut p, m, to)
+            []
+        }
+        .Pick(line) => pick(mut p, mut page, m, line)
+        .CloseMenu => {
+            let .Some(open) = std.mem.take(mut p.menu) else { return [] }
+            [.Attend(.At { row: open.row, column: .Sign })]
+        }
+    }
+}
+
+pub fn Panel.add(mut p: Panel, mut page: focus.page.Page, m: focus.i18n.Messages) -> Vec<Wish> {
+    if page.mode() != .Write { return [] }
+    read(mut p, page)
+    let wishes = finish(mut p, mut page, m)
+    if focus.core.noted_properties(p.head) is .None && p.head != "" {
+        wishes.push(.Say(m.text(.ReadingPropOdd).to_owned()))
+        return wishes
+    }
+    p.state = if p.head == "" { .Empty } else { .Rows }
+    page.show_above(0.0, height_of(p))
+    wishes.append_move(open(mut p, Editing { slot: .New, head: p.head.clone() }, m))
+    wishes
+}
+
+priv fn is_ours(p: Panel, event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Down { button: .Left | .Right, .. } => true
+        .Move | .Up { .. } | .Cancel => p.carry is .Some(_)
+        .Text { .. } => true
+        .Key { key, .. } => is_our_key(key, event.mods)
+        _ => false
+    }
+}
+
+priv fn is_our_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Up | .Down => mods == ui.Mods {} || mods == ui.Mods { opt: true }
+        .Left | .Right | .Home | .End | .Space | .Delete | .Backspace | .Escape | .F { n: 2 } => mods == ui.Mods {}
+        .Enter => mods == ui.Mods {} || mods == ui.Mods { cmd: true }
+        .F { n: 10 } => mods == ui.Mods { shift: true }
+        .Char { ch: 'z' | 'y' } => mods == ui.Mods { cmd: true }
+        .Char { ch: 'Z' } => mods == ui.Mods { cmd: true, shift: true }
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, mut page: focus.page.Page, at: Spot, event: ui.InputEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    match event.kind {
+        .Down { button: .Right, .. } => if at is .At { row, .. } { hang(mut p, row, focus.kit.point_of(event)) } else { [] }
+        .Down { .. } => {
+            if at is .At { row, column: .Sign } && p.access == .Enabled {
+                let wishes = finish(mut p, mut page, m)
+                p.carry = .Some(Carry { row, start: event.rect.y - top_of_row(p, row) })
+                return wishes
+            }
+            press(mut p, mut page, at, event.rect, m)
+        }
+        .Move => {
+            carry_to(mut p, event.rect.y + event.y)
+            []
+        }
+        .Up { .. } => let_go(mut p, mut page, event.rect, m)
+        .Cancel => {
+            p.carry = .None
+            []
+        }
+        .Text { text } => type_at(mut p, mut page, at, text, m)
+        .Key { key, .. } => key_at(mut p, mut page, at, key, event, m)
+        _ => []
+    }
+}
+
+priv fn carry_to(mut p: Panel, y: f32) {
+    let .Some(carry) = p.carry else { return }
+    let there = y - carry.start
+    let to: u64 = 0
+    while to + 1 < p.rows.len() && top_of_row(p, to + 1) <= there { to += 1 }
+    p.carry = .Some(Carry { row: carry.row, start: carry.start, to: if to != carry.row || carry.to is .Some(_) { .Some(to) } else { .None } })
+}
+
+priv fn let_go(mut p: Panel, mut page: focus.page.Page, from: ui.Rect, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(carry) = std.mem.take(mut p.carry) else { return [] }
+    let .Some(to) = carry.to else { return hang(mut p, carry.row, from) }
+    move_row(mut p, mut page, carry.row, to, .Sign, m)
+}
+
+priv fn press(mut p: Panel, mut page: focus.page.Page, at: Spot, from: ui.Rect, m: focus.i18n.Messages) -> Vec<Wish> {
+    let wishes = finish(mut p, mut page, m)
+    wishes.append_move(match at {
+        .At { row, column: .Sign } => hang(mut p, row, from)
+        .At { row, column: .Name } => begin_name(mut p, mut page, row, m)
+        .At { row, column: .Value } => begin_value(mut p, mut page, row, .None, m)
+        .Add => p.add(mut page, m)
+        .Write(_) | .Page => []
+    })
+    wishes
+}
+
+priv fn type_at(mut p: Panel, mut page: focus.page.Page, at: Spot, text: str, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .At { row, column: .Value } = at else { return [] }
+    if row >= p.rows.len() || written_kind(p.rows[row]) == .Checkbox { return [] }
+    begin_value(mut p, mut page, row, .Some(text.clone()), m)
+}
+
+priv fn key_at(mut p: Panel, mut page: focus.page.Page, at: Spot, key: ui.KeyIn, event: ui.InputEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    if key is .Escape { return [.Attend(.Page)] }
+    if key is .Char { ch } {
+        if ch == 'z' { page.undo() } else { page.redo() }
+        return after_undo(mut p, page, at)
+    }
+    let .At { row, column } = at else {
+        return match key {
+            .Up => [.Attend(if p.rows.is_empty() { .Page } else { .At { row: p.rows.len() - 1, column: .Value } })]
+            .Down => [.Attend(.Page)]
+            .Enter | .Space => press(mut p, mut page, at, event.rect, m)
+            _ => []
+        }
+    }
+    if row >= p.rows.len() { return [.Attend(.Page)] }
+    match key {
+        .Up if event.mods.opt => return if row > 0 { move_row(mut p, mut page, row, row - 1, column, m) } else { [] }
+        .Down if event.mods.opt => return move_row(mut p, mut page, row, row + 1, column, m)
+        .Up => return if row > 0 { [.Attend(.At { row: row - 1, column })] } else { [] }
+        .Down => return [.Attend(below(p, row, column))]
+        .Left => return if column == .Value { [.Attend(.At { row, column: .Name })] } else { [.Attend(.At { row, column: .Sign })] }
+        .Right => return if column == .Sign { [.Attend(.At { row, column: .Name })] } else { [.Attend(.At { row, column: .Value })] }
+        .Home => return [.Attend(.At { row: 0, column })]
+        .End => return [.Attend(.At { row: p.rows.len() - 1, column })]
+        .F { n: 10 } => return hang(mut p, row, event.rect)
+        .F { .. } => return press(mut p, mut page, .At { row, column: if column == .Sign { .Name } else { column } }, event.rect, m)
+        .Enter if event.mods.cmd => return follow(p, row)
+        .Enter | .Space => return press(mut p, mut page, at, event.rect, m)
+        .Delete | .Backspace => return if column == .Value { empty_row(mut p, mut page, row, m) } else { remove_row(mut p, mut page, row, m) }
+        _ => []
+    }
+}
+
+priv fn below(p: Panel, row: u64, column: Column) -> Spot {
+    if row + 1 < p.rows.len() { .At { row: row + 1, column } } else if p.access == .Enabled { .Add } else { .Page }
+}
+
+priv fn after_undo(mut p: Panel, page: focus.page.Page, at: Spot) -> Vec<Wish> {
+    read(mut p, page)
+    let .At { row, column } = at else { return [] }
+    if row < p.rows.len() { [] } else if p.rows.is_empty() { [.Attend(.Page)] } else { [.Attend(.At { row: p.rows.len() - 1, column })] }
+}
+
+priv fn follow(p: Panel, row: u64) -> Vec<Wish> {
+    match p.rows[row].shows {
+        .Words { goal: .Some(target), .. } => [.Follow { target: target.clone(), beside: true }]
+        .Chips(chips) => {
+            for chip in chips { if chip.goal is .Some(target) { return [.Follow { target: target.clone(), beside: true }] } }
+            []
+        }
+        _ => []
+    }
+}
+
+priv fn put(mut p: Panel, mut page: focus.page.Page, move edits: Vec<focus.core.Edit>, tie: focus.page.Tie) {
+    let head = focus.core.head_of(page.text()).to_owned()
+    page.put_head(head.len(), focus.core.with_edits(head, move edits), tie)
+    read(mut p, page)
+}
+
+priv fn odd(m: focus.i18n.Messages) -> Vec<Wish> { [.Say(m.text(.ReadingPropOdd).to_owned())] }
+
+priv fn set_row(mut p: Panel, mut page: focus.page.Page, row: u64, move value: Option<focus.core.PropValue>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled { return [] }
+    match (try focus.core.property_edits(p.head, p.rows[row].prop.name, value)) {
+        .Ok(edits) => {
+            put(mut p, mut page, edits, .Apart)
+            []
+        }
+        .Err(_) => odd(m)
+    }
+}
+
+priv fn empty_row(mut p: Panel, mut page: focus.page.Page, row: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.rows[row].prop.form == .Odd { return odd(m) }
+    set_row(mut p, mut page, row, .Some(.Null), m)
+}
+
+priv fn remove_row(mut p: Panel, mut page: focus.page.Page, row: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled { return [] }
+    let wishes = set_row(mut p, mut page, row, .None, m)
+    wishes.push(.Attend(if p.rows.is_empty() { .Page } else { .At { row: std.num.min(row, p.rows.len() - 1), column: .Name } }))
+    wishes
+}
+
+priv fn move_row(mut p: Panel, mut page: focus.page.Page, row: u64, to: u64, column: Column, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.access == .Disabled || to >= p.rows.len() || to == row { return [] }
+    let .Ok(edits) = (try focus.core.moving_edits(p.head, p.rows[row].prop.name, to)) else { return odd(m) }
+    put(mut p, mut page, edits, .Apart)
+    [.Attend(.At { row: to, column })]
+}
+
+priv fn drop_item(mut p: Panel, mut page: focus.page.Page, row: u64, item: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    if row >= p.rows.len() { return [] }
+    let items = items_at(p, row)
+    if item >= items.len() { return [] }
+    let left = [items[i].clone() for i in 0..items.len() if i != item]
+    let wishes = set_row(mut p, mut page, row, .Some(as_list(left)), m)
+    wishes.push(.Attend(.At { row, column: .Value }))
+    wishes
+}
+
+priv fn items_at(p: Panel, row: u64) -> Vec<focus.core.PropValue> { if p.rows[row].prop.value is .List(items) { items.clone() } else { [] } }
+
+priv fn as_text(mut p: Panel, mut page: focus.page.Page, row: u64) -> Vec<Wish> {
+    p.state = .Asked
+    page.lend_head(.None)
+    page.go_to(p.rows[row].prop.lines.from)
+    [.Attend(.Page)]
+}

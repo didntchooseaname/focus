@@ -1,0 +1,95 @@
+namespace focus.view.tags
+
+@derive(Eq, Show)
+priv enum Verdict {
+    Invalid
+    Same
+    Joins(str)
+    Moves
+}
+
+priv fn start_naming(mut p: Panel) -> Vec<Wish> {
+    let .Some(tag) = tag_here(p) else { return [] }
+    let row = p.list.cursor() ?? 0
+    let field = ui.TextField {}
+    field.set(tag)
+    field.select(tag.len() - leaf(tag).len(), tag.len())
+    p.naming = .Some(Naming { tag: tag.clone(), field })
+    [ask_notes(tag), .Attend(.Name(row))]
+}
+
+priv fn tag_of(p: Panel, key: str) -> Option<Tag> {
+    for tag in p.tags { if tag.key == key { return .Some(tag.clone()) } }
+    .None
+}
+
+priv fn verdict(p: Panel, naming: Naming) -> Verdict {
+    let to = bare(naming.field.value)
+    if to == naming.tag { return .Same }
+    if !focus.core.is_tag(to) { return .Invalid }
+    let (key, from) = (key_of(to), key_of(naming.tag))
+    if key == from { return .Moves }
+    if tag_of(p, key) is .Some(tag) { .Joins(tag.name.clone()) } else { .Moves }
+}
+
+priv fn naming_words(p: Panel, m: focus.i18n.Messages) -> str {
+    let .Some(naming) = p.naming else { return "" }
+    match verdict(p, naming) {
+        .Invalid => m.text(.UiTagRenameInvalid).to_owned()
+        .Joins(tag) => m.format(.UiTagRenameExisting { tag })
+        .Same | .Moves => {
+            let notes = if !naming.touched.notes.is_empty() { naming.touched.changed } else if tag_of(p, key_of(naming.tag)) is .Some(tag) { tag.notes } else { 0 }
+            m.format(.VaultTagsRenameHint { notes: notes.to_i64() })
+        }
+    }
+}
+
+priv fn end_naming(mut p: Panel, answer: Answer) -> Vec<Wish> {
+    let .Some(naming) = std.mem.take(mut p.naming) else { return [] }
+    if answer == .No { return [.Attend(.Rows)] }
+    let to = bare(naming.field.value)
+    match verdict(p, naming) {
+        .Same => [.Attend(.Rows)]
+        .Invalid => {
+            p.naming = .Some(naming)
+            []
+        }
+        .Joins(_) | .Moves => ask(mut p, naming.tag, to)
+    }
+}
+
+priv fn ask(mut p: Panel, from: str, to: str) -> Vec<Wish> {
+    p.asked = .Some(Renaming { from: from.clone(), to: to.clone() })
+    let (old, new) = (key_of(from), key_of(to))
+    for key in p.unfolded.items() { if key == old || key.starts_with("$old/") { let _ = p.unfolded.insert("$new${key[old.len()..]}") } }
+    if above(to) is .Some(up) { let _ = p.unfolded.insert(key_of(up)) }
+    [.Act(.RenameTag { from: from.clone(), to: to.clone() }), .Attend(.Rows)]
+}
+
+pub fn Panel.acted(mut p: Panel, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(asked) = p.asked.clone() else { return [] }
+    let wanted: focus.desk.Act = .RenameTag { from: asked.from.clone(), to: asked.to.clone() }
+    if act != wanted { return [] }
+    let Renaming { from, to } = asked
+    p.asked = .None
+    p.state = .Stale
+    let report = match outcome {
+        .Err(why) => {
+            let detail = focus.view.refusal_words(m, why)
+            return [.Say(Notice { tone: .Danger, words: m.format(.VaultTagsNotRenamed { detail }) })]
+        }
+        .Ok(.Rewritten(report)) => report
+        .Ok(_) => return []
+    }
+    let notes = report.rewritten.len()
+    if notes > 0 {
+        p.next = .Some(to.clone())
+        if !has_typed(to, p.filter.value) { p.filter.set("") }
+    }
+    let undo: Option<focus.desk.Act> = if report.undo is .Some(undo) && report.left.is_empty() { .Some(.Undo(undo.clone())) } else { .None }
+    if !report.failed.is_empty() {
+        return [.Say(Notice { tone: .Warn, words: m.format(.UiTagRenamedPartly { failed: report.failed.len().to_i64(), to, notes: m.number(notes.to_i64()), path: report.failed[0].path }), undo })]
+    }
+    if notes == 0 { return [.Say(Notice { tone: .Neutral, words: m.text(.UiTagRenameNone).to_owned() })] }
+    [.Say(Notice { tone: .Ok, words: m.format(.UiTagRenamed { notes: notes.to_i64(), from, to }), undo })]
+}

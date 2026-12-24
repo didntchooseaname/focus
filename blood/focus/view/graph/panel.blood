@@ -1,0 +1,415 @@
+namespace focus.view.graph
+
+pub struct Panel {
+    priv chart: focus.arrange.Chart
+    priv sight: focus.graph.Extra = .Hidden
+    priv options: focus.settings.Graph = focus.settings.Graph {}
+    priv files: focus.graph.Extra = .Hidden
+    priv motion: Motion = .Full
+    priv note: Option<focus.core.NoteId> = .None
+    priv steps: u8 = 1
+    priv hidden: Vec<str> = []
+    priv drawing: Option<focus.arrange.Drawing> = .None
+    priv labels: Vec<Label> = []
+    priv counts: Counts = Counts {}
+    priv spots: Vec<focus.graph.Point> = []
+    priv aims: Vec<focus.graph.Point> = []
+    priv series: Vec<Option<str>> = no_series()
+    priv size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv camera: Camera = Camera {}
+    priv goal: Camera = Camera {}
+    priv framing: Framing = .Whole
+    priv whole: f32 = 1.0
+    priv hover: Option<u32> = .None
+    priv chosen: Option<u32> = .None
+    priv group: Option<u32> = .None
+    priv light: Light = .All
+    priv fade: f32 = 0.0
+    priv hand: Hand = .Free
+    priv find: Find = Find {}
+    priv film: Film = .No
+    priv speed: Speed = .One
+    priv open: Open = .Nothing
+    priv clock: Clock = Clock {}
+    priv picture: Picture = Picture {}
+    priv touched: Touched = .Yes
+    priv mode: Option<focus.kit.Mode> = .None
+}
+
+@derive(Copy)
+priv struct Counts {
+    priv notes: i64 = 0
+    priv links: i64 = 0
+}
+
+priv fn counted(graph: focus.graph.Graph) -> Counts {
+    Counts {
+        notes: graph.nodes.count { node => node.kind.note() is .Some(_) }.to_i64()
+        links: graph.edges.count { edge => edge.kind is .Link | .Embed | .Relation }.to_i64()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Motion { Full, Reduced }
+
+@derive(Copy, Eq, Show)
+priv enum Framing {
+    Whole
+    Free
+}
+
+@derive(Copy, Eq)
+priv enum Touched { No, Yes }
+
+@derive(Copy, Eq, Show)
+priv enum Light {
+    All
+    Node(u32)
+    Group(u32)
+    Matches
+}
+
+@derive(Copy, Eq, Show)
+priv enum Hand {
+    Free
+    Ground { x: f32, y: f32, moved: Moved }
+    Node { node: u32, x: f32, y: f32, moved: Moved, press: focus.view.Place }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Moved { No, Yes }
+
+@derive(Copy)
+priv enum Open {
+    Nothing
+    Controls
+    Menu { menu: focus.kit.Menu, node: u32 }
+}
+
+@derive(Copy)
+priv struct Clock {
+    priv last: Option<u64> = .None
+    priv asked: Touched = .No
+}
+
+pub enum Msg {
+    Frame
+    Input(ui.InputEvent)
+    Find(ui.FieldChange)
+    Next(focus.kit.Step)
+    EndFind
+    Only
+    Zoom(Zoom)
+    Controls
+    Flip(Part)
+    Color(u64)
+    Force { force: Force, slide: focus.kit.Slide }
+    Steps(u64)
+    Group(u32)
+    Point(Option<u32>)
+    ShowAll
+    ShowWhole
+    Film(FilmMove)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseOver
+}
+
+@derive(Copy, Eq, Show)
+pub enum Zoom { In, Out, Whole }
+
+@derive(Copy, Eq, Show)
+pub enum Part { Tags, Files, Missing, Lonely }
+
+@derive(Copy, Eq, Show)
+pub enum Force { Repulsion, Distance, Gravity }
+
+pub enum Wish {
+    Arrange(focus.arrange.Order)
+    Again
+    Open(focus.view.Opening)
+    OpenFile(str)
+    Create(str)
+    SearchTag(str)
+    Reveal(focus.core.NoteId)
+    CopyLink(focus.core.NoteId)
+    Look { number: u64, query: str }
+    Keep(focus.settings.Graph)
+    ShowWhole
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot {
+    Graph
+    Find
+    Steps(u64)
+    Colors(u64)
+}
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    match spot {
+        .Graph => panel.child("graph")
+        .Find => panel.child("over").child("top").child("search").child("find").child("box").child("field")
+        .Steps(at) => focus.kit.choice_id(panel.child("over").child("foot").child("steps"), at)
+        .Colors(at) => focus.kit.choice_id(panel.child("controls").child("card").child("colors"), at)
+    }
+}
+
+pub fn Panel.new(chart: focus.arrange.Chart) -> Panel { Panel { chart } }
+
+pub fn Panel.is_shown(p: Panel) -> bool { p.sight == .Shown }
+
+pub fn Panel.chosen_note(p: Panel) -> Option<focus.core.NoteId> {
+    match (p.drawing?.graph.nodes[p.chosen?.to_u64()].kind) {
+        .Note(note) | .Canvas(note) => .Some(note)
+        .Tag(_) | .Missing(_) | .File(_) => .None
+    }
+}
+
+pub fn Panel.show(mut p: Panel) -> Vec<Wish> {
+    if p.sight == .Shown { return [] }
+    p.sight = .Shown
+    p.touched = .Yes
+    wanted(p)
+}
+
+pub fn Panel.hide(mut p: Panel) -> Vec<Wish> {
+    if p.sight == .Hidden { return [] }
+    p.sight = .Hidden
+    p.hover = .None
+    p.hand = .Free
+    p.open = .Nothing
+    p.film = .No
+    p.clock = Clock {}
+    [.Arrange(.Hide)]
+}
+
+pub fn Panel.configure(mut p: Panel, options: focus.settings.Graph, files: focus.graph.Extra, motion: Motion) -> Vec<Wish> {
+    let is_same = p.options == options && p.files == files
+    if p.options.colors != options.colors { forget_groups(mut p) }
+    p.options = options
+    p.files = files
+    p.motion = motion
+    p.touched = .Yes
+    if is_same || p.sight == .Hidden { [] } else { wanted(p) }
+}
+
+pub fn Panel.set_note(mut p: Panel, note: Option<focus.core.NoteId>) -> Vec<Wish> {
+    if p.note == note { return [] }
+    p.note = note
+    p.touched = .Yes
+    if p.chart == .Whole || p.sight == .Hidden { return [] }
+    p.framing = .Whole
+    p.chosen = .None
+    if note is .None { p.drawing = .None }
+    wanted(p)
+}
+
+priv fn wanted(p: Panel) -> Vec<Wish> {
+    if p.chart == .Near && p.note is .None { return [.Arrange(.Hide)] }
+    let has = if p.drawing is .Some(drawing) { drawing.number } else { 0 }
+    [.Arrange(.Show(focus.arrange.Wanted { scope: scope_of(p), forces: forces_of(p.options), has }))]
+}
+
+priv fn scope_of(p: Panel) -> focus.graph.Scope {
+    let around: Option<focus.graph.Around> = match (p.chart, p.note) {
+        (.Near, .Some(note)) => .Some(focus.graph.Around { note, steps: p.steps })
+        _ => .None
+    }
+    focus.graph.Scope {
+        tags: extra_of(p.options.tags), files: p.files, missing: extra_of(p.options.unresolved)
+        lonely: if p.chart == .Near { .Shown } else { extra_of(p.options.orphans) }
+        around
+        tint: match p.options.colors {
+            .Folder => .Folder
+            .Tag => .Tag
+            .None => .Plain
+        }
+        only: only_of(p.find)
+        hidden: p.hidden.clone()
+    }
+}
+
+priv fn extra_of(is_shown: bool) -> focus.graph.Extra { if is_shown { .Shown } else { .Hidden } }
+
+priv fn forces_of(options: focus.settings.Graph) -> focus.graph.Forces {
+    let (usual, base) = (focus.settings.Graph {}, focus.graph.Forces {})
+    focus.graph.Forces {
+        repulsion: base.repulsion * (options.repulsion / usual.repulsion).to_f32()
+        link_length: base.link_length * (options.distance / usual.distance).to_f32()
+        gravity: base.gravity * (options.gravity / usual.gravity).to_f32()
+        ..base
+    }
+}
+
+priv fn forget_groups(mut p: Panel) {
+    p.hidden = []
+    p.group = .None
+    p.series = no_series()
+}
+
+pub fn Panel.hear(mut p: Panel, move told: focus.arrange.Told) -> Vec<Wish> needs { std.sys.Clock } {
+    if p.sight == .Hidden { return [] }
+    match move told {
+        .Drawn(drawing) => take_drawing(mut p, drawing)
+        .Moved { number, places, rest: _ } => if p.drawing is .Some(drawing) && drawing.number == number {
+            p.aims = move places
+            if p.hand is .Node { node, moved: .Yes, .. } { p.aims[node.to_u64()] = p.spots[node.to_u64()] }
+        }
+        .Film(film) => if p.drawing is .Some(drawing) && drawing.number == film.number && p.film is .Asked { start_film(mut p, film) }
+    }
+    p.touched = .Yes
+    go_on(mut p)
+}
+
+priv fn take_drawing(mut p: Panel, move drawing: focus.arrange.Drawing) {
+    let is_first = p.drawing is .None
+    let (hover, chosen) = (same_node(p, p.hover, drawing.graph), same_node(p, p.chosen, drawing.graph))
+    let light: Light = match p.light {
+        .Node(node) => if same_node(p, .Some(node), drawing.graph) is .Some(same) { .Node(same) } else { .All }
+        .Group(_) => .All
+        .All | .Matches => p.light
+    }
+    if light is .All { p.fade = 0.0 }
+    p.light = light
+    p.hover = hover
+    p.chosen = chosen
+    p.hand = .Free
+    p.film = .No
+    p.group = .None
+    p.spots = [if is_first { drawing.places[i] } else { drawing.was[i] ?? drawing.places[i] } for i in 0..drawing.places.len()]
+    p.aims = drawing.places.clone()
+    p.labels = [label_of(node) for node in drawing.graph.nodes]
+    p.counts = counted(drawing.graph)
+    p.series = series_of(p.series, drawing.graph.groups)
+    p.drawing = .Some(drawing)
+    match_names(mut p)
+    if is_first { p.camera = Camera { zoom: 0.0, ..p.camera } }
+}
+
+priv fn same_node(p: Panel, node: Option<u32>, graph: focus.graph.Graph) -> Option<u32> {
+    let .Some(drawing) = p.drawing else { return .None }
+    graph.same_as(drawing.graph.nodes[(node?).to_u64()].kind)
+}
+
+pub fn Panel.found(mut p: Panel, number: u64, notes: [focus.core.NoteId]) -> Vec<Wish> needs { std.sys.Clock } {
+    if number != p.find.number { return [] }
+    p.find.notes = notes.to_vec()
+    match_names(mut p)
+    let wishes = if p.find.only == .On { wanted(p) } else { [] }
+    wishes.append_move(go_on(mut p))
+    wishes
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg) -> Vec<Wish> needs { std.sys.Clock } {
+    if !(msg is .Input(_) | .Point(_)) { p.touched = .Yes }
+    let wishes = match move msg {
+        .Frame => {
+            advance(mut p)
+            []
+        }
+        .Input(event) => take_input(mut p, event)
+        .Find(change) => type_name(mut p, change)
+        .Next(way) => {
+            next_match(mut p, way)
+            []
+        }
+        .EndFind => end_find(mut p)
+        .Only => {
+            p.find.only = if p.find.only == .On { .Off } else { .On }
+            p.framing = .Whole
+            wanted(p)
+        }
+        .Zoom(zoom) => {
+            zoom_by(mut p, zoom)
+            []
+        }
+        .Controls => {
+            p.open = if p.open is .Controls { .Nothing } else { .Controls }
+            []
+        }
+        .Flip(part) => flip(mut p, part)
+        .Color(at) => color_by(mut p, at)
+        .Force { force, slide } => take_force(mut p, force, slide)
+        .Steps(at) => go_as_far(mut p, at)
+        .Group(at) => turn_group(mut p, at)
+        .Point(group) => {
+            if group != p.group { p.touched = .Yes }
+            p.group = group
+            []
+        }
+        .ShowAll => show_all(mut p)
+        .ShowWhole => [.ShowWhole]
+        .Film(move_to) => play(mut p, move_to)
+        .Steer(by) => {
+            steer(mut p, by)
+            []
+        }
+        .Pick(at) => pick(mut p, at)
+        .CloseOver => {
+            p.open = .Nothing
+            [.Attend(.Graph)]
+        }
+    }
+    wishes.append_move(go_on(mut p))
+    wishes
+}
+
+priv fn color_by(mut p: Panel, at: u64) -> Vec<Wish> {
+    let colors: focus.settings.GraphColors = [focus.settings.GraphColors.Folder, .Tag, .None][at]
+    let wishes = keep(mut p, focus.settings.Graph { colors, ..p.options })
+    wishes.push(.Attend(.Colors(at)))
+    wishes
+}
+
+priv fn take_force(mut p: Panel, force: Force, slide: focus.kit.Slide) -> Vec<Wish> {
+    p.options = with_force(p.options, force, end_of(slide))
+    let wishes = wanted(p)
+    if slide is .Set(_) { wishes.push(.Keep(p.options)) }
+    wishes
+}
+
+priv fn go_as_far(mut p: Panel, at: u64) -> Vec<Wish> {
+    p.steps = (at + 1).to_u8()
+    p.framing = .Whole
+    let wishes = wanted(p)
+    wishes.push(.Attend(.Steps(at)))
+    wishes
+}
+
+priv fn keep(mut p: Panel, options: focus.settings.Graph) -> Vec<Wish> {
+    if options == p.options { return [] }
+    if p.options.colors != options.colors { forget_groups(mut p) }
+    p.options = options
+    let wishes = wanted(p)
+    wishes.push(.Keep(options))
+    wishes
+}
+
+priv fn flip(mut p: Panel, part: Part) -> Vec<Wish> {
+    let o = p.options
+    match part {
+        .Files => {
+            p.files = if p.files == .Shown { .Hidden } else { .Shown }
+            wanted(p)
+        }
+        .Tags => keep(mut p, focus.settings.Graph { tags: !o.tags, ..o })
+        .Missing => keep(mut p, focus.settings.Graph { unresolved: !o.unresolved, ..o })
+        .Lonely => keep(mut p, focus.settings.Graph { orphans: !o.orphans, ..o })
+    }
+}
+
+priv fn turn_group(mut p: Panel, at: u32) -> Vec<Wish> {
+    let .Some(drawing) = p.drawing else { return [] }
+    let name = drawing.graph.groups[at.to_u64()].name.clone()
+    if p.hidden.contains(name) { p.hidden.retain { other => other != name } } else { p.hidden.push(name) }
+    p.group = .None
+    wanted(p)
+}
+
+priv fn show_all(mut p: Panel) -> Vec<Wish> {
+    p.hidden = []
+    p.find = Find { number: p.find.number }
+    if p.options.orphans { wanted(p) } else { keep(mut p, focus.settings.Graph { orphans: true, ..p.options }) }
+}

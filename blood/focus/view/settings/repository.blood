@@ -1,0 +1,130 @@
+namespace focus.view.settings
+
+priv struct Reached { priv address: str, priv state: Reach }
+
+priv enum Reach {
+    Asking
+    Creating
+    Answered { access: Option<Result<focus.sync.Access, focus.sync.ApiError>>, branches: Result<Vec<str>, focus.sync.Error> }
+    Created(Result<focus.sync.RepositoryInfo, focus.sync.ApiError>)
+}
+
+priv fn address_of(s: focus.settings.Sync) -> Option<str> { s.service.clone_url(server_of(s), s.repository) }
+
+priv fn server_of(s: focus.settings.Sync) -> str { if s.server is .Some(address) { address.text().to_owned() } else { "" } }
+
+priv fn repository_lines(facts: Facts, known: Known, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Extra> {
+    let .Some(of) = vault else {
+        return [extra("", "sync.vault", .Sync, m.text(.SettingsSyncVaultLabel), m.text(.SettingsSyncVaultDesc), .Told { said: [quiet(m.text(.SettingsSyncVaultNone))], acts: [] }, .Enabled, m)]
+    }
+    let s = of.sync
+    let out: Vec<Extra> = [extra("", "sync.vault", .Sync, m.text(.SettingsSyncVaultLabel), m.text(.SettingsSyncVaultDesc), .Told { said: folder_said(facts, s, m), acts: [] }, .Enabled, m)]
+    if s.service.has_api() { out.push(token_line(known, s, m)) }
+    out.push(extra("sync.repository", "sync.connection", .Sync, m.text(.SettingsSyncConnectionLabel), m.text(.SettingsSyncConnectionDesc), reach_body(known, s, m), .Enabled, m))
+    let last = if facts.last_sync is .Some(text) { Said { text: text.clone() } } else { quiet(m.text(.SettingsSyncStatusNever)) }
+    out.push(extra("sync.repository", "sync.status", .Sync, m.text(.SettingsSyncStatusLabel), m.text(.SettingsSyncStatusDesc), .Told { said: [last], acts: [] }, .Enabled, m))
+    let ready: focus.kit.Use = if address_of(s) is .Some(_) { .Enabled } else { .Disabled }
+    let now = act_of(.SettingsSyncNowAction, .Synchronize, ready, known, m)
+    out.push(task_line("sync.repository", "sync.now", .Sync, .SettingsSyncNowLabel, .SettingsSyncNowDesc, Act { icon: .Some(.RotateCw), ..now }, known, m))
+    out
+}
+
+priv fn folder_said(facts: Facts, s: focus.settings.Sync, m: focus.i18n.Messages) -> Vec<Said> {
+    let .Some(found) = facts.repository else { return [quiet(m.text(.SettingsSyncVaultLooking))] }
+    if found.git is .None { return [Said { text: m.text(.SyncErrorGitMissing).to_owned(), tone: .Bad }] }
+    let .Some(repository) = found.repository else {
+        let path = facts.root ?? ""
+        return [Said { text: m.format(.SettingsSyncVaultPlain(path)) }]
+    }
+    if repository.inside {
+        let path = repository.top.clone()
+        return [Said { text: m.format(.SyncErrorInside(path)), tone: .Bad }]
+    }
+    let none = m.text(.UiNone).to_owned()
+    let (branch, origin) = (repository.branch.clone() ?? none, repository.origin.clone() ?? none)
+    let said = [Said { text: m.format(.SettingsSyncVaultRepository { branch, origin, count: repository.changes.to_i64() }) }]
+    if repository.unfinished is .Some(operation) {
+        let kind = operation.name()
+        said.push(Said { text: m.format(.SyncErrorUnfinished(kind)), tone: .Bad })
+    }
+    if repository.origin is .Some(has) && address_of(s) is .Some(url) && has != url { said.push(Said { text: m.format(.SettingsSyncVaultNewOrigin(url)), tone: .Warning }) }
+    said
+}
+
+priv fn token_line(known: Known, s: focus.settings.Sync, m: focus.i18n.Messages) -> Extra {
+    let (title, detail) = (m.text(.SettingsSyncTokenLabel), m.text(.SettingsSyncTokenDesc))
+    let .Some(server) = focus.syncing.token_server(s) else {
+        return extra("sync.repository", "sync.token", .Sync, title, detail, .Told { said: [quiet(m.text(.SettingsSyncTokenNoServer))], acts: [] }, .Enabled, m)
+    }
+    let secret: focus.ai.Secret = .SyncToken { server }
+    let (said, acts) = place_of(known, secret, .Enabled, m)
+    if s.service.token_page(server_of(s)) is .Some(page) {
+        let first: Vec<Act> = [Act { label: m.text(.SettingsSyncTokenCreate).to_owned(), does: .Browse(page), icon: .Some(.External) }]
+        first.append_move(move acts)
+        acts = move first
+    }
+    extra("sync.repository", "sync.token", .Sync, title, detail, .Secret { secret, hint: m.text(.SettingsSyncTokenPlaceholder).to_owned(), said, acts }, .Enabled, m)
+}
+
+priv fn reach_body(known: Known, s: focus.settings.Sync, m: focus.i18n.Messages) -> Body {
+    let .Some(address) = address_of(s) else { return .Told { said: [quiet(m.text(.SettingsSyncConnectionIncomplete))], acts: [] } }
+    let check = Act { label: m.text(.SettingsSyncCheck).to_owned(), does: .Do(.CheckRepository) }
+    let busy = Act { access: .Disabled, ..check.clone() }
+    let state: Option<Reach> = if known.reached is .Some(last) && last.address == address { .Some(last.state.clone()) } else { .None }
+    let page = s.service.repository_page(server_of(s), s.repository)
+    match state {
+        .None => .Told { said: [quiet(m.text(.SettingsSyncConnectionIdle))], acts: [check] }
+        .Some(.Asking) => .Told { said: [quiet(m.text(.SettingsSyncChecking))], acts: [busy] }
+        .Some(.Creating) => .Told { said: [quiet(m.text(.SettingsSyncCreating))], acts: [busy] }
+        .Some(.Created(.Err(why))) => .Told { said: [Said { text: api_said(why, m), tone: .Bad }], acts: [check] }
+        .Some(.Created(.Ok(info))) => {
+            let repository = info.full_name.clone()
+            .Told { said: [Said { text: m.format(.SettingsSyncConnectionCreated(repository)), tone: .Good }], acts: with_page(page, check, m) }
+        }
+        .Some(.Answered { access, branches }) => answered(access, branches, s, page, check, m)
+    }
+}
+
+priv fn with_page(page: Option<str>, check: Act, m: focus.i18n.Messages) -> Vec<Act> {
+    if page is .Some(url) { [Act { label: m.text(.SettingsSyncOpenPage).to_owned(), does: .Browse(url.clone()), icon: .Some(.External), kind: .Ghost }, check.clone()] } else { [check.clone()] }
+}
+
+priv fn answered(access: Option<Result<focus.sync.Access, focus.sync.ApiError>>, branches: Result<Vec<str>, focus.sync.Error>, s: focus.settings.Sync, page: Option<str>, check: Act, m: focus.i18n.Messages) -> Body {
+    let repository = s.repository.trim().clone()
+    let said: Vec<Said> = []
+    let acts: Vec<Act> = [check.clone()]
+    match access {
+        .None => ()
+        .Some(.Err(why)) => said.push(Said { text: api_said(why, m), tone: .Bad })
+        .Some(.Ok(reach)) => {
+            let .Some(info) = reach.repository else {
+                let create = Act { label: m.text(.SettingsSyncCreate).to_owned(), does: .Do(.CreateRepository), icon: .Some(.Plus), kind: .Primary }
+                return .Told { said: [Said { text: m.format(.SettingsSyncConnectionMissing(repository)), tone: .Warning }], acts: [create, check.clone()] }
+            }
+            acts = with_page(page, check, m)
+            said.push(if info.can_push == .Some(false) { Said { text: m.format(.SettingsSyncConnectionReadOnly(repository)), tone: .Bad } } else if info.private {
+                Said { text: m.format(.SettingsSyncConnectionPrivate(repository)), tone: .Good }
+            } else { Said { text: m.format(.SettingsSyncConnectionPublic(repository)), tone: .Warning } })
+        }
+    }
+    match branches {
+        .Err(why) => said.push(Said { text: focus.view.sync.error_words(m, why, repository, s.branch.text().to_owned()), tone: .Bad })
+        .Ok(names) => {
+            said.push(Said { text: m.text(.SettingsSyncConnectionGit).to_owned(), tone: .Good })
+            let branch = s.branch.text().to_owned()
+            if !names.is_empty() && !names.contains(branch) { said.push(quiet(m.format(.SettingsSyncConnectionNewBranch(branch)))) }
+        }
+    }
+    .Told { said, acts }
+}
+
+priv fn api_said(why: focus.sync.ApiError, m: focus.i18n.Messages) -> str {
+    match why {
+        .NotAToken => m.text(.SyncErrorNotAToken).to_owned()
+        .Unauthorized => m.text(.SettingsSyncConnectionRefused).to_owned()
+        .Forbidden(message) => m.format(.SettingsSyncConnectionForbidden(message))
+        .Refused { message, .. } => m.format(.SettingsSyncConnectionForbidden(message))
+        .Network(message) => m.format(.SettingsSyncConnectionNetwork(message))
+        .BadServer => m.text(.SettingsSyncConnectionIncomplete).to_owned()
+    }
+}

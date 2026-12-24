@@ -1,0 +1,157 @@
+namespace focus.view.arriving
+
+priv enum Heard { Question(Msg), Below }
+
+priv struct Asked {
+    priv q: Question
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv came: Vec<str> = []
+}
+
+priv fn texts(code: str) -> focus.i18n.Messages fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let _ = (try m.set_language(code)).ok()
+        m
+    }
+}
+
+priv fn plan(before: Option<str>, after: str, mode: focus.arriving.Mode) -> focus.arriving.Plan {
+    let state: focus.arriving.State = if before is .Some(text) { .Held { note: focus.core.NoteId { raw: 1 }, text: text.clone(), mode } } else { .New }
+    focus.arriving.Plan { path: "Notes/Day.md", state, added: after.clone(), after: after.clone(), dropped: [], show: .None }
+}
+
+priv fn asked(code: str, plan: focus.arriving.Plan) -> Asked fails { std.sys.IoError } { Asked { q: Question.of(plan, ROOM), m: texts(code)? } }
+
+priv fn draw(s: Asked, mut v: ui.View<Heard>) {
+    let t = s.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, dir: if s.m.direction() == .Rtl { .Rtl } else { .Ltr } }) { mut v =>
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Below)
+        v.scope("over", { move msg => .Question(move msg) }) { mut v => question(mut v, t, s.m, "asked", s.q) }
+    }
+}
+
+priv fn update(mut s: Asked, move msg: Heard, move cmds: ui.Cmds<Heard>) -> ui.Cmds<Heard> {
+    match move msg {
+        .Below => s.came.push("below")
+        .Question(said) => match s.q.update(move said) {
+            .Some(.Write) => s.came.push("write")
+            .Some(.Leave) => s.came.push("leave")
+            .None => ()
+        }
+    }
+    cmds
+}
+
+priv struct Stage { priv w: ui.Scene<Heard>, priv shell: ui.Window }
+
+priv fn staged(s: Asked, size: ui.Size) -> Stage {
+    let w = ui.Scene.open<Heard>(4096, size.w, size.h)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if s.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(s)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, s: Asked) {
+    g.w.invalidate()
+    let _ = g.w.step_with(s, mut g.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Stage.send(mut g: Stage, mut s: Asked, input: ui.Input) {
+    g.w.input_with(mut s, input, draw, update)
+    g.draw(s)
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn piece(bytes: [u8], from: u32, len: u32) -> str { std.text.from_utf8_lossy(bytes[from.to_u64()..(from + len).to_u64()]) }
+
+priv fn Stage.words(g: Stage) -> Vec<str> { [g.text_of(i).replace("\n", "") for i in 0..g.w.slab.v.decl.len() if g.text_of(i) != ""] }
+
+priv const OVER: ui.Id = ui.key("root").child("over")
+priv const ROOM: ui.Size = ui.Size { w: 1200.0, h: 800.0 }
+
+test "the question tells the note, what is added to it, and where" {
+    let p = plan(.Some("One\nTwo\nThree\nFour\n"), "One\nTwo\nThree\nFour\n\nFive\n", .Append)
+    let said = staged(asked("en", focus.arriving.Plan { dropped: ["status"], ..p })?, ROOM).words()
+    for words in ["Add text at the end of a note?", "Notes/Day.md", "This note is there already, and changes", "+2", "Lines not shown: 2", "Three", "Four", "Five", "Add", "Cancel"] { assert said.contains(words) }
+    assert !said.contains("One")
+    assert said.any({ words => words.contains("stay as they were: status") })
+}
+
+test "a new note and one that is replaced say so" {
+    let fresh = staged(asked("en", plan(.None, "One\n", .Append))?, ROOM).words()
+    assert fresh.contains("Create a note?")
+    assert fresh.contains("New note")
+    assert fresh.contains("+1")
+    assert fresh.contains("Create")
+    assert staged(asked("en", plan(.None, "", .Append))?, ROOM).words().contains("An empty note")
+    let over = staged(asked("en", plan(.Some("One\n"), "Two\n", .Overwrite))?, ROOM).words()
+    assert over.contains("Replace the content of a note?")
+    assert over.contains("-1")
+    assert over.contains("One")
+    assert over.contains("Two")
+    assert over.contains("Replace")
+}
+
+test "Enter writes nothing, Tab goes to the other button, and nothing below hears a key" {
+    let s = asked("en", plan(.None, "One\n", .Append))?
+    let stage = staged(s, ROOM)
+    stage.send(mut s, .Focus { id: leave_id(OVER, "asked") })
+    for key in [ui.KeyIn.Enter, .Escape, .Tab, .Enter] { stage.send(mut s, .Key { key }) }
+    stage.send(mut s, .Key { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true } })
+    assert s.came == ["leave", "leave", "write"]
+}
+
+test "the keyboard goes to the lines, and through them to the last one" {
+    let s = asked("en", plan(.None, "${"line\n".repeat(200)}the end\n", .Append))?
+    let stage = staged(s, ROOM)
+    assert !stage.words().contains("the end")
+    stage.send(mut s, .Focus { id: leave_id(OVER, "asked") })
+    stage.send(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+    stage.send(mut s, .Key { key: .End })
+    assert stage.words().contains("the end")
+    assert s.came.is_empty()
+}
+
+test "a press beside the question writes nothing" {
+    let s = asked("en", plan(.None, "One\n", .Append))?
+    let stage = staged(s, ROOM)
+    for input in [ui.Input.Down { x: 4.0, y: 4.0 }, .Up { x: 4.0, y: 4.0 }] { stage.send(mut s, input) }
+    assert s.came == ["leave"]
+}
+
+test "it is laid out in every language, in a small window too, and can be read in both themes" {
+    let long = "${"a word and ".repeat(80)}\nسطر بالعربية\n中文的一行\n${"line\n".repeat(400)}"
+    let p = focus.arriving.Plan { path: "${"a folder with a name/".repeat(12)}note.md", dropped: ["status", "tags"], ..plan(.Some("One\n"), long, .Overwrite) }
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let s = Asked { mode, ..asked(code, p)? }
+            for size in [ROOM, ui.Size { w: 480.0, h: 480.0 }] {
+                s.q.resize(size)
+                let stage = staged(s, size)
+                let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+                ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                assert ["$code ${size.w} ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.measured}" for finding in found] == []
+                let card = stage.w.rect_of(OVER.child("asked").child("place").child("card")) ?? ui.Rect.zero()
+                assert card.w > 0.0
+                assert card.y >= 0.0
+                assert card.bottom() <= size.h
+                assert card.right() <= size.w
+            }
+        }
+    }
+}
+
+test "a screen reader is told that it is a dialog, and the names of its buttons" {
+    let stage = staged(asked("en", plan(.None, "One\n", .Append))?, ROOM)
+    let tree = stage.w.a11y.curr
+    let names = [if node.label_len > 0 { piece(tree.name_bytes(), node.label_at, node.label_len) } else { piece(tree.name_bytes(), node.value_at, node.value_len) } for node in tree.all_nodes() if node.role is .Button]
+    assert tree.all_nodes().any({ node => node.role is .Dialog })
+    assert names == ["Cancel", "Cancel", "Create"]
+}

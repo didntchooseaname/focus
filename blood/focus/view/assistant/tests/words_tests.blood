@@ -1,0 +1,119 @@
+namespace focus.view.assistant
+
+test "the notes that an answer names become links, and nothing else does" {
+    let notes = ["Red Team/Kerberos.md", "Kerberos.md", "a.md", "été.md"]
+    let cases = [
+        ("See Red Team/Kerberos.md, then a.md.", "See [[Red Team/Kerberos]], then [[a]]."),
+        ("`Red Team/Kerberos.md`", "[[Red Team/Kerberos]]"),
+        ("`cat a.md`", "`cat [[a]]`"),
+        ("[[a.md]] and [[a]]", "[[a.md]] and [[a]]"),
+        ("(été.md)", "([[été]])"),
+        ("b.md a.mdx a.md_ .md", "b.md a.mdx a.md_ .md"),
+        ("Other/Kerberos.md", "Other/Kerberos.md"),
+        ("", ""),
+    ]
+    for (text, want) in cases { assert cited(text, { path => notes.any({ n => n == path }) }) == want }
+}
+
+test "what a file name cannot have leaves the name of a note" {
+    assert name_for("text\n\n# A: b/c? \n# D", "x") == "A bc"
+    assert name_for("no heading", "What is <this>?") == "What is this"
+}
+
+test "a fence around the whole answer goes, and the others stay" {
+    assert unfenced("```markdown\n# A\n\ntext\n```\n") == "# A\n\ntext"
+    assert unfenced("```\na\n```\nand\n```\nb\n```") == "```\na\n```\nand\n```\nb\n```"
+    assert unfenced("```") == "```"
+    assert unfenced(" plain ") == "plain"
+}
+
+test "the arguments of a call are told in one line" {
+    assert about_of("{\"query\":\"a\\nb\",\"limit\":5}") == "query: a b, limit: 5"
+    assert about_of(" not json ") == "not json"
+    let long = about_of("{\"text\":\"${"é".repeat(60)}\"}")
+    assert long == "text: ${"é".repeat(48)}…"
+}
+
+test "an @ starts the name of a note, and that of an address does not" {
+    let cases: Vec<(str, Option<(u64, str)>)> = [
+        ("@", .Some((0, ""))), ("see @red te", .Some((4, "red te"))), ("(@a", .Some((1, "a")))
+        ("me@example.org", .None), ("@a\nb", .None), ("", .None), ("é @é", .Some((3, "é")))
+    ]
+    for (text, want) in cases { assert mention_at(text, text.len()) == want }
+    assert mention_at("@${"é".repeat(200)}", 401) is .None
+}
+
+test "a change shows what it changes with a line around it" {
+    let c = change_between("a\nb\nc\nd\ne\n", "a\nb\nX\nd\ne\n")
+    assert [one.line.clone() for one in c.lines] == [focus.history.DiffLine.Same("b"), .Removed("c"), .Added("X"), .Same("d")]
+    assert (c.added, c.removed, c.more) == (1u64, 1u64, 2u64)
+    let long = change_between("", "line\n".repeat(40))
+    assert long.lines.len() == LINES && long.more == 40 - LINES && long.added == 40
+    let near = change_between("a\nb\nc\n", "a\nb\nX\n")
+    assert near.more == 0 && near.lines.len() == 4 && change_between("", "line\n".repeat(LINES + 1)).more == 0
+}
+
+priv fn rows_in(before: str, after: str, columns: u64) -> Vec<str> {
+    let c = change_between(before, after)
+    lay_change(mut c, columns)
+    let out: Vec<str> = []
+    for row in c.rows {
+        let one = c.lines[row.line]
+        let line = words_in(one.line)
+        let (words, ends) = focus.history.pieces(line, row.part, one.parts)
+        let sign = match one.line { .Same(_) => " ", .Removed(_) => "-", .Added(_) => "+" }
+        let text = if row.place == .First { sign } else { " " }
+        for i in 0..ends.len() {
+            let piece = words[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]]
+            text.push(if i % 2 == 1 { "[$piece]" } else { piece })
+        }
+        out.push("$text${if row.after == .Words { "…" } else { "" }}")
+    }
+    out
+}
+
+test "a line that changes shows whole, with the words that differ" {
+    assert rows_in("Il faut que on arose les tomate tout les jours\n", "Il faut que l'on arrose les tomates tous les jours\n", 20) == [
+        "-Il faut que on ", " [arose] les [tomate ]", " [tout] les jours", "+Il faut que [l']on ", " [arrose] les [tomates ]", " [tous] les jours"
+    ]
+    assert rows_in("one\n", "two and three\nfour\n", 40) == ["-one", "+two and three", "+four"]
+}
+
+test "a long line shows where it changes, and the lines around it their start" {
+    let long = "word ".repeat(60)
+    let rows = rows_in("$long\nthe end is hear\n", "$long\nthe end is here\n", 20)
+    assert rows == [" ${"word ".repeat(4)}", " ${"word ".repeat(4)}…", "-the end is [hear]", "+the end is [here]"]
+    let changed = rows_in("${long}hear\n", "${long}here\n", 20)
+    assert changed.len() == ROWS_OF_LINE * 2 && changed[ROWS_OF_LINE - 1].contains("[hear]") && !changed[ROWS_OF_LINE - 1].ends_with("…")
+}
+
+test "a change does not take more rows than there is room for" {
+    let c = change_between("", "${"word ".repeat(80)}\n".repeat(20))
+    lay_change(mut c, 20)
+    assert c.rows.len() < ROWS + ROWS_OF_LINE && c.left > 0 && c.rows[c.rows.len() - 1].line + 1 + c.left == c.lines.len()
+}
+
+test "a prompt gives back the question it was made of" {
+    let c = Context {}
+    see_near(mut c, Nearby { note: .Some(NearNote { path: "a.md", title: "a", text: "one\n---\n\ntwo\n" }), chosen: "two" })
+    add_note(mut c, NearNote { path: "b.md", title: "b", text: "three" })
+    let prompt = prompt_of(c, "What?\nAnd why?")
+    assert prompt == "Context provided by the user:\n\n### Current note a.md\n\none\n---\n\ntwo\n\n### Selection in a.md\n\ntwo\n\n### Note b.md\n\nthree\n\n---\n\nWhat?\nAnd why?"
+    assert question_in(prompt) == "What?\nAnd why?"
+    assert question_in("plain\n---\n\ntext") == "plain\n---\n\ntext"
+}
+
+test "what was taken out of the context stays out until something else shows" {
+    let note = NearNote { path: "a.md", title: "a", text: "text" }
+    let c = Context {}
+    see_near(mut c, Nearby { note: .Some(note.clone()), chosen: "x" })
+    drop_source(mut c, .Note)
+    drop_source(mut c, .Selection)
+    assert c.chips.is_empty() && prompt_of(c, "q") == "q"
+    see_near(mut c, Nearby { note: .Some(note.clone()), chosen: "text" })
+    assert c.chips.len() == 1 && c.chips[0].source == .Selection
+    see_near(mut c, Nearby { note: .Some(NearNote { path: "b.md", title: "b", text: "" }) })
+    assert c.chips.len() == 1 && c.chips[0].path == "b.md"
+    for _ in 0..2 { add_note(mut c, note) }
+    assert c.added.len() == 1
+}

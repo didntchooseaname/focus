@@ -1,0 +1,281 @@
+namespace focus.view.attachments
+
+pub struct Panel {
+    priv card: focus.kit.Fold = .Closed
+    priv job: Job = .Orphans(.Vault)
+    priv stage: Stage = .Reading
+    priv number: u64 = 0
+    priv files: focus.view.card.Ledger = focus.view.card.Ledger.new()
+    priv orphans: Vec<Orphan> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv picture: Picture = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Job {
+    Tidy(focus.core.TidyScope)
+    Orphans(focus.core.Trash)
+}
+
+@derive(Eq, Show)
+priv enum Stage {
+    Reading
+    Planned { plan: focus.core.TidyPlan, counts: Vec<(str, str)> }
+    Tidying
+    Choosing
+    Trashing(Trashing)
+    Done { title: str, more: str }
+    Failed(str)
+}
+
+@derive(Eq, Show)
+priv struct Trashing {
+    priv waiting: Vec<str>
+    priv going: str
+    priv total: u64
+    priv done: u64 = 0
+    priv left: Vec<focus.view.card.Line>
+    priv faults: Vec<focus.view.card.Line> = []
+    priv end: End = .All
+}
+
+@derive(Copy, Eq, Show)
+priv enum End { All, Stopped }
+
+@derive(Eq, Show)
+priv struct Orphan {
+    priv path: str
+    priv size: u64
+    priv check: focus.kit.Check = .Off
+}
+
+@derive(Copy, Eq, Show)
+pub enum Picture {
+    None
+    Awaited
+    Shown { image: ui.ImageId, size: ui.Size }
+}
+
+pub enum Msg {
+    Go
+    Stop
+    Close
+    Press(u64)
+    Toggle(u64)
+    ToggleAll
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Files(focus.view.card.LedgerMsg)
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Plan(focus.core.TidyScope)
+    Act(focus.desk.Act)
+    Picture(Option<str>)
+    Say(Notice)
+    Attend(Spot)
+    LeaveKeyboard
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Go, List }
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+}
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.open(mut p: Panel, job: Job, s: focus.core.Snapshot) -> Vec<Wish> {
+    p.card = .Open
+    if p.is_working() { return [.Attend(.Go)] }
+    p.job = job
+    p.files.fill([])
+    match job {
+        .Tidy(scope) => {
+            p.stage = .Reading
+            [.Plan(scope), .Attend(.Go)]
+        }
+        .Orphans(_) => {
+            p.stage = .Choosing
+            p.orphans = [Orphan { path: file.path.clone(), size: file.size } for file in s.orphan_attachments()]
+            p.orphans.sort_by { a, b => b.size.cmp(a.size).then(a.path.cmp(b.path)) }
+            p.list = focus.view.list.List.new()
+            p.list.resize(LIST, ROW)
+            p.list.fill(p.orphans.len(), if p.orphans.is_empty() { .None } else { .Some(0) })
+            let wishes = show_picture(mut p)
+            wishes.push(.Attend(if p.orphans.is_empty() { .Go } else { .List }))
+            wishes
+        }
+    }
+}
+
+pub fn Panel.is_open(p: Panel) -> bool { p.card == .Open }
+
+pub fn Panel.is_working(p: Panel) -> bool { p.stage is .Tidying | .Trashing(_) }
+
+pub fn Panel.resize(mut p: Panel, window: ui.Size) { p.files.resize(std.f32.clamp(focus.view.card.body_room(window.h) - REST, LEDGER_MIN, LEDGER_MAX)) }
+
+pub fn Panel.asked(mut p: Panel, number: u64) { p.number = number }
+
+pub fn Panel.take_picture(mut p: Panel, path: str, picture: Picture) {
+    if p.stage is .Choosing && p.list.cursor() is .Some(at) && at < p.orphans.len() && p.orphans[at].path == path { p.picture = picture }
+}
+
+pub fn Panel.update(mut p: Panel, msg: Msg, s: focus.core.Snapshot, m: focus.i18n.Messages) -> Vec<Wish> {
+    match msg {
+        .Go => return start(mut p, s, m)
+        .Stop => if move take_trashing(mut p) is .Some(trashing) {
+            trashing.waiting = []
+            trashing.end = .Stopped
+            p.stage = .Trashing(move trashing)
+        }
+        .Close => {
+            p.card = .Closed
+            if p.is_working() { return [.LeaveKeyboard] }
+            p.orphans = []
+            p.files.fill([])
+            p.picture = .None
+            return [.LeaveKeyboard, .Picture(.None)]
+        }
+        .Press(at) => {
+            p.list.put(at)
+            return show_picture(mut p)
+        }
+        .Toggle(at) => if at < p.orphans.len() { p.orphans[at].check = flipped(p.orphans[at].check) }
+        .ToggleAll => {
+            let check: focus.kit.Check = if all_chosen(p) == .On { .Off } else { .On }
+            for one in mut p.orphans { one.check = check }
+        }
+        .Input(event) => return take_input(mut p, event)
+        .Slide(pull) => p.list.slide(pull)
+        .Files(one) => p.files.update(one)
+    }
+    []
+}
+
+priv fn flipped(check: focus.kit.Check) -> focus.kit.Check { if check == .On { .Off } else { .On } }
+
+priv fn chosen_in(p: Panel) -> u64 { [one.size for one in p.orphans if one.check == .On].len() }
+
+priv fn all_chosen(p: Panel) -> focus.kit.Check { if !p.orphans.is_empty() && chosen_in(p) == p.orphans.len() { .On } else { .Off } }
+
+priv fn is_ours(event: ui.InputEvent) -> bool { focus.view.list.List.wants(event) || toggles(event) }
+
+priv fn toggles(event: ui.InputEvent) -> bool { event.kind is .Key { key: .Space, .. } && event.mods == ui.Mods {} }
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    if toggles(event) {
+        if p.list.cursor() is .Some(at) && at < p.orphans.len() { p.orphans[at].check = flipped(p.orphans[at].check) }
+        return []
+    }
+    let before = p.list.cursor()
+    p.list.take(event)
+    if p.list.cursor() == before { [] } else { show_picture(mut p) }
+}
+
+priv fn show_picture(mut p: Panel) -> Vec<Wish> {
+    let path: Option<str> = if p.list.cursor() is .Some(at) && at < p.orphans.len() && has_picture(p.orphans[at].path) { .Some(p.orphans[at].path.clone()) } else { .None }
+    p.picture = if path is .Some(_) { .Awaited } else { .None }
+    [.Picture(path)]
+}
+
+priv fn start(mut p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.stage is .Planned { plan, .. } && !(plan.moves.is_empty() && plan.duplicates.is_empty()) {
+        let act = focus.desk.Act.Tidy(plan.clone())
+        p.stage = .Tidying
+        return [.Act(act)]
+    }
+    if !(p.stage is .Choosing) { return [] }
+    let chosen = [one.path.clone() for one in p.orphans if one.check == .On]
+    if chosen.is_empty() { return [] }
+    let left: Vec<focus.view.card.Line> = []
+    let waiting: Vec<str> = []
+    for path in chosen { if is_orphan(s, path) { waiting.push(path.clone()) } else { left.push(.File { path: path.clone(), words: m.text(.AttachmentsLinkedNow).to_owned() }) } }
+    waiting.reverse()
+    let total = waiting.len()
+    p.picture = .None
+    let wishes = go_on(mut p, Trashing { waiting, going: "", total, left }, m)
+    wishes.push(.Picture(.None))
+    wishes
+}
+
+priv fn is_orphan(s: focus.core.Snapshot, path: str) -> bool { s.file_at(path) is .Some(file) && !s.is_used(file) }
+
+priv fn take_trashing(mut p: Panel) -> Option<Trashing> {
+    match move std.mem.replace(mut p.stage, .Reading) {
+        .Trashing(trashing) => .Some(move trashing)
+        other => {
+            p.stage = move other
+            .None
+        }
+    }
+}
+
+priv fn go_on(mut p: Panel, move t: Trashing, m: focus.i18n.Messages) -> Vec<Wish> {
+    if t.waiting.try_pop() is .Some(path) {
+        t.going = path.clone()
+        p.stage = .Trashing(move t)
+        return [.Act(.Trash(path))]
+    }
+    let place: focus.i18n.Text = if p.job is .Orphans(.System) { .AttachmentsInTrashSystem } else { .AttachmentsInTrash }
+    let more = m.text(if t.end == .Stopped { .AttachmentsStopped } else { place }).to_owned()
+    let title = m.format(.AttachmentsTrashed(t.done.to_i64()))
+    let told: Vec<focus.view.card.Line> = []
+    add_part(mut told, m.text(.AttachmentsLeft).to_owned(), std.mem.take(mut t.left))
+    told.append_move(std.mem.take(mut t.faults))
+    let tone: focus.kit.Tone = if told.is_empty() { .Ok } else { .Warn }
+    finish(mut p, title, more, move told, tone)
+}
+
+priv fn finish(mut p: Panel, title: str, more: str, move told: Vec<focus.view.card.Line>, tone: focus.kit.Tone) -> Vec<Wish> {
+    p.stage = .Done { title: title.clone(), more: more.clone() }
+    p.files.fill(told)
+    p.orphans = []
+    if p.card == .Open { [.Attend(.Go)] } else { [.Say(Notice { tone, words: "$title. $more" })] }
+}
+
+pub fn Panel.hear(mut p: Panel, news: focus.transfer.News, m: focus.i18n.Messages) {
+    if news.number == p.number && p.stage is .Reading && news.what is .Planned(plan) {
+        p.files.fill(plan_lines(plan, m))
+        p.stage = .Planned { plan: plan.clone(), counts: plan_counts(plan, m) }
+    }
+}
+
+pub fn Panel.acted(mut p: Panel, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    match act {
+        .Tidy(plan) => if p.stage is .Tidying {
+            return match outcome {
+                .Ok(.Rewritten(report)) => {
+                    let title = m.format(.AttachmentsArranged(arranged(plan, report).to_i64()))
+                    let more = if report.trashed.is_empty() { "" } else { m.text(.AttachmentsMergedInTrash).to_owned() }
+                    finish(mut p, title, more, failed_lines(report.failed, m), if report.failed.is_empty() { .Ok } else { .Warn })
+                }
+                .Err(why) => fail_with(mut p, focus.view.refusal_words(m, why))
+                _ => []
+            }
+        }
+        .Trash(path) => if p.stage is .Trashing(trashing) && trashing.going == path {
+            let next = take_trashing(mut p) ?? return []
+            match outcome {
+                .Ok(.Trashed(trashed)) => {
+                    next.done += 1
+                    if trashed.unfollowed is .Some(why) { next.faults.push(.Told(focus.view.system_words(m, why))) }
+                }
+                .Err(why) => next.left.push(.File { path: path.clone(), words: focus.view.refusal_words(m, why) })
+                _ => ()
+            }
+            return go_on(mut p, move next, m)
+        }
+        _ => ()
+    }
+    []
+}
+
+priv fn fail_with(mut p: Panel, words: str) -> Vec<Wish> {
+    p.stage = .Failed(words.clone())
+    if p.card == .Open { [.Attend(.Go)] } else { [.Say(Notice { tone: .Danger, words: words.clone() })] }
+}

@@ -1,0 +1,219 @@
+namespace focus.view.files
+
+@derive(Eq, Show)
+priv struct Row {
+    priv path: str
+    priv name: str
+    priv kind: focus.core.NodeKind
+    priv reach: focus.core.Reach
+    priv note: Option<focus.core.NoteId>
+    priv depth: u64
+    priv count: str
+    priv at: u32 = 0
+    priv of: u32 = 0
+}
+
+priv const AHEAD: f32 = 52.0
+priv const TYPING_STOPS: std.time.Duration = std.time.millis(1000)
+
+pub fn Panel.list_files(mut p: Panel, s: focus.core.Snapshot, habits: Habits, density: focus.kit.Density) {
+    let on = if p.cursor is .Some(at) && at < p.rows.len() { p.rows[at].path.clone() } else { "" }
+    p.rows = if p.filter.value.trim().is_empty() { unfolded_rows(s, p.unfolded) } else { matching_rows(s, p.filter.value) }
+    let moved = if p.awaited == "" { Option<u64>.None } else { row_at(p, p.awaited) }
+    if moved is .Some(_) { p.awaited = "" }
+    if habits.others == .Hidden { p.rows.retain { row => row.kind != .Other || row.reach == .NotFollowed } }
+    count_places(mut p.rows)
+    p.cursor = if moved is .Some(_) { moved } else if on == "" { .None } else { row_at(p, on) }
+    p.held = .None
+    p.state = .Fresh
+    measure(mut p, density)
+    if moved is .Some(at) { go(mut p, at, density) }
+}
+
+priv fn first_found(p: Panel) -> Option<u64> {
+    if p.filter.value.trim().is_empty() { return .None }
+    let mode = focus.text.FoldMode {}
+    let wanted = mode.str(p.filter.value.trim())
+    let folder: Option<u64> = .None
+    for i in 0..p.rows.len() {
+        if !mode.str(focus.core.file_name(p.rows[i].path)).contains(wanted) { continue }
+        if p.rows[i].kind != .Folder { return .Some(i) }
+        if folder is .None { folder = .Some(i) }
+    }
+    folder
+}
+
+priv fn count_places(mut rows: Vec<Row>) {
+    let open: Vec<Vec<u64>> = []
+    for i in 0..=rows.len() {
+        let depth = if i < rows.len() { rows[i].depth } else { 0 }
+        let kept = if i < rows.len() { depth + 1 } else { 0 }
+        while open.len() > kept {
+            let row_of_folder = (try open.pop()).ok() ?? []
+            for at in row_of_folder { rows[at].of = row_of_folder.len().to_u32() }
+        }
+        if i == rows.len() { return }
+        for _ in open.len()..=depth { open.push([]) }
+        open[depth].push(i)
+        rows[i].at = open[depth].len().to_u32()
+    }
+}
+
+priv fn unfolded_rows(s: focus.core.Snapshot, unfolded: Set<str>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let nodes = s.tree()
+    let at: u64 = 0
+    while at < nodes.len() {
+        let row = row_of(s, nodes[at])
+        let is_shut = row.kind == .Folder && !unfolded.contains(row.path)
+        out.push(row)
+        at = if is_shut { nodes[at].subtree_end.to_u64() } else { at + 1 }
+    }
+    out
+}
+
+priv fn matching_rows(s: focus.core.Snapshot, typed: str) -> Vec<Row> {
+    let mode = focus.text.FoldMode {}
+    let wanted = mode.str(typed.trim())
+    let nodes = s.tree()
+    let keep: Vec<bool> = [false for _ in nodes]
+    for i in 0..nodes.len() {
+        if !mode.str(focus.core.file_name(s.node_path(nodes[i]))).contains(wanted) { continue }
+        let at: Option<u64> = .Some(i)
+        while at is .Some(here) && !keep[here] {
+            keep[here] = true
+            at = if nodes[here].parent is .Some(up) { .Some(up.to_u64()) } else { .None }
+        }
+    }
+    [row_of(s, nodes[i]) for i in 0..nodes.len() if keep[i]]
+}
+
+priv fn row_of(s: focus.core.Snapshot, node: focus.core.TreeNode) -> Row {
+    let path = s.node_path(node)
+    Row {
+        path: path.to_owned()
+        name: focus.view.shown_name(path, node.kind).to_owned()
+        kind: node.kind
+        reach: node.reach
+        note: node.note
+        depth: node.depth.to_u64()
+        count: if node.kind == .Folder && node.note_count > 0 { "${node.note_count}" } else { "" }
+    }
+}
+
+priv fn measure(mut p: Panel, density: focus.kit.Density) {
+    let offset = p.list.offset()
+    let row = ui.engine.height_units(density.row())
+    p.list = ui.VList.from(p.rows.len(), 0, [row for _ in p.rows], [false for _ in p.rows], p.height, AHEAD)
+    let _ = p.list.scroll_to(offset)
+}
+
+priv fn row_at(p: Panel, path: str) -> Option<u64> { p.rows.find_index { row => row.path == path } }
+
+priv fn go(mut p: Panel, at: u64, density: focus.kit.Density) {
+    if p.rows.is_empty() { return }
+    let to = std.num.min(at, p.rows.len() - 1)
+    p.cursor = .Some(to)
+    let row = density.row()
+    let top = row * to.to_f32()
+    let offset = ui.engine.points(p.list.offset())
+    if top < offset { let _ = p.list.scroll_by(top - offset) }
+    if top + row > offset + p.height { let _ = p.list.scroll_by(top + row - offset - p.height) }
+}
+
+priv fn fold(mut p: Panel, at: u64, density: focus.kit.Density) {
+    let path = p.rows[at].path.clone()
+    if !p.unfolded.remove(path) { let _ = p.unfolded.insert(path) }
+    p.state = .Stale
+    p.turns += 1
+    go(mut p, at, density)
+}
+
+priv fn is_menu_key(key: ui.KeyIn, mods: ui.Mods) -> bool { (key is .F { n: 10 }) && mods == ui.Mods { shift: true } }
+
+priv fn take_input(mut p: Panel, move event: ui.InputEvent, m: focus.i18n.Messages, habits: Habits, density: focus.kit.Density) -> Vec<Wish> {
+    match event.kind {
+        .Wheel { dy, .. } => { let _ = p.list.scroll_by(dy) }
+        .Focus => if p.cursor is .None && !p.rows.is_empty() { p.cursor = .Some(0) }
+        .Down { button: .Right, .. } => {
+            p.cursor = row_under(p, event.y, density)
+            open_menu(mut p, ui.Rect { x: event.rect.x + event.x, y: event.rect.y + event.y, w: 0.0, h: 0.0 })
+        }
+        .Key { key, .. } => {
+            if deed_of(key, event.mods) is .Some(deed) { return do_deed(mut p, deed, m, habits) }
+            if is_menu_key(key, event.mods) {
+                let y = density.row() * ((p.cursor ?? 0) + 1).to_f32() - ui.engine.points(p.list.offset())
+                open_menu(mut p, ui.Rect { x: event.rect.x + focus.kit.S6, y: event.rect.y + y, w: std.f32.max(event.rect.w - focus.kit.S6 * 2.0, 0.0), h: 0.0 })
+            } else { return take_key(mut p, key, event.mods, density) }
+        }
+        .Text { text } => reach_name(mut p, text, event.time_ns, density)
+        .FilesOver => p.landing = row_under(p, event.y, density)
+        .FilesLeft => p.landing = .None
+        .Files { paths } => {
+            p.landing = .None
+            let folder = folder_at(p, row_under(p, event.y, density))
+            if !folder.is_empty() && p.unfolded.insert(folder.clone()) { p.state = .Stale }
+            return [.Act(.BringIn { folder, files: paths.clone() })]
+        }
+        _ => ()
+    }
+    []
+}
+
+priv fn is_landing(p: Panel, at: u64) -> bool {
+    let .Some(over) = p.landing else { return false }
+    over < p.rows.len() && (if p.rows[over].kind == .Folder { over } else { folder_row(p, over) }) == at
+}
+
+priv fn row_under(p: Panel, y: f32, density: focus.kit.Density) -> Option<u64> {
+    let at = ((ui.engine.points(p.list.offset()) + std.f32.max(y, 0.0)) / density.row()).to_u64()
+    if at < p.rows.len() { .Some(at) } else { .None }
+}
+
+priv fn take_key(mut p: Panel, key: ui.KeyIn, mods: ui.Mods, density: focus.kit.Density) -> Vec<Wish> {
+    let count = p.rows.len()
+    if count == 0 { return [] }
+    let at = std.num.min(p.cursor ?? 0, count - 1)
+    let page = std.num.max((p.height / density.row()).to_u64(), 1)
+    let is_folder = p.rows[at].kind == .Folder
+    let is_open = is_folder && p.unfolded.contains(p.rows[at].path)
+    match key {
+        .Down => go(mut p, at + 1, density)
+        .Up => go(mut p, std.num.max(at, 1) - 1, density)
+        .PageDown => go(mut p, at + page, density)
+        .PageUp => go(mut p, std.num.max(at, page) - page, density)
+        .Home => go(mut p, 0, density)
+        .End => go(mut p, count - 1, density)
+        .Right if is_folder && !is_open => fold(mut p, at, density)
+        .Right if is_open => go(mut p, at + 1, density)
+        .Left if is_open => fold(mut p, at, density)
+        .Left => go(mut p, folder_row(p, at), density)
+        .Enter | .Space => return press(mut p, at, if mods.cmd { .NewTab } else { .Here }, density)
+        _ => ()
+    }
+    []
+}
+
+priv fn folder_row(p: Panel, at: u64) -> u64 {
+    let up = at
+    while up > 0 {
+        up -= 1
+        if p.rows[up].depth < p.rows[at].depth { return up }
+    }
+    at
+}
+
+priv fn reach_name(mut p: Panel, text: str, now: u64, density: focus.kit.Density) {
+    if now - std.num.min(p.typed_at, now) > TYPING_STOPS.ns.to_u64() { p.typed = "" }
+    p.typed_at = now
+    let mode = focus.text.FoldMode {}
+    let typed = mode.str(text)
+    let again = p.typed == typed
+    if !again { p.typed.push(typed) }
+    let count = p.rows.len()
+    let from = p.cursor ?? 0
+    for step in 0..count {
+        let at = (from + step + (if again { 1 } else { 0 })) % count
+        if mode.str(p.rows[at].name).starts_with(p.typed) { return go(mut p, at, density) }
+    }
+}

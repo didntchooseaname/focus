@@ -1,0 +1,238 @@
+namespace focus.view.search
+
+priv struct Swap {
+    priv stage: Stage = .Closed
+    priv field: ui.TextField = ui.TextField {}
+    priv waits: Waits = .Nothing
+    priv notes: Vec<SwapNote> = []
+    priv left: Map<u32, LeftOut> = Map.new()
+    priv kept: u64 = 0
+    priv extent: focus.search.Extent = .Whole
+    priv chosen: Chosen = Chosen {}
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Closed
+    Open
+    Writing
+}
+
+@derive(Copy, Eq)
+priv enum Waits { Nothing, Number, Answer(u64) }
+
+priv struct SwapNote {
+    priv id: focus.core.NoteId
+    priv title: str
+    priv folder: str
+    priv change: focus.search.NoteChange
+    priv left: Vec<u64> = []
+}
+
+priv enum LeftOut {
+    Whole
+    Lines(Vec<str>)
+}
+
+@derive(Copy, Default)
+priv struct Chosen {
+    priv notes: u64 = 0
+    priv lines: u64 = 0
+    priv matches: u64 = 0
+    priv links: u64 = 0
+    priv left: u64 = 0
+}
+
+priv const PATIENCE: std.time.Duration = std.time.seconds(120)
+
+pub fn Panel.replacing(p: Panel) -> (focus.search.Query, str, focus.search.Options) {
+    (p.query.clone(), p.swap.field.value.clone(), focus.search.Options { budget: PATIENCE, ..p.how })
+}
+
+pub fn Panel.wait_for_changes(mut p: Panel, number: u64) { p.swap.waits = .Answer(number) }
+
+pub fn Panel.show_replace(mut p: Panel, density: focus.kit.Density) -> Vec<Wish> {
+    let place: Spot = if p.query.is_empty() { .Query } else { .With }
+    if p.swap.stage != .Closed { return [.Attend(place)] }
+    p.swap.stage = .Open
+    let wishes = ask_all(mut p)
+    lay(mut p, density)
+    wishes.push(.Attend(place))
+    wishes
+}
+
+priv fn hide_replace(mut p: Panel, density: focus.kit.Density) -> Vec<Wish> {
+    if p.swap.stage != .Open { return [] }
+    p.swap.stage = .Closed
+    let wishes = ask_all(mut p)
+    lay(mut p, density)
+    wishes.push(.Attend(.Query))
+    wishes
+}
+
+priv fn is_replacing(p: Panel) -> bool { p.swap.stage != .Closed }
+
+priv fn ask_changes(mut p: Panel, whose: Whose) -> Vec<Wish> {
+    if whose == .Another { p.swap.left.clear() }
+    if focus.search.has_words(p.query.root) {
+        p.swap.waits = .Number
+        return [.AskChanges]
+    }
+    p.swap.waits = .Nothing
+    p.swap.notes.clear()
+    p.swap.kept = 0
+    p.swap.extent = .Whole
+    count_chosen(mut p.swap)
+    [.Forget]
+}
+
+@derive(Copy, Eq)
+priv enum Whose { Same, Another }
+
+pub fn Panel.answer_changes(mut p: Panel, number: u64, move changes: focus.search.Replacements, s: focus.core.Snapshot, density: focus.kit.Density) {
+    if p.swap.waits != .Answer(number) { return }
+    p.swap.waits = .Nothing
+    p.swap.kept = changes.kept
+    p.swap.extent = changes.extent
+    p.swap.notes.clear()
+    for change in move changes.notes { p.swap.notes.push(swap_note(change, s, p.swap.left)) }
+    count_chosen(mut p.swap)
+    lay(mut p, density)
+}
+
+priv fn swap_note(move change: focus.search.NoteChange, s: focus.core.Snapshot, left: Map<u32, LeftOut>) -> SwapNote {
+    let id = change.note
+    let title = (s.title(id) ?? focus.core.stem(change.path)).to_owned()
+    let folder = focus.core.parent_dir(change.path).to_owned()
+    let out: Vec<u64> = match (try left.get(id.raw)).ok() {
+        .None => []
+        .Some(.Whole) => [at for at in 0..change.lines.len()]
+        .Some(.Lines(keys)) => {
+            let known = keys_of(change)
+            [at for at in 0..known.len() if (try keys.binary_search(known[at])) is .Ok(_)]
+        }
+    }
+    SwapNote { id, title, folder, change, left: out }
+}
+
+priv fn keys_of(change: focus.search.NoteChange) -> Vec<str> {
+    let order = [at for at in 0..change.lines.len()]
+    order.sort_by { a, b => change.lines[a].before.text.cmp(change.lines[b].before.text).then(a.cmp(b)) }
+    let out: Vec<str> = ["" for _ in order]
+    let same: u64 = 0
+    for i in 0..order.len() {
+        same = if i > 0 && change.lines[order[i]].before.text == change.lines[order[i - 1]].before.text { same + 1 } else { 0 }
+        out[order[i]] = "$same ${change.lines[order[i]].before.text}"
+    }
+    out
+}
+
+priv fn leave_out(mut p: Panel, at: u64) {
+    if at >= p.rows.len() || p.swap.stage != .Open { return }
+    match p.rows[at] {
+        .Changed(note) => {
+            let lines = p.swap.notes[note].change.lines.len()
+            p.swap.notes[note].left = if p.swap.notes[note].left.is_empty() { [i for i in 0..lines] } else { [] }
+            remember(mut p.swap, note)
+        }
+        .Change { note, line } => {
+            let left = std.mem.take(mut p.swap.notes[note].left)
+            if left.contains(line) { left.retain { other => other != line } } else {
+                left.push(line)
+                left.sort_unstable()
+            }
+            p.swap.notes[note].left = left
+            remember(mut p.swap, note)
+        }
+        .Note(_) | .Line { .. } | .Meaning | .Near(_) | .Ask => return
+    }
+    count_chosen(mut p.swap)
+}
+
+priv fn leave_all_out(mut p: Panel) {
+    if p.swap.stage != .Open { return }
+    let is_whole = p.swap.chosen.left == 0
+    for note in 0..p.swap.notes.len() {
+        p.swap.notes[note].left = if is_whole { [i for i in 0..p.swap.notes[note].change.lines.len()] } else { [] }
+        remember(mut p.swap, note)
+    }
+    count_chosen(mut p.swap)
+}
+
+priv fn remember(mut s: Swap, at: u64) {
+    let id = s.notes[at].id.raw
+    let left = s.notes[at].left.clone()
+    if left.is_empty() {
+        let _ = s.left.remove(id)
+        return
+    }
+    if left.len() == s.notes[at].change.lines.len() {
+        let _ = s.left.insert(id, .Whole)
+        return
+    }
+    let known = keys_of(s.notes[at].change)
+    let keys = [known[line].clone() for line in left]
+    keys.sort()
+    let _ = s.left.insert(id, .Lines(keys))
+}
+
+priv fn taken(note: SwapNote) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    for at in 0..note.change.lines.len() {
+        if next < note.left.len() && note.left[next] == at { next += 1 } else { out.push(at) }
+    }
+    out
+}
+
+priv fn count_chosen(mut s: Swap) {
+    let out = Chosen {}
+    for note in s.notes {
+        let lines = taken(note)
+        out.left += note.left.len()
+        out.lines += lines.len()
+        if !lines.is_empty() { out.notes += 1 }
+        for at in lines {
+            out.matches += note.change.lines[at].count()
+            if note.change.lines[at].links == .LeadsElsewhere { out.links += 1 }
+        }
+    }
+    s.chosen = out
+}
+
+priv fn can_replace(p: Panel) -> bool { p.swap.stage == .Open && p.swap.waits == .Nothing && p.swap.chosen.lines > 0 }
+
+priv fn replace(mut p: Panel) -> Vec<Wish> {
+    if !can_replace(p) { return [] }
+    p.swap.stage = .Writing
+    let edits: Vec<focus.core.NoteEdits> = []
+    for note in p.swap.notes {
+        let lines = taken(note)
+        if !lines.is_empty() { edits.push(note.change.edits(lines)) }
+    }
+    [.Act(.Replace { words: p.query.source.clone(), with: p.swap.field.value.clone(), edits })]
+}
+
+pub fn Panel.acted(mut p: Panel, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if !(act is .Replace { .. }) || p.swap.stage != .Writing { return [] }
+    p.swap.stage = .Open
+    let wishes = ask_changes(mut p, .Same)
+    match outcome {
+        .Err(why) => wishes.push(.Say(Notice { tone: .Danger, words: m.format(.PanelsReplaceNotDone { detail: focus.view.refusal_words(m, why) }) }))
+        .Ok(.Rewritten(report)) => wishes.push(.Say(told_of(report, m)))
+        .Ok(_) => ()
+    }
+    wishes
+}
+
+priv fn told_of(report: focus.core.BulkReport, m: focus.i18n.Messages) -> Notice {
+    let matches: u64 = 0
+    for note in report.rewritten { matches += note.changes }
+    let done = m.format(.SearchReplaceDone { count: matches.to_i64(), files: report.rewritten.len().to_i64() })
+    let undo: Option<focus.desk.Act> = if report.undo is .Some(undo) && report.left.is_empty() { .Some(.Undo(undo.clone())) } else { .None }
+    if report.failed.is_empty() { return Notice { tone: .Ok, words: done, undo } }
+    let first = report.failed[0]
+    let detail = focus.view.refusal_words(m, first.why)
+    let left = m.format(.PanelsLinksLeft { count: report.failed.len().to_i64(), detail })
+    Notice { tone: .Warn, words: if report.rewritten.is_empty() { left } else { "$done. $left" }, undo }
+}

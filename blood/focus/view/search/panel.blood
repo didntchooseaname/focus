@@ -1,0 +1,454 @@
+namespace focus.view.search
+
+pub struct Panel {
+    priv field: ui.TextField = ui.TextField {}
+    priv how: focus.search.Options = focus.search.Options {}
+    priv awaited: Option<u64> = .None
+    priv listed: Option<u64> = .None
+    priv sight: Sight = .Shown
+    priv is_late: bool = false
+    priv query: focus.search.Query
+    priv answered: str = ""
+    priv reading: Reading = .Words
+    priv found: Vec<Note> = []
+    priv totals: Totals = Totals {}
+    priv folded: Set<u32> = Set.new()
+    priv rows: Vec<Row> = []
+    priv cursor: Option<u64> = .None
+    priv list: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv height: f32 = 0.0
+    priv width: f32 = 280.0
+    priv meaning: Meaning = Meaning {}
+    priv swap: Swap = Swap {}
+    priv assistant: Assistant = .Absent
+}
+
+@derive(Copy, Eq)
+priv enum Assistant { Absent, Offered }
+
+@derive(Copy, Eq, Show)
+priv struct Totals {
+    priv notes: u64 = 0
+    priv matches: u64 = 0
+    priv elapsed: std.time.Duration = std.time.Duration { ns: 0 }
+    priv extent: focus.search.Extent = .Whole
+}
+
+@derive(Eq, Show)
+priv struct Note {
+    priv id: focus.core.NoteId
+    priv title: str
+    priv title_marks: Vec<focus.kit.Marked>
+    priv folder: str
+    priv count: u64
+    priv lines: Vec<Excerpt>
+}
+
+@derive(Eq, Show)
+pub struct Excerpt {
+    pub line: u64
+    pub text: str
+    pub marks: Vec<focus.kit.Marked>
+}
+
+@derive(Copy, Eq)
+priv enum Reading { Words, Regex }
+
+@derive(Copy, Eq, Show)
+priv enum Row {
+    Note(u64)
+    Line { note: u64, line: u64 }
+    Meaning
+    Near(u64)
+    Ask
+    Changed(u64)
+    Change { note: u64, line: u64 }
+}
+
+pub enum Msg {
+    Type(ui.FieldChange)
+    Turn(Switch)
+    Sort
+    Press { row: u64, place: focus.view.Place }
+    Move(focus.kit.MenuMove)
+    Open(focus.view.Place)
+    Fold(u64)
+    FoldMeaning
+    GoToMeaning
+    Remedy(Remedy)
+    AskAssistant
+    Input(ui.InputEvent)
+    Clear
+    TurnReplace
+    With(ui.FieldChange)
+    LeaveOut(u64)
+    LeaveOutHere
+    LeaveAllOut
+    Replace
+}
+
+@derive(Copy, Eq, Show)
+pub enum Switch { Case, Word, Regex }
+
+@derive(Eq, Show)
+pub enum Wish {
+    Ask
+    AskAgain
+    Forget
+    AskMeaning
+    ForgetMeaning
+    AskChanges
+    Act(focus.desk.Act)
+    Say(Notice)
+    Attend(Spot)
+    Remedy(Remedy)
+    AskAssistant { words: str, query: Option<str> }
+    Open(focus.view.Opening)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sight { Shown, Hidden }
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub undo: Option<focus.desk.Act> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Query, With }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    panel.child("head").child(match spot { .Query => "query", .With => "with" }).child("box").child("field")
+}
+
+pub fn Panel.new() -> Panel { Panel { query: focus.search.parse_query("") } }
+
+pub fn Panel.question(p: Panel) -> (focus.search.Query, focus.search.Options) { (p.query.clone(), p.how) }
+
+pub fn Panel.wait_for(mut p: Panel, number: u64) { p.awaited = .Some(number) }
+
+pub fn Panel.look_for(mut p: Panel, text: str) -> Vec<Wish> {
+    p.field.set(text)
+    p.field.select(text.len(), text.len())
+    ask_all(mut p)
+}
+
+pub fn Panel.follow(mut p: Panel, settings: focus.settings.Settings, density: focus.kit.Density) -> Vec<Wish> {
+    p.assistant = if settings.search.ai && settings.ai.enabled { .Offered } else { .Absent }
+    p.meaning.service = settings.search.service_name(settings.ai)
+    lay(mut p, density)
+    let (accents, most) = (settings.search.exact().accents, settings.search.limit.to_u64())
+    if p.how.exact.accents == accents && p.how.max_files == most { return [] }
+    p.how.exact.accents = accents
+    p.how.max_files = most
+    p.is_late = p.sight == .Hidden
+    if p.is_late { [] } else { p.ask_again(.Another) }
+}
+
+pub fn Panel.refresh(mut p: Panel) -> Vec<Wish> {
+    p.is_late = p.sight == .Hidden
+    if p.is_late { return [] }
+    if p.listed is .Some(_) && !is_replacing(p) { [.AskAgain] } else { p.ask_again(.Same) }
+}
+
+pub fn Panel.show(mut p: Panel, sight: Sight) -> Vec<Wish> {
+    if p.sight == sight { return [] }
+    p.sight = sight
+    if sight == .Shown { return if p.is_late { p.refresh() } else { [] } }
+    if p.awaited is .None && p.swap.waits == .Nothing && p.totals.extent == .Whole { return [] }
+    p.awaited = .None
+    p.is_late = true
+    [.Forget]
+}
+
+priv fn Panel.ask_again(mut p: Panel, whose: Whose) -> Vec<Wish> {
+    p.listed = .None
+    if p.query.is_empty() { return [] }
+    if is_replacing(p) { ask_changes(mut p, whose) } else { [.Ask] }
+}
+
+pub fn Panel.resize(mut p: Panel, height: f32, density: focus.kit.Density) {
+    let left = std.f32.max(height - HEAD, 0.0)
+    if left == p.height { return }
+    p.height = left
+    lay(mut p, density)
+}
+
+pub fn Panel.widen(mut p: Panel, width: f32) {
+    if width == p.width { return }
+    p.width = width
+    wrap_passages(mut p)
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, density: focus.kit.Density) -> Vec<Wish> {
+    match move msg {
+        .Type(change) => {
+            let before = p.field.value.clone()
+            let _ = p.field.apply_change(change)
+            if p.field.value != before { return ask_all(mut p) }
+        }
+        .Turn(.Case) => { p.how.exact.case = !p.how.exact.case; return p.ask_again(.Another) }
+        .Turn(.Word) => { p.how.whole_word = !p.how.whole_word; return p.ask_again(.Another) }
+        .Turn(.Regex) => {
+            p.reading = if p.reading == .Words { .Regex } else { .Words }
+            return ask_all(mut p)
+        }
+        .Sort => { p.how.sort = next_order(p.how.sort); return p.ask_again(.Same) }
+        .Press { row, place } => { p.cursor = .Some(row); return p.open(row, place, density) }
+        .Open(place) => return if p.cursor is .None && !has_results(p) { [] } else { p.open(p.cursor ?? first_to_open(p), place, density) }
+        .Move(to) => p.go(to, density)
+        .Fold(note) => {
+            let count = if is_replacing(p) { p.swap.notes.len() } else { p.found.len() }
+            if note < count {
+                let id = if is_replacing(p) { p.swap.notes[note].id.raw } else { p.found[note].id.raw }
+                if !p.folded.remove(id) { let _ = p.folded.insert(id) }
+                lay(mut p, density)
+            }
+        }
+        .FoldMeaning => return p.fold_meaning(density)
+        .GoToMeaning => if row_of_meaning(p) is .Some(at) { p.put(at, density) }
+        .Remedy(what) => return remedy(mut p, what, density)
+        .AskAssistant => return ask_assistant(p)
+        .Input(event) => if event.kind is .Wheel { dy, .. } { let _ = p.list.scroll_by(dy) }
+        .Clear => {
+            p.field.set("")
+            return ask_all(mut p)
+        }
+        .TurnReplace => return if is_replacing(p) { hide_replace(mut p, density) } else { p.show_replace(density) }
+        .With(change) => {
+            let before = p.swap.field.value.clone()
+            let _ = p.swap.field.apply_change(change)
+            if p.swap.field.value != before && !p.query.is_empty() { return ask_changes(mut p, .Same) }
+        }
+        .LeaveOut(row) => leave_out(mut p, row)
+        .LeaveOutHere => if p.cursor is .Some(row) { leave_out(mut p, row) }
+        .LeaveAllOut => leave_all_out(mut p)
+        .Replace => return replace(mut p)
+    }
+    []
+}
+
+priv fn next_order(o: focus.search.SortOrder) -> focus.search.SortOrder {
+    match o { .Relevance => .Path, .Path => .Newest, .Newest => .Oldest, .Oldest => .Relevance }
+}
+
+priv fn ask_all(mut p: Panel) -> Vec<Wish> {
+    p.query = if p.reading == .Regex { focus.search.regex_query(p.field.value) } else { focus.search.parse_query(p.field.value) }
+    let wishes = ask_near(mut p)
+    if !p.query.is_empty() {
+        wishes.append_move(p.ask_again(.Another))
+        if is_replacing(p) && p.swap.notes.is_empty() { p.rows.clear() }
+        return wishes
+    }
+    p.swap = Swap { stage: p.swap.stage, field: p.swap.field.clone() }
+    p.awaited = .None
+    p.listed = .None
+    p.found.clear()
+    p.rows.clear()
+    p.totals = Totals {}
+    p.cursor = .None
+    p.answered = ""
+    wishes.push(.Forget)
+    wishes
+}
+
+priv fn Panel.open(mut p: Panel, at: u64, place: focus.view.Place, density: focus.kit.Density) -> Vec<Wish> {
+    if at >= p.rows.len() { return [] }
+    match p.rows[at] {
+        .Note(note) => [.Open(focus.view.Opening { note: p.found[note].id, line: .None, place })]
+        .Line { note, line } => [.Open(focus.view.Opening { note: p.found[note].id, line: .Some(p.found[note].lines[line].line), place })]
+        .Near(near) => [.Open(focus.view.Opening { note: p.meaning.near[near].id, line: .Some(p.meaning.near[near].line), place })]
+        .Meaning => p.fold_meaning(density)
+        .Ask => ask_assistant(p)
+        .Changed(note) => [.Open(focus.view.Opening { note: p.swap.notes[note].id, line: .None, place })]
+        .Change { note, line } => [.Open(focus.view.Opening { note: p.swap.notes[note].id, line: .Some(p.swap.notes[note].change.lines[line].before.line), place })]
+    }
+}
+
+priv fn Panel.fold_meaning(mut p: Panel, density: focus.kit.Density) -> Vec<Wish> {
+    p.meaning.section = if p.meaning.section == .Open { .Folded } else { .Open }
+    let wishes: Vec<Wish> = if p.meaning.section == .Open { ask_near(mut p) } else { [] }
+    lay(mut p, density)
+    wishes
+}
+
+priv fn row_of_meaning(p: Panel) -> Option<u64> {
+    for at in 0..p.rows.len() { if p.rows[at] == .Meaning { return .Some(at) } }
+    .None
+}
+
+pub fn Panel.answer(mut p: Panel, number: u64, results: focus.search.Results, s: focus.core.Snapshot, density: focus.kit.Density) {
+    if p.awaited != .Some(number) { return }
+    p.awaited = .None
+    let found = [note_of(hit, s) for hit in results.hits]
+    if p.listed is .Some(_) { keep_places(p.found, mut found) }
+    p.found = found
+    p.listed = .Some(number)
+    p.totals = Totals { notes: results.total_files, matches: results.total_matches, elapsed: results.elapsed, extent: results.extent }
+    if p.query.source != p.answered {
+        p.answered = p.query.source.clone()
+        p.cursor = .None
+        let _ = p.list.scroll_to(0)
+    }
+    lay(mut p, density)
+}
+
+pub fn Panel.answer_more(mut p: Panel, number: u64, results: focus.search.Results, s: focus.core.Snapshot, density: focus.kit.Density) {
+    if p.listed != .Some(number) { return }
+    for hit in results.hits { p.found.push(note_of(hit, s)) }
+    let elapsed = std.time.nanos(p.totals.elapsed.ns.to_u64() + results.elapsed.ns.to_u64())
+    p.totals = Totals { notes: p.totals.notes + results.total_files, matches: p.totals.matches + results.total_matches, elapsed, extent: results.extent }
+    lay(mut p, density)
+}
+
+priv fn keep_places(before: [Note], mut now: Vec<Note>) {
+    let places: Map<u32, u64> = Map.new()
+    for at in 0..before.len() { let _ = places.insert(before[at].id.raw, at) }
+    now.sort_by { a, b => (places.get_cloned(a.id.raw) ?? before.len()).cmp(places.get_cloned(b.id.raw) ?? before.len()) }
+}
+
+priv fn note_of(hit: focus.search.FileHit, s: focus.core.Snapshot) -> Note {
+    let path = s.path(hit.note) ?? ""
+    let folder = (try path.rfind("/")).ok() ?? 0
+    Note {
+        id: hit.note
+        title: (s.title(hit.note) ?? path).to_owned()
+        title_marks: [focus.kit.Marked { from: span.from, to: span.to } for span in hit.title_spans]
+        folder: path[..folder].clone()
+        count: hit.match_count
+        lines: [Excerpt.of(found) for found in hit.matches]
+    }
+}
+
+priv const LEAD: u64 = 24
+priv const LONGEST: u64 = 240
+
+pub fn Excerpt.of(found: focus.search.LineMatch) -> Excerpt {
+    let text: view str = found.text
+    let first = if found.spans.is_empty() { 0 } else { found.spans[0].from }
+    let blank = text.len() - text.trim_start_view().len()
+    let start = std.num.min(if first > LEAD { text.floor_char_boundary(first - LEAD) } else { blank }, first)
+    let end = text.floor_char_boundary(std.num.min(start + LONGEST, text.len()))
+    let lead = if first > LEAD { CUT } else { "" }
+    let marks: Vec<focus.kit.Marked> = []
+    for span in found.spans {
+        if span.from >= start && span.to <= end { marks.push(focus.kit.Marked { from: span.from - start + lead.len(), to: span.to - start + lead.len() }) }
+    }
+    Excerpt { line: found.line, text: "$lead${text[start..end]}", marks }
+}
+
+priv fn start_within(e: Excerpt, room: f32) -> u64 {
+    if e.marks.is_empty() { return 0 }
+    let first = e.marks[0]
+    let sign = if first.to < e.text.len() { width_of_text(CUT) } else { 0.0 }
+    if width_of_text(e.text[..first.to]) + sign <= room { return 0 }
+    let (start, before) = (first.from, 0.0f32)
+    while start > 0 {
+        let previous = e.text.prev_grapheme(start)
+        before += width_of_text(e.text[previous..start])
+        if before > room / 3.0 { break }
+        start = previous
+    }
+    if start == 0 || e.text.byte(start - 1) == ' ' { return start }
+    let words: view str = e.text[start..first.from]
+    match try words.find(" ") {
+        .Ok(space) if start + space + 1 < first.from => start + space + 1
+        _ => start
+    }
+}
+
+priv fn shown_from(e: Excerpt, start: u64, room: f32) -> Excerpt {
+    let lead = if start > 0 { CUT } else { "" }
+    let left = room - width_of_text(lead)
+    let end = if width_of_text(e.text[start..]) <= left { e.text.len() } else { start + fitting(e.text[start..], left - width_of_text(CUT)) }
+    let tail = if end < e.text.len() { CUT } else { "" }
+    let marks = [focus.kit.Marked { from: mark.from - start + lead.len(), to: std.num.min(mark.to, end) - start + lead.len() } for mark in e.marks if mark.from >= start && mark.from <= end]
+    Excerpt { line: e.line, text: "$lead${e.text[start..end]}$tail", marks }
+}
+
+priv const CUT: str = "…"
+
+priv fn lay(mut p: Panel, density: focus.kit.Density) {
+    p.rows.clear()
+    if is_replacing(p) { list_changes(mut p) } else { list_found(mut p) }
+    let heights = [ui.engine.height_units(height_of(row, density)) for row in p.rows]
+    let offset = p.list.offset()
+    p.list = ui.VList.from(p.rows.len(), 0, heights, [false for _ in p.rows], room_of(p), density.row() * 2.0)
+    let _ = p.list.scroll_to(offset)
+    if p.cursor is .Some(at) && at >= p.rows.len() { p.cursor = .None }
+}
+
+priv fn room_of(p: Panel) -> f32 { std.f32.max(p.height - with_room(p) - strip_room(p), 0.0) }
+
+priv fn list_changes(mut p: Panel) {
+    for i in 0..p.swap.notes.len() {
+        p.rows.push(.Changed(i))
+        if p.folded.contains(p.swap.notes[i].id.raw) { continue }
+        for line in 0..p.swap.notes[i].change.lines.len() { p.rows.push(.Change { note: i, line }) }
+    }
+}
+
+priv fn list_found(mut p: Panel) {
+    for i in 0..p.found.len() {
+        p.rows.push(.Note(i))
+        if p.folded.contains(p.found[i].id.raw) { continue }
+        for line in 0..p.found[i].lines.len() { p.rows.push(.Line { note: i, line }) }
+    }
+    sort_out(mut p)
+    if !p.meaning.others.is_empty() || p.meaning.section == .Folded && !p.rows.is_empty() && can_answer(p.meaning.state) {
+        p.rows.push(.Meaning)
+        if p.meaning.section == .Open { for at in p.meaning.others { p.rows.push(.Near(at)) } }
+    }
+    if ask_words(p) != "" { p.rows.push(.Ask) }
+}
+
+priv fn has_results(p: Panel) -> bool { !p.rows.is_empty() && p.rows[0] != .Ask }
+
+priv fn ask_words(p: Panel) -> str {
+    if p.assistant == .Absent || p.reading == .Regex || is_replacing(p) { return "" }
+    let words: Vec<str> = []
+    gather_words(p.query.root, mut words)
+    std.text.join(words, " ")
+}
+
+priv fn ask_assistant(p: Panel) -> Vec<Wish> {
+    let words = ask_words(p)
+    if words == "" { return [] }
+    let is_plain = p.query.source.split_whitespace() == words.split_whitespace()
+    [.AskAssistant { query: if is_plain { .None } else { .Some(p.query.source.trim()) }, words }]
+}
+
+priv fn Panel.go(mut p: Panel, to: focus.kit.MenuMove, density: focus.kit.Density) {
+    let count = p.rows.len()
+    if count == 0 { return }
+    let last = count - 1
+    let at = match to {
+        .Next => if p.cursor is .Some(i) { std.num.min(i + 1, last) } else { first_to_open(p) }
+        .Previous => if p.cursor is .Some(i) && i > 0 { i - 1 } else { 0 }
+        .First => 0
+        .Last => last
+        .Letter(_) => return
+    }
+    p.put(at, density)
+}
+
+priv fn first_to_open(p: Panel) -> u64 { if p.rows.len() > 1 && p.rows[0] == .Meaning && p.rows[1] is .Near(_) { 1 } else { 0 } }
+
+priv fn Panel.put(mut p: Panel, at: u64, density: focus.kit.Density) {
+    p.cursor = .Some(at)
+    let top: f32 = 0.0
+    for row in p.rows[..at] { top += height_of(row, density) }
+    let (end, offset, room) = (top + height_of(p.rows[at], density), ui.engine.points(p.list.offset()), room_of(p))
+    if top < offset { let _ = p.list.scroll_by(top - offset) }
+    if end > offset + room { let _ = p.list.scroll_by(end - offset - room) }
+}
+
+priv fn height_of(row: Row, density: focus.kit.Density) -> f32 {
+    match row {
+        .Note(_) | .Line { .. } | .Meaning | .Ask | .Changed(_) => density.row()
+        .Change { .. } => focus.kit.Type.UiSm.line() * 2.0 + focus.kit.S2
+        .Near(_) => density.row() + focus.kit.Type.UiSm.line() * PASSAGE_LINES.to_f32() + focus.kit.S1
+    }
+}

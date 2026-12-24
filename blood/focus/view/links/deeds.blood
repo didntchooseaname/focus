@@ -1,0 +1,158 @@
+namespace focus.view.links
+
+@derive(Copy, Eq, Show)
+priv enum Deed {
+    OpenTab
+    Copy
+    Link
+    Mend(focus.view.mending.Mend)
+}
+
+priv struct OpenMenu {
+    priv menu: focus.kit.Menu
+    priv lines: Vec<(Deed, focus.kit.MenuRow)>
+}
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn deed_of(p: Panel, key: ui.KeyIn, mods: ui.Mods) -> Option<Deed> {
+    match key {
+        .Enter if mods == CTRL => .Some(.OpenTab)
+        .Char { ch: 'c' } if mods == CTRL => .Some(.Copy)
+        .Space if mods == PLAIN && row_here(p) is .Some(.LinkAll | .Line { part: .Named, .. }) => .Some(.Link)
+        _ => .None
+    }
+}
+
+priv fn lines_for(p: Panel, m: focus.i18n.Messages) -> Vec<(Deed, focus.kit.MenuRow)> {
+    let lines: Vec<(Deed, focus.kit.MenuRow)> = []
+    let .Some(row) = row_here(p) else { return lines }
+    if note_of(p, row) is .Some(_) { lines.push((.OpenTab, focus.kit.MenuRow { label: m.text(.VaultMenuOpenTab).to_owned(), keys: m.keys("ctrl-enter") })) }
+    let copied: Option<focus.i18n.Text> = match row {
+        .Note { .. } | .Line { .. } => .Some(.VaultMenuCopyPath)
+        .Way(at) => if p.around is .Some(around) && around.to[at].end is .Address(_) { .Some(.PanelsLinksCopyAddress) } else { .Some(.PanelsLinksCopyName) }
+        .Lost(_) => .Some(.PanelsLinksCopyName)
+        _ => .None
+    }
+    if copied is .Some(text) { lines.push((.Copy, focus.kit.MenuRow { label: m.text(text).to_owned(), keys: m.keys("ctrl-c") })) }
+    let words = words_of(p, row).len()
+    if words > 0 {
+        let label = match row { .Line { .. } => m.text(.UiLinksLink).to_owned(), .Note { .. } => m.text(.PanelsLinksLinkNote).to_owned(), _ => m.format(.PanelsLinksLinkAll(words.to_i64())) }
+        lines.push((.Link, focus.kit.MenuRow { label, icon: .Some(.Link), keys: if row is .Line { .. } { m.keys("space") } else { "" } }))
+    }
+    if row is .Lost(at) && p.around is .Some(around) {
+        for way in focus.view.mending.ways(around.lost[at]) {
+            lines.push((.Mend(way), focus.kit.MenuRow { label: focus.view.mending.label_of(m, around.lost[at], way), icon: .Some(if way == .Make { .FilePlus } else { .Link }) }))
+        }
+    }
+    lines
+}
+
+priv fn open_menu(mut p: Panel, from: ui.Rect, m: focus.i18n.Messages) {
+    let lines = lines_for(p, m)
+    if !lines.is_empty() { p.menu = .Some(OpenMenu { menu: focus.kit.Menu { from }, lines }) }
+}
+
+priv fn items_of(open: OpenMenu) -> Vec<focus.kit.MenuItem> { [focus.kit.MenuItem.Row(row.clone()) for (_, row) in open.lines] }
+
+priv fn pick(mut p: Panel, line: u64) -> Vec<Wish> {
+    let .Some(open) = move std.mem.take(mut p.menu) else { return [] }
+    let wishes = if line < open.lines.len() { do_deed(mut p, open.lines[line].0) } else { [] }
+    if !wishes.any({ wish => wish is .Open(_) }) { wishes.push(.Attend(.Rows)) }
+    wishes
+}
+
+priv fn do_deed(mut p: Panel, deed: Deed) -> Vec<Wish> {
+    let .Some(row) = row_here(p) else { return [] }
+    match deed {
+        .OpenTab => if note_of(p, row) is .Some(_) { press(mut p, .NewTab) } else { [] }
+        .Copy => {
+            let text = if path_of(p, row) == "" { title_of(p, row) } else { path_of(p, row) }
+            if text == "" { [] } else { [.Copy(text)] }
+        }
+        .Link => link_here(mut p)
+        .Mend(way) => mend_here(p, way)
+    }
+}
+
+priv fn is_menu_key(event: ui.InputEvent) -> bool { event.kind is .Key { key: .F { n: 10 }, .. } && event.mods == ui.Mods { shift: true } }
+
+priv fn is_ours(p: Panel, event: ui.InputEvent) -> bool {
+    if focus.view.list.List.wants(event) || focus.view.list.opens_a_tab(event) || is_menu_key(event) { return true }
+    match event.kind {
+        .Text { .. } => true
+        .Key { key, .. } => deed_of(p, key, event.mods) is .Some(_) || (event.mods == PLAIN && key is .Left | .Right | .Enter | .Space)
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    if is_menu_key(event) {
+        open_menu(mut p, p.list.place(event.rect), m)
+        return []
+    }
+    match event.kind {
+        .Text { text } => {
+            let names = [title_of(p, row) for row in p.rows]
+            if text.trim() != "" { p.list.reach(text, event.time_ns, names) }
+            return []
+        }
+        .Down { button: .Left | .Middle, .. } => {
+            let .Some(row) = p.list.row_under(event) else { return [] }
+            p.list.put(row)
+            return do_deed(mut p, .OpenTab)
+        }
+        .Down { button: .Right, .. } => {
+            p.list.take(event)
+            open_menu(mut p, focus.kit.point_of(event), m)
+            return []
+        }
+        .Key { key, .. } => {
+            if deed_of(p, key, event.mods) is .Some(deed) { return do_deed(mut p, deed) }
+            if key is .Enter { return press(mut p, .Here) }
+            if key is .Space { return fold(mut p, .Turn) }
+            if key is .Right { return go_in(mut p) }
+            if key is .Left { return go_out(mut p) }
+        }
+        _ => ()
+    }
+    p.list.take(event)
+    []
+}
+
+priv fn go_in(mut p: Panel) -> Vec<Wish> {
+    let (.Some(row), .Some(at)) = (row_here(p), p.list.cursor()) else { return [] }
+    let is_open = match row {
+        .Head(part) => is_open_part(p, part)
+        .Note { .. } => if note_of(p, row) is .Some(note) { !p.folded.contains(note) } else { true }
+        _ => return []
+    }
+    if !is_open { return fold(mut p, .Open) }
+    if at + 1 < p.rows.len() && (row is .Head(_) || p.rows[at + 1] is .Line { .. }) { p.list.put(at + 1) }
+    []
+}
+
+priv fn go_out(mut p: Panel) -> Vec<Wish> {
+    let .Some(row) = row_here(p) else { return [] }
+    let up: Option<Row> = match row {
+        .Head(_) => return fold(mut p, .Shut)
+        .Line { part, at, .. } => .Some(.Note { part, at })
+        .Note { .. } => {
+            if note_of(p, row) is .Some(note) && !p.folded.contains(note) && has_lines(p, row) { return fold(mut p, .Shut) }
+            .Some(.Head(part_of(row)))
+        }
+        _ => .Some(.Head(part_of(row)))
+    }
+    let .Some(above) = up else { return [] }
+    if (p.rows.find_index { one => one == above }) is .Some(at) { p.list.put(at) }
+    []
+}
+
+priv fn has_lines(p: Panel, row: Row) -> bool {
+    match row {
+        .Note { part: .From, at } => p.around is .Some(around) && !around.from[at].lines.is_empty()
+        .Note { .. } => true
+        _ => false
+    }
+}

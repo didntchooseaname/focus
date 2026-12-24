@@ -1,0 +1,197 @@
+namespace focus.view.import
+
+pub struct Panel {
+    priv card: focus.kit.Fold = .Closed
+    priv source: ui.TextField = ui.TextField {}
+    priv into: ui.TextField = ui.TextField {}
+    priv trouble: str = ""
+    priv home: str = ""
+    priv held: str = ""
+    priv stage: Stage = .Asking
+    priv number: u64 = 0
+    priv files: focus.view.card.Ledger = focus.view.card.Ledger.new()
+}
+
+@derive(Eq, Show)
+priv enum Stage {
+    Asking
+    Reading
+    Seen(Shown)
+    Refused { words: str, tone: focus.kit.Tone }
+    Bringing { words: str, share: f32 }
+    Done(Shown)
+}
+
+@derive(Eq, Show)
+priv struct Shown {
+    priv title: str
+    priv path: str
+    priv counts: Vec<(str, str)>
+}
+
+pub enum Msg {
+    Source(ui.FieldChange)
+    Into(ui.FieldChange)
+    ChooseFile
+    ChooseFolder
+    Read
+    Go
+    Stop
+    Again
+    Show
+    Files(focus.view.card.LedgerMsg)
+    Close
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Look { path: str, into: str }
+    Aim(str)
+    Bring(str)
+    Stop(u64)
+    Forget
+    ChooseFile
+    ChooseFolder
+    Show(str)
+    Say(Notice)
+    Attend(Spot)
+    LeaveKeyboard
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Go, Source }
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub path: Option<str> = .None
+}
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.open(mut p: Panel, into: str, home: str) -> Vec<Wish> {
+    p.card = .Open
+    if p.stage is .Bringing { .. } { return [.Attend(.Go)] }
+    p.home = home.clone()
+    p.into.set(into)
+    p.trouble = ""
+    p.stage = .Asking
+    if p.source.value.is_empty() { [.Attend(.Source)] } else { read(mut p) }
+}
+
+pub fn Panel.is_open(p: Panel) -> bool { p.card == .Open }
+
+pub fn Panel.resize(mut p: Panel, window: ui.Size) { p.files.resize(std.f32.clamp(focus.view.card.body_room(window.h) - REST, LIST_MIN, LIST_MAX)) }
+
+pub fn Panel.choose(mut p: Panel, path: str) -> Vec<Wish> {
+    if p.stage is .Bringing { .. } { return [] }
+    p.source.set(path)
+    read(mut p)
+}
+
+pub fn Panel.asked(mut p: Panel, number: u64) { p.number = number }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Source(change) => {
+            let _ = p.source.apply_change(change)
+            if p.stage is .Seen(_) | .Reading | .Refused { .. } && !is_held(p) { p.stage = .Asking }
+        }
+        .Into(change) => {
+            let _ = p.into.apply_change(change)
+            p.trouble = ""
+            if is_held(p) { return [.Aim(p.into.value.clone())] }
+        }
+        .ChooseFile => return [.ChooseFile]
+        .ChooseFolder => return [.ChooseFolder]
+        .Read => return if is_held(p) { [.Attend(.Go)] } else { read(mut p) }
+        .Go => if p.stage is .Seen(_) && p.trouble.is_empty() {
+            p.held = ""
+            p.stage = .Bringing { words: words_of_stage(focus.transfer.Stage { phase: .Unpacking, done: 0, total: 0 }, m), share: 0.0 }
+            return [.Bring(p.into.value.clone())]
+        }
+        .Stop => if p.stage is .Bringing { .. } { return [.Stop(p.number)] }
+        .Again => {
+            p.source.set("")
+            p.stage = .Asking
+            return [.Attend(.Source)]
+        }
+        .Show => if p.stage is .Done(shown) {
+            let path = shown.path.clone()
+            p.leave()
+            return [.Show(path)]
+        }
+        .Files(one) => p.files.update(one)
+        .Close => {
+            if p.stage is .Bringing { .. } {
+                p.card = .Closed
+                return [.LeaveKeyboard]
+            }
+            p.leave()
+            return [.LeaveKeyboard, .Forget]
+        }
+    }
+    []
+}
+
+priv fn Panel.leave(mut p: Panel) {
+    p.card = .Closed
+    p.source.set("")
+    p.held = ""
+    p.stage = .Asking
+    p.files.fill([])
+}
+
+priv fn is_held(p: Panel) -> bool { !p.held.is_empty() && p.held == p.source.value.trim() }
+
+priv fn read(mut p: Panel) -> Vec<Wish> {
+    let written = p.source.value.trim()
+    if written.is_empty() { return [.Attend(.Source)] }
+    p.stage = .Reading
+    p.trouble = ""
+    p.held = written.clone()
+    let path = if written == "~" || written.starts_with("~/") { "${p.home}${written[1..]}" } else { move written }
+    [.Look { path, into: p.into.value.clone() }, .Attend(.Go)]
+}
+
+pub fn Panel.hear(mut p: Panel, news: focus.transfer.News, m: focus.i18n.Messages) -> Vec<Wish> {
+    if news.number != p.number { return [] }
+    let is_away = p.card == .Closed
+    match news.what {
+        .Reached(stage) => if p.stage is .Bringing { .. } {
+            p.stage = .Bringing { words: words_of_stage(stage, m), share: if stage.total == 0 { 0.0 } else { stage.done.to_f32() / stage.total.to_f32() } }
+        }
+        .Looked(.Ok(preview)) => if is_held(p) && !is_away {
+            p.trouble = ""
+            p.files.fill(preview_lines(preview, m))
+            p.stage = .Seen(shown_of(preview, m))
+        }
+        .Looked(.Err(.Folder(why))) => p.trouble = focus.view.refusal_words(m, why)
+        .Looked(.Err(why)) => {
+            p.held = ""
+            if !is_away { p.stage = .Refused { words: failure_words(why, m), tone: .Danger } }
+        }
+        .Brought(.Ok(landed)) => {
+            if landed.report.brought.is_empty() {
+                let words = m.format(.ImportFailed(if landed.report.skipped.is_empty() { m.text(.ImportNothing).to_owned() } else { skip_words(landed.report.skipped[0].why, m) }))
+                p.stage = .Refused { words: words.clone(), tone: .Danger }
+                return if is_away { [.Say(Notice { tone: .Danger, words })] } else { [.Attend(.Go)] }
+            }
+            let shown = shown_of_landed(landed, m)
+            let words = shown.title.clone()
+            p.files.fill(refused_lines(landed.refused, landed.report.skipped, m))
+            p.stage = .Done(move shown)
+            if !is_away { return [.Attend(.Go)] }
+            p.leave()
+            return [.Say(Notice { tone: .Ok, words, path: .Some(landed.path.clone()) })]
+        }
+        .Brought(.Err(why)) => {
+            let (words, tone) = if why is .Stopped { (m.text(.ImportCancelled).to_owned(), focus.kit.Tone.Neutral) } else { (failure_words(why, m), focus.kit.Tone.Danger) }
+            p.stage = .Refused { words: words.clone(), tone }
+            return if is_away { [.Say(Notice { tone, words })] } else { [.Attend(.Go)] }
+        }
+        _ => ()
+    }
+    []
+}

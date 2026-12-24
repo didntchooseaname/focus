@@ -1,0 +1,119 @@
+namespace focus.view.ops
+
+priv struct Body {
+    priv path: str
+    priv page: focus.page.Page
+    priv before: str
+    priv sent: str = ""
+    priv state: BodyState = .Reading
+    priv duty: Duty = .Nothing
+}
+
+@derive(Eq, Show)
+priv enum BodyState {
+    Reading
+    Ready
+    Writing
+    Failed(str)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Duty { Nothing, Save }
+
+priv fn body_type() -> focus.page.Typesetting {
+    focus.page.Typesetting { size: 14.0, leading: 1.55, measure: 720.0, margins: focus.page.Margins { top: focus.kit.S2 } }
+}
+
+priv fn body_at(f: Findings, path: str) -> Option<u64> { f.bodies.find_index { body => body.path == path } }
+
+priv fn is_written(b: Body) -> bool { b.page.text() == b.before }
+
+priv fn is_refused(b: Body) -> bool { b.state is .Failed(_) && b.duty == .Nothing && !is_written(b) }
+
+priv fn read_body(f: Findings) -> Vec<Wish> {
+    if f.chosen == "" { return [] }
+    if body_at(f, f.chosen) is .Some(at) && !(is_written(f.bodies[at]) && f.bodies[at].state is .Reading | .Ready) { return [] }
+    [.Do { deed: .ReadBody(f.chosen.clone()), about: .Body(f.chosen.clone()) }]
+}
+
+priv fn take_body(mut f: Findings, path: str, text: str) {
+    if body_at(f, path) is .Some(at) {
+        if !is_written(f.bodies[at]) { return end_reading(mut f, path) }
+        f.bodies[at].page.replace(text)
+        f.bodies[at].before = text.clone()
+        f.bodies[at].state = .Ready
+        return
+    }
+    if path != f.chosen { return }
+    let page = focus.page.Page.new(text.clone(), .Kept, body_type(), .Write)
+    f.bodies.push(Body { path: path.clone(), page, before: text.clone(), state: .Ready })
+}
+
+priv fn end_reading(mut f: Findings, path: str) { if body_at(f, path) is .Some(at) && f.bodies[at].state is .Reading { f.bodies[at].state = .Ready } }
+
+priv fn take_body_input(mut f: Findings, move event: ui.InputEvent) -> Vec<Wish> {
+    let .Some(at) = body_at(f, f.chosen) else { return [] }
+    let leaves = event.kind is .Key { key: .Escape, .. }
+    let is_left = event.kind is .Blur
+    if event.kind is .Focus { f.bodies[at].page.enter() }
+    f.bodies[at].page.take(move event)
+    if is_left { f.bodies[at].duty = .Save }
+    if leaves { [.Attend(.Findings)] } else { [] }
+}
+
+priv fn save_later(mut f: Findings, path: str) { if body_at(f, path) is .Some(at) { f.bodies[at].duty = .Save } }
+
+priv fn reload_body(mut f: Findings) -> Vec<Wish> {
+    let .Some(at) = body_at(f, f.chosen) else { return [] }
+    let before = f.bodies[at].before.clone()
+    f.bodies[at].page.replace(before)
+    f.bodies[at].state = .Reading
+    read_body(f)
+}
+
+priv fn save_body(mut b: Body) -> Option<Wish> {
+    if is_written(b) { b.duty = .Nothing }
+    if b.duty == .Nothing || b.state is .Reading | .Writing { return .None }
+    b.duty = .Nothing
+    b.state = .Writing
+    b.sent = b.page.text().to_owned()
+    .Some(.Do { deed: .Body { path: b.path.clone(), before: b.before.clone(), body: b.sent.clone() }, about: .WroteBody(b.path.clone()) })
+}
+
+priv fn body_written(mut f: Findings, path: str) {
+    let .Some(at) = body_at(f, path) else { return }
+    f.bodies[at].before = f.bodies[at].sent.clone()
+    f.bodies[at].state = .Ready
+    forget_bodies(mut f)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Sight { Seen, Hidden }
+
+priv fn body_refused(mut f: Findings, path: str, why: str) -> Sight {
+    if body_at(f, path) is .Some(at) { f.bodies[at].state = .Failed(why.clone()) }
+    if path == f.chosen && f.beside == .Finding && f.tab == .Text { .Seen } else { .Hidden }
+}
+
+priv fn forget_bodies(mut f: Findings) {
+    let chosen = f.chosen.clone()
+    let all = std.mem.take(mut f.bodies)
+    for body in move all { if body.path == chosen || !is_written(body) { f.bodies.push(body) } }
+}
+
+priv fn unwritten(move all: Vec<Body>) -> Vec<Body> {
+    let out: Vec<Body> = []
+    for body in move all { if !is_written(body) { out.push(body) } }
+    out
+}
+
+priv fn take_texts(mut p: Panel, lay: (mut focus.page.Page) -> focus.page.Outcome) -> Settled {
+    let out = Settled { picture: .Same, wishes: [] }
+    for body in mut p.findings.bodies {
+        if lay(mut body.page) == .Changed { out.picture = .Changed }
+        out.wishes.append_move(followed(mut body.page))
+        if save_body(mut body) is .Some(wish) { out.wishes.push(wish) }
+    }
+    forget_bodies(mut p.findings)
+    out
+}

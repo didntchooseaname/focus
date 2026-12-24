@@ -1,0 +1,267 @@
+namespace focus.view.history
+
+pub struct Panel {
+    priv note: Option<focus.core.NoteId> = .None
+    priv title: str = ""
+    priv shelf: Option<focus.versions.Shelf> = .None
+    priv list: List = List {}
+    priv changes: Changes = Changes {}
+    priv tab: Tab = .Changes
+    priv page: Option<focus.page.Page> = .None
+    priv pane: Pane = .List
+    priv work: Work = .None
+    priv problem: str = ""
+    priv room: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv type: focus.page.Typesetting = focus.page.Typesetting {}
+}
+
+priv struct List {
+    priv awaited: Option<u64> = .None
+    priv lines: Vec<Line> = []
+    priv at: u64 = 0
+    priv wanted: str = ""
+    priv rows: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv grip: focus.kit.Grip = focus.kit.Grip.new()
+}
+
+priv struct Changes {
+    priv awaited: Option<u64> = .None
+    priv comparison: Option<focus.versions.Comparison> = .None
+    priv takes: Vec<focus.history.Take> = []
+    priv at: u64 = 0
+    priv opened: Set<u64> = Set.new()
+    priv lines: Vec<Row> = []
+    priv rows: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv grip: focus.kit.Grip = focus.kit.Grip.new()
+    priv gone: Option<focus.versions.Source> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Changes, Rendered }
+
+@derive(Copy, Eq, Show)
+pub enum Pane { List, Changes }
+
+@derive(Eq, Show)
+priv enum Work {
+    None
+    Restoring
+    Offering(str)
+    Trashing { path: str, then: Then }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Then { Stay, Close }
+
+pub enum Msg {
+    Input { pane: Pane, event: ui.InputEvent }
+    Slide { pane: Pane, pull: focus.kit.Pull }
+    Pick(u64)
+    Show(Tab)
+    GoTo(u64)
+    Take(u64)
+    ChooseNone
+    Unfold(u64)
+    Page(ui.InputEvent)
+    Copy
+    Trash
+    Restore
+    Close
+}
+
+pub enum Wish {
+    List(focus.core.NoteId)
+    Compare { note: focus.core.NoteId, source: focus.versions.Source }
+    Save(focus.desk.Writing)
+    Act(focus.desk.Act)
+    Copy(str)
+    Say(Notice)
+    Attend(Spot)
+    Close
+}
+
+pub struct Notice {
+    pub words: str
+    pub undo: Option<focus.desk.Writing> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { List, Changes, Page, Close }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    let card = panel.child("place").child("card")
+    let body = card.child("body")
+    match spot {
+        .List => body.child("list").child("rows")
+        .Changes => body.child("side").child("changes").child("rows")
+        .Page => body.child("side").child("page").child("text").child("rows")
+        .Close => card.child("head").child("close")
+    }
+}
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.is_open(p: Panel) -> bool { p.note is .Some(_) }
+
+pub fn Panel.open(mut p: Panel, note: focus.core.NoteId, title: str, copy: str) -> Vec<Wish> {
+    p = Panel { note: .Some(note), title: title.clone(), list: List { wanted: copy.clone() }, room: p.room, type: p.type }
+    [.List(note), .Attend(.List)]
+}
+
+pub fn Panel.refresh(p: Panel) -> Vec<Wish> { if p.note is .Some(note) { [.List(note)] } else { [] } }
+
+pub fn Panel.wait_for_list(mut p: Panel, number: u64) { p.list.awaited = .Some(number) }
+pub fn Panel.wait_for_comparison(mut p: Panel, number: u64) { p.changes.awaited = .Some(number) }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Input { pane, event } => return take_input(mut p, pane, event, m)
+        .Slide { pane, pull } => slide(mut p, pane, pull)
+        .Pick(at) => {
+            if pick(mut p, at) is .Some(wish) { return [wish, .Attend(.List)] }
+            return [.Attend(.List)]
+        }
+        .Show(tab) => return show(mut p, tab)
+        .GoTo(change) => {
+            p.changes.at = change
+            return [.Attend(.Changes)]
+        }
+        .Take(change) => {
+            p.changes.at = change
+            turn(mut p, change, .Right)
+            return [.Attend(.Changes)]
+        }
+        .ChooseNone => {
+            for take in mut p.changes.takes { take = .Left }
+            return [.Attend(.Changes)]
+        }
+        .Unfold(block) => {
+            let _ = p.changes.opened.insert(block)
+            cut(mut p)
+        }
+        .Page(event) => {
+            let .Some(page) = std.mem.take(mut p.page) else { return [] }
+            page.take(move event)
+            p.page = .Some(page)
+        }
+        .Copy => return copy_text(p, m)
+        .Trash => return trash(mut p)
+        .Restore => return restore(mut p)
+        .Close => return close(mut p)
+    }
+    []
+}
+
+priv fn entry(p: Panel) -> Option<view focus.versions.Entry> from { p } {
+    let shelf = p.shelf?
+    if p.list.at < shelf.entries.len() { .Some(shelf.entries[p.list.at]) } else { .None }
+}
+
+priv fn current(p: Panel) -> Option<view focus.versions.Comparison> from { p } {
+    let entry = entry(p)?
+    if p.changes.comparison is .Some(comparison) && comparison.source == entry.source { .Some(comparison) } else { .None }
+}
+
+priv fn chosen(p: Panel) -> u64 { p.changes.takes.count { take => take != .Left } }
+
+priv fn pick(mut p: Panel, at: u64) -> Option<Wish> {
+    let shelf = p.shelf?
+    let note = p.note?
+    if at >= shelf.entries.len() || at == p.list.at { return .None }
+    let source = shelf.entries[at].source.clone()
+    p.list.at = at
+    show_entry(mut p)
+    tell(mut p, "")
+    if p.work is .Offering(_) { p.work = .None }
+    .Some(.Compare { note, source })
+}
+
+priv fn show(mut p: Panel, tab: Tab) -> Vec<Wish> {
+    p.tab = tab
+    render(mut p)
+    [.Attend(side(p))]
+}
+
+priv fn side(p: Panel) -> Spot { if p.tab == .Rendered { .Page } else { .Changes } }
+
+priv fn render(mut p: Panel) {
+    if p.tab == .Changes || p.page is .Some(_) { return }
+    if current(p) is .Some(comparison) { p.page = .Some(focus.page.Page.new(comparison.then.clone(), .Kept, p.type, .Read)) }
+}
+
+priv fn turn(mut p: Panel, change: u64, way: focus.history.Take) {
+    if change >= p.changes.takes.len() || p.work != .None { return }
+    p.changes.takes[change] = if p.changes.takes[change] == way { .Left } else { way }
+}
+
+priv fn copy_text(p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(comparison) = current(p) else { return [] }
+    let words: focus.i18n.Text = if comparison.source is .Copy { .. } { .HistoryCopyTextCopied } else { .HistoryCopied }
+    [.Copy(comparison.then.clone()), .Say(Notice { words: m.text(words).to_owned() })]
+}
+
+priv fn restore(mut p: Panel) -> Vec<Wish> {
+    if p.work != .None { return [] }
+    let .Some(comparison) = current(p) else { return [] }
+    let text = if chosen(p) == 0 { comparison.then.clone() } else { comparison.sides.merged(p.changes.takes) }
+    if text == comparison.now { return [] }
+    let writing = focus.desk.Writing { note: comparison.note, change: focus.core.TextChange { seen: comparison.now.clone(), text: move text }, kind: .Restore }
+    p.work = .Restoring
+    tell(mut p, "")
+    [.Save(writing)]
+}
+
+priv fn copy_path(p: Panel) -> Option<str> {
+    let .Some(entry) = entry(p) else { return .None }
+    match entry.source { .Copy { path, .. } => .Some(path.clone()), .Version { .. } => .None }
+}
+
+pub fn Panel.saved(mut p: Panel, writing: focus.desk.Writing, outcome: Result<focus.core.Saved, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.work != .Restoring || p.note != .Some(writing.note) { return [] }
+    p.work = .None
+    if outcome is .Err(why) {
+        tell(mut p, refusal_words(m, why))
+        return [.List(writing.note)]
+    }
+    let back = focus.core.TextChange { seen: writing.change.text.clone(), text: writing.change.seen.clone() }
+    let undo = Option<focus.desk.Writing>.Some(focus.desk.Writing { note: writing.note, change: move back, kind: .Restore })
+    if copy_path(p) is .Some(path) {
+        p.work = .Offering(path)
+        return [.Say(Notice { words: m.text(.HistoryCopyRestored).to_owned(), undo: move undo }), .List(writing.note)]
+    }
+    close(mut p)
+    [.Say(Notice { words: m.text(.HistoryRestored).to_owned(), undo: move undo }), .Close]
+}
+
+priv fn trash(mut p: Panel) -> Vec<Wish> {
+    let then: Then = if p.work is .Offering(_) { .Close } else { .Stay }
+    if p.work is .Restoring | .Trashing { .. } { return [] }
+    let path = if p.work is .Offering(path) { path.clone() } else { copy_path(p) ?? return [] }
+    p.work = .Trashing { path: path.clone(), then }
+    tell(mut p, "")
+    [.Act(.Trash(move path))]
+}
+
+pub fn Panel.acted(mut p: Panel, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if !(p.work is .Trashing { path, .. } && act == focus.desk.Act.Trash(path.clone())) { return [] }
+    let then: Then = if p.work is .Trashing { then, .. } { then } else { .Stay }
+    p.work = .None
+    if outcome is .Err(why) {
+        tell(mut p, refusal_words(m, why))
+        return p.refresh()
+    }
+    let said = Wish.Say(Notice { words: m.text(.HistoryCopyDeleted).to_owned() })
+    if then == .Close {
+        close(mut p)
+        return [said, .Close]
+    }
+    let wishes = p.refresh()
+    wishes.push(said)
+    wishes
+}
+
+priv fn close(mut p: Panel) -> Vec<Wish> {
+    if p.work is .Restoring | .Trashing { .. } { return [] }
+    p = Panel { room: p.room, type: p.type }
+    [.Close]
+}

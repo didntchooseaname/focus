@@ -1,0 +1,210 @@
+namespace focus.view.export
+
+pub struct Panel {
+    priv card: focus.kit.Fold = .Closed
+    priv origin: Origin = Origin {}
+    priv reach: Reach = .Vault
+    priv format: focus.transfer.Format = .Page
+    priv look: focus.transfer.Look = focus.transfer.Look {}
+    priv defaults: Defaults = Defaults {}
+    priv place: ui.TextField = ui.TextField {}
+    priv trouble: str = ""
+    priv stage: Stage = .Choosing
+    priv number: u64 = 0
+    priv missing: focus.view.card.Ledger = focus.view.card.Ledger.new()
+}
+
+@derive(Eq, Show)
+priv enum Stage {
+    Choosing
+    Refused { words: str, tone: focus.kit.Tone }
+    Working { words: str, share: f32 }
+    Over(Report)
+}
+
+@derive(Eq, Show)
+pub struct Origin {
+    pub note: Option<(focus.core.NoteId, str)> = .None
+    pub folder: Option<str> = .None
+    pub vault: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reach { Note, Folder, Vault }
+
+@derive(Eq, Show)
+pub struct Defaults {
+    pub look: focus.transfer.Look = focus.transfer.Look {}
+    pub engine: focus.md.PdfEngine = .Auto
+    pub place: str = ""
+    pub home: str = ""
+}
+
+pub enum Msg {
+    Reach(u64)
+    Format(u64)
+    Theme(focus.md.Theme)
+    Code(focus.md.CodeColors)
+    Pictures
+    Fonts
+    Drawings
+    Place(ui.FieldChange)
+    Choose
+    Export
+    Stop
+    Back
+    Show
+    Copy
+    Missing(focus.view.card.LedgerMsg)
+    Close
+}
+
+pub enum Wish {
+    Export(focus.transfer.Shipment)
+    Stop(u64)
+    ChooseFolder(str)
+    ShowFile(str)
+    Copy(str)
+    Say(Notice)
+    Attend(Spot)
+    LeaveKeyboard
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Go, Place }
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub file: Option<str> = .None
+}
+
+priv const FORMATS: [focus.transfer.Format; 4] = [.Page, .Markdown, .Pdf, .Archive]
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.open(mut p: Panel, origin: Origin, reach: Reach, defaults: Defaults) -> Vec<Wish> {
+    p.card = .Open
+    if p.stage is .Working { .. } { return [.Attend(.Go)] }
+    if defaults != p.defaults || p.place.value.is_empty() {
+        p.look = defaults.look
+        if defaults.place != p.defaults.place || p.place.value.is_empty() { p.place.set(defaults.place) }
+        p.defaults = defaults.clone()
+    }
+    p.origin = origin.clone()
+    p.trouble = ""
+    p.stage = .Choosing
+    let reaches = p.reaches()
+    p.reach = if reaches.contains(reach) { reach } else { reaches[0] }
+    [.Attend(.Go)]
+}
+
+pub fn Panel.is_open(p: Panel) -> bool { p.card == .Open }
+
+pub fn Panel.resize(mut p: Panel, window: ui.Size) { p.missing.resize(std.f32.clamp(focus.view.card.body_room(window.h) - REPORT, LIST_MIN, LIST_MAX)) }
+
+pub fn Panel.reaches(p: Panel) -> Vec<Reach> {
+    let out: Vec<Reach> = []
+    if p.origin.note is .Some(_) { out.push(.Note) }
+    if p.origin.folder is .Some(folder) && !folder.is_empty() { out.push(.Folder) }
+    out.push(.Vault)
+    out
+}
+
+pub fn Panel.choose(mut p: Panel, folder: str) -> Vec<Wish> {
+    p.place.set(folder)
+    p.trouble = ""
+    [.Attend(.Go)]
+}
+
+pub fn Panel.choose_format(mut p: Panel, format: focus.transfer.Format) { p.format = format }
+
+pub fn Panel.started(mut p: Panel, number: u64) { p.number = number }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Reach(at) => {
+            let reaches = p.reaches()
+            if at < reaches.len() { p.reach = reaches[at] }
+        }
+        .Format(at) => if at < FORMATS.len() { p.format = FORMATS[at] }
+        .Theme(theme) => p.look.theme = theme
+        .Code(code) => p.look.code = code
+        .Pictures => p.look.pictures = match p.look.pictures { .Inside => .Beside, .Beside => .Inside }
+        .Fonts => p.look.fonts = match p.look.fonts { .Inside => .OfSystem, .OfSystem => .Inside }
+        .Drawings => p.look.drawings = match p.look.drawings { .Drawn => .AsCode, .AsCode => .Drawn }
+        .Place(change) => {
+            let _ = p.place.apply_change(change)
+            p.trouble = ""
+        }
+        .Choose => return [.ChooseFolder(place_of(p) ?? p.defaults.place.clone())]
+        .Export => return start(mut p, m)
+        .Stop => if p.stage is .Working { .. } { return [.Stop(p.number)] }
+        .Back => {
+            p.stage = .Choosing
+            return [.Attend(.Go)]
+        }
+        .Show => if p.stage is .Over(report) { return [.ShowFile(report.path.clone())] }
+        .Copy => if p.stage is .Over(report) {
+            let whole = "${report_text(report)}\n${p.missing.text()}"
+            return [.Copy(whole.trim_end().clone())]
+        }
+        .Missing(one) => p.missing.update(one)
+        .Close => {
+            p.card = .Closed
+            return [.LeaveKeyboard]
+        }
+    }
+    []
+}
+
+priv fn place_of(p: Panel) -> Option<str> {
+    let written = p.place.value.trim()
+    let whole = if written == "~" || written.starts_with("~/") { "${p.defaults.home}${written[1..]}" } else { written.clone() }
+    if whole.starts_with("/") { .Some(whole) } else { .None }
+}
+
+priv fn is_inside_vault(p: Panel) -> bool {
+    let .Some(place) = place_of(p) else { return false }
+    !p.origin.vault.is_empty() && (place == p.origin.vault || place.starts_with("${p.origin.vault}/"))
+}
+
+priv fn start(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.stage is .Working { .. } { return [] }
+    let .Some(folder) = place_of(p) else {
+        p.trouble = m.text(if p.place.value.trim().is_empty() { .ExportNoFolder } else { .ExportWholePath }).to_owned()
+        return [.Attend(.Place)]
+    }
+    let extent: focus.transfer.Extent = match p.reach {
+        .Note => { let .Some((id, _)) = p.origin.note else { return [] }; .Note(id) }
+        .Folder => .Folder(p.origin.folder.clone() ?? "")
+        .Vault => .Vault
+    }
+    p.stage = .Working { words: words_of_stage(focus.transfer.Stage { phase: .Notes, done: 0, total: 1 }, p.format, m), share: 0.0 }
+    [.Export(focus.transfer.Shipment { extent, format: p.format, folder, look: p.look, engine: p.defaults.engine, language: m.language().to_owned(), labels: page_labels(m) })]
+}
+
+pub fn Panel.hear(mut p: Panel, news: focus.transfer.News, m: focus.i18n.Messages) -> Vec<Wish> {
+    if news.number != p.number || !(p.stage is .Working { .. }) { return [] }
+    let is_away = p.card == .Closed
+    match news.what {
+        .Reached(stage) => {
+            p.stage = .Working { words: words_of_stage(stage, p.format, m), share: if stage.total == 0 { 0.0 } else { stage.done.to_f32() / stage.total.to_f32() } }
+            []
+        }
+        .Sent(.Ok(shipped)) => {
+            let report = report_of(shipped, m)
+            p.missing.fill(missing_lines(shipped.missing, m))
+            let notice = Notice { tone: if shipped.missing.is_empty() { .Ok } else { .Warn }, words: report.written.clone(), file: .Some(shipped.path.clone()) }
+            p.stage = .Over(move report)
+            if is_away { [.Say(notice)] } else { [.Attend(.Go)] }
+        }
+        .Sent(.Err(why)) => {
+            let (words, tone) = if why is .Stopped { (m.text(.ExportCancelled).to_owned(), focus.kit.Tone.Neutral) } else { (failure_words(why, m), focus.kit.Tone.Danger) }
+            p.stage = .Refused { words: words.clone(), tone }
+            if is_away { [.Say(Notice { tone, words })] } else { [.Attend(.Go)] }
+        }
+        _ => []
+    }
+}

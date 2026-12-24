@@ -1,0 +1,244 @@
+namespace focus.view.search
+
+priv layer NotesOnDisk(move reader: focus.core.Reader): focus.search.Notes needs { std.sys.Fs } {
+    defer focus.core.Reader.release(move reader)
+    fn text(note: focus.core.NoteId) -> Option<str> { (try reader.text(note)).ok() }
+    fn parsed(note: focus.core.NoteId) -> Option<focus.core.ParsedMeta> { reader.read { s => s.parsed(note) } }
+    fn tagged(tag: str) -> Vec<focus.core.NoteId> { reader.read { s => s.tagged(tag) } }
+}
+
+priv linear struct Bench {
+    priv vault: focus.core.Vault
+    priv index: focus.index.Index
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv asked: u64 = 0
+    priv said: Vec<str> = []
+    priv undo: Option<focus.desk.Act> = .None
+}
+
+priv fn put_away(move b: Bench) {
+    let Bench { vault, index, .. } = move b
+    index.release()
+    vault.release()
+}
+
+priv fn bench_of(root: str, files: [(str, str)]) -> Bench needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/in")?
+    for (path, text) in files { std.sys.Fs.write("$root/$path", std.bytes.of_str(text))? }
+    let m = focus.i18n.Messages.load(.None)?.messages
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    let index = focus.index.Index.open(vault.reader(), .None)
+    let p = Panel.new()
+    p.resize(600.0, EASY)
+    Bench { vault, index, p, m }
+}
+
+priv fn Bench.grant(mut b: Bench, move wishes: Vec<Wish>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let left = wishes
+    while !left.is_empty() {
+        let next: Vec<Wish> = []
+        for wish in left {
+            match wish {
+                .AskChanges => {
+                    b.asked += 1
+                    b.p.wait_for_changes(b.asked)
+                    b.answer(b.asked)
+                }
+                .Act(act) => next.append_move(b.p.acted(act, b.done(act), b.m))
+                .Say(notice) => {
+                    b.said.push(notice.words.clone())
+                    b.undo = notice.undo.clone()
+                }
+                .Ask | .AskAgain | .Forget | .AskMeaning | .ForgetMeaning | .Attend(_) | .Remedy(_) | .AskAssistant { .. } | .Open(_) => ()
+            }
+        }
+        left = next
+    }
+}
+
+priv fn Bench.answer(mut b: Bench, number: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (query, with, how) = b.p.replacing()
+    let stop = std.tasks.CancelSource.new()
+    b.index.catch_up()
+    let changes = provide { NotesOnDisk(b.index.reader()) } { b.index.replacements(query.root, with, how, stop.token()) }
+    stop.close()
+    let reader = b.vault.reader()
+    defer reader.release()
+    let held = reader.hold()
+    defer held.release()
+    held.read { s => b.p.answer_changes(number, changes.clone(), s, EASY) }
+}
+
+priv fn Bench.done(mut b: Bench, act: focus.desk.Act) -> Result<focus.desk.Acted, focus.core.VaultError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        match act {
+            .Replace { words, with, edits } => .Rewritten((b.vault.replace_words(words, with, edits) { _ => true })?)
+            .Undo(undo) => .Rewritten((b.vault.undo(undo) { _ => true })?)
+            _ => .Toggled(false)
+        }
+    }
+}
+
+priv fn told_changes(p: Panel) -> str {
+    let out: Vec<str> = []
+    for row in p.rows {
+        match row {
+            .Changed(at) => out.push("${p.swap.notes[at].title} ${taken(p.swap.notes[at]).len()}/${p.swap.notes[at].change.lines.len()}")
+            .Change { note, line } => {
+                let change = p.swap.notes[note].change.lines[line]
+                out.push(if p.swap.notes[note].left.contains(line) { "= ${change.before.text}" } else { "${change.before.text} > ${change.after.text}" })
+            }
+            other => out.push("$other")
+        }
+    }
+    std.text.join(out, " | ")
+}
+
+priv const FILES: [(str, str); 3] = [
+    ("a.md", "---\nred: a red one\n---\nred, red\nnone\n[[red]]\n"), ("in/b.md", "a red line\n"), ("red.md", "no word of it\n")
+]
+
+test "each line says what goes and what comes, a line, a note or all is left out, and only the rest is written" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("swap")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        let b = bench_of(root, FILES)?
+        defer put_away(move b)
+        b.grant(b.p.look_for("red"))
+        b.grant(b.p.show_replace(EASY))
+        b.p.swap.field.set("blue")
+        b.grant(b.p.refresh())
+        assert told_changes(b.p) == "a 3/3 | red: a red one > red: a blue one | red, red > blue, blue | [[red]] > [[blue]] | b 1/1 | a red line > a blue line"
+        assert (b.p.swap.chosen.lines, b.p.swap.chosen.matches, b.p.swap.chosen.links, b.p.swap.kept) == (4, 5, 1, 1)
+        for (width, said) in [(NARROW_HEAD, focus.i18n.Message.SearchReplaceSummary { lines: 4, files: 2 }), (NARROW_HEAD - 1.0, .SearchResultsCount { count: 5, files: 2 })] {
+            b.p.widen(width)
+            assert said_of_changes(b.m, b.p) == b.m.format(said)
+        }
+        let _ = b.p.update(.LeaveOut(2), EASY)
+        let _ = b.p.update(.LeaveOut(4), EASY)
+        assert told_changes(b.p) == "a 2/3 | red: a red one > red: a blue one | = red, red | [[red]] > [[blue]] | b 0/1 | = a red line"
+        b.p.swap.field.set("green")
+        std.sys.Fs.write("$root/a.md", std.bytes.of_str("red first\n\nred, red\nnone\n[[red]]\n"))?
+        let _ = b.vault.scan()
+        b.grant(b.p.refresh())
+        assert told_changes(b.p) == "a 2/3 | red first > green first | = red, red | [[red]] > [[green]] | b 0/1 | = a red line"
+        b.grant(b.p.update(.Replace, EASY))
+        assert std.sys.Fs.read_text("$root/a.md")? == "green first\n\nred, red\nnone\n[[green]]\n" && std.sys.Fs.read_text("$root/in/b.md")? == "a red line\n"
+        assert b.said == [b.m.format(.SearchReplaceDone { count: 2, files: 1 })] && b.p.swap.stage == .Open
+        assert told_changes(b.p) == "a 0/1 | = red, red | b 0/1 | = a red line" && !can_replace(b.p) && b.p.update(.Replace, EASY).is_empty()
+        let _ = b.done(b.undo.clone() ?? fail NotFound {})
+        assert std.sys.Fs.read_text("$root/a.md")? == "red first\n\nred, red\nnone\n[[red]]\n"
+        let _ = b.p.update(.LeaveAllOut, EASY)
+        assert b.p.swap.chosen.left == 0 && b.p.swap.chosen.lines == 2
+        let _ = b.p.update(.LeaveAllOut, EASY)
+        assert b.p.swap.chosen.lines == 0
+        b.grant(b.p.look_for("red line"))
+        assert told_changes(b.p) == "b 1/1 | a red line > a green"
+    }
+}
+
+test "a note that changed since is told, and the others are written" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("swap")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        let b = bench_of(root, FILES)?
+        defer put_away(move b)
+        b.grant(b.p.show_replace(EASY))
+        b.grant(b.p.look_for("red"))
+        std.sys.Fs.write("$root/in/b.md", b"a red line, and more\n".to_vec())?
+        b.grant(b.p.update(.Replace, EASY))
+        assert std.sys.Fs.read_text("$root/in/b.md")? == "a red line, and more\n" && std.sys.Fs.read_text("$root/a.md")? == "---\nred: a  one\n---\n, \nnone\n[[]]\n"
+        assert b.said.len() == 1 && b.said[0].contains(b.m.format(.SearchReplaceDone { count: 4, files: 1 })) && b.said[0].contains("in/b.md")
+        assert told_changes(b.p) == "b 1/1 | a red line, and more > a  line, and more"
+    }
+}
+
+test "nothing is written while the list is not that of the question" {
+    let p = Panel.new()
+    p.resize(400.0, EASY)
+    assert p.show_replace(EASY) == [.Forget, .Attend(.Query)] && p.show_replace(EASY) == [.Attend(.Query)]
+    assert p.look_for("red") == [.AskChanges] && p.show_replace(EASY) == [.Attend(.With)] && !can_replace(p) && p.update(.Replace, EASY).is_empty()
+    p.wait_for_changes(4)
+    assert p.swap.waits == .Answer(4) && p.look_for("tag:red") == [.Forget] && p.swap.waits == .Nothing
+    assert p.update(.Turn(.Case), EASY) == [.Forget] && p.look_for("red") == [.AskChanges] && p.update(.Sort, EASY) == [.AskChanges]
+    assert p.update(.TurnReplace, EASY) == [.Ask, .Attend(.Query)] && p.swap.stage == .Closed
+}
+
+test "the lines of a note are told apart by their text, and by their number when it is the same" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("swap")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        let b = bench_of(root, [("a.md", "red\nred\nred b\nred\n")])?
+        defer put_away(move b)
+        b.grant(b.p.look_for("red"))
+        b.p.swap.field.set("x")
+        b.grant(b.p.show_replace(EASY))
+        assert keys_of(b.p.swap.notes[0].change) == ["0 red", "1 red", "0 red b", "2 red"]
+        let _ = b.p.update(.LeaveOut(2), EASY)
+        std.sys.Fs.write("$root/a.md", b"red a\nred\nred\nred b\nred\n".to_vec())?
+        let _ = b.vault.scan()
+        b.grant(b.p.refresh())
+        assert b.p.swap.notes[0].left == [2u64]
+    }
+}
+
+test "the ends of the lines that a match goes over are shown, with the marks where they are" {
+    let e = on_one_line(Excerpt { line: 3, text: "a old\nname\nb", marks: [focus.kit.Marked { from: 2, to: 10 }, focus.kit.Marked { from: 11, to: 12 }] })
+    assert e.text == "a old↵name↵b" && [e.text[mark.from..mark.to].clone() for mark in e.marks] == ["old↵name", "b"]
+}
+
+test "what goes and what comes start at the same word, whatever is cut before them" {
+    let words = "${"é ".repeat(60)}then one "
+    let before = Excerpt.of(focus.search.LineMatch { line: 0, text: "${words[60..]}${"zebra".repeat(40)}", spans: [focus.core.Span { from: words.len() - 60, to: words.len() + 140 }] })
+    let after = Excerpt.of(focus.search.LineMatch { line: 0, spans: [focus.core.Span { from: words.len(), to: words.len() }], text: words })
+    for room in [40.0f32, 90.0, 134.0, 400.0, 2000.0] {
+        let kept = std.num.min(kept_within(before, room), kept_within(after, room))
+        let (goes, comes) = (shown_from(before, start_for(before, kept), room), shown_from(after, start_for(after, kept), room))
+        assert goes.text[..goes.marks[0].from] == comes.text[..comes.marks[0].from]
+    }
+}
+
+test "the replacement is laid out in every language, in a narrow panel too, and can be read in both themes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("swap")?
+        defer temp.close_quiet()
+        let long = "red word ".repeat(60)
+        let b = bench_of(temp.join("vault")?, [("a.md", "---\nred: 1\nn: red\n---\nred\n[[red]] $long\nold\nred\n"), ("in/A note with a rather long name for a narrow panel.md", "red\n")])?
+        defer put_away(move b)
+        let panels: Vec<Panel> = []
+        b.grant(b.p.show_replace(EASY))
+        for (query, reading, with) in [("", Reading.Words, ""), ("tag:x", .Words, "x"), ("zebra lion", .Words, "x"), ("red", .Words, ""), ("red", .Regex, ""), ("old\\s+red", .Regex, "blue"), ("red", .Words, "blue green")] {
+            b.p.reading = reading
+            b.p.swap.field.set(with)
+            b.grant(b.p.look_for(query))
+            panels.push(b.p.clone())
+        }
+        let _ = b.p.update(.LeaveOut(2), EASY)
+        let _ = b.p.update(.Move(.Next), EASY)
+        b.p.swap.extent = .Partial
+        panels.push(b.p.clone())
+        b.p.swap.stage = .Writing
+        panels.push(b.p.clone())
+        let wrong: Vec<str> = []
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            let texts = b.m.clone()
+            texts.set_language(code)?
+            for width in [240.0f32, 280.0, 420.0] {
+                for p in panels {
+                    let drawn = p.clone()
+                    drawn.widen(width)
+                    drawn.resize(480.0, EASY)
+                    let d = Desk { p: drawn, m: texts.clone(), mode: if width > 400.0 { .Dark } else { .Light }, width }
+                    for fault in move faults(d) { if !(wrong.any { one => one.ends_with(fault) }) { wrong.push("$code $width '${p.query.source}': $fault") } }
+                }
+            }
+        }
+        let told = std.text.join(wrong, "; ")
+        assert told == ""
+    }
+}

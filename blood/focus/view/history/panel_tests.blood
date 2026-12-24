@@ -1,0 +1,397 @@
+namespace focus.view.history
+
+priv const NOTE: focus.core.NoteId = focus.core.NoteId { raw: 1 }
+priv const COPY: str = "in/Note.sync-conflict-20260102-030405-ABCDEFG.md"
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv now: str
+    priv shelf: Result<focus.versions.Shelf, focus.versions.Problem>
+    priv texts: Vec<str>
+    priv asked: u64 = 0
+    priv saves: Vec<str> = []
+    priv said: Vec<str> = []
+    priv undone: Option<focus.core.TextChange> = .None
+    priv trashed: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv closed: u64 = 0
+    priv heard: Vec<Msg> = []
+    priv attend: Option<Spot> = .None
+    priv refusal: Option<focus.core.VaultError> = .None
+}
+
+priv layer Noon: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { at(3, 12) }
+    fn sleep(_d: std.time.Duration) { () }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+priv fn at(day: std.time.Day, hour: i64) -> std.time.Timestamp {
+    let date = std.time.Date { year: 2025, month: 6, day }
+    std.time.Timestamp { ns: (std.time.days_from_civil(date) * 86400 + hour * 3600) * 1000000000 }
+}
+
+priv fn version(n: u64, when: std.time.Timestamp) -> focus.versions.Entry {
+    let hash = std.text.repeat("0", 64)
+    let id = focus.history.VersionId.parse("${n}-e-0-$hash")
+    focus.versions.Entry { source: if id is .Some(id) { .Version { id: id.clone(), kind: .Edit } } else { .Copy { note: NOTE, path: "", origin: .Syncthing, device: .None } }, at: when, bytes: 2048 }
+}
+
+priv fn desk(code: str) -> Desk fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    m.set_language(code)?
+    let copy = focus.versions.Entry { source: .Copy { note: focus.core.NoteId { raw: 2 }, path: COPY, origin: .Syncthing, device: .Some("ABCDEFG") }, at: at(3, 9), bytes: 700 }
+    let shelf = focus.versions.Shelf { note: NOTE, path: "in/Note.md", entries: [copy, version(2, at(2, 14)), version(1, at(1, 8))], keeping: .On }
+    let same = "same 1\nsame 2\nsame 3\nsame 4\nsame 5\nsame 6\nsame 7\nsame 8\nsame 9\n"
+    Desk { p: Panel.new(), m, now: "one\ntwo new words\n${same}last\n", shelf: .Ok(shelf), texts: ["one\ntwo other words\n${same}end\n", "zero\none\ntwo old words\n${same}last\n", "one\n"] }
+}
+
+priv fn Desk.grant(mut d: Desk, move wishes: Vec<Wish>) needs { std.sys.Clock } {
+    let left = move wishes
+    while !left.is_empty() {
+        let next: Vec<Wish> = []
+        for wish in move left {
+            match move wish {
+                .Attend(spot) => d.attend = .Some(spot)
+                .List(_) => {
+                    d.asked += 1
+                    d.p.wait_for_list(d.asked)
+                    for one in move d.p.listed(d.asked, d.shelf.clone(), d.m) { next.push(one) }
+                }
+                .Compare { note, source } => {
+                    d.asked += 1
+                    d.p.wait_for_comparison(d.asked)
+                    for one in move d.p.compared(d.asked, compared_with(d, note, source), d.m) { next.push(one) }
+                }
+                .Save(writing) => {
+                    d.saves.push(writing.change.text.clone())
+                    let outcome: Result<focus.core.Saved, focus.core.VaultError> = if d.refusal is .Some(why) { .Err(why.clone()) } else { .Ok(focus.core.Saved { unkept: .None }) }
+                    if outcome is .Ok(_) { d.now = writing.change.text.clone() }
+                    for one in move d.p.saved(writing, outcome, d.m) { next.push(one) }
+                }
+                .Act(act) => {
+                    if act is .Trash(path) { d.trashed.push(path.clone()) }
+                    if d.shelf is .Ok(shelf) { d.shelf = .Ok(focus.versions.Shelf { note: shelf.note, path: shelf.path.clone(), entries: shelf.entries[1..].to_vec(), keeping: shelf.keeping }) }
+                    d.texts = d.texts[1..].to_vec()
+                    for one in move d.p.acted(act, .Ok(.Toggled(true)), d.m) { next.push(one) }
+                }
+                .Copy(text) => d.copied.push(text)
+                .Say(notice) => {
+                    d.said.push(notice.words.clone())
+                    if notice.undo is .Some(writing) { d.undone = .Some(writing.change.clone()) }
+                }
+                .Close => d.closed += 1
+            }
+        }
+        left = move next
+    }
+}
+
+priv fn compared_with(d: Desk, note: focus.core.NoteId, source: focus.versions.Source) -> Result<focus.versions.Comparison, focus.versions.Problem> {
+    let .Ok(shelf) = d.shelf else { return .Err(.NoNote) }
+    for i in 0..shelf.entries.len() {
+        if shelf.entries[i].source == source && d.texts[i] != "" { return .Ok(focus.versions.Comparison.of(note, source, d.now.clone(), d.texts[i].clone())) }
+    }
+    .Err(.Gone)
+}
+
+priv fn id_of(spot: Spot) -> ui.Id { spot.id(ui.key("root").child("history")) }
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => over(mut v, d.mode.tokens(), d.m, "history", d.p) }
+}
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv const ROOM: ui.Size = ui.Size { w: 1200.0, h: 800.0 }
+
+priv fn staged(mut d: Desk, size: ui.Size, copy: str) -> Stage needs { std.sys.Clock } {
+    let w = ui.Scene.open<Msg>(2048, size.w, size.h)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    d.p.resize(size, focus.page.Typesetting {})
+    d.grant(d.p.open(NOTE, "Note", copy))
+    stage.settle(mut d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.settle(mut g: Stage, mut d: Desk) {
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.hear(mut d, .Focus { id: id_of(spot) }) }
+}
+
+priv fn Stage.hear(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) needs { std.sys.Clock } {
+    g.hear(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.grant(d.p.update(msg, d.m)) }
+    g.settle(mut d)
+}
+
+priv fn Stage.press(mut g: Stage, mut d: Desk, keys: [ui.KeyIn]) needs { std.sys.Clock } { for key in keys { g.send(mut d, .Key { key }) } }
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn drawn(p: Panel) -> str {
+    let .Some(c) = p.changes.comparison else { return "" }
+    let out: Vec<str> = []
+    for row in p.changes.lines {
+        match row {
+            .Fold { lines, .. } => out.push("($lines)")
+            .Piece(piece) => {
+                let line: view str = if piece.side == .Old { c.sides.right[piece.line] } else { c.sides.left[piece.line] }
+                let sign: view str = match piece.side { .Both => " ", .Old => "-", .Note => "+" }
+                out.push("$sign${focus.history.drawn(line, focus.history.Part { from: piece.from, to: piece.to })}")
+            }
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "it opens on the first of the list, and the arrows compare the others" {
+    provide { Noon } {
+        let d = desk("en")?
+        let stage = staged(mut d, ROOM, "")
+        assert drawn(d.p) == " one|-two other words|+two new words| same 1| same 2| same 3|(3)| same 7| same 8| same 9|-end|+last"
+        stage.press(mut d, [.Down])
+        assert d.p.list.at == 1
+        assert drawn(d.p).starts_with("-zero| one|-two old words|+two new words")
+        stage.press(mut d, [.End])
+        assert d.p.list.at == 2
+        stage.press(mut d, [.Escape])
+        assert d.closed == 1
+        assert !d.p.is_open()
+        assert d.saves.is_empty()
+    }
+}
+
+test "the old text fills the room beside the list, and the wheel goes through it" {
+    provide { Noon, ui.WindowHost } {
+        let d = desk("en")?
+        d.texts[0] = std.text.repeat("a paragraph\n\n", 200)
+        let stage = staged(mut d, ROOM, "")
+        d.grant(d.p.update(.Show(.Rendered), d.m))
+        let _ = d.p.settle(0)
+        let place = ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }
+        d.grant(d.p.update(.Page(ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 90.0, precise: true }, x: 10.0, y: 10.0, rect: place, mods: ui.Mods {}, time_ns: 0 }), d.m))
+        assert d.p.settle(0) != .Same
+        let .Some(page) = d.p.page else { assert false; return }
+        assert page.track().view == body_h(d.p)
+        assert page.track().top == 90.0
+        stage.draw(d)
+    }
+}
+
+test "Tab gets past the versions and past the changes in one step each" {
+    provide { Noon } {
+        let d = desk("en")?
+        let stage = staged(mut d, ROOM, "")
+        let passed: Vec<ui.Id> = [id_of(.List).index(i) for i in 0..d.p.list.lines.len()]
+        for i in 0..d.p.changes.lines.len() {
+            if d.p.changes.lines[i] is .Fold { .. } { continue }
+            passed.push(id_of(.Changes).index(i))
+            passed.push(id_of(.Changes).index(i).child("take"))
+        }
+        let met: Vec<ui.Id> = []
+        for _ in 0..20 {
+            stage.press(mut d, [.Tab])
+            if met.contains(stage.w.eph.focus) { break }
+            met.push(stage.w.eph.focus)
+        }
+        assert met.len() < 12
+        assert met.contains(id_of(.List))
+        assert met.contains(id_of(.Changes))
+        assert met.all { stop => !passed.contains(stop) }
+    }
+}
+
+test "it opens on the copy that was asked for" {
+    provide { Noon } {
+        let d = desk("en")?
+        if d.shelf is .Ok(shelf) {
+            let turned = [entry.clone() for entry in shelf.entries]
+            turned.reverse()
+            d.shelf = .Ok(focus.versions.Shelf { note: NOTE, path: "in/Note.md", entries: turned, keeping: .On })
+            d.texts.reverse()
+        }
+        let _ = staged(mut d, ROOM, COPY)
+        assert d.p.list.at == 2
+        assert drawn(d.p).contains("-two other words")
+    }
+}
+
+test "Enter puts a version back, and what is said can undo it" {
+    provide { Noon } {
+        let d = desk("en")?
+        let before = d.now.clone()
+        let stage = staged(mut d, ROOM, "")
+        stage.press(mut d, [.Down, .Enter])
+        assert d.saves == [d.texts[1].clone()]
+        assert d.closed == 1
+        assert d.said == ["Version restored"]
+        assert d.undone == .Some(focus.core.TextChange { seen: d.texts[1].clone(), text: before })
+    }
+}
+
+test "one change is taken with Space, both sides with B, and Enter saves only those" {
+    provide { Noon } {
+        let d = desk("en")?
+        let before = d.now.clone()
+        let stage = staged(mut d, ROOM, "")
+        stage.press(mut d, [.Down, .Right, .Space])
+        assert stage.w.eph.focus == id_of(.Changes)
+        assert d.p.changes.takes == [.Right, .Left]
+        stage.press(mut d, [.Down, .Char { ch: 'b' }, .Up, .Space])
+        assert d.p.changes.takes == [.Left, .Both]
+        stage.press(mut d, [.Enter])
+        assert d.saves == [before.replace("two new words\n", "two new words\ntwo old words\n")]
+    }
+}
+
+test "a copy that was merged can go to the trash, and the panel with it" {
+    provide { Noon } {
+        let d = desk("en")?
+        let stage = staged(mut d, ROOM, "")
+        stage.press(mut d, [.Right, .Space, .Enter])
+        assert d.now.contains("two other words")
+        assert d.now.contains("last")
+        assert d.closed == 0
+        assert d.p.work is .Offering(_)
+        stage.press(mut d, [.Enter])
+        assert d.trashed == [COPY]
+        assert d.closed == 1
+        assert d.said == ["Copy restored", "Copy deleted"]
+    }
+}
+
+test "a note that changed on the disk is not written over, and what was chosen is kept" {
+    provide { Noon } {
+        let d = desk("en")?
+        let stage = staged(mut d, ROOM, "")
+        stage.press(mut d, [.Right, .Down, .Space])
+        d.refusal = .Some(.Conflict { path: "in/Note.md", copy: .None })
+        d.now = "a new line\n${d.now}"
+        stage.press(mut d, [.Enter])
+        assert d.closed == 0
+        assert d.p.problem.contains("changed on disk")
+        assert d.p.work == .None
+        assert drawn(d.p).starts_with("+a new line| one")
+        assert d.p.changes.takes == [.Left, .Left, .Right]
+    }
+}
+
+test "a version that is gone is said once, without asking for ever" {
+    provide { Noon } {
+        let d = desk("en")?
+        d.texts[1] = ""
+        let stage = staged(mut d, ROOM, "")
+        let asked = d.asked
+        stage.press(mut d, [.Down])
+        assert d.p.problem.contains("no longer exists")
+        assert d.asked <= asked + 3
+        assert d.saves.is_empty()
+        stage.press(mut d, [.Enter, .Down])
+        assert d.saves.is_empty()
+        assert d.p.problem == ""
+        assert d.p.list.at == 2
+    }
+}
+
+test "without a version it says what to do, and lists the copies all the same" {
+    provide { Noon } {
+        let d = desk("en")?
+        for (keeping, words) in [(focus.versions.Keeping.On, "Edit the note"), (.Off, "Turn it on in Settings"), (.Missing, "not available")] {
+            d.shelf = .Ok(focus.versions.Shelf { note: NOTE, path: "in/Note.md", entries: [], keeping })
+            let stage = staged(mut d, ROOM, "")
+            assert std.text.from_utf8_lossy(stage.w.a11y.curr.name_bytes()).contains(words)
+            stage.press(mut d, [.Down, .Right, .End, .PageDown, .Char { ch: 'b' }, .Left])
+            assert d.saves.is_empty()
+            assert d.closed == 0
+            assert stage.w.eph.focus == id_of(.Close)
+            stage.press(mut d, [.Enter])
+            assert std.mem.take(mut d.closed) == 1
+        }
+    }
+}
+
+test "it is laid out in every language, in a small window too" {
+    provide { Noon } {
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for size in [ROOM, ui.Size { w: 800.0, h: 560.0 }] {
+                let d = desk(code)?
+                let stage = staged(mut d, size, "")
+                for step in 0..6 {
+                    match step {
+                        0 => ()
+                        1 => stage.press(mut d, [.Right, .Space])
+                        2 => {
+                            stage.press(mut d, [.Enter])
+                            assert d.p.work is .Offering(_)
+                        }
+                        3 => tell(mut d.p, std.text.repeat("What went wrong takes more than one line of the panel. ", 6))
+                        4 => {
+                            d.shelf = .Ok(focus.versions.Shelf { note: NOTE, path: "in/Note.md", entries: [], keeping: .Off })
+                            stage = staged(mut d, size, "")
+                        }
+                        _ => {
+                            d.shelf = .Err(.NoNote)
+                            d.grant(d.p.refresh())
+                        }
+                    }
+                    stage.draw(d)
+                    let found = ["$code ${size.w} $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(stage.w, ui.LayoutLintConfig {})]
+                    assert found == []
+                }
+            }
+        }
+    }
+}
+
+test "what can be read has enough contrast in both themes" {
+    provide { Noon } {
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            let d = desk("en")?
+            d.mode = mode
+            let stage = staged(mut d, ROOM, "")
+            stage.press(mut d, [.Right, .Space])
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+            assert ["$mode ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in found] == []
+        }
+    }
+}
+
+test "the versions are grouped by day, and each day says how near it is" {
+    provide { Noon } {
+        let d = desk("en")?
+        if d.shelf is .Ok(shelf) {
+            let entries = [entry.clone() for entry in shelf.entries]
+            entries.insert(1, version(3, at(3, 7)))?
+            d.shelf = .Ok(focus.versions.Shelf { note: NOTE, path: "in/Note.md", entries, keeping: .On })
+            d.texts.insert(1, "three\n")?
+        }
+        let _ = staged(mut d, ROOM, "")
+        let words = [match line { .Day(day) => day.clone(), .Entry { first, second, .. } => "$first, $second" } for line in d.p.list.lines]
+        assert words == [
+            "Conflict copy from Syncthing, device ABCDEFG, Jun 3, 2025, 09:00", "Today", "07:00, Edit", "Yesterday", "14:00, Edit", "Jun 1, 2025", "08:00, Edit"
+        ]
+    }
+}

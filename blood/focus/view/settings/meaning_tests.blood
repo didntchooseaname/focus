@@ -1,0 +1,79 @@
+namespace focus.view.settings
+
+priv fn service_at(service: focus.ai.EmbedService) -> u64 { focus.ai.EMBED_SERVICES.find_index { one => one == service } ?? 0 }
+
+priv fn with_service(service: focus.ai.EmbedService) -> Desk fails { std.sys.IoError } {
+    let d = desk("en", .Search)?
+    d.p.facts.root = .Some("/vaults/notes")
+    let _ = act(mut d, .Flip(place(d, "search.semantic")))
+    let _ = act(mut d, .Choose { at: place(d, "search.semantic_service"), choice: service_at(service) })
+    d
+}
+
+priv fn stands(mut d: Desk, state: focus.semantic.State, account: focus.semantic.Account) {
+    d.p.facts.meaning = .Some(MeaningNow { state: state.clone(), account })
+    d.p.refresh(d.settings, d.vault, d.m)
+}
+
+priv fn told_of(d: Desk) -> str { "${std.text.join(said_in(d, "search.semantic_account"), " | ")} [${std.text.join(buttons_in(d, "search.semantic_account"), ", ")}]" }
+
+test "each service shows what it needs, and the server of this machine shows as before" {
+    let shown = [std.text.join([key.replace("search.semantic", "") for key in keys(with_service(service)?) if key.starts_with("search.semantic_")], " ") for service in [focus.ai.EmbedService.Here, .Voyage, .OpenAi, .Other]]
+    let online = "_service _key _online_model _daily_words _account"
+    assert shown == ["_service _url _model", online.clone(), online, "_service _online_url _online_model _daily_words _account"]
+    let d = with_service(.Other)?
+    assert type_in(mut d, "search.semantic_online_url", "http://vectors.example.org/v1").is_empty()
+    let _ = act(mut d, .Settle(place(d, "search.semantic_online_url")))
+    assert written(d, "search.semantic_online_url").1 == "Enter an address that starts with https, or one on this machine."
+    let secret: focus.ai.Secret = .EmbedKey { service: .Other, server: "https://vectors.example.org/v1" }
+    assert type_in(mut d, "search.semantic_online_url", "https://vectors.example.org/v1") == [.Save(.Settings), .Look(secret)]
+    assert keys(d).contains("search.semantic_key")
+}
+
+test "another service starts with the model that is recommended for it" {
+    let d = with_service(.Mistral)?
+    let _ = type_in(mut d, "search.semantic_online_model", "codestral-embed")
+    assert d.settings.search.online_model() == "codestral-embed"
+    let _ = act(mut d, .Choose { at: place(d, "search.semantic_service"), choice: service_at(.Voyage) })
+    assert d.settings.search.online_model() == "" && written(d, "search.semantic_online_model").0 == ""
+    assert d.p.lines[place(d, "search.semantic_online_model")].body is .Field(field) && field.hint == "voyage-4"
+}
+
+test "the line of a service says what left, and has the button that goes with the answer" {
+    let d = with_service(.Voyage)?
+    let some = focus.semantic.Account { sent: 1200, notes: 12, passages: 40, is_kept: true }
+    let counts = "Today: 1,200 of 500,000 words | In the index: notes 12, passages 40"
+    stands(mut d, .Ready, some)
+    assert told_of(d) == "$counts [Stop, Discard the index]"
+    assert act(mut d, .Press { at: place(d, "search.semantic_account"), act: 0 }) == [.Meaning(.Stop)]
+    assert act(mut d, .Press { at: place(d, "search.semantic_account"), act: 1 }).is_empty()
+    assert act(mut d, .Press { at: place(d, "search.semantic_account"), act: 1 }) == [.Meaning(.Discard)]
+    stands(mut d, .Declined { service: "Voyage AI" }, some)
+    assert told_of(d) == "You said no to Voyage AI: nothing of this vault goes there. | Today: 1,200 of 500,000 words | The index of this vault is still on this machine. [See the question, Discard the index]"
+    assert act(mut d, .Press { at: place(d, "search.semantic_account"), act: 0 }) == [.Meaning(.Ask)]
+    stands(mut d, .Untrusted { service: "Voyage AI" }, focus.semantic.Account {})
+    assert told_of(d) == "Voyage AI gets nothing from this vault until you trust it. | Today: 0 of 500,000 words | In the index: notes 0, passages 0 []"
+}
+
+test "an import neither turns a service on nor changes it, its address or its model" {
+    let from_file = r#"{"format": "focus-settings", "version": 1, "settings": {"search.semantic": true, "search.semantic_service": 6, "search.semantic_online_url": "https://vectors.example.org/v1", "search.semantic_online_model": "m"}}"#
+    let d = desk("en", .Transfer)?
+    let _ = hear(mut d, .Document(from_file.clone()))
+    assert d.settings.search.semantic_service == .Here && d.settings.search.semantic_online_url is .None && d.settings.search.semantic
+    assert said_in(d, "transfer.settings_import").any({ one => one.contains("https://vectors.example.org/v1 m") })
+    let chosen = with_service(.Voyage)?
+    let _ = act(mut chosen, .Flip(place(chosen, "search.semantic")))
+    let _ = hear(mut chosen, .Document(from_file))
+    assert chosen.settings.search.semantic_service == .Voyage && !chosen.settings.search.semantic
+    assert said_in(chosen, "transfer.settings_import").any({ one => one.contains("leaves them off: Search by meaning;") })
+}
+
+test "an import that would let more leave turns the service off" {
+    for (name, value, is_on) in [("ops.folder", "\"Elsewhere\"", false), ("files.exclude", "\"\"", false), ("ai.redact_ips", "false", false), ("search.limit", "300", true)] {
+        let d = with_service(.Voyage)?
+        d.settings.files.exclude = ["Private"]
+        d.settings.ai.redact_ips = true
+        let _ = hear(mut d, .Document("{\"format\": \"focus-settings\", \"version\": 1, \"settings\": {\"$name\": $value}}"))
+        assert d.settings.search.semantic == is_on
+    }
+}

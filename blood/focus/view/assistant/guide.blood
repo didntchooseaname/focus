@@ -1,0 +1,153 @@
+namespace focus.view.assistant
+
+priv const HOSTED: [focus.ai.Provider; 5] = [.DeepSeek, .OpenCodeGo, .OpenCode, .OpenAi, .Anthropic]
+priv const LOCAL: [focus.ai.Provider; 4] = [.Ollama, .LmStudio, .Vllm, .Compatible]
+
+priv struct Guide {
+    priv step: GuideStep = .Provider
+    priv key: focus.kit.SecretField = focus.kit.SecretField.new()
+    priv address: ui.TextField = ui.TextField {}
+    priv probe: Probe = .Idle
+    priv models: Vec<str> = []
+    priv model: str = ""
+    priv good: Option<focus.ai.ApiKey> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum GuideStep {
+    Provider
+    Access(focus.ai.Provider)
+    Model(focus.ai.Provider)
+}
+
+@derive(Eq, Show)
+priv enum Probe {
+    Idle
+    Testing
+    Failed(str)
+}
+
+pub enum GuideMsg {
+    Start
+    Pick(focus.ai.Provider)
+    Key(ui.FieldChange)
+    Address(ui.FieldChange)
+    Test
+    Model(u64)
+    Finish
+    Back
+    Leave
+}
+
+priv fn step_number(step: GuideStep) -> i64 { match step { .Provider => 1, .Access(_) => 2, .Model(_) => 3 } }
+
+priv fn preferred_model(provider: focus.ai.Provider, models: [str]) -> str {
+    if provider.default_model() is .Some(wanted) && models.any({ name => name == wanted }) { return wanted.clone() }
+    if models.is_empty() { "" } else { models[0].clone() }
+}
+
+priv fn chosen_model(g: Guide) -> u64 {
+    for at in 0..g.models.len() { if g.models[at] == g.model { return at } }
+    0
+}
+
+priv fn guide_config(g: Guide, provider: focus.ai.Provider) -> focus.ai.Config {
+    let config = focus.ai.Config.for_provider(provider, g.good.clone())
+    let address = g.address.value.trim()
+    if address != "" { config.base_url = address }
+    config.timeout = std.time.seconds(15)
+    config
+}
+
+priv fn follow_guide(mut p: Panel, move msg: GuideMsg, m: focus.i18n.Messages) -> Vec<Wish> {
+    if msg is .Start {
+        p.guide = .Some(Guide {})
+        return [.Attend(.GuideProvider)]
+    }
+    let .Some(g) = std.mem.take(mut p.guide) else { return [] }
+    let (left, wishes) = turn_guide(g, move msg, m)
+    p.guide = move left
+    wishes
+}
+
+priv fn access_spot(provider: focus.ai.Provider) -> Spot { if provider.spec().key_required { .GuideKey } else { .GuideAddress } }
+
+priv fn turn_guide(move g: Guide, move msg: GuideMsg, m: focus.i18n.Messages) -> (Option<Guide>, Vec<Wish>) {
+    match move msg {
+        .Pick(provider) => {
+            g.step = .Access(provider)
+            g.probe = .Idle
+            g.good = .None
+            g.address.set(provider.spec().base_url)
+            return (.Some(g), [.Attend(access_spot(provider))])
+        }
+        .Key(change) => {
+            g.key.apply(change)
+            g.probe = .Idle
+        }
+        .Address(change) => {
+            let _ = g.address.apply_change(change)
+            g.probe = .Idle
+        }
+        .Test => if g.step is .Access(provider) && g.probe != .Testing {
+            let wishes = test_access(mut g, provider, m)
+            return (.Some(g), wishes)
+        }
+        .Model(at) => if at < g.models.len() {
+            g.model = g.models[at].clone()
+            return (.Some(g), [.Attend(.GuideModel(at))])
+        }
+        .Finish => if g.step is .Model(provider) && g.model != "" {
+            let typed = g.address.value.trim()
+            let address = try focus.settings.Checked.parse<focus.settings.WebAddress>(typed)
+            let is_usual = typed == "" || typed == provider.spec().base_url
+            let base_url: Option<focus.settings.Checked<focus.settings.WebAddress>> = if is_usual { .None } else { address.ok() }
+            let wishes: Vec<Wish> = [.Choose(focus.settings.Endpoint { provider, base_url, model: .Some(g.model.clone()) })]
+            if g.good is .Some(key) { wishes.push(.KeepKey { provider, key: key.clone() }) } else { wishes.push(.FindKey(provider)) }
+            wishes.push(.Attend(.Composer))
+            return (.None, wishes)
+        }
+        .Back => {
+            g.probe = .Idle
+            if g.step is .Model(provider) {
+                g.step = .Access(provider)
+                return (.Some(g), [.Attend(access_spot(provider))])
+            }
+            g.step = .Provider
+            return (.Some(g), [.Attend(.GuideProvider)])
+        }
+        .Leave => return (.None, [.Attend(.GuideStart)])
+        .Start => ()
+    }
+    (.Some(g), [])
+}
+
+priv fn test_access(mut g: Guide, provider: focus.ai.Provider, m: focus.i18n.Messages) -> Vec<Wish> {
+    if !g.key.is_empty() {
+        g.good = focus.ai.ApiKey.parse(g.key.take().expose().to_owned())
+        if g.good is .None {
+            g.probe = .Failed(m.text(.AiSetupKeyUnfit).to_owned())
+            return [.Attend(.GuideKey)]
+        }
+    }
+    if provider.spec().key_required && g.good is .None {
+        g.probe = .Failed(m.text(.AiSetupKeyMissing).to_owned())
+        return [.Attend(.GuideKey)]
+    }
+    g.probe = .Testing
+    [.ListModels(guide_config(g, provider))]
+}
+
+priv fn take_answer(mut g: Guide, provider: focus.ai.Provider, models: Result<Vec<str>, focus.ai.Error>, m: focus.i18n.Messages) {
+    if g.step != .Access(provider) || g.probe != .Testing { return }
+    match models {
+        .Ok(all) => {
+            if all.is_empty() { g.probe = .Failed(m.text(.AiSetupNoModels).to_owned()); return }
+            g.models = all.clone()
+            g.model = preferred_model(provider, all)
+            g.step = .Model(provider)
+            g.probe = .Idle
+        }
+        .Err(why) => g.probe = .Failed(failure_words(m, why, provider.spec().label))
+    }
+}

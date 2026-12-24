@@ -1,0 +1,286 @@
+namespace focus.view.search
+
+priv fn results(notes: [focus.core.NoteId], lines: [focus.search.LineMatch]) -> focus.search.Results {
+    let hits = [
+        focus.search.FileHit { note, score: focus.search.Score {}, title_spans: [], matches: lines.to_vec(), match_count: lines.len() }
+        for note in notes
+    ]
+    focus.search.Results { hits, total_files: notes.len(), total_matches: notes.len() * lines.len() }
+}
+
+priv fn line(at: u64, text: str, from: u64, to: u64) -> focus.search.LineMatch {
+    focus.search.LineMatch { line: at, text: text.clone(), spans: [focus.core.Span { from, to }] }
+}
+
+priv fn with_vault(body: (focus.core.Snapshot, [focus.core.NoteId]) -> ()) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let temp = std.test.TempDir.with_prefix("panel") ?? return
+    defer temp.close_quiet()
+    let root = temp.join("vault") ?? return
+    let _ = (try std.sys.Fs.make_dir_all("$root/deep")).ok()
+    for name in ["One", "deep/Two"] { let _ = (try std.sys.Fs.write("$root/$name.md", std.bytes.of_str("zebra\n"))).ok() }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {}) ?? return
+    defer vault.release()
+    let _ = vault.scan()
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => body(s, s.notes()) }
+}
+
+test "a query is asked once, and forgotten when the field is emptied" {
+    let p = Panel.new()
+    assert p.look_for("zebra") == [.Ask]
+    assert p.question().0.source == "zebra"
+    assert p.update(.Turn(.Case), .Comfortable) == [.Ask]
+    assert p.question().1.exact.case
+    assert p.update(.Clear, .Comfortable) == [.Forget]
+    assert p.update(.Turn(.Word), .Comfortable).is_empty()
+    assert p.refresh().is_empty()
+}
+
+test "the settings say what a letter finds and how many notes are listed" {
+    let p = Panel.new()
+    let strict = focus.settings.Settings { search: focus.settings.Search { accents: .Respect, limit: focus.settings.SearchLimit(50) } }
+    assert p.follow(strict, .Comfortable).is_empty()
+    assert p.look_for("resume") == [.Ask]
+    assert p.question().1.exact.accents
+    assert p.question().1.max_files == 50
+    assert p.follow(strict, .Comfortable).is_empty()
+    assert p.follow(focus.settings.Settings {}, .Comfortable) == [.Ask]
+    assert !p.question().1.exact.accents
+    let _ = p.show(.Hidden)
+    assert p.follow(strict, .Comfortable).is_empty()
+    assert p.show(.Shown) == [.Ask]
+    p.vault_replaced()
+    assert p.question().1.exact.accents
+    assert p.question().1.max_files == 50
+}
+
+test "a regular expression is not read as a query" {
+    let p = Panel.new()
+    let _ = p.update(.Turn(.Regex), .Comfortable)
+    assert p.look_for("tag:(a|b)") == [.Ask]
+    assert p.question().0.root is .Term { field: .Any, pattern: .Regex(_) }
+}
+
+test "only the answer that is waited for is listed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let counts: Vec<u64> = []
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(400.0, .Comfortable)
+            let _ = p.look_for("zebra")
+            p.wait_for(2)
+            p.answer(1, results(notes, [line(0, "zebra", 0, 5)]), s, .Comfortable)
+            counts.push(p.rows.len())
+            p.answer(2, results(notes, [line(0, "zebra", 0, 5)]), s, .Comfortable)
+            counts.push(p.rows.len())
+        }
+        assert counts == [0, 4]
+    }
+}
+
+test "the keyboard goes through the lines and opens the one it is on" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let opened: Vec<Wish> = []
+        let first: Option<focus.core.NoteId> = .None
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(400.0, .Comfortable)
+            let _ = p.look_for("zebra")
+            p.wait_for(1)
+            p.answer(1, results(notes, [line(7, "zebra", 0, 5)]), s, .Comfortable)
+            for _ in 0..2 { let _ = p.update(.Move(.Next), .Comfortable) }
+            first = .Some(notes[0])
+            opened = p.update(.Open(.NewTab), .Comfortable)
+        }
+        let .Some(note) = first else { fail NotFound {} }
+        assert opened == [.Open(focus.view.Opening { note, line: .Some(7), place: .NewTab })]
+    }
+}
+
+test "a folded note hides its lines, and stays folded when the vault changes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let left: u64 = 0
+        with_vault { s, notes =>
+            let p = Panel.new()
+            p.resize(400.0, .Comfortable)
+            let _ = p.look_for("zebra")
+            p.wait_for(1)
+            p.answer(1, results(notes, [line(0, "zebra", 0, 5)]), s, .Comfortable)
+            let _ = p.update(.Fold(0), .Comfortable)
+            let _ = p.refresh()
+            p.wait_for(2)
+            p.answer(2, results(notes, [line(0, "zebra", 0, 5)]), s, .Comfortable)
+            left = p.rows.len()
+        }
+        assert left == 3
+    }
+}
+
+test "a long line shows what is around its match" {
+    let text = "${"é".repeat(40)} zebra ${"x".repeat(400)}"
+    let at = 81
+    let e = Excerpt.of(line(3, text, at, at + 5))
+    assert e.text.starts_with("…")
+    assert e.text.len() <= LONGEST + 3
+    assert e.marks.len() == 1
+    assert e.text[e.marks[0].from..e.marks[0].to] == "zebra"
+}
+
+test "a short line loses only the blanks before it" {
+    let e = Excerpt.of(line(0, "    a zebra", 6, 11))
+    assert e.text == "a zebra"
+    assert e.marks == [focus.kit.Marked { from: 2, to: 7 }]
+}
+
+test "a row that is too narrow for the words before its match starts nearer to it, with a word" {
+    let e = Excerpt.of(line(0, "one of the sentences with a zebra in it", 28, 33))
+    assert start_within(e, 400.0) == 0
+    let shown = shown_from(e, start_within(e, 160.0), 160.0)
+    assert shown.text == "…with a zebra in it" && shown.text[shown.marks[0].from..shown.marks[0].to] == "zebra"
+    assert shown_from(e, start_within(e, 100.0), 100.0).text == "…a zebra in it"
+    assert shown_from(e, start_within(e, 80.0), 80.0).text == "…a zebra i…"
+    let long = Excerpt.of(line(0, "${"x".repeat(30)}zebra", 30, 35))
+    let tail = shown_from(long, start_within(long, 120.0), 120.0)
+    assert tail.text == "…xxxxxzebra" && tail.marks == [focus.kit.Marked { from: 8, to: 13 }]
+    assert start_within(Excerpt { line: 0, text: "no mark", marks: [] }, 1.0) == 0
+}
+
+test "the words of a mark stay the same wherever its row starts" {
+    verify.property(verify.TrialOptions { trials: 300 }) { tape =>
+        let text = std.text.join([["a ", "é", "语", " ", "👩‍💻", "W"][tape.pick(6)].clone() for _ in 0..tape.pick(40)], "")
+        let ends: Vec<u64> = [0]
+        while ends[ends.len() - 1] < text.len() { ends.push(text.next_grapheme(ends[ends.len() - 1])) }
+        let (one, two) = (ends[tape.pick(ends.len())], ends[tape.pick(ends.len())])
+        let (from, to) = (std.num.min(one, two), std.num.max(one, two))
+        let e = Excerpt { line: 0, text, marks: [focus.kit.Marked { from, to }] }
+        let room = 40.0 + tape.pick(300).to_f32()
+        let shown = shown_from(e, start_within(e, room), room)
+        shown.marks.len() == 1 && e.text[from..to].starts_with(shown.text[shown.marks[0].from..shown.marks[0].to])
+    }
+}
+
+test "a search that was cut says so, and does not give its count for the whole" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        m.set_language("en")?
+        let said: Vec<str> = []
+        with_vault { s, notes =>
+            for (extent, total) in [(focus.search.Extent.Whole, 2u64), (.Whole, 1200), (.Partial, 1200), (.Partial, 2)] {
+                let p = Panel.new()
+                p.resize(400.0, .Comfortable)
+                let _ = p.look_for("zebra")
+                p.wait_for(1)
+                p.answer(1, focus.search.Results { total_files: total, total_matches: 3000, extent, ..results(notes, [line(0, "zebra", 0, 5)]) }, s, .Comfortable)
+                said.push(count_words(m, p.totals))
+                if room_of_cut(p) > 0.0 { said.push(words_of_cut(m, p)) }
+            }
+        }
+        let unread = "Some notes were not read. Narrow the query."
+        assert said == ["3,000 results in 2 notes", "3,000 results in 1,200 notes", "Results cut at 2 notes. Narrow the query.", "3,000+ in 1,200+ notes", "Results cut at 2 notes. Narrow the query.", "3,000+ in 2+ notes", unread]
+    }
+}
+
+priv fn listed(p: Panel, m: focus.i18n.Messages) -> str {
+    let titles = [note.title.clone() for note in p.found]
+    "${std.text.join(titles, " ")}: ${count_words(m, p.totals)}"
+}
+
+test "what is found late comes after what shows, and a vault that changes moves nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        m.set_language("en")?
+        let (said, wishes): (Vec<str>, Vec<Vec<Wish>>) = ([], [])
+        with_vault { s, notes =>
+            let lines = [line(0, "zebra", 0, 5)]
+            let (first, late) = (results(notes[..1], lines), results(notes[1..], lines))
+            let p = Panel.new()
+            p.resize(400.0, .Comfortable)
+            wishes.push(p.look_for("zebra"))
+            p.wait_for(1)
+            p.answer(1, focus.search.Results { extent: .Partial, ..first }, s, .Comfortable)
+            said.push(listed(p, m))
+            p.answer_more(7, late, s, .Comfortable)
+            p.answer_more(1, late, s, .Comfortable)
+            said.push(listed(p, m))
+            wishes.push(p.refresh())
+            p.wait_for(2)
+            p.answer(2, results([notes[1], notes[0]], lines), s, .Comfortable)
+            said.push(listed(p, m))
+            wishes.push(p.update(.Sort, .Comfortable))
+            wishes.push(p.refresh())
+            p.wait_for(3)
+            p.answer(3, results([notes[1], notes[0]], lines), s, .Comfortable)
+            said.push(listed(p, m))
+        }
+        assert said == ["One: 1+ in 1+ notes", "One Two: 2 results in 2 notes", "One Two: 2 results in 2 notes", "Two One: 2 results in 2 notes"]
+        assert wishes == [[.Ask], [.AskAgain], [.Ask], [.Ask]]
+    }
+}
+
+test "nothing is looked for while the panel does not show, and what it missed is asked for when it does" {
+    let p = Panel.new()
+    assert p.show(.Hidden).is_empty() && p.show(.Shown).is_empty()
+    assert p.look_for("zebra") == [.Ask]
+    p.wait_for(1)
+    assert p.show(.Hidden) == [.Forget] && p.show(.Hidden).is_empty() && p.refresh().is_empty() && p.show(.Shown) == [.Ask]
+    p.awaited = .None
+    p.listed = .Some(1)
+    assert p.show(.Hidden).is_empty() && p.show(.Shown).is_empty()
+    assert p.show(.Hidden).is_empty() && p.refresh().is_empty() && p.show(.Shown) == [.AskAgain]
+}
+
+priv fn with_nothing(query: str, settings: focus.settings.Settings) -> Panel needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let p = Panel.new()
+    let _ = p.follow(settings, .Comfortable)
+    let _ = p.look_for(query)
+    p.wait_for(1)
+    with_vault { s, _ => p.answer(1, results([], []), s, .Comfortable) }
+    p
+}
+
+test "the assistant is asked by a row that is chosen or by its keys, and never by Enter in the field" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let p = with_nothing("red team", focus.settings.Settings {})
+        let asked: Vec<Wish> = [.AskAssistant { words: "red team", query: .None }]
+        assert p.rows == [.Ask]
+        assert p.update(.Open(.Here), .Comfortable).is_empty()
+        assert p.update(.AskAssistant, .Comfortable) == asked
+        let _ = p.update(.Move(.Next), .Comfortable)
+        assert p.update(.Open(.Here), .Comfortable) == asked
+    }
+}
+
+test "the row of the assistant comes after all that was found" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let p = Panel.new()
+        let _ = p.follow(focus.settings.Settings {}, .Comfortable)
+        let _ = p.look_for("zebra")
+        p.wait_for(1)
+        with_vault { s, notes => p.answer(1, results(notes, [line(0, "zebra", 0, 5)]), s, .Comfortable) }
+        assert p.rows == [.Note(0), .Line { note: 0, line: 0 }, .Note(1), .Line { note: 1, line: 0 }, .Ask]
+        assert p.update(.Open(.Here), .Comfortable)[0] is .Open(_)
+    }
+}
+
+test "the assistant gets the words of a query, and the whole of it when it asks for more" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let settings = focus.settings.Settings {}
+        let whole = with_nothing("tag:work \"red team\" -draft", settings)
+        assert ask_assistant(whole) == [.AskAssistant { words: "red team", query: .Some("tag:work \"red team\" -draft") }]
+        assert with_nothing("tag:work", settings).rows.is_empty()
+    }
+}
+
+test "the assistant is not offered when the settings of the search or of the AI say no" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (without_row, without_ai) = (focus.settings.Settings {}, focus.settings.Settings {})
+        without_row.search.ai = false
+        without_ai.ai.enabled = false
+        for settings in [without_row, without_ai] {
+            let p = with_nothing("red team", settings)
+            assert p.rows.is_empty()
+            assert p.update(.AskAssistant, .Comfortable).is_empty()
+        }
+    }
+}

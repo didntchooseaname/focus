@@ -1,0 +1,230 @@
+namespace focus.view.bases
+
+priv struct Leaf {
+    priv b: Blocks = Blocks.new()
+    priv page: focus.page.Page
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv last: u64 = 40
+    priv asked: Vec<str> = []
+    priv questions: Vec<focus.tabling.Question> = []
+    priv heard: Vec<BlockMsg> = []
+    priv at_page: u64 = 0
+}
+
+priv const COSTS: str = "```base\nfilters: 'cost'\nviews:\n  - type: table\n    name: Costs\n    order: [file.name, cost]\n  - type: board\n    name: Odd\n    order: [file.name]\n```"
+
+priv fn leaf(code: str, text: str) -> Leaf needs { ui.WindowHost } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    m.set_language(code)?
+    let page = focus.page.Page.new(text.clone(), .Kept, focus.page.Typesetting { dir: if m.direction() == .Rtl { .Rtl } else { .Ltr } }, .Write)
+    page.set_rooms([BLOCK, EMBED])
+    page.resize(ui.Size { w: 700.0, h: 900.0 })
+    let l = Leaf { page, m }
+    l.sized()
+    l
+}
+
+priv fn Leaf.sized(mut l: Leaf) needs { ui.WindowHost } {
+    let _ = l.page.settle(0)
+    while l.b.follow("Four.md", mut l.page, .Comfortable, l.m, mut l.last) == .Changed { let _ = l.page.settle(0) }
+}
+
+priv fn made(mut l: Leaf, vault: focus.core.Vault) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks, ui.WindowHost } fails { Silence, std.os.Errno } {
+    l.sized()
+    let questions = std.mem.take(mut l.questions)
+    for asked in l.b.ask(l.page) {
+        questions.retain { question => question.seat != asked.seat }
+        if asked.wish is .Make(question) { questions.push(question.clone()) }
+    }
+    if questions.is_empty() { return }
+    let t = focus.tabling.Tabling.new()?
+    defer t.release()
+    scope {
+        let task = fork { t.serve() }
+        defer {
+            t.close()
+            task.join_ok()
+        }
+        t.open(focus.index.Index.open(vault.reader(), .None), vault.root())
+        for question in questions {
+            let number = t.ask(question.clone())
+            let _ = l.b.with(question.seat, l.m) { mut p, _ => p.wait_for(number); [] }
+        }
+        let left = questions.len()
+        for _ in 0..2000 {
+            for told in move t.news() {
+                if move told is .Table(answer) {
+                    let (seat, given): (u64, Option<focus.tabling.Answer>) = (answer.seat, .Some(answer))
+                    let _ = l.b.with(seat, l.m) { mut p, m =>
+                        if move std.mem.take(mut given) is .Some(one) { p.take(one, m) }
+                        []
+                    }
+                    left -= 1
+                }
+            }
+            if left == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if left > 0 { fail Silence {} }
+    }
+    l.sized()
+}
+
+priv fn Leaf.hear(mut l: Leaf, room: u32, move msg: Msg) {
+    for asked in l.b.update(mut l.page, BlockMsg { room, msg }, l.m) {
+        if asked.wish is .Make(question) { l.questions.push(question.clone()) }
+        l.asked.push("${asked.seat} ${match asked.wish { .Make(_) => "make", .Say(words) => words.clone(), .ShowCode => "code", .Attend(spot) => "$spot", _ => "other" }}")
+    }
+}
+
+priv fn leaf_draw(l: Leaf, mut v: ui.View<Option<BlockMsg>>) {
+    let t = l.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, dir: if l.m.direction() == .Rtl { .Rtl } else { .Ltr }, style: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.zero() }) }) { mut v =>
+        focus.page.housing_page(mut v, t, "page", l.page, { move _event => .None }) { mut v, room =>
+            leaf_block(mut v, t, l, room)
+        }
+        v.scope("menus", { (move msg: BlockMsg) -> Option<BlockMsg> => .Some(msg) }) { mut v => blocks_over(mut v, t, l.m, l.b) }
+    }
+}
+
+priv fn leaf_block(mut v: ui.View<Option<BlockMsg>>, t: focus.kit.Tokens, l: Leaf, room: u32) {
+    v.scope(BLOCK, { (move msg: BlockMsg) -> Option<BlockMsg> => .Some(msg) }) { mut v => block(mut v, t, l.m, l.b, room) }
+}
+
+priv fn told_of(msg: Msg) -> str {
+    match msg {
+        .Press { line, column } => "press $line $column"
+        .Follow { line, column, .. } => "follow $line $column"
+        .Input(event, _) => "rows ${event.kind}"
+        .Edge { column, hold } => "edge $column $hold"
+        _ => "another"
+    }
+}
+
+test "the table of a block shows in its page, and a view that is changed there changes the code" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let l = leaf("en", "Before\n\n$COSTS\n\nAfter\n\n$COSTS")?
+        assert l.b.seats() == [41, 42] && l.b.held[0].told == BAR + HEAD
+        made(mut l, vault)?
+        let high = l.b.held[0].panel.wanted_height(l.m)
+        assert l.b.held[0].told == high && high > BAR + HEAD * 3.0 && high < MOST
+        let before: str = l.page.text().to_owned()
+        l.hear(0, .Head(1))
+        assert l.asked == ["41 make"] && l.page.text() != before && l.page.text().contains("property: cost") && l.page.text().ends_with("order: [file.name]\n```")
+        made(mut l, vault)?
+        assert l.b.seats() == [41, 42] && l.b.held[0].panel.table is .Some(table) && [focus.core.stem(row.file.path).to_owned() for row in table.rows] == ["Two", "One", "Three"]
+        assert l.page.rooms()[1].text != l.page.rooms()[0].text
+        l.hear(0, .Input(pressed(.Char { ch: 'z' }, CTRL), .Ltr))
+        assert l.page.text() == before
+    }
+}
+
+test "a note that is only read keeps its code, and the table says so" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let l = leaf("en", COSTS)?
+        made(mut l, vault)?
+        l.page.set_mode(.Read)
+        l.hear(0, .Head(1))
+        assert l.asked.contains("41 ${l.m.text(.BasesNotRewritten)}") && l.page.text() == COSTS && l.b.held[0].panel.is_stale()
+    }
+}
+
+test "a table goes with its block, and the button of the code puts the caret there" {
+    provide { ui.WindowHost } {
+        let l = leaf("en", "Before\n\n$COSTS\n\nAfter")?
+        l.hear(0, .Code)
+        assert l.asked == ["41 code"] && l.page.text()[l.page.selection().caret..].starts_with("filters:")
+        l.page.replace("Before\n\nAfter")
+        l.sized()
+        assert l.b.seats().is_empty() && [table.seat() for table in l.b.ended()] == [41] && l.b.ended().is_empty()
+    }
+}
+
+test "the wheel goes past a table, and scrolls the one that has the keyboard" {
+    let p = Panel.new(1, .Block { note: "a.md", text: "" }, .None)
+    p.list.resize(100.0, 30.0)
+    p.list.fill(50, .None)
+    let wheel = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 40.0, precise: true }, ..pressed(.Enter, PLAIN) }
+    assert !is_ours(p, wheel)
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    let _ = p.update(.Input(ui.InputEvent { kind: .Focus, ..pressed(.Enter, PLAIN) }, .Ltr), m)
+    assert is_ours(p, wheel)
+    let _ = p.update(.Input(ui.InputEvent { kind: .Blur, ..pressed(.Enter, PLAIN) }, .Ltr), m)
+    assert !is_ours(p, wheel)
+}
+
+test "a table in a page is pressed and laid out in every language, and says when its type is not known" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            let l = leaf(code, "Before\n\n$COSTS\n\nAfter")?
+            made(mut l, vault)?
+            let w = ui.Scene.open<Option<BlockMsg>>(4096, 700.0, 900.0)
+            w.prefer(.Instant)
+            let shell = ui.Window.headless(.Light)
+            for view_ in [0u64, 1] {
+                l.hear(0, .View(view_))
+                made(mut l, vault)?
+                assert remarks(l.b.held[0].panel, l.m).len() == view_
+                w.invalidate()
+                let _ = w.step_with(l, mut shell, ui.OutlineText {}, leaf_draw)
+                assert ["$code ${finding.rule.slug()} ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(w, ui.LayoutLintConfig {})] == []
+            }
+            let .Some(place) = l.b.place(41, .Rows, l.page, ui.key("root").child("page")) else { return assert false }
+            let .Some(at) = w.rect_of(place) else { return assert false }
+            let end = if l.m.direction() == .Rtl { at.x + at.w - 66.0 } else { at.x + 66.0 }
+            for (x, y) in [(end, at.y + 10.0), (at.x + at.w / 2.0, at.y - HEAD - BAR - REMARK + 2.0)] {
+                for event in [ui.Input.Down { x, y }, .Up { x, y }] {
+                    w.input_with(mut l, event, leaf_draw) { mut l, move said, move cmds =>
+                        if move said is .Some(msg) { l.heard.push(msg) } else { l.at_page += 1 }
+                        cmds
+                    }
+                    w.invalidate()
+                    let _ = w.step_with(l, mut shell, ui.OutlineText {}, leaf_draw)
+                }
+                assert l.at_page == 0
+                assert std.text.join([told_of(one.msg) for one in l.heard], ", ") == "press 0 0"
+            }
+        }
+    }
+}
+
+test "an embedded base shows the view it names and writes in its file, and one that is not there says so" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let base = "filters: 'cost'\nviews:\n  - type: table\n    name: Costs\n    order: [file.name, cost]\n  - type: table\n    name: Dear\n    filters: 'cost > 10'\n    order: [file.name, cost]\n"
+        std.sys.Fs.make_dir_all("${vault.root()}/in/lists")?
+        std.sys.Fs.write("${vault.root()}/in/lists/Money.base", std.bytes.of_str(base))?
+        let _ = vault.scan()
+        let l = leaf("en", "Before\n\n![[Money.base#Dear|400]]\n\n![[Gone.base]]\n\nAfter")?
+        made(mut l, vault)?
+        let first: view Panel = l.b.held[0].panel
+        assert first.home == .Some("in/lists/Money.base") && first.view_name() == .Some("Dear") && first.table is .Some(table) && table.rows.len() < 3
+        assert l.b.held[1].panel.trouble == "There is no base Gone.base in the vault."
+        let before: str = l.page.text().to_owned()
+        let wishes = l.b.update(mut l.page, BlockMsg { room: 0, msg: .Head(1) }, l.m)
+        assert wishes[0].wish is .Act(.WriteBase { path, change }) && path == "in/lists/Money.base" && change.seen == base && change.text.contains("property: cost") && l.page.text() == before
+        let opened = l.b.update(mut l.page, BlockMsg { room: 0, msg: .File }, l.m)
+        assert opened[0].wish == .OpenFile { path: "in/lists/Money.base", place: .Here }
+        l.b.held[0].panel.state = .Fresh
+        l.b.held[0].panel.block_changed("Money.base#Dear|500")
+        assert !l.b.held[0].panel.is_stale()
+        l.b.held[0].panel.block_changed("Money.base")
+        assert l.b.held[0].panel.is_stale() && l.b.held[0].panel.which == .At(0)
+    }
+}

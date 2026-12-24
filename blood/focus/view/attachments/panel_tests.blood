@@ -1,0 +1,180 @@
+namespace focus.view.attachments
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv fn vault_of(root: str, files: [(str, str)]) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    for (path, text) in files {
+        let place = std.path.join(root, path)
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? root)?
+        std.sys.Fs.write(place, std.bytes.of_str(text))?
+    }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn is_there(temp: std.test.TempDir, path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(temp.path(), path)) ?? false }
+
+priv fn carry(mut p: Panel, mut vault: focus.core.Vault, move wishes: Vec<Wish>, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let others: Vec<Wish> = []
+    let todo = move wishes
+    while todo.try_pop() is .Some(wish) {
+        match wish {
+            .Act(act) => {
+                let outcome: Result<focus.desk.Acted, focus.core.VaultError> = match act {
+                    .Trash(path) => match (try vault.trash(path)) { .Ok(trashed) => .Ok(.Trashed(trashed)), .Err(why) => .Err(why) }
+                    .Tidy(plan) => match (try vault.tidy(plan, { _ => true })) { .Ok(report) => .Ok(.Rewritten(report)), .Err(why) => .Err(why) }
+                    _ => continue
+                }
+                todo.append_move(p.acted(act, outcome, m))
+            }
+            other => others.push(other.clone())
+        }
+    }
+    others
+}
+
+priv fn answer(mut p: Panel, vault: focus.core.Vault, msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let r = vault.reader()
+    defer r.release()
+    r.read { s => p.update(msg, s, m) }
+}
+
+priv fn open_on(mut p: Panel, vault: focus.core.Vault, job: Job) -> Vec<Wish> {
+    let r = vault.reader()
+    defer r.release()
+    r.read { s => p.open(job, s) }
+}
+
+priv const FILES: [(str, str); 5] = [("a.md", "![[used.png]]\n"), ("used.png", "1"), ("pics/large.png", "12345"), ("small.jpg", "12"), ("doc.pdf", "123")]
+
+test "what nothing uses is shown, the largest first, and only what is chosen goes to the trash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("orphans")?
+        defer temp.close_quiet()
+        let (m, vault) = (messages()?, vault_of(temp.path(), FILES)?)
+        defer vault.release()
+        let p = Panel.new()
+        p.resize(ui.Size { w: 900.0, h: 700.0 })
+        assert open_on(mut p, vault, .Orphans(.Vault)) == [.Picture(.Some("pics/large.png")), .Attend(.List)]
+        assert [one.path.clone() for one in p.orphans] == ["pics/large.png", "doc.pdf", "small.jpg"]
+        assert answer(mut p, vault, .Go, m).is_empty()
+        p.take_picture("small.jpg", .Shown { image: ui.ImageId.none(), size: ui.Size { w: 1.0, h: 1.0 } })
+        assert p.picture == .Awaited
+        assert answer(mut p, vault, .Press(1), m) == [.Picture(.None)]
+        let _ = answer(mut p, vault, .ToggleAll, m)
+        assert answer(mut p, vault, .Toggle(1), m).is_empty() && chosen_in(p) == 2
+        let wishes = answer(mut p, vault, .Go, m)
+        let others = carry(mut p, mut vault, wishes, m)
+        assert others.contains(.Attend(.Go)) && others.contains(.Picture(.None)) && p.stage is .Done { title, .. } && title.contains("2") && p.files.is_empty()
+        assert is_there(temp, "doc.pdf") && !is_there(temp, "small.jpg") && is_there(temp, ".trash/large.png")
+    }
+}
+
+test "a file that a note uses since then stays, and so does what a stop leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("orphans")?
+        defer temp.close_quiet()
+        let (m, vault) = (messages()?, vault_of(temp.path(), FILES)?)
+        defer vault.release()
+        let p = Panel.new()
+        p.resize(ui.Size { w: 900.0, h: 700.0 })
+        let _ = open_on(mut p, vault, .Orphans(.Vault))
+        let _ = answer(mut p, vault, .ToggleAll, m)
+        let _ = vault.create("b.md", "[plan](doc.pdf)")?
+        let wishes = answer(mut p, vault, .Go, m)
+        assert wishes[0] == .Act(.Trash("pics/large.png")) && p.is_working()
+        assert answer(mut p, vault, .Close, m) == [.LeaveKeyboard] && open_on(mut p, vault, .Orphans(.Vault)) == [.Attend(.Go)]
+        let _ = answer(mut p, vault, .Stop, m)
+        let _ = answer(mut p, vault, .Close, m)
+        let others = carry(mut p, mut vault, wishes, m)
+        assert [one.clone() for one in others if one is .Say(notice) && notice.tone == .Warn].len() == 1
+        assert is_there(temp, "small.jpg") && is_there(temp, "doc.pdf") && p.files.text().contains("- doc.pdf: ")
+    }
+}
+
+test "a file that HTML shows is no orphan, before the card is open and after" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("orphans")?
+        defer temp.close_quiet()
+        let (m, vault) = (messages()?, vault_of(temp.path(), FILES)?)
+        defer vault.release()
+        let _ = vault.create("b.md", "<img src=\"small.jpg\">")?
+        let p = Panel.new()
+        p.resize(ui.Size { w: 900.0, h: 700.0 })
+        let _ = open_on(mut p, vault, .Orphans(.Vault))
+        assert [one.path.clone() for one in p.orphans] == ["pics/large.png", "doc.pdf"]
+        let _ = answer(mut p, vault, .ToggleAll, m)
+        let _ = vault.create("c.md", "<a href=\"pics/large.png\">plan</a>")?
+        let wishes = answer(mut p, vault, .Go, m)
+        let _ = carry(mut p, mut vault, wishes, m)
+        assert is_there(temp, "pics/large.png") && is_there(temp, "small.jpg") && !is_there(temp, "doc.pdf")
+    }
+}
+
+test "a tidying is seen before it is done, and what stayed is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tidy")?
+        defer temp.close_quiet()
+        let files = [("Box.md", "![[one.png]]\n![[two.png]]\n![[same.png]]\n"), ("one.png", "1"), ("two.png", "2"), ("same.png", "2")]
+        let (m, vault) = (messages()?, vault_of(temp.path(), files)?)
+        defer vault.release()
+        let p = Panel.new()
+        p.resize(ui.Size { w: 900.0, h: 700.0 })
+        assert open_on(mut p, vault, .Tidy(.Vault)) == [.Plan(.Vault), .Attend(.Go)]
+        p.asked(3)
+        let r = vault.reader()
+        defer r.release()
+        let plan = r.plan_tidy(.Vault)
+        assert plan.moves.len() == 2 && plan.duplicates.len() == 1
+        p.hear(focus.transfer.News { number: 2, what: .Planned(focus.core.TidyPlan {}) }, m)
+        assert p.stage is .Reading
+        p.hear(focus.transfer.News { number: 3, what: .Planned(plan.clone()) }, m)
+        assert p.stage is .Planned { counts, .. } && [cell.0.clone() for cell in counts] == ["0", "2", "1", "3"]
+        assert p.files.text().contains("- one.png: ${plan.moves[0].to}")
+        std.sys.Fs.write(temp.join("same.png")?, std.bytes.of_str("not the same any more"))?
+        let wishes = answer(mut p, vault, .Go, m)
+        assert p.stage is .Tidying && answer(mut p, vault, .Go, m).is_empty()
+        assert carry(mut p, mut vault, wishes, m) == [.Attend(.Go)]
+        assert p.stage is .Done { title, .. } && title.contains("2") && p.files.text().contains("- same.png: ")
+        assert is_there(temp, "same.png") && is_there(temp, plan.moves[0].to)
+    }
+}
+
+priv struct Stand {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv heard: Vec<Msg> = []
+}
+
+priv fn stand_draw(s: Stand, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v => over(mut v, focus.kit.Mode.Dark.tokens(), s.m, s.p) }
+}
+
+priv fn stand_on(mut s: Stand, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Input(event) { let _ = take_input(mut s.p, event) } else { s.heard.push(move msg) }
+    cmds
+}
+
+test "the list and the buttons are gone through with the keyboard" {
+    provide { std.sys.Host } {
+        let s = Stand { p: Panel { card: .Open, stage: .Choosing, orphans: [Orphan { path: "pics/$i.png", size: i } for i in 0..2000] }, m: messages()? }
+        s.p.list.resize(LIST, ROW)
+        s.p.list.fill(2000, .Some(0))
+        let w = ui.Scene.open<Msg>(1024, 900.0, 700.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut shell, text, stand_draw)
+        let inputs: [ui.Input; 8] = [
+            .Focus { id: Spot.List.id(ui.key("root")) }, .Key { key: .Down }, .Key { key: .Space }, .Key { key: .End }, .Key { key: .Space }
+            .Key { key: .Tab, mods: ui.Mods { shift: true } }, .Key { key: .Space }, .Key { key: .Escape }
+        ]
+        for input in inputs {
+            w.input_with(mut s, input, stand_draw, stand_on)
+            while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+        }
+        assert s.p.orphans[1].check == .On && s.p.orphans[1999].check == .On && chosen_in(s.p) == 2
+        assert s.heard.len() == 2 && s.heard[0] is .ToggleAll && s.heard[1] is .Close
+    }
+}

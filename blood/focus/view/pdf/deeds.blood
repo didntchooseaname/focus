@@ -1,0 +1,174 @@
+namespace focus.view.pdf
+
+priv const STEP: f32 = 1.25
+priv const ARROW: f32 = 60.0
+priv const WHEEL: f32 = 200.0
+
+pub fn Panel.update(mut p: Panel, msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match msg {
+        .Input(event) => take_input(mut p, event, m)
+        .Do(deed) => perform(mut p, deed)
+        .Press(deed) => {
+            let wishes = perform(mut p, deed)
+            wishes.push(.Attend)
+            wishes
+        }
+        .Secret(change) => {
+            p.secret.apply(change)
+            if p.state is .Locked { .. } { p.state = .Locked { is_wrong: false } }
+            []
+        }
+        .Unlock => unlock(mut p)
+        .Pull(pull) => {
+            let top = p.grip.pull(track(p), p.area.h, pull)
+            let _ = p.rows.scroll_to(ui.engine.height_units(top))
+            need(mut p)
+        }
+    }
+}
+
+priv fn perform(mut p: Panel, deed: Deed) -> Vec<Wish> {
+    if !(p.state is .Shown) { return [] }
+    let (x, y) = (p.area.w / 2.0, p.area.h / 2.0)
+    match deed {
+        .ZoomIn => zoom_to(mut p, .By(std.f32.min(p.factor * STEP, LARGEST)), x, y)
+        .ZoomOut => zoom_to(mut p, .By(std.f32.max(p.factor / STEP, SMALLEST)), x, y)
+        .FitWidth => zoom_to(mut p, .Width, x, 0.0)
+        .FitPage => {
+            let page = page_in_view(p)
+            zoom_to(mut p, .Page, x, y)
+            go_to(mut p, focus.pdf.Spot { page: page.to_u64(), top: .None })
+        }
+        .FullSize => zoom_to(mut p, .By(1.0), x, y)
+        .NextPage => go_to(mut p, focus.pdf.Spot { page: top_page(p) + 1, top: .None })
+        .PreviousPage => go_to(mut p, focus.pdf.Spot { page: top_page(p) - std.num.min(top_page(p), 1), top: .None })
+        .Copy => if p.chosen is .Some(_) { p.copies = true }
+        .SelectPage => {
+            let page = page_in_view(p)
+            if p.read.get_view(page) is .Some(reading) { p.chosen = .Some(Choice { anchor: Place { page, at: 0 }, head: Place { page, at: reading.words.text.len() } }) }
+        }
+    }
+    with_copy(mut p, need(mut p))
+}
+
+priv fn top_page(p: Panel) -> u64 { page_at(p, GAP + 1.0).to_u64() }
+
+priv fn deed_of(typed: str) -> Option<Deed> {
+    match typed {
+        "+" | "=" => .Some(.ZoomIn)
+        "-" => .Some(.ZoomOut)
+        "0" => .Some(.FitPage)
+        "1" => .Some(.FullSize)
+        "2" => .Some(.FitWidth)
+        "n" => .Some(.NextPage)
+        "p" => .Some(.PreviousPage)
+        _ => .None
+    }
+}
+
+priv fn deed_with(key: ui.KeyIn, mods: ui.Mods) -> Option<Deed> {
+    if mods != (ui.Mods { cmd: true }) { return .None }
+    match key {
+        .Char { ch: 'c' } | .Insert => .Some(.Copy)
+        .Char { ch: 'a' } => .Some(.SelectPage)
+        _ => .None
+    }
+}
+
+priv fn stride_of(key: ui.KeyIn, mods: ui.Mods, view: f32) -> Option<f32> {
+    match key {
+        .Up => .Some(0.0 - ARROW)
+        .Down => .Some(ARROW)
+        .PageUp => .Some(view * -0.9)
+        .PageDown => .Some(view * 0.9)
+        .Space => .Some(if mods.shift { view * -0.9 } else { view * 0.9 })
+        .Home => .Some(0.0 - std.f32.MAX)
+        .End => .Some(std.f32.MAX)
+        _ => .None
+    }
+}
+
+priv fn is_plain(mods: ui.Mods) -> bool { !mods.cmd && !mods.opt && !mods.ctrl }
+
+priv fn is_ours(p: Panel, event: ui.InputEvent) -> bool {
+    if !(p.state is .Shown) { return false }
+    match event.kind {
+        .Wheel { .. } | .Down { button: .Left, .. } | .Up { button: .Left } | .Cancel => true
+        .Move => p.is_choosing
+        .Text { text } => deed_of(text) is .Some(_)
+        .Key { key: .Escape, .. } => is_plain(event.mods) && p.chosen is .Some(_)
+        .Key { key, .. } => deed_with(key, event.mods) is .Some(_) || is_plain(event.mods) && (key is .Left | .Right || stride_of(key, event.mods, p.area.h) is .Some(_))
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    if !(p.state is .Shown) { return [] }
+    match event.kind {
+        .Text { text } => if deed_of(text) is .Some(deed) { return perform(mut p, deed) }
+        .Key { key: .Escape, .. } => p.chosen = .None
+        .Key { key, .. } => {
+            if deed_with(key, event.mods) is .Some(deed) { return perform(mut p, deed) }
+            if key is .Left | .Right {
+                let far = held_aside(p, std.f32.MAX)
+                if far > 0.0 { p.aside = held_aside(p, p.aside + (if key == .Left { ARROW } else { 0.0 - ARROW })) } else { return perform(mut p, if (key == .Right) == (m.direction() == .Ltr) { .NextPage } else { .PreviousPage }) }
+            }
+            if stride_of(key, event.mods, p.area.h) is .Some(far) {
+                let total = p.tops[p.tops.len() - 1]
+                let _ = p.rows.scroll_by(std.f32.clamp(far, 0.0 - total, total))
+            }
+        }
+        .Wheel { dx, dy, .. } => {
+            if event.mods.cmd || event.mods.ctrl { zoom_to(mut p, .By(std.f32.clamp(p.factor * std.f32.exp(0.0 - dy / WHEEL), SMALLEST, LARGEST)), event.x, event.y) } else {
+                let (across, down): (f32, f32) = if event.mods.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) }
+                p.aside = held_aside(p, p.aside - across)
+                let _ = p.rows.scroll_by(down)
+            }
+        }
+        .Down { clicks, .. } => press(mut p, event, clicks)
+        .Move => if p.is_choosing { choose_to(mut p, event) }
+        .Up { .. } => {
+            if p.is_choosing { choose_to(mut p, event) }
+            p.is_choosing = false
+            let still = p.chosen is .Some(choice) && choice.anchor == choice.head
+            if still { p.chosen = .None }
+            if std.mem.take(mut p.pressed) is .Some(target) && p.chosen is .None && link_under(p, event.x, event.y) is .Some(there) && there == target {
+                match target {
+                    .Place(spot) => go_to(mut p, spot)
+                    .Address(address) => {
+                        let wishes = need(mut p)
+                        wishes.push(.Open(address.clone()))
+                        return wishes
+                    }
+                }
+            }
+        }
+        .Cancel => p.is_choosing = false
+        _ => ()
+    }
+    need(mut p)
+}
+
+priv fn press(mut p: Panel, event: ui.InputEvent, clicks: u32) {
+    p.pressed = if clicks == 1 { link_under(p, event.x, event.y) } else { .None }
+    let .Some(place) = place_under(p, event.x, event.y) else {
+        p.chosen = .None
+        return
+    }
+    let choice = Choice { anchor: place, head: place }
+    if event.mods.shift && p.chosen is .Some(before) { choice = Choice { anchor: before.anchor, head: place } } else if clicks >= 2 && p.read.get_view(place.page) is .Some(reading) {
+        let text: view str = reading.words.text
+        let part = if clicks == 2 { reading.words.word_at(place.at) } else {
+            let from = if (try text[..place.at].rfind("\n")).ok() is .Some(end) { end + 1 } else { 0 }
+            focus.pdf.Stretch { from, to: place.at + (text[place.at..].find("\n") ?? text.len() - place.at) }
+        }
+        choice = Choice { anchor: Place { page: place.page, at: part.from }, head: Place { page: place.page, at: part.to } }
+    }
+    p.chosen = .Some(choice)
+    p.is_choosing = clicks == 1
+}
+
+priv fn choose_to(mut p: Panel, event: ui.InputEvent) {
+    if event.y < 0.0 { let _ = p.rows.scroll_by(std.f32.max(event.y, 0.0 - ARROW)) } else if event.y > p.area.h { let _ = p.rows.scroll_by(std.f32.min(event.y - p.area.h, ARROW)) }
+    if p.chosen is .Some(choice) && place_under(p, event.x, event.y) is .Some(head) { p.chosen = .Some(Choice { anchor: choice.anchor, head }) }
+}

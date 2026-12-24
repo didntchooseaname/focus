@@ -1,0 +1,310 @@
+namespace focus.view.pdf
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv const AREA: ui.Size = ui.Size { w: 424.0, h: 300.0 }
+
+priv const NO_WINDOW: u64 = 0
+
+priv fn paper_of(pages: u64) -> focus.pdf.Document fails { focus.pdf.Refusal } {
+    let out = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >> endobj\n3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj\n"
+    out.push("4 0 obj << /First 5 0 R /Last 5 0 R /Count 1 >> endobj\n5 0 obj << /Title (The end) /Dest [${10 + 2 * (pages - 1)} 0 R /XYZ 0 50 0] >> endobj\n")
+    let links = "<< /Subtype /Link /Rect [0 0 50 20] /Dest [${10 + 2 * (pages - 1)} 0 R /Fit] >> << /Subtype /Link /Rect [50 0 100 20] /A << /S /URI /URI (https://example.org/) >> >>"
+    let kids = ""
+    for i in 0..pages {
+        let (page, content) = (10 + 2 * i, "BT /F 10 Tf 10 50 Td (page$i common) Tj 0 -12 Td (second line) Tj ET")
+        kids.push("$page 0 R ")
+        out.push("$page 0 obj << /Type /Page /Parent 2 0 R /Annots [$links] /Contents ${page + 1} 0 R >> endobj\n${page + 1} 0 obj << /Length ${content.len()} >>\nstream\n$content\nendstream endobj\n")
+    }
+    out.push("2 0 obj << /Type /Pages /Kids [$kids] /Count $pages /MediaBox [0 0 100 100] /Resources << /Font << /F 3 0 R >> >> >> endobj\ntrailer << /Root 1 0 R >>\n")
+    focus.pdf.Document.open(std.bytes.of_str(out), "")?
+}
+
+priv fn answers(want: focus.papers.Want, mut d: focus.pdf.Document, had: focus.papers.Want) -> Vec<focus.papers.Told> {
+    let out: Vec<focus.papers.Told> = []
+    if had.edition != want.edition || had.tiles.is_empty() && had.words.is_empty() { out.push(.Opened { pages: [d.page_size(i) for i in 0..d.page_count()], outline: d.outline() }) }
+    for tile in want.tiles { if !had.tiles.contains(tile) { out.push(.Painted { tile, picture: focus.pdf.Painted { w: tile.area.w, h: tile.area.h, pixels: [], lacks_pictures: false } }) } }
+    for page in want.words { if !had.words.contains(page) { out.push(.Words { page, words: d.words(page.to_u64()), links: d.links(page.to_u64()) }) } }
+    if !want.query.is_empty() && want.query != had.query {
+        for i in 0..d.page_count() {
+            let page = (want.first.to_u64() + i) % d.page_count()
+            out.push(.Found { query: want.query.clone(), hits: [focus.papers.Hit { page: page.to_u32(), part } for part in d.words(page).find(want.query)], is_all: i + 1 == d.page_count() })
+        }
+    }
+    out
+}
+
+priv struct Desk { priv panel: Panel, priv document: focus.pdf.Document, priv had: focus.papers.Want, priv m: focus.i18n.Messages, priv other: Vec<Wish> = [] }
+
+priv fn Desk.serve(mut d: Desk, move wishes: Vec<Wish>) needs { ui.WindowHost } {
+    let todo = move wishes
+    while todo.try_pop() is .Some(wish) {
+        let .Need(want) = wish else {
+            d.other.push(wish.clone())
+            continue
+        }
+        let had = std.mem.replace(mut d.had, want.clone())
+        for told in move answers(want, mut d.document, had) { todo.append_move(d.panel.take(focus.papers.News { seat: 1, paper: want.paper.clone(), told }, NO_WINDOW, d.m)) }
+    }
+}
+
+priv fn Desk.happen(mut d: Desk, kind: ui.InputKind, mods: ui.Mods, x: f32, y: f32) needs { ui.WindowHost } {
+    d.serve(d.panel.update(.Input(ui.InputEvent { kind: kind.clone(), mods, x, y, time_ns: 0, rect: ui.Rect { x: 0.0, y: 0.0, w: AREA.w, h: AREA.h } }), d.m))
+}
+
+priv fn Desk.type_in(mut d: Desk, text: str) needs { ui.WindowHost } { d.happen(.Text { text: text.clone() }, ui.Mods {}, 0.0, 0.0) }
+
+priv fn Desk.rest(mut d: Desk) needs { ui.WindowHost } {
+    d.panel.close(NO_WINDOW)
+    d.had = focus.papers.Want { paper: d.panel.paper() }
+}
+
+priv fn Desk.press_at(mut d: Desk, page: u64, x: f32, y: f32, clicks: u32, mods: ui.Mods) needs { ui.WindowHost } {
+    let frame = frame_of(d.panel, page)
+    let (u, v) = (frame.x + x * d.panel.factor, frame.y + y * d.panel.factor)
+    d.happen(.Down { button: .Left, clicks }, mods, u, v)
+    d.happen(.Up { button: .Left }, mods, u, v)
+}
+
+priv fn Desk.copied(mut d: Desk) -> Option<str> needs { ui.WindowHost } {
+    d.happen(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { cmd: true }, 0.0, 0.0)
+    let last: Option<str> = .None
+    for one in d.other { if one is .Clip(words) { last = .Some(words.clone()) } }
+    last
+}
+
+priv fn desk_of(pages: u64, page: Option<u64>) -> Desk needs { ui.WindowHost, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.pdf.Refusal } {
+    let panel = Panel.open("/v", "a.pdf")
+    if page is .Some(number) { assert panel.go_to_page(number).is_empty() }
+    let d = Desk { document: paper_of(pages)?, had: focus.papers.Want { paper: panel.paper() }, m: messages()?, panel }
+    d.serve(d.panel.resize(AREA, 1.0))
+    d
+}
+
+test "the pages are as wide as the view, one under the other, and only those that are near are painted" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(50, .None)?
+        assert d.panel.factor == 4.0 && d.panel.page_count() == 50 && d.panel.page() == 1
+        assert frame_of(d.panel, 0) == ui.Rect { x: 12.0, y: 12.0, w: 400.0, h: 400.0 }
+        assert frame_of(d.panel, 1).y == 424.0
+        assert [one.tile.page for one in d.panel.prints] == [0, 1]
+        d.serve(d.panel.go_to_page(30))
+        assert d.panel.page() == 30 && d.panel.prints.all { one => one.tile.page >= 28 && one.tile.page <= 30 }
+        d.serve(d.panel.go_to_page(1_000))
+        assert d.panel.page() == 50
+    }
+}
+
+test "what is painted has a limit, however large the view and the pages are" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(3, .None)?
+        d.serve(d.panel.resize(ui.Size { w: 6_000.0, h: 6_000.0 }, 8.0))
+        let tiles = needed_tiles(d.panel)
+        let sum: u64 = 0
+        for one in tiles { sum += one.area.w.to_u64() * one.area.h.to_u64() }
+        assert tiles.len() >= 11 && sum <= MOST_PIXELS && tiles.len() < near_tiles(d.panel).len()
+    }
+}
+
+test "a viewer opens at the page that it is asked for" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert desk_of(9, .Some(4))?.panel.page() == 4
+        assert desk_of(9, .Some(0))?.panel.page() == 1
+        assert desk_of(9, .Some(std.u64.MAX))?.panel.page() == 9
+    }
+}
+
+test "what is under the pointer stays there while the pages become larger or smaller" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .Some(3))?
+        for turn in [-120.0f32, -40.0, 300.0, 7.0, -900.0, 60.0] {
+            let was = point_on_page(d.panel, 200.0, 140.0)
+            d.happen(.Wheel { dx: 0.0, dy: turn, precise: true }, ui.Mods { cmd: true }, 200.0, 140.0)
+            let is = point_on_page(d.panel, 200.0, 140.0)
+            assert is.0 == was.0 && std.f32.abs(is.2 - was.2) < 1.0
+        }
+        d.type_in("2")
+        assert d.panel.factor == 4.0
+        d.type_in("0")
+        assert std.f32.abs(d.panel.factor - 2.76) < 0.001 && frame_of(d.panel, d.panel.page() - 1).y == 12.0
+        d.type_in("1")
+        assert d.panel.factor == 1.0
+        for _ in 0..40 { d.type_in("+") }
+        assert d.panel.factor == LARGEST
+        for _ in 0..80 { d.type_in("-") }
+        assert d.panel.factor == SMALLEST
+    }
+}
+
+test "the keys go through the document, and stop at its ends" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .None)?
+        let press = [(ui.KeyIn.Down, 1u64), (.PageDown, 1), (.Right, 2), (.Right, 3), (.Left, 2), (.End, 9), (.PageDown, 9), (.Home, 1), (.Up, 1)]
+        for (key, page) in press {
+            d.happen(.Key { key, repeat: false }, ui.Mods {}, 0.0, 0.0)
+            assert page_at(d.panel, GAP + 1.0).to_u64() + 1 == page || d.panel.page() == page
+        }
+        assert offset(d.panel) == 0.0
+        d.type_in("n")
+        assert d.panel.page() == 2
+        d.type_in("p")
+        assert d.panel.page() == 1
+    }
+}
+
+test "words are chosen with the pointer, by word and by line, over pages, and copied" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .None)?
+        d.press_at(0, 12.0, 47.0, 2, ui.Mods {})
+        assert d.copied() == .Some("page0")
+        d.press_at(0, 12.0, 47.0, 3, ui.Mods {})
+        assert d.copied() == .Some("page0 common")
+        d.press_at(0, 12.0, 47.0, 2, ui.Mods {})
+        d.press_at(0, 95.0, 59.0, 1, ui.Mods { shift: true })
+        assert d.copied() == .Some("page0 common\nsecond line")
+        d.happen(.Key { key: .Escape, repeat: false }, ui.Mods {}, 0.0, 0.0)
+        assert d.panel.chosen is .None
+        d.press_at(0, 12.0, 47.0, 1, ui.Mods {})
+        assert d.panel.chosen is .None
+        d.panel.chosen = .Some(Choice { anchor: Place { page: 7, at: 5 }, head: Place { page: 0, at: 6 } })
+        let words = d.copied() ?? ""
+        assert words.starts_with("common\nsecond line\npage1 common") && words.ends_with("page6 common\nsecond line\npage7")
+    }
+}
+
+test "the words that are looked for are found in all pages, and the view goes from one to the next" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(5, .Some(3))?
+        d.serve(d.panel.seek("common"))
+        assert d.panel.found() == .Some(Found { at: .Some(3), count: 5, is_all: true }) && d.panel.page() == 3
+        for (way, at, page) in [(Way.Next, 4u64, 4u64), (.Next, 5, 5), (.Next, 1, 1), (.Previous, 5, 5)] {
+            d.serve(d.panel.seek_beside(way))
+            assert d.panel.found() == .Some(Found { at: .Some(at), count: 5, is_all: true }) && d.panel.page() == page
+            let hit = on_screen(d.panel, (page - 1).to_u32(), d.document.words(page - 1).frames(d.document.words(page - 1).find("common")[0])[0])
+            assert hit.y >= 0.0 && hit.y + hit.h <= AREA.h
+        }
+        d.serve(d.panel.seek("nowhere"))
+        assert d.panel.found() == .Some(Found { at: .None, count: 0, is_all: true })
+        d.serve(d.panel.seek_beside(.Next))
+        d.serve(d.panel.seek(""))
+        assert d.panel.found() is .None
+    }
+}
+
+test "a link leads to its page, or asks for its address" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .None)?
+        d.happen(.Key { key: .PageDown, repeat: false }, ui.Mods {}, 0.0, 0.0)
+        d.press_at(0, 70.0, 90.0, 1, ui.Mods {})
+        assert d.other == [.Open("https://example.org/")]
+        d.press_at(0, 20.0, 90.0, 1, ui.Mods {})
+        assert d.panel.page() == 9 && d.panel.chosen is .None
+        let outline = d.panel.outline()
+        assert outline.len() == 1 && outline[0].name == "The end"
+        d.serve(d.panel.go_to_page(1))
+        if outline[0].spot is .Some(spot) { d.serve(d.panel.go_to_spot(spot)) }
+        assert d.panel.page() == 9
+    }
+}
+
+test "a file that is written again is read again, and the reader stays where they are" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .Some(6))?
+        d.serve(d.panel.go_to_spot(focus.pdf.Spot { page: 5, top: .Some(30.0) }))
+        let was = spot_in_view(d.panel)
+        d.document = paper_of(7)?
+        d.serve(d.panel.reload())
+        assert d.panel.page_count() == 7 && spot_in_view(d.panel) == was
+        d.document = paper_of(2)?
+        d.serve(d.panel.reload())
+        assert d.panel.page() == 2
+    }
+}
+
+test "a document that does not show gives back what it has, and is there again at the same place" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .Some(4))?
+        d.serve(d.panel.seek("common"))
+        assert d.panel.found() == .Some(Found { at: .Some(4), count: 9, is_all: true })
+        d.serve(d.panel.go_to_spot(focus.pdf.Spot { page: 5, top: .Some(30.0) }))
+        let was = spot_in_view(d.panel)
+        d.rest()
+        assert d.panel.is_at_rest() && d.panel.prints.is_empty() && d.panel.read.is_empty()
+        assert d.panel.resize(ui.Size { w: 0.0, h: 0.0 }, 1.0).is_empty()
+        d.serve(d.panel.resize(AREA, 1.0))
+        assert spot_in_view(d.panel) == was && d.panel.found() == .Some(Found { at: .None, count: 9, is_all: true })
+        d.rest()
+        assert d.panel.go_to_page(2).is_empty()
+        d.serve(d.panel.resize(AREA, 1.0))
+        assert d.panel.page() == 2
+    }
+}
+
+test "the outline tells which of its lines the reader is at" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk_of(9, .None)?
+        assert d.panel.entry_in_sight() is .None
+        d.serve(d.panel.go_to_entry(0))
+        assert d.panel.entry_in_sight() == .Some(0) && d.panel.page() == 9
+        assert d.panel.go_to_entry(7).is_empty()
+    }
+}
+
+test "a locked document asks for its password, says when it is wrong, and opens with the right one" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let p = Panel.open("/v", "a.pdf")
+        let _ = p.resize(AREA, 1.0)
+        let refused = focus.papers.News { seat: 1, paper: p.paper(), told: .Refused(.Protected) }
+        assert p.take(refused, NO_WINDOW, m) == [.Attend] && p.state == .Locked { is_wrong: false }
+        assert p.update(.Unlock, m).is_empty()
+        let _ = p.update(.Secret(typed("no")), m)
+        let asked = p.update(.Unlock, m)
+        let .Need(want) = asked[0] else { return assert false }
+        assert want.password == focus.papers.Password.new(std.Redacted.new("no")) && p.secret.is_empty() && !std.text.show(want).contains("no\"")
+        let _ = p.take(focus.papers.News { seat: 1, paper: p.paper(), told: .Refused(.Protected) }, NO_WINDOW, m)
+        assert p.state == .Locked { is_wrong: true }
+        let _ = p.update(.Secret(typed("yes")), m)
+        assert p.state == .Locked { is_wrong: false } && p.update(.Unlock, m).len() == 2 && p.state == .Reading
+    }
+}
+
+priv fn typed(text: str) -> ui.FieldChange { ui.FieldChange { operation: .Type, text: text.clone(), selection: ui.FieldSelection { anchor: 0, caret: 0 }, basis: .None } }
+
+test "no event stops a viewer, whatever comes and in whatever order" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        verify.property(verify.TrialOptions { trials: 60 }) { tape =>
+            provide { ui.WindowHost } {
+                let d = match try paper_of(1 + tape.pick(6)) {
+                    .Ok(document) => {
+                        let panel = Panel.open("/v", "a.pdf")
+                        Desk { document, had: focus.papers.Want { paper: panel.paper() }, m: m.clone(), panel }
+                    }
+                    .Err(_) => return false
+                }
+                d.serve(d.panel.resize(AREA, 1.0))
+                for _ in 0..30 {
+                    let (x, y) = (tape.pick(900).to_f32() - 200.0, tape.pick(900).to_f32() - 200.0)
+                    match tape.pick(13) {
+                        0 => d.happen(.Wheel { dx: x, dy: y, precise: true }, ui.Mods { cmd: tape.pick(3) == 0 }, x, y)
+                        1 => d.happen(.Down { button: .Left, clicks: 1 + tape.pick(4).to_u32() }, ui.Mods { shift: tape.pick(3) == 0 }, x, y)
+                        2 => d.happen(.Move, ui.Mods {}, x, y)
+                        3 => d.happen(.Up { button: .Left }, ui.Mods {}, x, y)
+                        4 => d.type_in(["+", "-", "0", "1", "2", "n", "p"][tape.pick(7)])
+                        5 => d.happen(.Key { key: [ui.KeyIn.Up, .Down, .Left, .Right, .Home, .End, .PageUp, .PageDown][tape.pick(8)], repeat: false }, ui.Mods {}, x, y)
+                        6 => d.serve(d.panel.resize(ui.Size { w: std.f32.max(x, 0.0), h: std.f32.max(y, 0.0) }, [1.0f32, 1.25, 2.0][tape.pick(3)]))
+                        7 => d.serve(d.panel.seek(["", "common", "e", "page1 common second"][tape.pick(4)]))
+                        8 => d.serve(d.panel.seek_beside(if tape.pick(2) == 0 { .Next } else { .Previous }))
+                        9 => d.serve(d.panel.go_to_page(tape.pick(9)))
+                        10 => { let _ = d.copied() }
+                        11 => d.rest()
+                        _ => d.serve(d.panel.reload())
+                    }
+                }
+                let far = offset(d.panel)
+                far >= 0.0 && far <= std.f32.max(d.panel.tops[d.panel.tops.len() - 1] - d.panel.area.h, 0.0) + 1.0 && d.panel.factor >= SMALLEST && d.panel.factor <= LARGEST
+            }
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace focus.view.assistant
+
+priv struct Thread {
+    priv id: str = ""
+    priv title: str = ""
+    priv all: Vec<Exchange> = []
+    priv messages: Vec<focus.ai.Message> = []
+    priv usage: focus.ai.Usage = focus.ai.Usage {}
+    priv turn: Option<u64> = .None
+    priv ending: str = ""
+}
+
+priv fn is_running(t: Thread) -> bool { !t.all.is_empty() && t.all[t.all.len() - 1].state == .Running }
+
+priv fn add_question(mut t: Thread, move asked: Asked, now: std.time.Timestamp) {
+    if t.id == "" { t.id = "c${now.ns / 1_000_000}" }
+    if t.messages.is_empty() { t.title = asked.title.clone() }
+    asked.at = t.messages.len()
+    t.messages.push(focus.ai.Message { role: .User, content: asked.prompt.clone() })
+    t.all.push(Exchange { asked })
+    t.turn = .None
+    t.ending = ""
+}
+
+priv fn take_back(mut t: Thread) -> Option<Asked> {
+    let last = t.all.pop() catch { NotFound { .. } => return .None }
+    let Exchange { asked, .. } = move last
+    t.messages.truncate(asked.at)
+    .Some(asked)
+}
+
+priv fn keep_answer(mut t: Thread, said: [focus.ai.Message], usage: focus.ai.Usage) {
+    for message in said { t.messages.push(message.clone()) }
+    t.usage = t.usage.plus(usage)
+}
+
+priv fn drop_answer(mut t: Thread) {
+    if !t.all.is_empty() { t.messages.truncate(t.all[t.all.len() - 1].asked.at + 1) }
+}
+
+priv fn can_continue(t: Thread) -> bool {
+    if t.all.is_empty() || is_running(t) { return false }
+    let last = t.all[t.all.len() - 1]
+    last.trouble is .None && last.remarks.any { r => r.about == .StepLimit }
+}
+
+priv const CONTEXT: str = "Context provided by the user:"
+priv const CONTEXT_END: str = "\n---\n\n"
+
+priv fn question_in(prompt: str) -> str {
+    let end = (try prompt.rfind(CONTEXT_END)).ok()
+    if end is .Some(at) && prompt.starts_with(CONTEXT) { prompt[at + CONTEXT_END.len()..].clone() } else { prompt.clone() }
+}
+
+priv fn title_of(t: Thread) -> str {
+    if t.title != "" { return t.title.clone() }
+    for message in t.messages {
+        if message.role == .User { return cut(first_line(question_in(message.content)), TITLE) }
+    }
+    ""
+}
+
+priv fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim_view().is_empty() { return line.trim() } }
+    ""
+}
+
+priv const TITLE: u64 = 60
+
+priv fn to_keep(t: Thread, model: str, now: std.time.Timestamp) -> focus.ai.Conversation {
+    focus.ai.Conversation { id: t.id.clone(), title: title_of(t), updated: (now.ns / 1_000_000_000).to_u64(), model: model.clone(), messages: t.messages.clone(), usage: t.usage }
+}
+
+priv fn kept_thread(kept: focus.ai.Conversation, now: std.time.Timestamp, m: focus.i18n.Messages) -> Thread {
+    let t = Thread { id: kept.id.clone(), title: kept.title.clone(), messages: kept.messages.clone(), usage: kept.usage }
+    for at in 0..kept.messages.len() {
+        let message = kept.messages[at]
+        if message.role == .User {
+            let asked = new_asked(question_in(message.content), message.content, [])
+            asked.at = at
+            t.all.push(Exchange { asked, state: .Ended })
+            continue
+        }
+        if t.all.is_empty() { continue }
+        let last = t.all.len() - 1
+        if message.role == .Tool {
+            hear_event(mut t.all[last], .Called { id: message.tool_call_id.clone() ?? "", outcome: .Ok(message.content.clone()) }, now, m)
+            continue
+        }
+        if message.reasoning is .Some(thought) && !thought.is_empty() { hear_event(mut t.all[last], .Thinks(thought.clone()), now, m) }
+        hear_event(mut t.all[last], .Says(message.content.clone()), now, m)
+        for call in message.tool_calls { hear_event(mut t.all[last], .Calls(call.clone()), now, m) }
+    }
+    for x in mut t.all {
+        end_exchange(mut x, .Ended, now)
+        for thought in mut x.thoughts { thought.took = .None }
+        for call in mut x.calls { call.took = .None }
+    }
+    t
+}

@@ -1,0 +1,207 @@
+namespace focus.view.ops
+
+priv struct Commands {
+    priv query: ui.TextField = ui.TextField {}
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv count: u64 = 0
+    priv found: Vec<focus.operating.Command> = []
+    priv written: Vec<Written> = []
+    priv with_secret: u64 = 0
+    priv shelf: Shelf = .Reading
+    priv asking: Asking = .Nothing
+    priv cover: Cover = .On
+    priv beside: CommandsAside = .Nothing
+}
+
+@derive(Eq, Show)
+priv enum Shelf {
+    Reading
+    Read
+    Lost(str)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Asking { Nothing, Due }
+
+@derive(Eq, Show)
+priv struct Written { priv whole: str, priv first: Vec<Piece> }
+
+@derive(Eq, Show)
+priv struct Piece { priv words: str, priv variable: Option<focus.ops.Substituted.State> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum CommandsAside { Nothing, Command }
+
+pub enum CommandsMsg {
+    Query(ui.FieldChange)
+    Step(Way)
+    Leave
+    CopyHere
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Press(u64)
+    Show(CommandsAside)
+    Reveal
+    Copy { row: u64, form: CommandForm }
+    Journal(u64)
+    OpenNote(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandForm { Filled, Written }
+
+priv const SEARCH: f32 = 40.0
+priv const COMMAND_ROW: f32 = 48.0
+
+priv fn values_of(p: Panel) -> Option<focus.ops.Context> { if p.settings.substitute { p.context() } else { .None } }
+
+priv fn find_commands(mut p: Panel) -> Wish {
+    p.commands.asking = .Nothing
+    .Find { words: p.commands.query.value.clone(), context: values_of(p) }
+}
+
+priv fn ask_commands(mut p: Panel) -> Option<Wish> {
+    if p.commands.asking == .Nothing || p.screen != .Some(.Commands) { return .None }
+    .Some(find_commands(mut p))
+}
+
+priv fn commands_read(mut p: Panel, count: u64) {
+    p.commands.count = count
+    p.commands.asking = .Due
+    if p.commands.shelf is .Lost(_) { p.commands.shelf = .Reading }
+}
+
+priv fn settle_commands(mut p: Panel) {
+    if p.commands.shelf is .Read { p.commands.asking = .Due }
+    write_commands(mut p)
+}
+
+priv fn take_commands(mut p: Panel, move found: Vec<focus.operating.Command>) {
+    let last: Option<focus.operating.Command> = if p.commands.list.cursor() is .Some(at) { .Some(p.commands.found[at].clone()) } else { .None }
+    p.commands.shelf = .Read
+    p.commands.found = found
+    let place: Option<u64> = if last is .Some(one) { p.commands.found.find_index { other => other == one } } else { .None }
+    if place is .None && p.commands.query.value.trim_view() != "" && !p.commands.found.is_empty() { place = .Some(0) }
+    if place is .None { p.commands.beside = .Nothing }
+    p.commands.list.fill(p.commands.found.len(), place)
+    if place is .Some(at) { p.commands.list.put(at) }
+    write_commands(mut p)
+}
+
+priv fn write_commands(mut p: Panel) {
+    let context = values_of(p)
+    let secrets = shown_secrets(p)
+    let written: Vec<Written> = []
+    p.commands.with_secret = 0
+    for one in p.commands.found {
+        let whole = filled(one.snippet.command, context, secrets)
+        if has_secret(whole) { p.commands.with_secret += 1 }
+        written.push(Written { first: first_line(whole), whole: whole.text })
+    }
+    p.commands.written = written
+}
+
+priv fn has_secret(whole: focus.ops.Substituted) -> bool { whole.places.any { place => place.state != .Missing && place.name.is_secret() } }
+
+priv fn shown_secrets(p: Panel) -> focus.ops.Secrets { if p.settings.mask && p.commands.cover == .On { .Hidden } else { .Shown } }
+
+priv fn filled(command: str, context: Option<focus.ops.Context>, secrets: focus.ops.Secrets) -> focus.ops.Substituted {
+    if context is .Some(values) { focus.ops.substitute(command, values, secrets) } else { focus.ops.Substituted { text: command.clone(), places: [] } }
+}
+
+priv fn first_line(s: focus.ops.Substituted) -> Vec<Piece> {
+    let end = s.text.find_byte_in(0, s.text.len(), '\n')
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    for place in s.places {
+        if place.at.end > end { break }
+        if place.at.start > at { out.push(Piece { words: s.text[at..place.at.start].clone() }) }
+        out.push(Piece { words: s.text[place.at.start..place.at.end].clone(), variable: .Some(place.state) })
+        at = place.at.end
+    }
+    if at < end { out.push(Piece { words: s.text[at..end].clone() }) }
+    out
+}
+
+priv fn update_commands(mut p: Panel, move msg: CommandsMsg) -> Vec<Wish> {
+    match move msg {
+        .Query(change) => {
+            let before = p.commands.query.value.clone()
+            let _ = p.commands.query.apply_change(change)
+            return if p.commands.query.value == before { [] } else { [find_commands(mut p)] }
+        }
+        .Step(way) => {
+            step_rows(mut p.commands.list, way)
+            show_command(mut p)
+        }
+        .Leave => {
+            if p.commands.query.value == "" { return [.Attend(.Commands)] }
+            p.commands.query.set("")
+            return [find_commands(mut p)]
+        }
+        .CopyHere => return copy_command(p, p.commands.list.cursor(), .Filled)
+        .Input(event) => return take_command_input(mut p, event)
+        .Slide(pull) => p.commands.list.slide(pull)
+        .Press(row) => {
+            p.commands.list.put(row)
+            p.commands.beside = .Command
+            return [.Attend(.Commands)]
+        }
+        .Show(beside) => {
+            p.commands.beside = if p.commands.beside == beside { .Nothing } else { beside }
+            if p.commands.beside == .Nothing { return [.Attend(.Commands)] }
+        }
+        .Reveal => {
+            p.commands.cover = if p.commands.cover == .On { .Off } else { .On }
+            write_commands(mut p)
+        }
+        .Copy { row, form } => return copy_command(p, .Some(row), form)
+        .Journal(row) => if row < p.commands.found.len() && p.stage is .Open(board) {
+            let target: Option<str> = if board.target() is .Some(host) { .Some(host.ip.clone()) } else { .None }
+            return [.Do { deed: .Journal { text: p.commands.found[row].snippet.command.clone(), target }, about: .Journaled }]
+        }
+        .OpenNote(row) => return open_source(p, .Some(row))
+    }
+    []
+}
+
+priv fn take_command_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    match event.kind {
+        .Key { key: .Enter, .. } => return copy_command(p, p.commands.list.cursor(), .Filled)
+        .Key { key: .Escape, .. } => {
+            p.commands.beside = .Nothing
+            return [.Attend(.CommandQuery)]
+        }
+        .Key { key: .Char { ch: 'c' }, .. } => return copy_command(p, p.commands.list.cursor(), .Filled)
+        .Key { key: .Char { .. }, .. } => return []
+        .Text { text } => {
+            append(mut p.commands.query, text)
+            return [find_commands(mut p), .Attend(.CommandQuery)]
+        }
+        _ => {
+            let before = p.commands.list.cursor()
+            p.commands.list.take(event)
+            if p.commands.list.cursor() != before { show_command(mut p) }
+        }
+    }
+    []
+}
+
+priv fn show_command(mut p: Panel) { if p.size.w >= BOTH && p.commands.list.cursor() is .Some(_) { p.commands.beside = .Command } }
+
+priv fn copy_command(p: Panel, row: Option<u64>, form: CommandForm) -> Vec<Wish> {
+    let .Some(at) = row else { return [] }
+    if at >= p.commands.found.len() { return [] }
+    let written = p.commands.found[at].snippet.command
+    if form == .Written { return [.Copy { text: written.clone(), kind: .Plain }] }
+    let whole = filled(written, values_of(p), .Shown)
+    let kind: CopyKind = if has_secret(whole) { .Secret } else { .Plain }
+    [.Copy { text: whole.text, kind }]
+}
+
+priv fn open_source(p: Panel, row: Option<u64>) -> Vec<Wish> {
+    let .Some(at) = row else { return [] }
+    if at >= p.commands.found.len() { return [] }
+    let one = p.commands.found[at]
+    [.OpenLine { path: one.path.clone(), line: one.snippet.line.to_u64() }]
+}

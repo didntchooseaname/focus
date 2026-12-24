@@ -1,0 +1,291 @@
+namespace focus.view.settings
+
+priv struct Rows {
+    priv app: Vec<focus.settings.Row<focus.settings.Settings>>
+    priv vault: Vec<focus.settings.Row<focus.settings.VaultSettings>>
+    priv provider: Vec<focus.settings.Row<focus.settings.Endpoint>>
+}
+
+@derive(Copy, Eq, Show)
+priv enum Setting {
+    App(u64)
+    Vault(u64)
+    Provider(u64)
+    Keys(u64)
+    Server(u64)
+    Action(u64)
+    Draft { of: u64, slot: Slot }
+    Extra
+}
+
+priv struct Line {
+    priv key: str
+    priv page: focus.settings.Page
+    priv setting: Setting
+    priv title: str
+    priv detail: str
+    priv body: Body
+    priv access: focus.kit.Use
+    priv is_changed: bool
+    priv words: str
+    priv provider: Option<focus.ai.Provider> = .None
+    priv part: str = ""
+    priv depth: u64 = 0
+}
+
+priv enum Body {
+    Switch(bool)
+    Choice { words: Vec<str>, chosen: u64 }
+    Field(Written)
+    Lines { lines: focus.kit.Lines, kept: str, error: str }
+    Prose { text: str, kept: str, error: str }
+    Told { said: Vec<Said>, acts: Vec<Act> }
+    Toggled { is_on: bool, said: Vec<Said>, acts: Vec<Act> }
+    Secret { secret: focus.ai.Secret, hint: str, said: Vec<Said>, acts: Vec<Act> }
+    Models { names: Vec<str>, chosen: Option<u64>, hint: str }
+    Vaults(Vec<Vault>)
+    Keys { keys: Vec<str>, is_open: bool, said: Vec<Said>, acts: Vec<Act> }
+    Fixed(Vec<str>)
+}
+
+priv struct Written {
+    priv field: ui.TextField
+    priv kept: str
+    priv error: str = ""
+    priv hint: str = ""
+    priv unit: str = ""
+    priv kind: Kind
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Number, Text }
+
+priv fn every_row() -> Rows {
+    Rows { app: focus.settings.rows<focus.settings.Settings>(), vault: focus.settings.rows<focus.settings.VaultSettings>(), provider: focus.settings.rows<focus.settings.Endpoint>() }
+}
+
+priv fn lines_of(rows: Rows, facts: Facts, known: Known, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Line> {
+    let extras = extras_of(facts, known, settings, vault, m)
+    let lines = [one.line.clone() for one in extras if one.after == ""]
+    for line in setting_lines(rows, settings, vault, m) {
+        let key = line.key.clone()
+        lines.push(line.clone())
+        for one in extras { if one.after == key { lines.push(one.line.clone()) } }
+    }
+    lines
+}
+
+priv fn setting_lines(rows: Rows, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let states = focus.settings.states(rows.app, settings)
+    for i in 0..rows.app.len() {
+        let row = rows.app[i]
+        if access_of(row.key, settings, vault) is .Some(access) {
+            let line = line_of(row, .App(i), states[i], access, m)
+            if row.key == "search.semantic_online_model" && line.body.clone() is .Field(written) { line.body = .Field(Written { hint: settings.search.semantic_service.spec().model, ..written }) }
+            lines.push(line)
+        }
+        if row.key == "ai.provider" && settings.ai.provider is .Some(provider) {
+            let access: focus.kit.Use = if settings.ai.enabled { .Enabled } else { .Disabled }
+            let endpoint = settings.ai.endpoint(provider)
+            let held = focus.settings.states(rows.provider, endpoint)
+            for k in 0..rows.provider.len() {
+                let row = rows.provider[k]
+                let line = Line { provider: .Some(provider), ..line_of(row, .Provider(k), held[k], access, m) }
+                let usual: Option<str> = if row.key == "base_url" { .Some(provider.spec().base_url) } else { provider.default_model() }
+                if usual is .Some(text) && line.body.clone() is .Field(written) { line.body = .Field(Written { hint: text.clone(), ..written }) }
+                lines.push(line)
+            }
+        }
+    }
+    if vault is .Some(of) {
+        let held = focus.settings.states(rows.vault, of)
+        for i in 0..rows.vault.len() {
+            if access_of(rows.vault[i].key, settings, vault) is .Some(access) { lines.push(line_of(rows.vault[i], .Vault(i), held[i], access, m)) }
+        }
+    }
+    lines
+}
+
+priv fn access_of(key: str, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>) -> Option<focus.kit.Use> {
+    let is_live = match key {
+        "ai.effort" => {
+            if !(settings.ai.provider is .Some(provider) && provider.spec().effort_levels) { return .None }
+            settings.ai.enabled
+        }
+        "ai.enabled" | "ai.agent_socket" => true
+        "search.semantic_service" => settings.search.semantic
+        "search.semantic_url" | "search.semantic_model" => {
+            if settings.search.semantic_service.is_online() { return .None }
+            settings.search.semantic
+        }
+        "search.semantic_online_url" => {
+            if settings.search.semantic_service != .Other { return .None }
+            settings.search.semantic
+        }
+        "search.semantic_online_model" | "search.semantic_daily_words" => {
+            if !settings.search.semantic_service.is_online() { return .None }
+            settings.search.semantic
+        }
+        "sync.server" => if vault is .Some(of) && of.sync.service.needs_server() { true } else { return .None }
+        _ => settings.ai.enabled || !key.starts_with("ai.")
+    }
+    .Some(if is_live { .Enabled } else { .Disabled })
+}
+
+priv fn line_of<T: focus.settings.Section>(row: focus.settings.Row<T>, setting: Setting, state: focus.settings.State, access: focus.kit.Use, m: focus.i18n.Messages) -> Line {
+    let (title, detail) = (m.text(row.label).to_owned(), row.description(m))
+    let body = body_of(row, state.value, m)
+    let words = "$title $detail ${m.text(row.page.label())} ${row.key}"
+    if body is .Choice { words: names, .. } { for name in names { words.push(" $name") } }
+    Line { key: row.key.clone(), page: row.page, setting, body, access, is_changed: !state.is_default, words: focus.text.FoldMode {}.str(words), title, detail }
+}
+
+priv fn body_of<T>(row: focus.settings.Row<T>, value: focus.settings.Value, m: focus.i18n.Messages) -> Body {
+    match (row.control, value) {
+        (.Toggle, .Toggle(on)) => .Switch(on)
+        (.Choice(all), .Choice(chosen)) => .Choice { words: [name_of(choice.label, m) for choice in all], chosen }
+        (.Prose, .Text(text)) => .Prose { text: text.clone(), kept: text.clone(), error: "" }
+        (.Lines { .. }, .Text(text)) => .Lines { lines: focus.kit.Lines.of(text), kept: text.clone(), error: "" }
+        (.Number { unit, .. }, _) => .Field(Written { field: field_of(written_as(m, value)), kept: written_as(m, value), unit: if unit is .Some(u) { m.text(u.label()).to_owned() } else { "" }, kind: .Number })
+        _ => .Field(Written { field: field_of(written_as(m, value)), kept: written_as(m, value), hint: if row.placeholder is .Some(text) { m.text(text).to_owned() } else { "" }, kind: .Text })
+    }
+}
+
+priv fn name_of(label: focus.settings.Label, m: focus.i18n.Messages) -> str {
+    match label {
+        .Text(text) => m.text(text).to_owned()
+        .Name(name) => name.clone()
+    }
+}
+
+priv fn written_as(m: focus.i18n.Messages, value: focus.settings.Value) -> str {
+    match value {
+        .Number(n) => if n == std.f64.trunc(n) { "${n.to_i64()}" } else { "$n".replace(".", std.text.from_scalar(m.separators().decimal)) }
+        .Text(text) => text.clone()
+        _ => ""
+    }
+}
+
+priv fn field_of(text: str) -> ui.TextField {
+    let field = ui.TextField {}
+    field.set(text)
+    field
+}
+
+priv fn read_as(kind: Kind, text: str) -> focus.settings.Value {
+    match kind {
+        .Text => .Text(text.trim().clone())
+        .Number => .Number(std.num.parse_f64(text.trim().replace(",", ".")) ?? std.f64.INFINITY)
+    }
+}
+
+priv fn value_of(rows: Rows, setting: Setting, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>) -> focus.settings.Value {
+    match setting {
+        .App(i) => rows.app[i].value(settings)
+        .Vault(i) => if vault is .Some(of) { rows.vault[i].value(of) } else { .Text("") }
+        .Provider(i) => if settings.ai.provider is .Some(provider) { rows.provider[i].value(settings.ai.endpoint(provider)) } else { .Text("") }
+        .Keys(_) | .Server(_) | .Action(_) | .Draft { .. } | .Extra => .Text("")
+    }
+}
+
+priv fn change(rows: Rows, setting: Setting, value: focus.settings.Value, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>) fails { focus.settings.Refusal } {
+    match setting {
+        .App(i) => rows.app[i].set(mut settings, value)?
+        .Vault(i) => {
+            let .Some(of) = std.mem.take(mut vault) else { return }
+            let done = try rows.vault[i].set(mut of, value)
+            vault = .Some(move of)
+            done?
+        }
+        .Provider(i) => {
+            let .Some(provider) = settings.ai.provider else { return }
+            let endpoint = settings.ai.endpoint(provider)
+            rows.provider[i].set(mut endpoint, value)?
+            settings.ai.set_endpoint(endpoint)
+        }
+        .Keys(_) | .Server(_) | .Action(_) | .Draft { .. } | .Extra => ()
+    }
+}
+
+priv fn reset(rows: Rows, setting: Setting, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>) {
+    match setting {
+        .App(i) => rows.app[i].reset(mut settings)
+        .Vault(i) => {
+            let .Some(of) = std.mem.take(mut vault) else { return }
+            rows.vault[i].reset(mut of)
+            vault = .Some(move of)
+        }
+        .Provider(i) => {
+            let .Some(provider) = settings.ai.provider else { return }
+            let endpoint = settings.ai.endpoint(provider)
+            rows.provider[i].reset(mut endpoint)
+            settings.ai.set_endpoint(endpoint)
+        }
+        .Keys(_) | .Server(_) | .Action(_) | .Draft { .. } | .Extra => ()
+    }
+}
+
+priv fn keep_typed(mut lines: Vec<Line>, last: [Line]) {
+    for line in mut lines {
+        if !(line.body is .Field(_) | .Lines { .. } | .Prose { .. }) { continue }
+        let kept = kept_in(line.body)
+        for before in last {
+            if before.key != line.key || before.provider != line.provider || kept_in(before.body) != kept { continue }
+            if line.body.clone() is .Field(now) && before.body.clone() is .Field(typed) {
+                let error = if line.setting is .Draft { .. } { now.error.clone() } else { typed.error.clone() }
+                line.body = .Field(Written { field: typed.field.clone(), error, ..now })
+            } else if line.body.clone() is .Prose { error, .. } && before.body.clone() is .Prose { text, .. } && line.setting is .Draft { .. } {
+                line.body = .Prose { text, kept: kept.clone(), error }
+            } else { line.body = before.body.clone() }
+            break
+        }
+    }
+}
+
+priv fn value_in(body: Body) -> focus.settings.Value {
+    match body {
+        .Switch(on) => .Toggle(on)
+        .Choice { chosen, .. } => .Choice(chosen)
+        .Field(written) => read_as(written.kind, written.kept)
+        .Lines { kept, .. } | .Prose { kept, .. } => .Text(kept.clone())
+        _ => .Text("")
+    }
+}
+
+priv fn acts_in(body: Body) -> Vec<Act> {
+    match body {
+        .Told { acts, .. } => acts.clone()
+        .Toggled { acts, .. } => acts.clone()
+        .Secret { acts, .. } => acts.clone()
+        .Keys { acts, .. } => acts.clone()
+        _ => []
+    }
+}
+
+priv fn use_of(line: Line) -> focus.kit.Use {
+    let has = match line.body {
+        .Told { acts, .. } => acts.any({ act => act.access == .Enabled })
+        .Vaults(all) => all.any({ vault => vault.access == .Enabled })
+        .Fixed(_) => false
+        _ => line.access == .Enabled
+    }
+    if has { .Enabled } else { .Disabled }
+}
+
+priv fn kept_in(body: Body) -> str {
+    match body {
+        .Field(written) => written.kept.clone()
+        .Lines { kept, .. } | .Prose { kept, .. } => kept.clone()
+        _ => ""
+    }
+}
+
+priv const MOST_WORDS: u64 = 4
+priv const MOST_LETTERS: u64 = 32
+
+priv fn side_by_side(words: [str]) -> bool {
+    let letters: u64 = 0
+    for word in words { letters += word.char_count() }
+    words.len() <= MOST_WORDS && letters <= MOST_LETTERS
+}

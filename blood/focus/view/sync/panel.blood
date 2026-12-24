@@ -1,0 +1,193 @@
+namespace focus.view.sync
+
+pub struct Panel {
+    priv card: focus.kit.Fold = .Closed
+    priv pace: Pace = .Resting
+    priv last: Last = .Never
+    priv copies: Vec<Copy> = []
+    priv question: Option<Question> = .None
+    priv told: Option<focus.syncing.Trouble> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Pace { Resting, Running }
+
+@derive(Eq, Show)
+pub enum Last {
+    Never
+    Done(str)
+    Failed(str)
+}
+
+@derive(Eq, Show)
+priv struct Copy {
+    priv path: str
+    priv note: str
+    priv name: str
+    priv device: str
+}
+
+@derive(Eq, Show)
+priv struct Question {
+    priv words: str
+    priv names: Vec<str>
+    priv side: focus.sync.Side
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Turn
+    Open
+    Close
+    Now
+    Settings
+    Answer(focus.syncing.Answer)
+    Compare(u64)
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    SaveNotes
+    Sync
+    Answer(focus.syncing.Answer)
+    OpenSettings
+    Compare { note: str, copy: str }
+    Fill(focus.sync.Detected)
+    Say(Notice)
+    Attend(Spot)
+}
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub act: Option<Act> = .None
+}
+
+@derive(Eq, Show)
+pub struct Act {
+    pub label: str
+    pub msg: Msg
+}
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.last(p: Panel) -> Last { p.last.clone() }
+
+pub fn Panel.update(mut p: Panel, msg: Msg) -> Vec<Wish> {
+    match msg {
+        .Turn => p.update(if p.card == .Open { .Close } else { .Open })
+        .Open => {
+            p.card = .Open
+            [.Attend(.Card)]
+        }
+        .Close => {
+            p.card = .Closed
+            [.Attend(.Line)]
+        }
+        .Now => [.Sync]
+        .Settings => {
+            p.card = .Closed
+            [.OpenSettings]
+        }
+        .Answer(answer) => {
+            if std.mem.take(mut p.question) is .None { return [] }
+            p.card = .Closed
+            [.Answer(answer)]
+        }
+        .Compare(at) => {
+            if at >= p.copies.len() { return [] }
+            p.card = .Closed
+            [.Compare { note: p.copies[at].note.clone(), copy: p.copies[at].path.clone() }]
+        }
+    }
+}
+
+pub fn Panel.hear(mut p: Panel, news: focus.syncing.News, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    match news {
+        .Opened => []
+        .Due => [.SaveNotes]
+        .Began => {
+            p.pace = .Running
+            []
+        }
+        .Rested => {
+            p.pace = .Resting
+            []
+        }
+        .Ended(ending) => p.take_end(ending, m)
+        .Copies(paths) => {
+            p.copies = [Copy.of(path) for path in paths]
+            []
+        }
+        .Found(found) => [.Fill(found.clone())]
+        .Restored(count) => [say(.Ok, m.format(.SyncNoticeRestored(count.to_i64())))]
+        .NotRestored(why) => [say(.Danger, m.format(.SyncNoticeRestoreFailed(error_words(m, why, "", ""))))]
+        .NotKept(why) => [say(.Warn, why.clone())]
+    }
+}
+
+priv fn say(tone: focus.kit.Tone, move words: str) -> Wish { .Say(Notice { tone, words }) }
+
+priv fn Copy.of(path: str) -> Copy {
+    let slash = std.bytes.rfind_byte(path, '/')
+    let from = if slash is .Some(at) { at + 1 } else { 0 }
+    let named = focus.history.conflict_copy(path[from..])
+    let name = if named is .Some(copy) { copy.original.clone() } else { path[from..].clone() }
+    Copy { path: path.clone(), note: "${path[..from]}$name", name, device: if named is .Some(copy) { copy.device ?? "" } else { "" } }
+}
+
+priv fn Panel.take_end(mut p: Panel, ending: focus.syncing.Ending, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    p.pace = .Resting
+    let wishes = notices(ending, m)
+    let time = m.date_time(ending.at)
+    match ending.trouble {
+        .None => {
+            p.told = .None
+            p.question = .None
+            let (sent, received) = (m.number(ending.did.sent.to_i64()), m.number(ending.did.received.to_i64()))
+            p.last = .Done(m.format(.SyncStatusDoneTip { time, sent, received }))
+        }
+        .Some(.Held(deletions)) => {
+            p.question = .Some(question_of(deletions, m))
+            p.card = .Open
+        }
+        .Some(trouble) => {
+            let why = trouble_words(m, trouble)
+            p.last = .Failed(m.format(.SyncStatusFailedTip { time, detail: why }))
+            if ending.reason == .Asked || p.told is .None || p.told != ending.trouble {
+                let act: Option<Act> = if is_for_settings(trouble) { .Some(Act { label: m.text(.SettingsTitle).to_owned(), msg: .Settings }) } else { .None }
+                wishes.push(.Say(Notice { tone: .Danger, words: m.format(.SyncNoticeFailed(why)), act }))
+            }
+            p.told = ending.trouble.clone()
+        }
+    }
+    wishes
+}
+
+priv fn notices(ending: focus.syncing.Ending, m: focus.i18n.Messages) -> Vec<Wish> {
+    let did = ending.did
+    let out: Vec<Wish> = []
+    if did.kept > 0 { out.push(say(.Ok, m.format(.SyncNoticeKept(did.kept.to_i64())))) }
+    if did.recovered { out.push(say(.Ok, m.text(.SyncNoticeRecovered).to_owned())) }
+    if !did.conflicts.is_empty() {
+        let act = Act { label: m.text(.SyncNoticeReview).to_owned(), msg: .Open }
+        out.push(.Say(Notice { tone: .Warn, words: m.format(.SyncNoticeConflicts(did.conflicts.len().to_i64())), act: .Some(act) }))
+    }
+    if did.too_large > 0 {
+        let limit = m.bytes(did.limit)
+        out.push(say(.Warn, m.format(.SyncNoticeTooLarge { count: did.too_large.to_i64(), limit })))
+    }
+    if did.started_repository && ending.reason == .Asked { out.push(say(.Ok, m.text(.SyncNoticeStarted).to_owned())) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Line, Card }
+
+pub fn Spot.id(spot: Spot, line: ui.Id, over: ui.Id) -> ui.Id {
+    match spot {
+        .Line => line
+        .Card => over.child("sync-card").child("card").child("foot").child("now")
+    }
+}

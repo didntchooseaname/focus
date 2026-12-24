@@ -1,0 +1,121 @@
+namespace focus.view.settings
+
+priv struct WritingBox {
+    priv key: str
+    priv provider: Option<focus.ai.Provider>
+    priv page: focus.page.Page
+    priv height: f32 = BOX_MIN
+    priv grip: focus.kit.Grip = focus.kit.Grip.new()
+    priv waits: Vec<ui.InputEvent> = []
+}
+
+priv const BOX_MIN: f32 = 3.0 * BOX_LINE + 2.0 * BOX_PAD
+priv const BOX_MAX: f32 = 16.0 * BOX_LINE + 2.0 * BOX_PAD
+priv const BOX_LINE: f32 = 20.0
+priv const BOX_PAD: f32 = 6.0
+
+priv fn type_of(dir: ui.Dir) -> focus.page.Typesetting {
+    let size = focus.kit.Type.Ui.font().size_pt
+    focus.page.Typesetting { size, leading: BOX_LINE / size, measure: 2000.0, dir, margins: focus.page.Margins { side: focus.kit.S2, top: BOX_PAD - 1.0, bottom: .Some(BOX_PAD - 1.0) } }
+}
+
+priv fn new_box(line: Line, text: str) -> WritingBox {
+    let page = focus.page.Page.new(text.clone(), .Kept, type_of(.Ltr), .Write)
+    page.set_aids(focus.page.Aids { handles: .Off, indents: .Off })
+    WritingBox { key: line.key.clone(), provider: line.provider, page }
+}
+
+priv fn follow_texts(mut p: Panel) {
+    let last = std.mem.take(mut p.boxes)
+    for at in p.shown {
+        let line: view Line = p.lines[at]
+        let .Prose { text, .. } = line.body else { continue }
+        let had: Option<WritingBox> = if last.find_index({ one => one.key == line.key && one.provider == line.provider && (!one.waits.is_empty() || one.page.text() == text) }) is .Some(i) {
+            try { .Some(last.swap_remove(i)?) } catch { NotFound {} => .None }
+        } else { .None }
+        p.boxes.push(move had ?? new_box(line, text))
+    }
+}
+
+priv fn box_of(p: Panel, at: u64) -> Option<u64> {
+    if at >= p.lines.len() { return .None }
+    p.boxes.find_index { one => one.key == p.lines[at].key && one.provider == p.lines[at].provider }
+}
+
+priv fn pull_box(mut b: WritingBox, pull: focus.kit.Pull) {
+    let track = b.page.track()
+    b.page.scroll(b.grip.pull(track, bar_height(b), pull) - track.top)
+}
+
+priv fn bar_height(b: WritingBox) -> f32 { b.height - 4.0 }
+
+pub fn Panel.settle(mut p: Panel, handle: u64, size: ui.Size, m: focus.i18n.Messages) -> Vec<Msg> needs { ui.WindowHost } {
+    let said: Vec<Msg> = []
+    let type = type_of(if m.direction() == .Rtl { .Rtl } else { .Ltr })
+    for at in p.shown {
+        let line: view Line = p.lines[at]
+        let .Prose { text, .. } = line.body else { continue }
+        let i = box_of(p, at) ?? continue
+        for event in std.mem.take(mut p.boxes[i].waits) {
+            if event.kind is .Focus { p.boxes[i].page.enter() }
+            p.boxes[i].page.take(event.clone())
+        }
+        p.boxes[i].page.set_type(type)
+        lay_box(mut p.boxes[i], handle, line_in(size) - inset(line) - 2.0)
+        if p.boxes[i].page.text() != text { said.push(.Wrote { at, text: p.boxes[i].page.text().to_owned() }) }
+    }
+    said
+}
+
+pub fn Panel.on_text<T>(mut p: Panel, panel: ui.Id, keyboard: ui.Id, body: (mut focus.page.Page) -> T) -> Option<T> {
+    for at in p.shown {
+        let i = box_of(p, at) ?? continue
+        if (Spot.Control { list: list_of(p), key: p.lines[at].key.clone(), part: .Text }).id(panel) == keyboard { return .Some(body(mut p.boxes[i].page)) }
+    }
+    .None
+}
+
+priv fn lay_box(mut b: WritingBox, handle: u64, width: f32) needs { ui.WindowHost } {
+    b.page.resize(ui.Size { w: width, h: b.height - 2.0 })
+    let _ = b.page.settle(handle)
+    let height = std.f32.clamp(b.page.whole_height(handle) + 2.0, BOX_MIN, BOX_MAX)
+    if height != b.height {
+        b.height = height
+        b.page.resize(ui.Size { w: width, h: height - 2.0 })
+        let _ = b.page.settle(handle)
+    }
+    let _ = b.page.errands()
+}
+
+priv fn is_at_edge(b: WritingBox, way: focus.kit.Step) -> bool {
+    b.page.selection().is_empty() && if way == .Back { b.page.is_on_first_line() } else { b.page.is_on_last_line() }
+}
+
+priv fn writing_box(mut v: ui.View<Msg>, t: focus.kit.Tokens, at: u64, line: Line, text: str, error: str, p: Panel) {
+    v.col("control", ui.Box { h: .Hug, gap: focus.kit.S1 }) { mut v =>
+        let access: focus.kit.Use = line.access
+        let frame = ui.Style { pad: ui.Insets.all(1.0), focus_for: v.scope_id().child("box").child("page"), ..focus.kit.field_box(t, access, error != "") }
+        let b = if access == .Disabled { Option<u64>.None } else { box_of(p, at) }
+        if b is .None {
+            v.col("box", ui.Box { h: .Hug, min_h: BOX_MIN, pad: ui.Insets.xy(focus.kit.S2, BOX_PAD), style: v.style(frame) }) { mut v =>
+                v.text("words", text, v.style(focus.kit.Type.Ui.ink(if access == .Disabled { t.ink_3 } else { t.ink })))
+            }
+            return
+        }
+        if b is .Some(i) { v.stack("box", ui.Box { h: .Fixed(p.boxes[i].height), style: v.style(frame) }) { mut v => written_page(mut v, t, at, line, p.boxes[i]) } }
+        if error != "" { v.text("error", error, v.style(focus.kit.Type.UiSm.ink(t.danger))) }
+    }
+}
+
+priv fn written_page(mut v: ui.View<Msg>, t: focus.kit.Tokens, at: u64, line: Line, b: WritingBox) {
+    let none = ui.Mods {}
+    focus.page.page(mut v, t, "page", b.page) { move event => .Touch { at, event } }
+    v.describe(0, line.title)
+    v.stands_as(ui.Standing { part: .Document })
+    if is_at_edge(b, .Back) { v.on_key(.Up, none, .Step { from: .Some(at), way: .Back }) }
+    if is_at_edge(b, .Forward) { v.on_key(.Down, none, .Step { from: .Some(at), way: .Forward }) }
+    if b.page.text() != kept_in(line.body) { v.on_key(.Escape, none, .Restore(at)) }
+    v.row("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(1.0) }) { mut v =>
+        focus.kit.scrollbar(mut v, t, "track", b.page.track(), bar_height(b)) { pull => .Pull { at, pull } }
+    }
+}

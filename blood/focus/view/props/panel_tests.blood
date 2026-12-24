@@ -1,0 +1,374 @@
+namespace focus.view.props
+
+priv enum Heard { Props(Msg), Page(ui.InputEvent) }
+
+priv struct Desk {
+    priv p: Panel
+    priv page: focus.page.Page
+    priv m: focus.i18n.Messages
+    priv heard: Vec<Heard> = []
+    priv asked: Vec<Wish> = []
+    priv told: Vec<focus.core.Told> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct NoChips {}
+
+priv const TODAY: std.time.Date = std.time.Date { year: 2026, month: 12, day: 24 }
+priv const HEAD: str = "---\ntitle: A plan\ntags:\n  - one\n  - two\ndue: 2026-12-30\ncost: 12\ndone: false\n---\n"
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn desk(text: str, code: str) -> Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let page = focus.page.Page.new(text.clone(), .Kept, focus.page.Typesetting {}, .Write)
+    page.resize(ui.Size { w: 700.0, h: 500.0 })
+    let p = Panel.new()
+    p.arrange(Kinds {}, .Mon, TODAY)
+    Desk { p, page, m }
+}
+
+priv fn draw_desk(d: Desk, mut v: ui.View<Heard>) {
+    let t = focus.kit.Mode.Light.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, dir: if d.m.direction() == .Rtl { .Rtl } else { .Ltr } }) { mut v =>
+        focus.page.page_under(mut v, t, "page", d.page, { mut v => nest(mut v, t, d) }, { move event => .Page(event) }) { mut _v, _number => () }
+        v.scope("over", { move msg => .Props(msg) }) { mut v => over(mut v, t, d.m, d.p) }
+    }
+}
+
+priv fn nest(mut v: ui.View<Heard>, t: focus.kit.Tokens, d: Desk) { v.scope("props", { move msg => .Props(msg) }) { mut v => panel(mut v, t, d.m, "panel", d.p, ui.key("root").child("over")) } }
+
+priv fn page_id() -> ui.Id { ui.key("root").child("page") }
+
+priv fn place() -> ui.Id { focus.page.above_in(page_id()).child("props").child("panel") }
+
+priv struct Stage { priv w: ui.Scene<Heard>, priv shell: ui.Window }
+
+priv fn staged(mut d: Desk) -> Stage needs { ui.WindowHost } {
+    let w = ui.Scene.open<Heard>(1024, 700.0, 500.0)
+    w.prefer(.Instant)
+    let g = Stage { w, shell: ui.Window.headless(.Light) }
+    g.settle(mut d)
+    g
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, draw_desk)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, draw_desk) } }
+}
+
+priv fn Stage.settle(mut g: Stage, mut d: Desk) needs { ui.WindowHost } {
+    let wishes: Vec<Wish> = []
+    for _ in 0..6 {
+        for one in move std.mem.take(mut d.heard) {
+            match move one {
+                .Page(event) => d.page.take(event)
+                .Props(msg) => wishes.append_move(d.p.update(mut d.page, msg, d.m))
+            }
+        }
+        let (_, more) = d.p.settle(mut d.page, 0, d.m)
+        wishes.append_move(more)
+        g.draw(d)
+        let attend: Option<Spot> = .None
+        for wish in move std.mem.take(mut wishes) {
+            match wish {
+                .Attend(spot) => attend = .Some(spot)
+                .Ask => {
+                    d.p.offers.all = d.told.clone()
+                    let _ = offer(mut d.p, d.m)
+                }
+                _ => d.asked.push(wish)
+            }
+        }
+        if attend is .Some(spot) { g.give(mut d, .Focus { id: if spot == .Page { page_id() } else { spot.id(place()) } }) }
+        if attend is .None && d.heard.is_empty() { break }
+    }
+    g.draw(d)
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, draw_desk) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) needs { ui.WindowHost } {
+    g.give(mut d, input)
+    g.settle(mut d)
+}
+
+priv fn Stage.press(mut g: Stage, mut d: Desk, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } { g.send(mut d, .Key { key, mods }) }
+
+priv fn Stage.write(mut g: Stage, mut d: Desk, text: str) needs { ui.WindowHost } {
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        g.send(mut d, .Commit { text: one })
+    }
+}
+
+priv fn Stage.go(mut g: Stage, mut d: Desk, spot: Spot) needs { ui.WindowHost } { g.send(mut d, .Focus { id: if spot == .Page { page_id() } else { spot.id(place()) } }) }
+
+priv fn Stage.is_at(g: Stage, spot: Spot) -> bool { g.w.eph.focus == (if spot == .Page { page_id() } else { spot.id(place()) }) }
+
+priv fn Stage.box_of(g: Stage, spot: Spot) -> ui.Rect { g.w.rect_of(spot.id(place())) ?? ui.Rect.zero() }
+
+priv fn Stage.click(mut g: Stage, mut d: Desk, spot: Spot, x: f32) needs { ui.WindowHost } {
+    let at = g.box_of(spot)
+    let there = if d.m.direction() == .Rtl { at.x + at.w - x } else { at.x + x }
+    let y = at.y + ROW * 0.5
+    for event in [ui.Input.Move { x: there, y }, .Down { x: there, y }, .Up { x: there, y }] { g.send(mut d, event) }
+}
+
+priv fn Stage.tap(mut g: Stage, mut d: Desk, id: ui.Id) needs { ui.WindowHost } {
+    let at = g.w.rect_of(id) ?? ui.Rect.zero()
+    let (x, y) = (at.x + at.w * 0.5, at.y + at.h * 0.5)
+    for event in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { g.send(mut d, event) }
+}
+
+priv fn value(row: u64) -> Spot { .At { row, column: .Value } }
+
+test "a text is written in its place, letter by letter, and undone at once" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "en")?
+        let g = staged(mut d)
+        assert d.p.rows.len() == 5 && d.p.state == .Rows
+        g.go(mut d, value(0))
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(.Write(.Value(0))) && d.p.edit is .Some(edit) && edit.field.value == "A plan"
+        g.write(mut d, "It: new")
+        assert d.page.text() == "${HEAD.replace("A plan", "\"It: new\"")}Body"
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(value(1)) && d.p.edit is .None
+        g.press(mut d, .Char { ch: 'z' }, CTRL)
+        assert d.page.text() == "${HEAD}Body"
+        g.press(mut d, .Char { ch: 'y' }, CTRL)
+        assert d.page.text().contains("It: new")
+    }
+}
+
+test "Escape puts back what a value was, and a key on a value writes over it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "en")?
+        let g = staged(mut d)
+        g.go(mut d, value(3))
+        g.write(mut d, "7x5")
+        assert d.page.text().contains("cost: 75\n")
+        g.press(mut d, .Escape, ui.Mods {})
+        assert d.page.text() == "${HEAD}Body" && g.is_at(value(3))
+        g.press(mut d, .Delete, ui.Mods {})
+        assert d.page.text().contains("cost:\n")
+        g.press(mut d, .Escape, ui.Mods {})
+        assert g.is_at(.Page)
+    }
+}
+
+test "the items of a list are added, corrected and taken away" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "en")?
+        d.told = [focus.core.Told { text: "two", count: 4 }, focus.core.Told { text: "three/four", count: 2 }]
+        let g = staged(mut d)
+        g.go(mut d, value(1))
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(.Write(.Item(1))) && d.p.offers.choice.text_at(0) == .Some("three/four") && d.p.offers.choice.text_at(1) is .None
+        g.write(mut d, "#new,")
+        assert d.page.text().contains("  - two\n  - new\n") && d.p.edit is .Some(edit) && edit.field.value == ""
+        g.press(mut d, .Down, ui.Mods {})
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.page.text().contains("  - new\n  - three/four\n") && g.is_at(.Write(.Item(1)))
+        for (key, there) in [(ui.KeyIn.Left, "three/four"), (.Right, "")] {
+            g.press(mut d, key, ui.Mods {})
+            assert d.p.edit is .Some(beside) && beside.field.value == there
+        }
+        g.write(mut d, "a b")
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.p.edit is .Some(bad) && bad.wrong == d.m.text(.ReadingPropErrorTagSpace)
+        g.press(mut d, .Escape, ui.Mods {})
+        g.press(mut d, .Enter, ui.Mods {})
+        for _ in 0..2 { g.press(mut d, .Left, ui.Mods {}); g.press(mut d, .Home, ui.Mods {}) }
+        assert d.p.edit is .Some(now) && now.field.value == "new"
+        g.press(mut d, .Char { ch: 'a' }, CTRL)
+        g.press(mut d, .Delete, ui.Mods {})
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.page.text().contains("  - two\n  - three/four\ndue")
+    }
+}
+
+test "a day is chosen with the arrows and in the month, and a box is turned" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "en")?
+        let g = staged(mut d)
+        g.go(mut d, value(2))
+        g.press(mut d, .Enter, ui.Mods {})
+        g.press(mut d, .Down, ui.Mods {})
+        g.press(mut d, .PageDown, ui.Mods {})
+        assert d.page.text().contains("due: 2027-01-31\n") && d.p.edit is .Some(edit) && edit.day is .Some(_)
+        g.write(mut d, "2027-02-3")
+        assert d.page.text().contains("due: 2027-01-31\n")
+        g.write(mut d, "0")
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.p.edit is .Some(bad) && bad.wrong == d.m.text(.BasesNoDay)
+        let month = ui.key("root").child("over").child("days").child("place").child("month")
+        g.tap(mut d, month.child("head").child("previous"))
+        assert d.page.text().contains("due: 2026-12-31\n") && g.is_at(.Write(.Value(2)))
+        g.tap(mut d, month.index(3).index(3))
+        assert d.page.text().contains("due: 2026-12-24\n") && d.p.edit is .None && g.is_at(value(2))
+        g.go(mut d, value(4))
+        g.press(mut d, .Space, ui.Mods {})
+        assert d.page.text().contains("done: true\n") && g.is_at(value(4))
+    }
+}
+
+test "a property is added, named, moved and removed from the keyboard" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("Body", "en")?
+        let g = staged(mut d)
+        assert d.p.state == .Empty && !is_drawn(d.p)
+        d.asked = d.p.add(mut d.page, d.m)
+        g.settle(mut d)
+        g.go(mut d, .Write(.New))
+        g.write(mut d, "status")
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(.Write(.Value(0)))
+        g.write(mut d, "open")
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.page.text() == "---\nstatus: open\n---\nBody" && g.is_at(.Add)
+        g.press(mut d, .Enter, ui.Mods {})
+        g.write(mut d, "Status")
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.p.edit is .Some(edit) && edit.wrong == d.m.text(.ReadingPropNameTaken)
+        g.write(mut d, " 2")
+        g.press(mut d, .Enter, ui.Mods {})
+        g.press(mut d, .Escape, ui.Mods {})
+        assert d.page.text() == "---\nstatus: open\nStatus 2:\n---\nBody" && g.is_at(value(1))
+        g.press(mut d, .Up, ui.Mods { opt: true })
+        assert d.page.text() == "---\nStatus 2:\nstatus: open\n---\nBody" && g.is_at(value(0))
+        g.press(mut d, .Left, ui.Mods {})
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(.Write(.Name(0)))
+        g.press(mut d, .Escape, ui.Mods {})
+        g.press(mut d, .Delete, ui.Mods {})
+        assert d.page.text() == "---\nstatus: open\n---\nBody" && g.is_at(.At { row: 0, column: .Name })
+    }
+}
+
+test "a property that is written over lines is left to the text" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("---\na: 1\nb:\n  c: 2\n---\nBody", "en")?
+        let g = staged(mut d)
+        g.go(mut d, value(1))
+        g.press(mut d, .Enter, ui.Mods {})
+        assert g.is_at(.Page)
+        assert d.page.selection().caret == "---\na: 1\n".len()
+        assert d.page.is_written() && d.p.state == .Text && !is_drawn(d.p)
+        g.press(mut d, .End, CTRL)
+        assert d.p.state == .Rows && d.page.text() == "---\na: 1\nb:\n  c: 2\n---\nBody"
+        let odd = desk("---\na: 1\na: 2\n---\nBody", "en")?
+        let _ = staged(mut odd)
+        assert odd.p.state == .Text && !is_drawn(odd.p)
+    }
+}
+
+test "a type is chosen for every note, and the value follows when it can" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("---\ncode: \"12\"\n---\nBody", "en")?
+        let g = staged(mut d)
+        assert d.p.rows[0].kind.kind == .Text
+        g.go(mut d, .At { row: 0, column: .Sign })
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.p.menu is .Some(_)
+        d.heard.push(.Props(.Pick(2)))
+        g.settle(mut d)
+        assert d.page.text() == "---\ncode: 12\n---\nBody" && d.asked == [.Hold { name: "code", kind: .Some(.Number) }]
+        assert g.is_at(.At { row: 0, column: .Sign }) && d.p.rows[0].kind.kind == .Number
+    }
+}
+
+test "a link is completed in a value and followed from it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("---\nsee: x\n---\nBody", "en")?
+        let g = staged(mut d)
+        g.go(mut d, value(0))
+        g.write(mut d, "[[Pl")
+        assert d.asked[d.asked.len() - 1] == .Need(.Targets("Pl"))
+        let found = focus.search.Found { note: .Some(3), text: "Plan", positions: [0, 1], score: 9, line: .None }
+        let m = focus.i18n.Messages.load(.None)?.messages
+        d.p.with_links { mut list => list.give_targets([found.clone()], [], m) { _note => "" } }
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.asked[d.asked.len() - 1] == .Link { to: .Note(focus.core.NoteId { raw: 3 }), words: "Plan" }
+        d.asked = d.p.put_link(mut d.page, "[[Plan]]", d.m)
+        g.settle(mut d)
+        g.press(mut d, .Enter, ui.Mods {})
+        assert d.page.text() == "---\nsee: \"[[Plan]]\"\n---\nBody"
+        g.go(mut d, value(0))
+        g.press(mut d, .Enter, CTRL)
+        assert d.asked[d.asked.len() - 1] == .Follow { target: "Plan", beside: true }
+    }
+}
+
+test "a press on an item opens it, one on its cross takes it away, and the sign carries its property" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for code in ["en", "ar"] {
+            let d = desk("${HEAD}Body", code)?
+            let g = staged(mut d)
+            let .Chips(chips) = d.p.rows[1].shows else { fail NoChips {} }
+            let (first, last) = (chips[0].x + 4.0, chips[1].x + chips[1].w - 6.0)
+            g.click(mut d, value(1), first)
+            assert d.p.edit is .Some(edit) && edit.field.value == "one" && g.is_at(.Write(.Item(1)))
+            g.press(mut d, .Escape, ui.Mods {})
+            g.click(mut d, value(1), last)
+            assert !d.page.text().contains("two") && d.page.text().contains("  - one\n")
+            let sign = g.box_of(.At { row: 0, column: .Sign })
+            let x = sign.x + 5.0
+            for event in [ui.Input.Move { x, y: sign.y + 5.0 }, .Down { x, y: sign.y + 5.0 }, .Move { x, y: sign.y + ROW * 2.0 + 5.0 }, .Up { x, y: sign.y + ROW * 2.0 + 5.0 }] { g.send(mut d, event) }
+            assert [row.prop.name.clone() for row in d.p.rows] == ["tags", "due", "title", "cost", "done"] && d.p.menu is .None
+        }
+    }
+}
+
+test "without the right to write, the properties are only read" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "fr")?
+        d.page = focus.page.Page.new("${HEAD}Body", .Kept, focus.page.Typesetting {}, .Read)
+        d.page.resize(ui.Size { w: 700.0, h: 500.0 })
+        let g = staged(mut d)
+        g.go(mut d, value(0))
+        g.press(mut d, .Enter, ui.Mods {})
+        g.write(mut d, "x")
+        assert d.p.edit is .None && d.page.text() == "${HEAD}Body" && is_drawn(d.p)
+        assert d.p.add(mut d.page, d.m).is_empty()
+    }
+}
+
+test "a press on what is offered writes it, and one elsewhere closes the field" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("---\nstatus:\n---\nBody\n", "en")?
+        d.told = [focus.core.Told { text: "open", count: 4 }, focus.core.Told { text: "closed", count: 2 }]
+        let g = staged(mut d)
+        g.go(mut d, value(0))
+        g.press(mut d, .Enter, ui.Mods {})
+        g.tap(mut d, ui.key("root").child("over").child("suggestions").child("card").index(1))
+        assert d.page.text().contains("status: closed\n")
+        assert d.p.edit is .None
+        assert g.is_at(.Add)
+        g.go(mut d, value(0))
+        g.write(mut d, "la")
+        for event in [ui.Input.Move { x: 300.0, y: 400.0 }, .Down { x: 300.0, y: 400.0 }, .Up { x: 300.0, y: 400.0 }] { g.send(mut d, event) }
+        assert d.p.edit is .None && g.is_at(.Page) && d.page.text().contains("status: la\n")
+    }
+}
+
+test "what changes under an open field closes it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let d = desk("${HEAD}Body", "en")?
+        let g = staged(mut d)
+        g.go(mut d, value(0))
+        g.press(mut d, .Enter, ui.Mods {})
+        let head = HEAD.len()
+        d.page.put_head(head, "---\nother: 1\n---\n", .Apart)
+        g.settle(mut d)
+        assert d.p.edit is .None && d.page.text() == "---\nother: 1\n---\nBody"
+    }
+}

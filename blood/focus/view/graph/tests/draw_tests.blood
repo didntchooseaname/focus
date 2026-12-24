@@ -1,0 +1,234 @@
+namespace focus.view.graph
+
+priv struct Stage {
+    priv w: ui.Scene<Msg>
+    priv shell: ui.Window
+    priv size: ui.Size
+}
+
+priv struct Look {
+    priv d: Desk
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Dark
+    priv heard: Vec<Msg> = []
+}
+
+priv fn look(chart: focus.arrange.Chart, code: str) -> Look needs { std.sys.Clock } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    m.set_language(code)?
+    Look { d: desk_of(chart, sample(1)), m }
+}
+
+priv fn look_draw(l: Look, mut v: ui.View<Msg>) {
+    let dir: ui.Dir = if l.m.direction() == .Rtl { .Rtl } else { .Ltr }
+    v.stack("window", ui.Box { h: .Fill, dir, style: v.style(ui.Style { bg: .Some(l.mode.tokens().bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        panel(mut v, l.mode.tokens(), l.m, "graph-panel", l.d.p)
+        over(mut v, l.mode.tokens(), l.m, l.d.p)
+    }
+}
+
+priv fn window_panel() -> ui.Id { ui.key("window").child("graph-panel") }
+
+priv fn staged(mut l: Look, size: ui.Size) -> Stage {
+    let w = ui.Scene.open<Msg>(2048, size.w, size.h)
+    w.prefer(.Instant)
+    let g = Stage { w, shell: ui.Window.headless(if l.mode == .Light { .Light } else { .Dark }), size }
+    g.draw(mut l)
+    g
+}
+
+priv fn Stage.draw(mut g: Stage, mut l: Look) {
+    l.d.p.settle(g.size, l.mode)
+    g.w.invalidate()
+    let _ = g.w.step_with(l, mut g.shell, ui.OutlineText {}, look_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(l, mut g.shell, ui.OutlineText {}, look_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.is_unseen(g: Stage, node: u32) -> bool { if g.w.slab.shown.style[node.to_u64()].color is .Some(ink) { ink.a == 0.0 } else { false } }
+
+priv fn Stage.send(mut g: Stage, mut l: Look, input: ui.Input) needs { std.sys.Clock } {
+    g.give(mut l, input)
+    let spot: Option<Spot> = .None
+    for msg in move std.mem.take(mut l.heard) {
+        l.d.wishes = l.d.p.update(msg)
+        for wish in l.d.wishes { if wish is .Attend(to) { spot = .Some(to) } }
+    }
+    g.draw(mut l)
+    if spot is .Some(to) { g.give(mut l, .Focus { id: to.id(window_panel()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut l: Look, input: ui.Input) {
+    g.w.input_with(mut l, input, look_draw) { mut l, move msg, move cmds =>
+        l.heard.push(msg)
+        cmds
+    }
+    g.draw(mut l)
+}
+
+test "Tab goes through what stands around the graph, and past all of its nodes in one step" {
+    provide { Hours } {
+        let l = look(.Whole, "en")?
+        let g = staged(mut l, ROOM)
+        let panel = window_panel()
+        g.send(mut l, .Focus { id: Spot.Graph.id(panel) })
+        let (top, foot) = (panel.child("over").child("top"), panel.child("over").child("foot"))
+        let legend = foot.child("about").child("legend")
+        for stop in [
+            Spot.Find.id(panel), top.child("tools").child("film"), top.child("tools").child("controls"), legend.index(0), legend.index(1), legend.index(2)
+            foot.child("zooms").child("out"), foot.child("zooms").child("in"), foot.child("zooms").child("whole"), Spot.Graph.id(panel)
+        ] {
+            g.send(mut l, .Key { key: .Tab })
+            assert g.w.eph.focus == stop
+        }
+        g.send(mut l, .Key { key: .Home })
+        g.send(mut l, .Key { key: .Right })
+        assert g.w.eph.focus == Spot.Graph.id(panel)
+        assert said(l.m, l.d.p) == "Right, 1 incoming link, 0 outgoing links"
+    }
+}
+
+test "the pointer and the letters reach the graph through what stands over it" {
+    provide { Hours } {
+        let l = look(.Whole, "en")?
+        let g = staged(mut l, ROOM)
+        let there = shown_at(l.d, 2)
+        for input in [ui.Input.Move { x: there.x, y: there.y }, .Down { x: there.x, y: there.y }, .Up { x: there.x, y: there.y }] { g.send(mut l, input) }
+        assert asked(l.d) == ["open 12 Place.Here"]
+        assert g.w.eph.focus == Spot.Graph.id(window_panel())
+        let whole = l.d.p.camera.zoom
+        g.send(mut l, .Commit { text: "+" })
+        let _ = wait(mut l.d)
+        assert l.d.p.camera.zoom > whole * 1.4
+        assert l.d.p.find.query == ""
+        g.send(mut l, .Commit { text: "l" })
+        assert l.d.p.find.query == "l"
+        assert g.w.eph.focus == Spot.Find.id(window_panel())
+        g.send(mut l, .Commit { text: "o" })
+        assert l.d.p.find.query == "lo"
+        g.send(mut l, .Key { key: .Enter })
+        assert chosen_name(l.d) == "Lonely"
+        g.send(mut l, .Key { key: .Escape })
+        assert l.d.p.find.query == ""
+        assert g.w.eph.focus == Spot.Graph.id(window_panel())
+    }
+}
+
+priv fn bring(mut l: Look, step: u64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    match step {
+        0 => {
+            strike(mut l.d, .Home, PLAIN)
+            let _ = wait(mut l.d)
+        }
+        1 => {
+            tell(mut l.d, .Controls)
+            tell(mut l.d, .Group(1))
+        }
+        2 => {
+            tell(mut l.d, .Controls)
+            write(mut l.d, "o")
+            tell(mut l.d, .Next(.Forward))
+        }
+        3 => {
+            write(mut l.d, "a word that is in none of the notes of this vault")
+            strike(mut l.d, .F { n: 10 }, SHIFT)
+        }
+        4 => {
+            tell(mut l.d, .CloseOver)
+            tell(mut l.d, .EndFind)
+            tell(mut l.d, .Film(.Begin))
+        }
+        5 => {
+            let _ = l.d.p.hear(.Film(film()))
+            tell(mut l.d, .Film(.To(0.6)))
+        }
+        6 => {
+            let _ = l.d.p.hear(.Drawn(focus.arrange.Drawing { number: 5, graph: focus.graph.Graph {}, places: [], was: [], order: [], rest: .AtRest }))
+            tell(mut l.d, .Flip(.Lonely))
+        }
+        _ => { let _ = l.d.p.set_note(.None) }
+    }
+    let _ = wait(mut l.d)
+}
+
+priv fn states_of(chart: focus.arrange.Chart, room: ui.Size) -> Vec<u64> {
+    if chart == .Near { [0, 6, 7] } else if room.w < WINDOW { [0, 1, 2, 4, 5, 6, 7] } else { [0, 1, 2, 3, 4, 5, 6, 7] }
+}
+
+priv const WINDOW: f32 = 400.0
+
+priv const ROOMS: [(focus.arrange.Chart, ui.Size); 6] = [
+    (.Whole, ui.Size { w: 300.0, h: 420.0 }), (.Whole, ui.Size { w: 420.0, h: 420.0 }), (.Whole, ui.Size { w: WIDE, h: 600.0 }), (.Whole, ui.Size { w: 1200.0, h: 700.0 }), (.Near, ui.Size { w: 240.0, h: 260.0 }), (.Near, ui.Size { w: 340.0, h: 600.0 })
+]
+
+test "it is laid out in every language, in little room too" {
+    provide { Hours, std.tasks.PoolTasks } {
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for (chart, size) in ROOMS {
+                let l = look(chart, code)?
+                let g = staged(mut l, size)
+                for step in states_of(chart, size) {
+                    bring(mut l, step)
+                    g.draw(mut l)
+                    let found = ["$code ${size.w} $step ${finding.rule.slug()} '${g.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(g.w, ui.LayoutLintConfig {}) if !g.is_unseen(finding.node)]
+                    assert std.text.join(found, "\n") == ""
+                }
+            }
+        }
+    }
+}
+
+test "what can be read has enough contrast in both themes" {
+    provide { Hours, std.tasks.PoolTasks } {
+        for mode in [focus.kit.Mode.Light, .Dark] {
+            for chart in [focus.arrange.Chart.Whole, .Near] {
+                let l = look(chart, "en")?
+                l.mode = mode
+                let g = staged(mut l, ROOM)
+                for step in states_of(chart, ROOM) {
+                    bring(mut l, step)
+                    g.draw(mut l)
+                    let found: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(g.w, ui.ContrastConfig { theme: if mode == .Light { .Light } else { .Dark } }, mut found)
+                    assert ["$mode $step '${g.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.measured} ${finding.rect.x} ${finding.rect.y}" for finding in found] == []
+                }
+            }
+        }
+    }
+}
+
+test "a graph at rest asks for no frame, and is not painted again" {
+    provide { Hours } {
+        let l = look(.Whole, "en")?
+        let g = staged(mut l, ROOM)
+        let _ = wait(mut l.d)
+        let number = l.d.p.picture.number
+        for _ in 0..3 { g.draw(mut l) }
+        assert l.d.p.picture.number == number
+        assert l.d.p.clock.asked == .No
+    }
+}
+
+test "the tools and the counts of the colors are in the window when the graph is narrow" {
+    provide { Hours } {
+        let l = look(.Whole, "fr")?
+        let drawing = sample(2)
+        for i in 0u32..6 { drawing.graph.groups.push(focus.graph.Group { name: "Dossier $i", notes: 1 }) }
+        l.d = desk_of(.Whole, drawing)
+        let g = staged(mut l, ui.Size { w: 300.0, h: 500.0 })
+        let over = window_panel().child("over")
+        let legend = over.child("foot").child("about").child("legend")
+        for id in [over.child("top").child("tools").child("controls"), over.child("foot").child("zooms").child("whole"), legend.index(0).child("count"), legend.child("others").child("count")] {
+            let .Some(at) = g.w.rect_of(id) else { assert false; return }
+            assert at.w > 4.0
+            assert at.x >= 0.0
+            assert at.right() <= 300.0
+        }
+        let .Some(node) = g.w.slab.v.decl.id.find_index { id => id == legend.child("others").child("count") } else { assert false; return }
+        assert g.text_of(node) == "4"
+    }
+}

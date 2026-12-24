@@ -1,0 +1,263 @@
+namespace focus.view.pdf
+
+pub struct Panel {
+    priv root: str
+    priv path: str
+    priv edition: u32 = 0
+    priv openings: u64 = 0
+    priv password: focus.papers.Password = focus.papers.Password.none()
+    priv secret: focus.kit.SecretField = focus.kit.SecretField.new()
+    priv state: State = .Reading
+    priv pages: Vec<focus.pdf.PageSize> = []
+    priv outline: Vec<focus.pdf.Entry> = []
+    priv zoom: Zoom = .Width
+    priv factor: f32 = 1.0
+    priv tops: Vec<f32> = [0.0]
+    priv rows: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv aside: f32 = 0.0
+    priv area: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv scale: f32 = 1.0
+    priv prints: Vec<Print> = []
+    priv read: Map<u32, Reading> = Map.new()
+    priv asked: Option<focus.papers.Want> = .None
+    priv chosen: Option<Choice> = .None
+    priv is_choosing: bool = false
+    priv pressed: Option<focus.pdf.Target> = .None
+    priv copies: bool = false
+    priv quest: Option<Quest> = .None
+    priv goal: Option<focus.pdf.Spot> = .None
+    priv grip: focus.kit.Grip = focus.kit.Grip.new()
+}
+
+@derive(Eq, Show)
+priv enum State {
+    Reading
+    Shown
+    Refused(str)
+    Locked { is_wrong: bool }
+}
+
+@derive(Copy)
+priv struct Print { priv tile: focus.papers.Tile, priv image: ui.ImageId, priv lacks_pictures: bool }
+
+priv struct Reading { priv words: focus.pdf.Words, priv links: Vec<focus.pdf.Link> }
+
+@derive(Copy, Eq, Show)
+priv struct Place { priv page: u32, priv at: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Choice { priv anchor: Place, priv head: Place }
+
+pub enum Msg {
+    Input(ui.InputEvent)
+    Do(Deed)
+    Press(Deed)
+    Secret(ui.FieldChange)
+    Unlock
+    Pull(focus.kit.Pull)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    ZoomIn
+    ZoomOut
+    FitWidth
+    FitPage
+    FullSize
+    NextPage
+    PreviousPage
+    Copy
+    SelectPage
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Need(focus.papers.Want)
+    Clip(str)
+    Open(str)
+    Attend
+}
+
+pub fn Panel.open(root: str, path: str) -> Panel { Panel { root: root.clone(), path: path.clone() } }
+
+pub fn Panel.path(p: Panel) -> str { p.path.clone() }
+
+pub fn Panel.spot(p: Panel) -> focus.pdf.Spot { spot_in_view(p) }
+
+pub fn Panel.openings(p: Panel) -> u64 { p.openings }
+
+pub fn Panel.is_at_rest(p: Panel) -> bool { p.asked is .None }
+
+pub fn Panel.follow(mut p: Panel, path: str) -> Vec<Wish> {
+    p.path = path.clone()
+    p.reload()
+}
+
+pub fn Panel.reload(mut p: Panel) -> Vec<Wish> {
+    p.goal = .Some(spot_in_view(p))
+    p.edition += 1
+    p.state = .Reading
+    p.chosen = .None
+    forget_answers(mut p)
+    need(mut p)
+}
+
+priv fn forget_answers(mut p: Panel) {
+    p.asked = .None
+    p.read.clear()
+    p.copies = false
+    if p.quest is .Some(quest) { p.quest = .Some(Quest { query: quest.query.clone(), waits: false }) }
+}
+
+pub fn Panel.resize(mut p: Panel, area: ui.Size, scale: f32) -> Vec<Wish> {
+    if area == p.area && scale == p.scale { return [] }
+    let spot = spot_in_view(p)
+    p.area = area
+    p.scale = scale
+    lay_pages(mut p)
+    go_to(mut p, spot)
+    if p.state is .Shown { p.goal = .None }
+    need(mut p)
+}
+
+pub fn Panel.take(mut p: Panel, move news: focus.papers.News, window: u64, m: focus.i18n.Messages) -> Vec<Wish> needs { ui.WindowHost } {
+    if news.paper != p.paper() { return [] }
+    match move news.told {
+        .Opened { pages, outline } => {
+            let spot = std.mem.take(mut p.goal) ?? spot_in_view(p)
+            p.pages = move pages
+            p.outline = move outline
+            p.state = .Shown
+            p.openings += 1
+            drop_prints(mut p, window)
+            lay_pages(mut p)
+            go_to(mut p, spot)
+        }
+        .Refused(why) => {
+            p.state = if why == .Protected { .Locked { is_wrong: !p.password.is_empty() } } else { .Refused(refusal_words(why, m)) }
+            drop_prints(mut p, window)
+            if p.state is .Locked { .. } { return [.Attend] }
+        }
+        .Painted { tile, picture } => {
+            if needed_tiles(p).contains(tile) {
+                p.prints.push(Print { tile, image: upload(window, picture), lacks_pictures: picture.lacks_pictures })
+            }
+            drop_useless(mut p, window)
+        }
+        .Words { page, words, links } => {
+            p.read.insert(page, Reading { words, links })
+            find_waiting(mut p, page)
+            return with_copy(mut p, need(mut p))
+        }
+        .Found { query, hits, is_all } => add_hits(mut p, query, hits, is_all)
+    }
+    need(mut p)
+}
+
+pub fn Panel.close(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    drop_prints(mut p, window)
+    p.goal = .Some(spot_in_view(p))
+    forget_answers(mut p)
+    p.is_choosing = false
+    p.pressed = .None
+    p.area = ui.Size { w: 0.0, h: 0.0 }
+}
+
+priv fn upload(window: u64, picture: focus.pdf.Painted) -> ui.ImageId needs { ui.WindowHost } {
+    if window == 0 { ui.ImageId.none() } else { ui.ImageId { raw: ui.WindowHost.image(window, 0, picture.pixels, picture.w.to_u64(), picture.h.to_u64()).to_u32() } }
+}
+
+priv fn drop_prints(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    for one in p.prints { release(window, one.image) }
+    p.prints.clear()
+}
+
+priv fn release(window: u64, image: ui.ImageId) needs { ui.WindowHost } { if window != 0 && !image.is_none() { let _ = ui.WindowHost.release_image(window, image.raw.to_u64()) } }
+
+priv fn drop_useless(mut p: Panel, window: u64) needs { ui.WindowHost } {
+    let needed = needed_tiles(p)
+    let kept: Vec<Print> = []
+    for one in move std.mem.take(mut p.prints) {
+        let own = [tile for tile in needed if tile.page == one.tile.page]
+        let is_done = own.all { tile => p.prints.any({ print => print.tile == tile }) || kept.any({ print => print.tile == tile }) || one.tile == tile }
+        if needed.contains(one.tile) || (!own.is_empty() && !is_done) { kept.push(one) } else { release(window, one.image) }
+    }
+    p.prints = move kept
+}
+
+pub fn Panel.paper(p: Panel) -> focus.papers.Paper { focus.papers.Paper { root: p.root.clone(), path: p.path.clone() } }
+
+priv fn need(mut p: Panel) -> Vec<Wish> {
+    if p.state is .Refused(_) | .Locked { .. } || p.area.w <= 0.0 || p.area.h <= 0.0 { return [] }
+    let words: Vec<u32> = near_pages(p)
+    if p.copies && p.chosen is .Some(choice) {
+        let (from, to) = in_order(choice)
+        for page in from.page..=to.page { if !words.contains(page) { words.push(page) } }
+    }
+    let want = focus.papers.Want {
+        paper: p.paper(), password: p.password.clone(), edition: p.edition, tiles: needed_tiles(p), words: words.clone()
+        query: if p.quest is .Some(quest) { quest.query.clone() } else { "" }, first: page_in_view(p)
+    }
+    if p.asked is .Some(before) && before == want { return [] }
+    p.read.retain { page, _ => words.contains(page) }
+    p.asked = .Some(want.clone())
+    [.Need(want)]
+}
+
+priv fn unlock(mut p: Panel) -> Vec<Wish> {
+    if p.secret.is_empty() { return [] }
+    p.password = focus.papers.Password.new(p.secret.take())
+    p.state = .Reading
+    p.asked = .None
+    let wishes = need(mut p)
+    wishes.push(.Attend)
+    wishes
+}
+
+pub fn Panel.page_count(p: Panel) -> u64 { p.pages.len() }
+
+pub fn Panel.page(p: Panel) -> u64 { page_in_view(p).to_u64() + 1 }
+
+pub fn Panel.outline(p: Panel) -> Vec<focus.pdf.Entry> { p.outline.clone() }
+
+pub fn Panel.go_to_page(mut p: Panel, page: u64) -> Vec<Wish> { p.go_to_spot(focus.pdf.Spot { page: std.num.max(page, 1) - 1, top: .None }) }
+
+pub fn Panel.go_to_spot(mut p: Panel, spot: focus.pdf.Spot) -> Vec<Wish> {
+    if p.state is .Shown && !p.is_at_rest() { go_to(mut p, spot) } else { p.goal = .Some(spot) }
+    need(mut p)
+}
+
+pub fn Panel.go_to_entry(mut p: Panel, at: u64) -> Vec<Wish> {
+    if at < p.outline.len() && p.outline[at].spot is .Some(spot) { p.go_to_spot(spot) } else { [] }
+}
+
+pub fn Panel.entry_in_sight(p: Panel) -> Option<u64> {
+    if p.pages.is_empty() || p.state is .Reading { return .None }
+    let page = page_at(p, p.area.h / 3.0)
+    let height = (p.area.h / 3.0 - frame_of(p, page.to_u64()).y) / p.factor
+    let found: Option<u64> = .None
+    for i in 0..p.outline.len() {
+        if p.outline[i].spot is .Some(spot) && (spot.page < page.to_u64() || spot.page == page.to_u64() && (spot.top ?? 0.0) <= height) { found = .Some(i) }
+    }
+    found
+}
+
+pub fn Panel.chosen(p: Panel) -> Option<str> { chosen_words(p) }
+
+pub fn Panel.facts(p: Panel, s: focus.core.Snapshot, m: focus.i18n.Messages) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.state is .Shown { out.push(m.format(.UiStatusPdfPage { page: m.number(p.page().to_i64()), count: p.pages.len().to_i64() })) }
+    if s.file_at(p.path) is .Some(file) && s.file(file) is .Some(entry) { out.push(m.bytes(entry.size)) }
+    out
+}
+
+pub fn refusal_words(why: focus.papers.Refusal, m: focus.i18n.Messages) -> str {
+    match why {
+        .NotFound | .Outside | .NotAFile => m.text(.MediaPdfMissing).to_owned()
+        .Protected => m.text(.MediaPdfProtected).to_owned()
+        .UnknownCipher => m.text(.MediaPdfEncryption).to_owned()
+        .Damaged => m.text(.MediaPdfUnreadable).to_owned()
+        .TooLarge { .. } => m.text(.MediaPdfTooLarge).to_owned()
+        .System(error) => m.format(.MediaImageUnreadable(focus.view.system_words(m, error)))
+    }
+}

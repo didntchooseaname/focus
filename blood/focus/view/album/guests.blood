@@ -1,0 +1,154 @@
+namespace focus.view.album
+
+priv struct Host {
+    priv called: focus.page.GuestCalled
+    priv lead: GuestLead = .Unasked
+    priv reads: u32 = 0
+}
+
+@derive(Eq)
+priv enum GuestLead {
+    Unasked
+    Note { note: focus.core.NoteId, path: str, stamp: Stamp }
+    TooLong
+    Outside
+    Canvas
+    File
+    Missing
+}
+
+@derive(Eq)
+priv struct GuestTerms {
+    priv note: str
+    priv vault: u64
+    priv texts: u64
+}
+
+priv struct GuestText {
+    priv note: focus.core.NoteId
+    priv text: Option<str>
+}
+
+pub fn Album.take_text(mut a: Album, note: focus.core.NoteId, text: Result<str, focus.core.VaultError>) -> News {
+    if !is_awaited(a, note) { return .Nothing }
+    a.texts.push(GuestText { note, text: if text is .Ok(words) { .Some(words.clone()) } else { .None } })
+    .Something
+}
+
+priv fn is_awaited(a: Album, note: focus.core.NoteId) -> bool {
+    for stand in a.stands { for host in stand.hosts { if awaits(host, note) { return true } } }
+    false
+}
+
+priv fn awaits(host: Host, note: focus.core.NoteId) -> bool { host.reads > 0 && host.lead is .Note { note: own, .. } && own == note }
+
+priv fn set_guests(mut a: Album, at: u64, mut page: focus.page.Page, place: Place, r: focus.core.Reader, m: focus.i18n.Messages) -> (News, Vec<focus.core.NoteId>) {
+    let asked: Vec<focus.core.NoteId> = []
+    let told = hand_texts(mut a, at, mut page, m)
+    let terms = GuestTerms { note: place.note.clone(), vault: r.version(), texts: m.generation() }
+    let was = std.mem.replace(mut a.stands[at].guest_terms, .Some(terms.clone()))
+    let speaks_another = was is .Some(old) && old.texts != terms.texts
+    let is_other = was != .Some(terms)
+    if is_other && !a.stands[at].hosts.is_empty() {
+        a.stands[at].hosts.retain { host => page.calls_guest(host.called) }
+        let found = r.read { s => [find_guest(s, place.note, host.called) for host in a.stands[at].hosts] }
+        for i in 0..found.len() {
+            if a.stands[at].hosts[i].lead == found[i] && !speaks_another { continue }
+            if lead_guest(mut a.stands[at].hosts[i], found[i], mut page, mut asked, m) == .Something { told = .Something }
+        }
+    }
+    for called in page.guests_wanted(place.note) {
+        let i = a.stands[at].hosts.find_index({ host => host.called == called }) ?? {
+            a.stands[at].hosts.push(Host { called: called.clone() })
+            a.stands[at].hosts.len() - 1
+        }
+        if a.stands[at].hosts[i].reads > 0 { continue }
+        let found = r.read { s => find_guest(s, place.note, called) }
+        if lead_guest(mut a.stands[at].hosts[i], found, mut page, mut asked, m) == .Something { told = .Something }
+    }
+    (told, asked)
+}
+
+priv fn hand_texts(mut a: Album, at: u64, mut page: focus.page.Page, m: focus.i18n.Messages) -> News {
+    if a.texts.is_empty() { return .Nothing }
+    let told: News = .Nothing
+    for one in a.texts {
+        for host in mut a.stands[at].hosts {
+            if !awaits(host, one.note) { continue }
+            host.reads -= 1
+            page.tell_guest(host.called, fact_of_guest(host, one.text, m))
+            told = .Something
+        }
+    }
+    told
+}
+
+priv fn drop_texts(mut a: Album) {
+    if a.texts.is_empty() { return }
+    let left: Vec<GuestText> = []
+    for one in move std.mem.take(mut a.texts) { if is_awaited(a, one.note) { left.push(one) } }
+    a.texts = move left
+}
+
+priv fn rest_guests(mut stand: Stand) {
+    if !stand.hosts.any({ host => host.reads > 0 }) { return }
+    stand.guest_terms = .None
+    for host in mut stand.hosts {
+        if host.reads == 0 { continue }
+        host.reads = 0
+        host.lead = .Unasked
+    }
+}
+
+priv fn lead_guest(mut host: Host, found: GuestLead, mut page: focus.page.Page, mut asked: Vec<focus.core.NoteId>, m: focus.i18n.Messages) -> News {
+    host.lead = found.clone()
+    let why = match found {
+        .Note { note, .. } => {
+            host.reads += 1
+            if !asked.contains(note) { asked.push(note) }
+            return .Nothing
+        }
+        .TooLong => m.text(.ReadingEmbedLarge)
+        .Outside => m.text(.ReadingEmbedOutside)
+        .Canvas => m.text(.ReadingCanvasUnsupported)
+        .File => m.text(.ReadingEmbedFile)
+        .Missing | .Unasked => m.text(.ReadingEmbedMissing)
+    }
+    page.tell_guest(host.called, .Away(why.to_owned()))
+    .Something
+}
+
+priv fn fact_of_guest(host: Host, text: Option<str>, m: focus.i18n.Messages) -> focus.page.GuestTold {
+    let to = focus.core.Destination.from_name(host.called.target)
+    let .Note { path, .. } = host.lead else { return .Away(m.text(.ReadingEmbedMissing).to_owned()) }
+    let .Some(words) = text else { return .Away(m.format(.ReadingEmbedUnreadable(to.target))) }
+    .Here {
+        path: path.clone(), text: words.clone()
+        words: focus.page.GuestWords {
+            in_itself: m.text(.ReadingEmbedCycle).to_owned()
+            too_deep: m.text(.ReadingEmbedDepth).to_owned()
+            no_part: if to.anchor is .Some(anchor) { m.format(.ReadingEmbedAnchorMissing(anchor)) } else { "" }
+            too_much: m.text(.ReadingEmbedMany).to_owned()
+        }
+    }
+}
+
+priv fn find_guest(s: focus.core.Snapshot, page_note: str, called: focus.page.GuestCalled) -> GuestLead {
+    let from = if called.note.is_empty() { page_note } else { called.note }
+    let target = focus.core.Destination.from_name(called.target).target
+    let own = s.note_at(from)
+    if target.is_empty() { return if own is .Some(id) { lead_to(s, id) } else { .Missing } }
+    match if own is .Some(id) { s.resolve(id, target) } else { s.resolve_from_root(target) } {
+        .Note(id) => lead_to(s, id)
+        .File(file) => if focus.core.is_canvas(s.file_path(file)) { .Canvas } else { .File }
+        .External | .Missing => .Missing
+    }
+}
+
+priv fn lead_to(s: focus.core.Snapshot, id: focus.core.NoteId) -> GuestLead {
+    let .Some(note) = s.note(id) else { return .Missing }
+    if note.outside { return .Outside }
+    if focus.core.is_canvas(note.path) { return .Canvas }
+    if note.size > focus.page.HEAVIEST_GUEST { return .TooLong }
+    .Note { note: id, path: note.path, stamp: Stamp { size: note.size, modified: note.modified } }
+}

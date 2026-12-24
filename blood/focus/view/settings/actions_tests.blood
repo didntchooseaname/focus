@@ -1,0 +1,146 @@
+namespace focus.view.settings
+
+priv fn mine() -> focus.ai.Template {
+    focus.ai.Template { id: "mine", label: "Mine", prompt: "Do {{selection}}", scope: .Selection, output: .Chat, model: .None }
+}
+
+priv fn acting(code: str) -> Desk fails { std.sys.IoError } {
+    let d = desk(code, .General)?
+    d.settings.ai.actions = [mine()]
+    d.p.refresh(d.settings, d.vault, d.m)
+    let _ = act(mut d, .Show(.Ai))
+    d
+}
+
+priv const MINE: str = "ai.action.mine"
+priv const SUMMARIZE: str = "ai.action.summarize"
+priv const NEW_ACTION: str = "ai.actions new "
+
+priv fn write_all(mut d: Desk, key: str, text: str) -> Vec<Wish> { act(mut d, .Wrote { at: place(d, key), text: text.clone() }) }
+
+priv fn error_in(d: Desk, key: str) -> str {
+    match d.p.lines[place(d, key)].body {
+        .Field(written) => written.error.clone()
+        .Prose { error, .. } => error.clone()
+        _ => ""
+    }
+}
+
+test "the actions of the reader come first, then those of Focus in the language of the reader" {
+    let d = acting("fr")?
+    let titles = [line.title.clone() for line in d.p.lines if line.setting is .Action(_)]
+    assert titles.len() == focus.ai.builtin_templates().len() + 1 && titles[0] == "Mine" && titles[1] == "Résumer"
+    assert said_in(d, MINE) == ["Sélection, Conversation"] && buttons_in(d, SUMMARIZE).len() == 2 && buttons_in(d, MINE).len() == 3
+    seek(mut d, "mermaid")
+    assert keys(d) == ["ai.action.mermaid"]
+}
+
+test "an action of Focus that is changed says so, and is given back as it was" {
+    let d = acting("en")?
+    assert act(mut d, .Flip(place(d, SUMMARIZE))) == [.Save(.Settings)]
+    let line = d.p.lines[place(d, SUMMARIZE)].clone()
+    assert line.is_changed && line.body is .Toggled { is_on: false, .. } && said_in(d, SUMMARIZE) == ["Selection, Chat, built in, modified"]
+    assert d.settings.ai.actions.len() == 2 && d.settings.ai.actions[1].label == "ai-action-summarize-label"
+    let _ = act(mut d, .Reset(place(d, SUMMARIZE)))
+    assert d.settings.ai.actions == [mine()] && !d.p.lines[place(d, SUMMARIZE)].is_changed
+    let _ = act(mut d, .Undo)
+    assert d.settings.ai.actions.len() == 2 && !can_undo(d.p)
+    let _ = act(mut d, .Flip(place(d, SUMMARIZE)))
+    assert d.settings.ai.actions == [mine()]
+    let _ = act(mut d, .Flip(place(d, SUMMARIZE)))
+    let _ = act(mut d, .ResetPage)
+    assert d.settings.ai.actions == [mine()]
+}
+
+test "an action is made in a form, which says what is missing" {
+    let d = acting("en")?
+    assert focused(tap(mut d, ACTIONS, "Add an action")) == slot_key(NEW_ACTION, .Name)
+    assert focused(tap(mut d, "$NEW_ACTION end", "Save")) == slot_key(NEW_ACTION, .Name)
+    assert error_in(d, slot_key(NEW_ACTION, .Name)) == "The name is empty."
+    let _ = type_in(mut d, slot_key(NEW_ACTION, .Name), "Résumé en 3 points !")
+    assert error_in(d, slot_key(NEW_ACTION, .Name)) == "" && error_in(d, slot_key(NEW_ACTION, .Prompt)) == "The prompt is empty."
+    assert write_all(mut d, slot_key(NEW_ACTION, .Prompt), "Three points of {{note}} and {{clipboard}}").is_empty()
+    assert error_in(d, slot_key(NEW_ACTION, .Prompt)) == ""
+    assert said_in(d, "$NEW_ACTION variables") == ["Not a variable: {{clipboard}}. The model reads it as it is written."]
+    let _ = act(mut d, .Choose { at: place(d, slot_key(NEW_ACTION, .Scope)), choice: 1 })
+    let _ = act(mut d, .Choose { at: place(d, slot_key(NEW_ACTION, .Output)), choice: 3 })
+    let _ = act(mut d, .Flip(place(d, slot_key(NEW_ACTION, .OpsOnly))))
+    let _ = type_in(mut d, slot_key(NEW_ACTION, .Model), " large ")
+    assert d.settings.ai.actions == [mine()]
+    let wishes = tap(mut d, "$NEW_ACTION end", "Save")
+    let made = focus.ai.Template { id: "resume-en-3-points", label: "Résumé en 3 points !", prompt: "Three points of {{note}} and {{clipboard}}", scope: .Note, output: .Note, model: .Some("large"), ops_only: true }
+    assert wishes.contains(.Save(.Settings)) && focused(wishes) == "ai.action.resume-en-3-points" && d.settings.ai.actions == [mine(), made]
+    assert said_in(d, "ai.action.resume-en-3-points").len() == 2 && place(d, slot_key(NEW_ACTION, .Name)) == 9999
+    let _ = act(mut d, .Undo)
+    assert d.settings.ai.actions == [mine()]
+}
+
+test "a changed action keeps its place, its switch, and what Focus says by itself" {
+    let d = acting("fr")?
+    d.settings.ai.actions = [focus.ai.Template { id: "first", ..mine() }, mine()]
+    d.p.refresh(d.settings, d.vault, d.m)
+    let _ = tap(mut d, "ai.action.first", "Modifier")
+    let _ = type_in(mut d, slot_key("ai.action.first", .Name), "Autre")
+    let _ = act(mut d, .Flip(place(d, "ai.action.first")))
+    let _ = tap(mut d, "ai.action.first end", "Enregistrer")
+    let ids = [one.id.clone() for one in d.settings.ai.actions]
+    assert ids == ["first", "mine"] && d.settings.ai.actions[0].label == "Autre" && !d.settings.ai.actions[0].enabled
+    let _ = tap(mut d, SUMMARIZE, "Modifier")
+    assert written(d, slot_key(SUMMARIZE, .Name)).0 == "Résumer"
+    let _ = write_all(mut d, slot_key(SUMMARIZE, .Prompt), "En une phrase :")
+    let _ = tap(mut d, "$SUMMARIZE end", "Enregistrer")
+    let kept = d.settings.ai.actions[2]
+    assert kept.label == "ai-action-summarize-label" && kept.description == "ai-action-summarize-desc" && kept.prompt == "En une phrase :" && kept.builtin
+    let _ = tap(mut d, MINE, "Modifier")
+    assert !tap(mut d, "$MINE end", "Enregistrer").contains(.Save(.Settings))
+}
+
+test "a copy has a name of its own and is ready to be changed, and a deletion can be taken back" {
+    let d = acting("en")?
+    let wishes = tap(mut d, MINE, "Duplicate")
+    assert wishes.contains(.Attend(.Control { list: list_of(d.p), key: "ai.action.mine-copy", part: .Act(0) }))
+    let _ = tap(mut d, MINE, "Duplicate")
+    let _ = tap(mut d, SUMMARIZE, "Duplicate")
+    let names = [(one.id.clone(), one.label.clone()) for one in d.settings.ai.actions]
+    assert names == [("mine", "Mine"), ("mine-copy", "Mine (copy)"), ("mine-copy-2", "Mine (copy)"), ("summarize-copy", "Summarize (copy)")]
+    assert !d.settings.ai.actions[3].builtin
+    let _ = tap(mut d, MINE, "Edit")
+    assert focused(tap(mut d, MINE, "Delete")) == ACTIONS && place(d, MINE) == 9999 && place(d, slot_key("$ACTIONS new mine", .Name)) == 9999
+    let _ = act(mut d, .Undo)
+    assert d.settings.ai.actions.len() == 4 && d.settings.ai.actions[0] == mine()
+}
+
+test "a server and an action of the same name have each their form" {
+    let d = acting("en")?
+    d.settings.ai.servers = [focus.ai.McpServer.Config { name: "mine", command: "mine" }]
+    d.p.refresh(d.settings, d.vault, d.m)
+    let _ = tap(mut d, MINE, "Edit")
+    assert focused(tap(mut d, "ai.server.mine", "Edit")) == slot_key("ai.server.mine", .Name)
+    let _ = type_in(mut d, slot_key("ai.server.mine", .Command), "other")
+    let _ = tap(mut d, "ai.server.mine end", "Save")
+    assert d.settings.ai.servers[0].command == "other" && d.settings.ai.actions == [mine()] && written(d, slot_key(MINE, .Name)).0 == "Mine"
+}
+
+test "actions come from a file and go to one, and what was left out is named" {
+    let d = acting("en")?
+    assert tap(mut d, ACTIONS_FILE, "Import JSON…") == [.Do(.ImportActions)] && tap(mut d, ACTIONS_FILE, "Export JSON…") == [.Do(.ExportActions)]
+    let text = r#"[{"id": "mine", "label": "Better", "prompt": "p", "scope": "note", "output": "chat", "model": null, "builtin": true}, {"id": "refine", "label": "ai-action-refine-label", "prompt": "q", "scope": "note", "output": "chat", "model": null}, {"id": "b", "label": "Broken"}]"#
+    assert hear(mut d, .Actions(text)) == [.Save(.Settings)]
+    assert said_in(d, ACTIONS_FILE) == ["Actions imported: 2 added or replaced, 1 ignored.", "Not applied: Broken."]
+    assert d.settings.ai.actions.len() == 2 && d.settings.ai.actions[0].label == "Better" && !d.settings.ai.actions[0].builtin && d.settings.ai.actions[1].builtin
+    let _ = act(mut d, .Undo)
+    assert d.settings.ai.actions == [mine()] && said_in(d, ACTIONS_FILE).is_empty()
+    assert hear(mut d, .Actions("[]")).is_empty() && said_in(d, ACTIONS_FILE) == ["This file holds no valid action."] && !can_undo(d.p)
+    let _ = hear(mut d, .Did { task: .ExportActions, outcome: .Wrote { path: "/home/me/focus-actions.json", cut: ["ai-action-refine-label"] } })
+    assert said_in(d, ACTIONS_FILE) == ["Actions written to /home/me/focus-actions.json.", "A secret was left out of: Refine."]
+    d.settings.ai.actions.clear()
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert buttons_in(d, ACTIONS_FILE).contains("(Export JSON…)")
+}
+
+test "every variable of the help is one, and the others are told once" {
+    let vars = focus.ai.Vars { selection: "x", note: "x", title: "x", path: "x", tags: ["x"], date: "x", language: "x" }
+    for name in VARIABLES { assert focus.ai.Template { prompt: "{{$name}}", ..mine() }.render(vars).starts_with("x") }
+    assert unknown_variables("{{ note }} {{langue}} {{a}} {{a}} {{}} {{open") == ["{{a}}", "{{}}"]
+    for own in focus.ai.builtin_templates() { assert unknown_variables(own.prompt).is_empty() }
+}

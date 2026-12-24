@@ -1,0 +1,565 @@
+namespace focus.view.settings
+
+pub struct Panel {
+    pub facts: Facts = Facts {}
+    priv known: Known = Known {}
+    priv typed: focus.kit.SecretField
+    priv typed_for: Option<focus.ai.Secret> = .None
+    priv rows: Rows
+    priv lines: Vec<Line> = []
+    priv boxes: Vec<WritingBox> = []
+    priv page: focus.settings.Page = .General
+    priv filter: ui.TextField = ui.TextField {}
+    priv shown: Vec<u64> = []
+    priv open: Option<Choosing> = .None
+    priv undone: Vec<Undone> = []
+    priv undone_keys: Option<focus.settings.Shortcuts> = .None
+    priv undone_actions: Option<Vec<focus.ai.Template>> = .None
+    priv undone_all: Option<Before> = .None
+}
+
+priv struct Before { priv settings: focus.settings.Settings, priv vault: Option<focus.settings.VaultSettings> }
+
+@derive(Eq, Show)
+priv struct Undone { priv setting: Setting, priv value: focus.settings.Value }
+
+@derive(Copy)
+priv struct Choosing { priv at: u64, priv menu: focus.kit.Menu }
+
+pub enum Msg {
+    Close
+    Back
+    Find
+    Filter(ui.FieldChange)
+    Seek(str)
+    Show(focus.settings.Page)
+    Turn(focus.kit.Step)
+    Step { from: Option<u64>, way: focus.kit.Step }
+    Flip(u64)
+    Choose { at: u64, choice: u64 }
+    Open { at: u64, from: ui.Rect }
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+    Write { at: u64, change: ui.FieldChange }
+    WriteLine { at: u64, line: u64, input: focus.kit.LineInput }
+    Touch { at: u64, event: ui.InputEvent }
+    Pull { at: u64, pull: focus.kit.Pull }
+    Wrote { at: u64, text: str }
+    Settle(u64)
+    Submit(u64)
+    Restore(u64)
+    Reset(u64)
+    ResetPage
+    Undo
+    Listen(u64)
+    Lend { at: u64, is_open: bool }
+    Hear { at: u64, stroke: focus.kit.Stroke, twin: Option<focus.kit.Stroke> = .None }
+    Press { at: u64, act: u64 }
+    Enter { at: u64, rank: u64 }
+    ToVault { at: u64, rank: u64, way: focus.kit.Step }
+}
+
+@derive(Eq)
+pub enum Wish {
+    Close
+    Attend(Spot)
+    Save(Kept)
+    Keep(focus.clerk.Typed)
+    Forget(focus.ai.Secret)
+    Move { from: focus.ai.Secret, to: focus.ai.Secret }
+    Look(focus.ai.Secret)
+    Do(focus.clerk.Task)
+    CheckServer(focus.ai.McpServer.Config)
+    Meaning(MeaningDeed)
+    OpenVault(str)
+    Browse(str)
+    Copy(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kept { Settings, Vault }
+
+@derive(Eq, Show)
+pub enum Spot {
+    Filter
+    Page(focus.settings.Page)
+    Control { list: str, key: str, part: Part }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Press
+    Word(u64)
+    Field
+    Line(u64)
+    Text
+    Act(u64)
+    Vault(u64)
+}
+
+pub fn Panel.new() -> Panel { Panel { rows: every_row(), typed: focus.kit.SecretField.new() } }
+
+pub fn Panel.show(mut p: Panel, page: focus.settings.Page, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    p.page = page
+    p.filter.set("")
+    p.lines.clear()
+    p.boxes.clear()
+    forget_undone(mut p)
+    p.open = .None
+    p.known.outcomes.clear()
+    p.known.copied = ""
+    p.refresh(settings, vault, m)
+    let wishes: Vec<Wish> = [.Attend(.Page(page))]
+    look(mut p, mut wishes)
+    wishes
+}
+
+pub fn Panel.refresh(mut p: Panel, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) {
+    leave_vault(mut p)
+    let lines = lines_of(p.rows, p.facts, p.known, settings, vault, m)
+    keep_typed(mut lines, p.lines)
+    p.lines = move lines
+    p.sift()
+}
+
+priv fn leave_vault(mut p: Panel) {
+    if p.known.root == p.facts.root { return }
+    if std.mem.replace(mut p.known.root, p.facts.root.clone()) is .None { return }
+    p.known.outcomes.retain { told => !is_of_vault(told.task) }
+    p.known.reached = .None
+    p.facts.repository = .None
+    p.facts.mcp_command = .None
+    p.facts.agents = .None
+    forget_undone(mut p)
+}
+
+priv fn Panel.sift(mut p: Panel) {
+    let words = p.sought()
+    p.shown.clear()
+    if words.is_empty() {
+        for at in 0..p.lines.len() { if p.lines[at].page == p.page { p.shown.push(at) } }
+        follow_texts(mut p)
+        return
+    }
+    for page in std.Variants.values<focus.settings.Page>() {
+        for at in 0..p.lines.len() {
+            let line: view Line = p.lines[at]
+            if line.page == page && words.all({ word => line.words.contains(word) }) { p.shown.push(at) }
+        }
+    }
+    follow_texts(mut p)
+}
+
+priv fn Panel.sought(p: Panel) -> Vec<str> {
+    [word.to_owned() for word in focus.text.FoldMode {}.str(p.filter.value).split_views(" ") if !word.is_empty()]
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let was_asked = p.known.asked is .Some(_)
+    if was_asked && !(msg is .Press { .. }) {
+        p.known.asked = .None
+        p.refresh(settings, vault, m)
+        if msg is .Back { return [] }
+    }
+    if p.known.listening.clone() is .Some(on) && !is_for_keys(p, msg) {
+        p.known.listening = .None
+        p.refresh(settings, vault, m)
+        if msg is .Back {
+            let wishes: Vec<Wish> = []
+            attend(p, on.command, mut wishes)
+            return wishes
+        }
+    }
+    let wishes: Vec<Wish> = []
+    if msg is .Close | .Show(_) { let _ = keep_secret(mut p, mut wishes, settings, vault, m) }
+    wishes.append_move(p.answer(move msg, mut settings, mut vault, m))
+    look(mut p, mut wishes)
+    wishes
+}
+
+priv fn Panel.answer(mut p: Panel, move msg: Msg, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Close => return [.Close]
+        .Find => return [.Attend(.Filter)]
+        .Back => return step_back(mut p)
+        .Filter(change) => {
+            let _ = p.filter.apply_change(change)
+            p.sift()
+        }
+        .Seek(text) => {
+            p.filter.set(text)
+            p.sift()
+            return [.Attend(.Filter)]
+        }
+        .Show(page) => return p.go_to(page)
+        .Turn(way) => return turn_page(mut p, way)
+        .Step { from, way } => return [.Attend(p.next(from, way))]
+        .Flip(at) => return flip(mut p, at, mut settings, mut vault, m)
+        .Choose { at, choice } => return p.choose(at, choice, mut settings, mut vault, m)
+        .Open { at, from } => p.open_menu(at, from)
+        .Steer(to) => if p.open is .Some(open) {
+            let moved = open
+            moved.menu.move_by(items_of(p, open.at), move to)
+            p.open = .Some(moved)
+        }
+        .Pick(choice) => if std.mem.take(mut p.open) is .Some(open) { return p.choose(open.at, choice, mut settings, mut vault, m) }
+        .CloseMenu => if std.mem.take(mut p.open) is .Some(open) { return [.Attend(spot_of(p, open.at))] }
+        .Write { at, change } => return p.write(at, change, mut settings, mut vault, m)
+        .WriteLine { at, line, input } => return p.write_line(at, line, move input, mut settings, mut vault, m)
+        .Touch { at, event } => if box_of(p, at) is .Some(i) { p.boxes[i].waits.push(move event) }
+        .Pull { at, pull } => if box_of(p, at) is .Some(i) { pull_box(mut p.boxes[i], pull) }
+        .Wrote { at, text } => return p.write_text(at, text, mut settings, mut vault, m)
+        .Settle(at) => return p.finish(at, mut settings, mut vault, m)
+        .Submit(at) => if draft_at(p, at) is .Some(of) { return save_draft(mut p, of, mut settings, vault, m) }
+        .Restore(at) => p.restore(at)
+        .Reset(at) => return reset_line(mut p, at, mut settings, mut vault, m)
+        .ResetPage => return reset_page(mut p, mut settings, mut vault, m)
+        .Undo => return p.undo(mut settings, mut vault, m)
+        .ToVault { at, rank, way } => return step_vault(p, at, rank, way)
+        .Press { at, act } => return press(mut p, at, act, mut settings, vault, m)
+        .Listen(at) => {
+            let wishes = listen(mut p, at)
+            p.refresh(settings, vault, m)
+            return wishes
+        }
+        .Lend { is_open, .. } => if p.known.listening.clone() is .Some(on) {
+            p.known.listening = .Some(Listening { is_open, ..on })
+            p.refresh(settings, vault, m)
+        }
+        .Hear { at, stroke, twin } => {
+            let wishes = hear_keys(mut p, at, stroke, twin, mut settings)
+            p.refresh(settings, vault, m)
+            return wishes
+        }
+        .Enter { at, rank } => if at < p.lines.len() && p.lines[at].body is .Vaults(all) && rank < all.len() { return [.OpenVault(all[rank].path.clone())] }
+    }
+    []
+}
+
+priv fn step_back(mut p: Panel) -> Vec<Wish> {
+    if p.filter.value == "" { return [.Close] }
+    p.filter.set("")
+    p.sift()
+    [.Attend(.Filter)]
+}
+
+priv fn turn_page(mut p: Panel, way: focus.kit.Step) -> Vec<Wish> {
+    let pages = std.Variants.values<focus.settings.Page>()
+    let here = pages.find_index { page => page == p.page } ?? 0
+    let to = if way == .Forward { std.num.min(here + 1, pages.len() - 1) } else if here > 0 { here - 1 } else { 0 }
+    p.go_to(pages[to])
+}
+
+priv fn reset_line(mut p: Panel, at: u64, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let key = p.lines[at].key.clone()
+    let wishes = p.reset([at], mut settings, mut vault, m)
+    attend(p, key, mut wishes)
+    wishes
+}
+
+priv fn reset_page(mut p: Panel, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let changed = [at for at in p.shown if p.lines[at].is_changed]
+    let wishes = p.reset(changed, mut settings, mut vault, m)
+    wishes.push(.Attend(.Page(p.page)))
+    wishes
+}
+
+priv fn step_vault(p: Panel, at: u64, rank: u64, way: focus.kit.Step) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let .Vaults(all) = p.lines[at].body else { return [] }
+    let uses: Vec<focus.kit.Use> = [one.access for one in all]
+    let to = focus.kit.step_target(rank, uses, way)
+    [.Attend(if to == rank { p.next(.Some(at), way) } else { .Control { list: list_of(p), key: p.lines[at].key.clone(), part: .Vault(to) } })]
+}
+
+priv fn flip(mut p: Panel, at: u64, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    if p.lines[at].setting is .Server(i) { return flip_server(mut p, i, mut settings, vault, m) }
+    if p.lines[at].setting is .Action(i) { return flip_action(mut p, i, mut settings, vault, m) }
+    if p.lines[at].body is .Switch(on) { p.put(at, .Toggle(!on), mut settings, mut vault, m) } else { [] }
+}
+
+priv fn forget_undone(mut p: Panel) {
+    p.undone.clear()
+    p.undone_keys = .None
+    p.undone_actions = .None
+    p.undone_all = .None
+}
+
+priv fn can_undo(p: Panel) -> bool { !p.undone.is_empty() || p.undone_keys is .Some(_) || p.undone_actions is .Some(_) || p.undone_all is .Some(_) }
+
+priv fn file_of(setting: Setting) -> Kept { if setting is .Vault(_) { .Vault } else { .Settings } }
+
+priv fn Panel.go_to(mut p: Panel, page: focus.settings.Page) -> Vec<Wish> {
+    p.page = page
+    p.filter.set("")
+    forget_undone(mut p)
+    p.sift()
+    [.Attend(.Page(page))]
+}
+
+priv fn Panel.next(p: Panel, from: Option<u64>, way: focus.kit.Step) -> Spot {
+    let uses = [use_of(p.lines[at]) for at in p.shown]
+    let to = if from is .Some(line) {
+        let here = p.shown.find_index { at => at == line } ?? 0
+        let to = focus.kit.step_target(here, uses, way)
+        if to == here && way == .Back { return .Filter }
+        to
+    } else { uses.find_index { access => access == .Enabled } ?? return .Filter }
+    spot_of(p, p.shown[to])
+}
+
+priv fn spot_of(p: Panel, at: u64) -> Spot {
+    if at >= p.lines.len() { return .Filter }
+    let part: Part = match p.lines[at].body {
+        .Switch(_) => .Press
+        .Choice { words, chosen } => if side_by_side(words) { .Word(chosen) } else { .Press }
+        .Field(_) => .Field
+        .Lines { .. } => .Line(0)
+        .Prose { .. } => .Text
+        .Secret { .. } => .Field
+        .Models { .. } => .Press
+        .Toggled { .. } => .Press
+        .Told { acts, .. } => .Act(acts.find_index({ act => act.access == .Enabled }) ?? 0)
+        .Vaults(all) => .Vault(all.find_index({ one => one.access == .Enabled }) ?? 0)
+        .Keys { .. } | .Fixed(_) => .Press
+    }
+    .Control { list: list_of(p), key: p.lines[at].key.clone(), part }
+}
+
+priv fn Panel.put(mut p: Panel, at: u64, value: focus.settings.Value, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let setting = p.lines[at].setting
+    if setting is .Draft { of, slot } {
+        put_draft(mut p.known, of, slot, value)
+        p.refresh(settings, vault, m)
+        return []
+    }
+    let service = settings.search.semantic_service
+    if (try change(p.rows, setting, value, mut settings, mut vault)) is .Err(_) { return [] }
+    settings.search.follow_service(service)
+    forget_undone(mut p)
+    p.refresh(settings, vault, m)
+    [.Save(file_of(setting))]
+}
+
+priv fn Panel.choose(mut p: Panel, at: u64, choice: u64, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let key = p.lines[at].key.clone()
+    let wishes = if p.lines[at].body is .Models { names, .. } {
+        if choice >= names.len() { return [] }
+        p.put(p.lines.find_index({ line => line.key == "model" }) ?? return [], .Text(names[choice].clone()), mut settings, mut vault, m)
+    } else { p.put(at, .Choice(choice), mut settings, mut vault, m) }
+    attend(p, key, mut wishes)
+    wishes
+}
+
+priv fn attend(p: Panel, key: str, mut wishes: Vec<Wish>) {
+    if p.lines.find_index({ line => line.key == key }) is .Some(at) { wishes.push(.Attend(spot_of(p, at))) }
+}
+
+priv fn Panel.open_menu(mut p: Panel, at: u64, from: ui.Rect) {
+    if at >= p.lines.len() { return }
+    if p.lines[at].body is .Choice { chosen, .. } { p.open = .Some(Choosing { at, menu: focus.kit.Menu { from, cursor: .Some(chosen) } }) }
+    if p.lines[at].body is .Models { chosen, .. } { p.open = .Some(Choosing { at, menu: focus.kit.Menu { from, cursor: .Some(chosen ?? 0) } }) }
+}
+
+priv fn items_of(p: Panel, at: u64) -> Vec<focus.kit.MenuItem> {
+    if at < p.lines.len() && p.lines[at].body is .Choice { words, chosen } {
+        return [.Row(focus.kit.MenuRow { label: words[i].clone(), kind: .Choice(if i == chosen { .On } else { .Off }) }) for i in 0..words.len()]
+    }
+    if at < p.lines.len() && p.lines[at].body is .Models { names, chosen, .. } {
+        return [.Row(focus.kit.MenuRow { label: names[i].clone(), kind: .Choice(if chosen == .Some(i) { .On } else { .Off }) }) for i in 0..names.len()]
+    }
+    []
+}
+
+priv fn Panel.write(mut p: Panel, at: u64, change: ui.FieldChange, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    if p.lines[at].body is .Secret { secret, .. } {
+        if p.typed_for != .Some(secret.clone()) { p.typed.clear() }
+        p.typed_for = .Some(secret.clone())
+        p.typed.apply(change)
+        let copy = p.typed.clone()
+        let typed = copy.take()
+        let unfit: Option<focus.ai.Secret> = if typed.expose() == "" || secret.fits(typed.expose().to_owned()) { .None } else { .Some(secret.clone()) }
+        if unfit != p.known.unfit {
+            p.known.unfit = unfit
+            p.refresh(settings, vault, m)
+        }
+        return []
+    }
+    let .Field(written) = p.lines[at].body.clone() else { return [] }
+    let before = written.field.value.clone()
+    let _ = written.field.apply_change(change)
+    let is_same = written.field.value == before
+    p.lines[at].body = .Field(move written)
+    if is_same { [] } else { p.read_field(at, .Typing, mut settings, mut vault, m) }
+}
+
+@derive(Copy, Eq)
+priv enum Moment { Typing, Done }
+
+priv fn Panel.read_field(mut p: Panel, at: u64, moment: Moment, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Field(written) = p.lines[at].body.clone() else { return [] }
+    let setting = p.lines[at].setting
+    let value = read_as(written.kind, written.field.value)
+    if setting is .Draft { of, slot } {
+        put_draft(mut p.known, of, slot, value)
+        written.kept = written_as(m, drafted(p.known, of, slot))
+        if moment == .Done || (slot == .Variables && written.field.value.contains("=")) { written.field = field_of(written.kept) }
+        p.lines[at].body = .Field(move written)
+        p.refresh(settings, vault, m)
+        return []
+    }
+    if (try change(p.rows, setting, value, mut settings, mut vault)) is .Err(why) {
+        if moment == .Done || written.error != "" { written.error = why.text(m) ?? "" }
+        p.lines[at].body = .Field(move written)
+        return []
+    }
+    let had = written.kept.clone()
+    written.error = ""
+    written.kept = written_as(m, value_of(p.rows, setting, settings, vault))
+    let changed = written.kept != had
+    if moment == .Done && written.field.value != written.kept { written.field.set(written.kept) }
+    p.lines[at].body = .Field(move written)
+    if !changed { return [] }
+    forget_undone(mut p)
+    p.refresh(settings, vault, m)
+    [.Save(file_of(setting))]
+}
+
+priv fn Panel.finish(mut p: Panel, at: u64, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    if p.lines[at].body is .Secret { .. } {
+        let wishes: Vec<Wish> = []
+        let _ = keep_secret(mut p, mut wishes, settings, vault, m)
+        return wishes
+    }
+    if p.lines[at].body is .Field(written) && written.field.value == written.kept { return [] }
+    p.read_field(at, .Done, mut settings, mut vault, m)
+}
+
+priv fn Panel.write_line(mut p: Panel, at: u64, line: u64, move input: focus.kit.LineInput, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let wishes: Vec<Wish> = []
+    let way: Option<focus.kit.Step> = match input {
+        .Above(_) => .Some(.Back)
+        .Below(_) => .Some(.Forward)
+        _ => .None
+    }
+    let .Lines { lines, kept, .. } = p.lines[at].body.clone() else { return [] }
+    let goes_to = lines.apply(line, move input)
+    let text = lines.text()
+    let setting = p.lines[at].setting
+    if goes_to is .Some(to) { wishes.push(.Attend(.Control { list: list_of(p), key: p.lines[at].key.clone(), part: .Line(to) })) }
+    if goes_to is .None && way is .Some(step) { return [.Attend(p.next(.Some(at), step))] }
+    if text == kept {
+        p.lines[at].body = .Lines { lines, kept, error: "" }
+        return wishes
+    }
+    if (try change(p.rows, setting, .Text(text), mut settings, mut vault)) is .Err(why) {
+        p.lines[at].body = .Lines { lines, kept, error: why.text(m) ?? "" }
+        return wishes
+    }
+    p.lines[at].body = .Lines { lines, kept: written_as(m, value_of(p.rows, setting, settings, vault)), error: "" }
+    forget_undone(mut p)
+    p.refresh(settings, vault, m)
+    wishes.push(.Save(file_of(setting)))
+    wishes
+}
+
+priv fn Panel.write_text(mut p: Panel, at: u64, text: str, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if at >= p.lines.len() { return [] }
+    let .Prose { kept, .. } = p.lines[at].body.clone() else { return [] }
+    let setting = p.lines[at].setting
+    if setting is .Draft { of, slot } {
+        put_draft(mut p.known, of, slot, .Text(text.clone()))
+        p.lines[at].body = .Prose { text: text.clone(), kept: text.clone(), error: "" }
+        p.refresh(settings, vault, m)
+        return []
+    }
+    if text != kept && (try change(p.rows, setting, .Text(text.clone()), mut settings, mut vault)) is .Err(why) {
+        p.lines[at].body = .Prose { text: text.clone(), kept, error: why.text(m) ?? "" }
+        return []
+    }
+    let now = written_as(m, value_of(p.rows, setting, settings, vault))
+    p.lines[at].body = .Prose { text: text.clone(), kept: now.clone(), error: "" }
+    if now == kept { return [] }
+    forget_undone(mut p)
+    p.refresh(settings, vault, m)
+    [.Save(file_of(setting))]
+}
+
+priv fn Panel.restore(mut p: Panel, at: u64) {
+    if at >= p.lines.len() { return }
+    let kept = kept_in(p.lines[at].body)
+    match p.lines[at].body.clone() {
+        .Field(written) => p.lines[at].body = .Field(Written { field: field_of(kept), error: "", ..written })
+        .Lines { .. } => p.lines[at].body = .Lines { lines: focus.kit.Lines.of(kept), kept, error: "" }
+        .Prose { .. } => {
+            p.lines[at].body = .Prose { text: kept.clone(), kept, error: "" }
+            follow_texts(mut p)
+        }
+        .Secret { .. } => p.typed.clear()
+        _ => ()
+    }
+}
+
+priv fn Panel.reset(mut p: Panel, at: [u64], mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    forget_undone(mut p)
+    if at.any({ i => p.lines[i].setting is .Keys(_) }) { p.undone_keys = .Some(settings.shortcuts.clone()) }
+    let actions = listed_actions(settings)
+    if at.any({ i => p.lines[i].setting is .Action(_) }) { p.undone_actions = .Some(settings.ai.actions.clone()) }
+    p.undone = [Undone { setting: p.lines[i].setting, value: value_in(p.lines[i].body) } for i in at if !(p.lines[i].setting is .Keys(_) | .Action(_))]
+    let wishes: Vec<Wish> = []
+    for k in 0..at.len() {
+        let setting = p.lines[at[at.len() - 1 - k]].setting
+        if setting is .Keys(i) { give(mut settings.shortcuts, p.facts.commands[i], p.facts.commands[i].keys) }
+        if setting is .Action(i) { settings.ai.actions = without_action(settings.ai.actions, actions[i].id) }
+        reset(p.rows, setting, mut settings, mut vault)
+        save(mut wishes, file_of(setting))
+    }
+    p.lines.clear()
+    p.refresh(settings, vault, m)
+    wishes
+}
+
+priv fn Panel.undo(mut p: Panel, mut settings: focus.settings.Settings, mut vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for last in std.mem.take(mut p.undone) {
+        if (try change(p.rows, last.setting, last.value, mut settings, mut vault)) is .Ok(_) { save(mut wishes, file_of(last.setting)) }
+    }
+    if std.mem.take(mut p.undone_keys) is .Some(had) {
+        settings.shortcuts = had
+        save(mut wishes, .Settings)
+    }
+    if std.mem.take(mut p.undone_actions) is .Some(had) {
+        settings.ai.actions = had
+        p.known.outcomes.retain { told => told.task != .ImportActions }
+        save(mut wishes, .Settings)
+    }
+    if std.mem.take(mut p.undone_all) is .Some(had) {
+        settings = focus.settings.Settings { vaults: settings.vaults.clone(), ..had.settings }
+        if std.mem.take(mut vault) is .Some(now) {
+            vault = .Some(if had.vault is .Some(of) { focus.settings.VaultSettings { sync: of.sync, ..now } } else { now })
+        }
+        p.known.outcomes.retain { told => told.task != .ImportSettings }
+        p.known.checks.clear()
+        save(mut wishes, .Settings)
+        if vault is .Some(_) { save(mut wishes, .Vault) }
+    }
+    p.lines.clear()
+    p.refresh(settings, vault, m)
+    wishes
+}
+
+priv fn save(mut wishes: Vec<Wish>, file: Kept) {
+    let wish = Wish.Save(file)
+    if !wishes.contains(wish) { wishes.push(wish) }
+}
+
+priv fn list_of(p: Panel) -> str { if p.filter.value.trim() == "" { "${p.page}" } else { "found ${p.filter.value}" } }
+
+priv fn has_found(p: Panel, page: focus.settings.Page) -> bool { p.shown.any { at => p.lines[at].page == page } }

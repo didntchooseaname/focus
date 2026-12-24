@@ -1,0 +1,125 @@
+namespace focus.view.settings
+
+priv fn pressed(keys: str) -> focus.kit.Stroke { focus.kit.Stroke.read(keys) ?? focus.kit.Stroke { key: .Escape, mods: ui.Mods {} } }
+
+priv fn some_commands() -> Vec<Command> {
+    [
+        Command { name: .UiCmdOpenNote, keys: [pressed("ctrl-k"), pressed("ctrl-p")] }
+        Command { name: .UiCmdFind, keys: [pressed("ctrl-f")] }
+        Command { name: .UiCmdSave, keys: [pressed("ctrl-s")] }
+        Command { name: .UiCmdPinTab }
+        Command { name: .UiFixedUndo, keys: [pressed("ctrl-z")], hold: .Fixed }
+        Command { name: .UiCmdBullets, keys: [pressed("ctrl-d")], hold: .Local }
+    ]
+}
+
+priv fn keyed(code: str) -> Desk fails { std.sys.IoError } {
+    let d = desk(code, .Shortcuts)?
+    d.p.facts.commands = some_commands()
+    d.p.refresh(d.settings, d.vault, d.m)
+    d
+}
+
+priv fn ask_for(mut d: Desk, name: str, keys: str) -> Vec<Wish> {
+    let _ = act(mut d, .Listen(place(d, name)))
+    act(mut d, .Hear { at: place(d, name), stroke: pressed(keys) })
+}
+
+priv fn keys_of(d: Desk, name: str) -> Vec<str> {
+    match d.p.lines[place(d, name)].body {
+        .Keys { keys, .. } => keys.clone()
+        .Fixed(keys) => keys.clone()
+        _ => []
+    }
+}
+
+priv fn said_of_keys(d: Desk, name: str) -> Vec<str> { if d.p.lines[place(d, name)].body is .Keys { said, .. } { [one.text.clone() for one in said] } else { [] } }
+
+priv fn press_what(mut d: Desk, name: str, does: Does) -> Vec<Wish> {
+    let at = place(d, name)
+    act(mut d, .Press { at, act: acts_in(d.p.lines[at].body).find_index({ one => one.does == does }) ?? 99 })
+}
+
+test "the keys that are pressed become those of the command, and are kept by their names" {
+    let d = keyed("en")?
+    assert keys_of(d, "ui-cmd-open-note") == ["Ctrl K", "Ctrl P"] && keys_of(d, "ui-cmd-pin-tab").is_empty()
+    let wishes = ask_for(mut d, "ui-cmd-open-note", "ctrl-shift-o")
+    assert wishes.contains(.Save(.Settings)) && keys_of(d, "ui-cmd-open-note") == ["Ctrl Shift O"]
+    assert d.settings.shortcuts.overrides == [focus.settings.Shortcut { command: "ui-cmd-open-note", keys: ["ctrl-shift-o"] }]
+    assert d.p.facts.commands[0].strokes(d.settings.shortcuts) == [pressed("ctrl-shift-o")]
+    assert ask_for(mut d, "ui-cmd-pin-tab", "ctrl-p").contains(.Save(.Settings))
+    assert ask_for(mut d, "ui-cmd-save", "f5").contains(.Save(.Settings))
+}
+
+test "a command that gets its own keys back is as if it never changed" {
+    let d = keyed("en")?
+    let _ = ask_for(mut d, "ui-cmd-find", "ctrl-g")
+    assert d.p.lines[place(d, "ui-cmd-find")].is_changed
+    let _ = ask_for(mut d, "ui-cmd-find", "ctrl-f")
+    assert d.settings.shortcuts.overrides.is_empty() && !d.p.lines[place(d, "ui-cmd-find")].is_changed
+}
+
+test "a key that writes and a key that is taken are refused, and the next one is listened to" {
+    let d = keyed("en")?
+    let _ = ask_for(mut d, "ui-cmd-pin-tab", "p")
+    assert said_of_keys(d, "ui-cmd-pin-tab") == ["Use Ctrl, Alt or Super with the key."]
+    let _ = act(mut d, .Hear { at: place(d, "ui-cmd-pin-tab"), stroke: pressed("ctrl-z") })
+    assert said_of_keys(d, "ui-cmd-pin-tab").len() == 1 && said_of_keys(d, "ui-cmd-pin-tab")[0].contains("Undo")
+    assert press_what(mut d, "ui-cmd-pin-tab", .TakeKeys).is_empty() && d.settings.shortcuts.overrides.is_empty()
+    assert act(mut d, .Hear { at: place(d, "ui-cmd-pin-tab"), stroke: pressed("ctrl-d") }).contains(.Save(.Settings))
+}
+
+test "taking keys over leaves the other command those it has besides, and is undone at once" {
+    let d = keyed("en")?
+    let _ = ask_for(mut d, "ui-cmd-pin-tab", "ctrl-k")
+    assert said_of_keys(d, "ui-cmd-pin-tab")[0].contains("Ctrl K") && d.settings.shortcuts.overrides.is_empty()
+    assert press_what(mut d, "ui-cmd-pin-tab", .TakeKeys).contains(.Save(.Settings))
+    assert keys_of(d, "ui-cmd-pin-tab") == ["Ctrl K"] && keys_of(d, "ui-cmd-open-note") == ["Ctrl P"]
+    assert act(mut d, .Undo) == [.Save(.Settings)]
+    assert keys_of(d, "ui-cmd-pin-tab").is_empty() && keys_of(d, "ui-cmd-open-note") == ["Ctrl K", "Ctrl P"]
+}
+
+test "a command can be left without keys, and the whole page gets its keys back" {
+    let d = keyed("en")?
+    let _ = act(mut d, .Listen(place(d, "ui-cmd-save")))
+    assert press_what(mut d, "ui-cmd-save", .DropKeys).contains(.Save(.Settings))
+    assert keys_of(d, "ui-cmd-save").is_empty() && d.settings.shortcuts.overrides == [focus.settings.Shortcut { command: "ui-cmd-save", keys: [] }]
+    let _ = ask_for(mut d, "ui-cmd-find", "alt-j")
+    let changed = d.settings.shortcuts.clone()
+    let _ = act(mut d, .ResetPage)
+    assert d.settings.shortcuts.overrides.is_empty()
+    let _ = act(mut d, .Undo)
+    assert d.settings.shortcuts == changed
+}
+
+test "anything else ends the choice of keys, and Escape ends nothing more" {
+    let d = keyed("en")?
+    let at = place(d, "ui-cmd-find")
+    let _ = act(mut d, .Listen(at))
+    assert act(mut d, .Back) == [.Attend(spot_of(d.p, at))] && d.p.known.listening is .None
+    let _ = act(mut d, .Listen(at))
+    let _ = act(mut d, .Step { from: .Some(at), way: .Forward })
+    assert d.p.known.listening is .None
+    assert act(mut d, .Hear { at, stroke: pressed("ctrl-g") }).is_empty() && d.settings.shortcuts.overrides.is_empty()
+}
+
+test "keys that two commands have since another version are told" {
+    let d = keyed("en")?
+    d.settings.shortcuts.overrides = [focus.settings.Shortcut { command: "ui-cmd-find", keys: ["ctrl-s"] }, focus.settings.Shortcut { command: "ui-cmd-gone", keys: ["ctrl-k"] }]
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert said_of_keys(d, "ui-cmd-find").len() == 1 && said_of_keys(d, "ui-cmd-find")[0].contains("Ctrl S")
+    assert said_of_keys(d, "ui-cmd-open-note").is_empty()
+    let _ = ask_for(mut d, "ui-cmd-find", "ctrl-g")
+    assert d.settings.shortcuts.overrides.any({ one => one.command == "ui-cmd-gone" })
+}
+
+test "a command is found by its name or by its keys" {
+    let d = keyed("fr")?
+    seek(mut d, "maj")
+    assert !keys(d).contains("ui-cmd-find")
+    let _ = ask_for(mut d, "ui-cmd-find", "ctrl-shift-g")
+    seek(mut d, "ctrl maj g")
+    assert keys(d) == ["ui-cmd-find"]
+    seek(mut d, "ctrl-z")
+    assert keys(d) == ["ui-fixed-undo"]
+}

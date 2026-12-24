@@ -1,0 +1,135 @@
+namespace focus.view.graph
+
+priv const COVER: f32 = 8_000_000.0
+priv const MOST_LINES: u64 = 20_000
+
+@derive(Copy)
+priv struct Segment {
+    priv from: focus.graph.Point
+    priv to: focus.graph.Point
+    priv edge: u64
+    priv is_hot: bool
+    priv cover: f32
+    priv cost: f32
+}
+
+priv fn cost_of(cover: f32, weight: f32) -> f32 { std.f32.log2(std.f32.max(cover / weight, 1.0)) }
+
+@derive(Copy)
+priv struct Limit { priv cost: f32 }
+
+priv const FADE_OUT: f32 = 2.0
+priv const STEPS: u64 = 128
+
+priv fn limit_of(segments: [Segment], cover: f32, most: u64) -> Limit {
+    let covers: [f32; 128] = [0.0f32; 128]
+    let counts: [u64; 128] = [0u64; 128]
+    for segment in segments {
+        let step = step_of(segment.cost)
+        covers[step] += segment.cover
+        counts[step] += 1
+    }
+    let (sum, count): (f32, u64) = (0.0, 0)
+    for step in 0..STEPS {
+        sum += covers[step]
+        count += counts[step]
+        if sum > cover || count > most { return Limit { cost: step.to_f32() / 4.0 } }
+    }
+    Limit { cost: std.f32.INFINITY }
+}
+
+priv fn step_of(cost: f32) -> u64 { std.num.min((cost * 4.0).to_u64(), STEPS - 1) }
+
+priv fn share_of(limit: Limit, segment: Segment) -> f32 {
+    if limit.cost == std.f32.INFINITY { return 1.0 }
+    std.f32.clamp((limit.cost - segment.cost) / FADE_OUT, 0.0, 1.0)
+}
+
+priv fn clipped(from: focus.graph.Point, to: focus.graph.Point, size: ui.Size) -> Option<(focus.graph.Point, focus.graph.Point)> {
+    let way = to.minus(from)
+    let (start, end): (f32, f32) = (0.0, 1.0)
+    for (at, by, low, high) in [(from.x, way.x, -4.0f32, size.w + 4.0), (from.y, way.y, -4.0f32, size.h + 4.0)] {
+        if by == 0.0 {
+            if at < low || at > high { return .None }
+            continue
+        }
+        let (a, b) = ((low - at) / by, (high - at) / by)
+        start = std.f32.max(start, std.f32.min(a, b))
+        end = std.f32.min(end, std.f32.max(a, b))
+    }
+    if start >= end { return .None }
+    .Some((from.plus(way.times(start)), from.plus(way.times(end))))
+}
+
+priv fn segments_of(p: Panel, graph: focus.graph.Graph, f: Frame) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let hot: Option<u32> = if p.fade > 0.0 && p.light is .Node(node) { .Some(node) } else { .None }
+    for i in 0..graph.edges.len() {
+        let edge = graph.edges[i]
+        let (a, b) = (edge.a.to_u64(), edge.b.to_u64())
+        if !is_born(p.film, a) || !is_born(p.film, b) { continue }
+        let .Some((from, to)) = clipped(f.at[a], f.at[b], p.size) else { continue }
+        let way = f.at[b].minus(f.at[a])
+        let hidden = f.sizes[a] + f.sizes[b]
+        if way.x * way.x + way.y * way.y <= hidden * hidden { continue }
+        let cover = (std.f32.abs(to.x - from.x) + 4.0) * (std.f32.abs(to.y - from.y) + 4.0)
+        out.push(Segment { from, to, edge: i, is_hot: hot == .Some(edge.a) || hot == .Some(edge.b), cover, cost: cost_of(cover, edge.weight.to_f32()) })
+    }
+    out
+}
+
+priv fn lines_of(p: Panel, graph: focus.graph.Graph, f: Frame) -> Vec<ui.engine.StrokeInst> {
+    let (hot, cold): (Vec<Segment>, Vec<Segment>) = ([], [])
+    for segment in move segments_of(p, graph, f) { if segment.is_hot { hot.push(segment) } else { cold.push(segment) } }
+    let (first, second) = if hot.is_empty() { (Limit { cost: 0.0 }, limit_of(cold, COVER, MOST_LINES)) } else { (limit_of(hot, COVER * 0.5, MOST_LINES / 2), limit_of(cold, COVER * 0.5, MOST_LINES / 2)) }
+    let crowd = std.f32.clamp(std.f32.sqrt(900.0 / std.num.max(cold.len(), 1).to_f32()), 0.4, 1.0)
+    let out: Vec<ui.engine.StrokeInst> = Vec.with_capacity(cold.len() + hot.len() * 3)
+    let heads: Heads = if p.camera.zoom > 1.0 && cold.len() < 400 { .Drawn } else { .LeftOut }
+    for segment in cold { add_line(mut out, graph, f, segment, share_of(second, segment) * crowd, heads) }
+    for segment in hot { add_line(mut out, graph, f, segment, share_of(first, segment), .Drawn) }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Heads { Drawn, LeftOut }
+
+priv fn look_of(kind: focus.graph.EdgeKind) -> (f32, f32) {
+    match kind {
+        .Link | .Embed => (0.62, 1.0)
+        .Tagged | .Under => (0.4, 1.0)
+        .Relation => (0.9, 1.6)
+    }
+}
+
+priv const HEAD: f32 = 5.0
+
+priv fn add_line(mut out: Vec<ui.engine.StrokeInst>, graph: focus.graph.Graph, f: Frame, segment: Segment, share: f32, heads: Heads) {
+    if share <= 0.02 { return }
+    let edge = graph.edges[segment.edge]
+    let (strength, wide) = look_of(edge.kind)
+    let width = if edge.weight > 1 { wide + std.f32.min(std.f32.log2(edge.weight.to_f32()) * 0.35, 1.4) } else { wide }
+    let lit = std.f32.min(f.lit[edge.a.to_u64()], f.lit[edge.b.to_u64()])
+    let ink = if segment.is_hot { ui.Color { a: 0.85 * share, ..f.t.ink_2 } } else { ui.Color { a: strength * share * lit, ..f.t.ink_4 } }
+    out.push(stroke(segment.from, segment.to, width, ink))
+    if heads == .LeftOut || edge.kind is .Tagged | .Under { return }
+    add_head(mut out, f, edge.a, edge.b, width, ink)
+    if edge.ways == .Both { add_head(mut out, f, edge.b, edge.a, width, ink) }
+}
+
+priv fn add_head(mut out: Vec<ui.engine.StrokeInst>, f: Frame, from: u32, to: u32, width: f32, ink: ui.Color) {
+    let way = f.at[to.to_u64()].minus(f.at[from.to_u64()])
+    let far = way.length()
+    let edge = f.sizes[to.to_u64()] + 1.5
+    if far < edge + f.sizes[from.to_u64()] + HEAD * 2.0 { return }
+    let ahead = way.times(1.0 / far)
+    let tip = f.at[to.to_u64()].minus(ahead.times(edge))
+    for turn in [0.5f32, -0.5] {
+        let back = focus.graph.Point { x: ahead.x + ahead.y * turn, y: ahead.y - ahead.x * turn }
+        out.push(stroke(tip, tip.minus(back.times(HEAD)), width, ink))
+    }
+}
+
+priv fn stroke(from: focus.graph.Point, to: focus.graph.Point, width: f32, ink: ui.Color) -> ui.engine.StrokeInst {
+    let middle = from.plus(to).times(0.5)
+    ui.engine.stroke_inst(from.x, from.y, middle.x, middle.y, to.x, to.y, width * 0.5, to.minus(from).length(), 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_LINE, 0u32, ink, 1.0, ui.engine.NO_CLIP)
+}

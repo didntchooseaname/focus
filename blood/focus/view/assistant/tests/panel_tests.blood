@@ -1,0 +1,238 @@
+namespace focus.view.assistant
+
+priv fn english() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language("en")?
+    m
+}
+
+priv fn settings() -> focus.settings.Ai {
+    let all = focus.settings.Settings {}
+    all.ai.clone()
+}
+
+priv fn ready(m: focus.i18n.Messages) -> Panel needs { std.sys.Clock } {
+    let ai = settings()
+    ai.provider = .Some(.Ollama)
+    ai.set_endpoint(focus.settings.Endpoint { provider: .Ollama, model: .Some("small") })
+    let p = Panel.new(Manner { ai: settings() })
+    p.resize(ui.Size { w: 360.0, h: 700.0 })
+    let wishes = p.follow(Manner { ai }, m)
+    assert wishes.len() == 1 && wishes[0] is .FindKey(.Ollama)
+    hear_all(mut p, [.Standing { provider: .Ollama, standing: .Ready }], m)
+    p.see(Nearby { note: .Some(NearNote { path: "a.md", title: "a", text: "# A\n\nold text\n" }), chosen: "old text" }, m)
+    p
+}
+
+priv fn hear_all(mut p: Panel, all: Vec<focus.chat.News>, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let wishes: Vec<Wish> = []
+    for news in all { for wish in move p.hear(news.clone(), { path => path == "a.md" }, m) { wishes.push(wish) } }
+    wishes
+}
+
+priv fn turn(number: u64, events: Vec<focus.chat.Event>) -> Vec<focus.chat.News> { [.Turn { number, event: event.clone() } for event in events] }
+
+priv fn finished(text: str) -> focus.chat.Event {
+    .Ends(.Finished { usage: focus.ai.Usage { prompt_tokens: 1200, completion_tokens: 30 }, said: [focus.ai.Message { role: .Assistant, content: text.clone() }] })
+}
+
+priv fn say_words(mut p: Panel, words: str, number: u64, m: focus.i18n.Messages) -> Option<focus.chat.Question> needs { std.sys.Clock } {
+    write_question(mut p.composer, words)
+    let wishes = p.update(.Send, m)
+    if wishes.len() == 1 && wishes[0] is .Ask(question) {
+        p.wait_for(number)
+        return .Some(question.clone())
+    }
+    .None
+}
+
+priv fn kinds_of(p: Panel) -> str {
+    std.text.join([match row.kind {
+        .Question => "question", .Thought(_) => "thought", .Said(_) => "said", .Call(_) => "call", .Run { count, .. } => "run$count"
+        .Change(_) => "change", .Remark(_) => "remark", .Waiting => "waiting", .Trouble => "trouble", .Offer => "offer", .Foot => "foot"
+    } for row in p.rows], " ")
+}
+
+test "a question goes with its context, and the answer with it in the next one" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let first = say_words(mut p, "What is it?", 1, m)
+        assert first is .Some(q) && q.messages.len() == 2 && q.messages[0].role == .System && q.config.model == .Some("small")
+        assert first is .Some(q) && q.messages[1].content.contains("### Current note a.md") && q.messages[1].content.ends_with("What is it?")
+        assert kinds_of(p) == "question waiting" && has_no_question(p.composer) && p.thread.ending == ""
+        assert say_words(mut p, "And?", 9, m) is .None
+        clear_question(mut p.composer)
+        hear_all(mut p, turn(1, [.Hidden(2), .Thinks("Hm"), .Thinks("m."), .Says("\n"), .Says("It is "), .Says("in a.md.")]), m)
+        assert kinds_of(p) == "question thought said" && said_text(p.thread.all[0].thoughts[0].said) == "Hmm."
+        hear_all(mut p, turn(7, [.Says("lost")]), m)
+        let wishes = hear_all(mut p, turn(1, [finished("It is in a.md.")]), m)
+        assert kinds_of(p) == "question thought said foot" && p.thread.ending == "The answer is there" && answer_of(p.thread.all[0]) == "It is in [[a]]." && p.thread.all[0].asked.hidden == 2
+        assert wishes.len() == 1 && wishes[0] is .Keep(kept) && kept.title == "What is it?" && kept.messages.len() == 2
+        let second = say_words(mut p, "Why?", 2, m)
+        assert second is .Some(q) && q.messages.len() == 4 && q.messages[2].content == "It is in a.md." && q.conversation == p.thread.id
+    } }
+}
+
+test "after a stop, what was said is not sent again" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let _ = say_words(mut p, "One", 1, m)
+        hear_all(mut p, turn(1, [.Says("Half an")]), m)
+        let wishes = p.update(.Escape, m)
+        assert wishes[0] is .Stop && kinds_of(p) == "question said foot" && p.thread.all[0].state == .Stopped && p.thread.ending == "Stopped"
+        assert hear_all(mut p, turn(1, [.Ends(.Failed(.Cancelled))]), m).is_empty() && p.thread.all[0].trouble is .None
+        let next = say_words(mut p, "Two", 2, m)
+        assert next is .Some(q) && [message.role for message in q.messages] == [.System, .User, .User]
+        p.update(.Stop, m)
+        let again = p.update(.In { x: 1, what: .Again }, m)
+        assert again.len() == 1 && again[0] is .Ask(q) && q.messages.len() == 3 && p.thread.all.len() == 2
+    } }
+}
+
+test "what went wrong says what to do" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let _ = say_words(mut p, "One", 1, m)
+        hear_all(mut p, turn(1, [.Ends(.Failed(.InvalidKey("This API key has expired.")))]), m)
+        assert kinds_of(p) == "question trouble foot" && p.thread.ending.contains("refused the API key")
+        assert p.thread.all[0].trouble is .Some(trouble) && trouble.cure == .Settings && said_text(trouble.said).contains("refused the API key") && said_text(trouble.said).contains("This API key has expired")
+        let _ = say_words(mut p, "Two", 2, m)
+        hear_all(mut p, turn(2, [.Ends(.NotSent { why: "Demo/README.md: a folder" })]), m)
+        assert p.thread.all[1].trouble is .Some(trouble) && trouble.cure == .Again
+        p.update(.Recall, m)
+        assert question_text(p.composer) == "Two"
+    } }
+}
+
+test "a change waits for the reader, once" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let _ = say_words(mut p, "Write it", 1, m)
+        let call = focus.ai.ToolCall { id: "1", name: "update_note", arguments: "{\"path\":\"a.md\"}" }
+        let proposal = focus.tools.Proposal { tool: "update_note", path: "a.md", before: .Some("old\n"), after: "new\n" }
+        hear_all(mut p, turn(1, [.Calls(call), .Asks { question: 4, about: .Write(proposal) }]), m)
+        assert kinds_of(p) == "question call change" && waiting_change(p.thread.all[0]) == .Some(0)
+        let yes = p.update(.In { x: 0, what: .Decide { change: 0, decision: .Allow } }, m)
+        assert yes[0] is .Decide { question: 4, decision: .Allow } && kinds_of(p) == "question call change waiting"
+        assert p.update(.In { x: 0, what: .Decide { change: 0, decision: .Refuse } }, m).is_empty()
+        hear_all(mut p, turn(1, [.Called { id: "1", outcome: .Ok("done") }]), m)
+        assert p.thread.all[0].changes[0].state == .Applied && p.thread.all[0].calls[0].state == .Done("done")
+    } }
+}
+
+test "several calls in a row are one line, and the thread stays where the reader opens it" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let _ = say_words(mut p, "Look", 1, m)
+        for i in 0..4 {
+            hear_all(mut p, turn(1, [.Calls(focus.ai.ToolCall { id: "$i", name: "read_note", arguments: "{}" })]), m)
+            assert kinds_of(p).ends_with("call")
+            hear_all(mut p, turn(1, [.Called { id: "$i", outcome: if i == 2 { .Error("no note") } else { .Ok("text\n".repeat(30)) } }]), m)
+        }
+        assert kinds_of(p) == "question run4 waiting"
+        p.update(.In { x: 0, what: .Run(0) }, m)
+        p.update(.In { x: 0, what: .Call(1) }, m)
+        assert kinds_of(p) == "question run4 call call call call waiting"
+        assert ui.engine.points(p.list.rows.height(3)) == LINE + RESULT_H + CARD_GAP
+    } }
+}
+
+test "the answer of an action takes the place of the text, and only when it is asked" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let open = [action.id.clone() for action in p.actions if action.missing is .None]
+        assert open.contains("correct")
+        let asked = p.update(.Action("correct"), m)
+        assert asked[0] is .Ask(q) && q.messages[1].content.contains("old text")
+        p.wait_for(1)
+        hear_all(mut p, turn(1, [.Says("```\nnew text\n```"), finished("```\nnew text\n```")]), m)
+        assert kinds_of(p) == "question said offer foot"
+        let wishes = p.update(.In { x: 0, what: .Take }, m)
+        assert wishes[0] is .Write { path: "a.md", place: .Instead("old text"), text: "new text" } && kinds_of(p) == "question said foot"
+        p.see(Nearby {}, m)
+        assert p.actions.all({ action => action.missing == .Some(.AiActionNeedsNote) }) && p.update(.Action("correct"), m).is_empty()
+    } }
+}
+
+test "a conversation that was removed comes back with an undo" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let kept = focus.ai.Conversation { id: "c1", title: "First", updated: 7, model: "small", messages: [
+            focus.ai.Message { role: .User, content: "Context provided by the user:\n\n### Note a.md\n\nx\n\n---\n\nFirst" }
+            focus.ai.Message { role: .Assistant, content: "In a.md", tool_calls: [focus.ai.ToolCall { id: "t", name: "read_note", arguments: "{}" }] }
+            focus.ai.Message { role: .Tool, content: "x", tool_call_id: .Some("t") }
+        ] }
+        let shown = p.update(.ShowPast, m)
+        assert shown[0] is .List && shown[1] is .Attend(.Past)
+        hear_all(mut p, [.Kept([focus.ai.Conversation.Summary { id: "c1", title: "First", updated: 7 }])], m)
+        assert p.update(.Remove(0), m)[0] is .Remove("c1")
+        let said = hear_all(mut p, [.Removed(kept.clone()), .Kept([])], m)
+        assert said[0] is .Say(notice) && notice.act is .Some((_, .Restore(back))) && back == kept
+        assert p.update(.Open(0), m).is_empty()
+        hear_all(mut p, [.Opened(kept.clone())], m)
+        assert p.past is .None && kinds_of(p) == "question said call foot"
+        assert p.thread.all[0].asked.words == "First" && answer_of(p.thread.all[0]) == "In [[a]]" && title_of(p.thread) == "First"
+    } }
+}
+
+test "the guide tries the provider before it keeps anything" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = Panel.new(Manner { ai: settings() })
+        p.resize(ui.Size { w: 360.0, h: 700.0 })
+        assert p.update(.Guide(.Start), m)[0] is .Attend(.GuideProvider)
+        let picked = p.update(.Guide(.Pick(.OpenAi)), m)
+        assert picked[0] is .Attend(.GuideKey)
+        assert p.update(.Guide(.Test), m)[0] is .Attend(.GuideKey) && p.guide is .Some(g) && g.probe is .Failed(_)
+        p.update(.Guide(.Key(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "correct horse" })), m)
+        assert p.update(.Guide(.Test), m)[0] is .Attend(.GuideKey) && p.guide is .Some(g) && g.probe == .Failed(m.text(.AiSetupKeyUnfit).to_owned())
+        if move std.mem.take(mut p.guide) is .Some(g) {
+            g.good = focus.ai.ApiKey.parse("sk-0123456789")
+            p.guide = .Some(g)
+        }
+        let tried = p.update(.Guide(.Test), m)
+        assert tried.len() == 1 && tried[0] is .ListModels(config) && config.api_key is .Some(_)
+        hear_all(mut p, [.Models { provider: .OpenAi, models: .Err(.InvalidKey("")) }], m)
+        assert p.guide is .Some(g) && g.step == .Access(.OpenAi) && g.probe is .Failed(_)
+        p.update(.Guide(.Test), m)
+        hear_all(mut p, [.Models { provider: .OpenAi, models: .Ok(["one", "two"]) }], m)
+        p.update(.Guide(.Model(1)), m)
+        let done = p.update(.Guide(.Finish), m)
+        assert done.len() == 3 && done[2] is .Attend(.Composer) && done[0] is .Choose(e) && e.model == .Some("two") && e.base_url is .None && done[1] is .KeepKey { provider: .OpenAi, .. }
+        assert p.guide is .None
+    } }
+}
+
+test "a restricted vault is only read, and secrets are hidden unless the settings say otherwise" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let ai = p.manner.ai.clone()
+        p.follow(Manner { ai: ai.clone(), vault: .Restricted }, m)
+        assert say_words(mut p, "One", 1, m) is .Some(q) && q.access == .Read && q.hide is .Some(hide) && hide.secrets && !hide.ip_addresses
+        p.update(.Stop, m)
+        ai.redact_ips = true
+        p.follow(Manner { ai }, m)
+        assert say_words(mut p, "Two", 2, m) is .Some(q) && q.access == .Write && q.hide is .Some(hide) && hide.ip_addresses
+    } }
+}
+
+test "Enter waits for the letters that were typed right before it" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let p = ready(m)
+        let letter = ui.InputEvent { kind: .Text { text: "?" }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, mods: ui.Mods {}, time_ns: 0 }
+        write_question(mut p.composer, "Why")
+        assert p.update(.Write(letter), m).is_empty() && p.update(.Send, m).is_empty()
+        let wishes = take_in(mut p, m) { mut page => page.replace("Why?") }
+        assert wishes.any({ wish => wish is .Ask(q) && q.messages[q.messages.len() - 1].content.ends_with("Why?") })
+        assert question_text(p.composer) == ""
+    } }
+}

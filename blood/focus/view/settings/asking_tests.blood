@@ -1,0 +1,347 @@
+namespace focus.view.settings
+
+priv fn said_in(d: Desk, key: str) -> Vec<str> { [one.text.clone() for one in told_in(d.p.lines[place(d, key)].body)] }
+
+priv fn buttons_in(d: Desk, key: str) -> Vec<str> {
+    [if act.access == .Enabled { act.label.clone() } else { "(${act.label})" } for act in acts_in(d.p.lines[place(d, key)].body)]
+}
+
+priv fn push(mut d: Desk, key: str, rank: u64) -> Vec<Wish> { act(mut d, .Press { at: place(d, key), act: rank }) }
+
+priv fn hear(mut d: Desk, move news: focus.clerk.News) -> Vec<Wish> { d.p.hear(move news, mut d.settings, mut d.vault, d.m) }
+
+priv fn type_secret(mut d: Desk, key: str, text: str) {
+    let at = place(d, key)
+    let _ = act(mut d, .Write { at, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: text.clone() } })
+}
+
+priv fn with_provider() -> Desk fails { std.sys.IoError } {
+    let d = desk("en", .Ai)?
+    let at = place(d, "ai.provider")
+    let openai = focus.ai.PROVIDERS.find_index { one => one == .OpenAi } ?? 0
+    let wishes = act(mut d, .Choose { at, choice: openai })
+    assert wishes.contains(.Look(.ProviderKey(.OpenAi)))
+    d
+}
+
+priv fn with_vault(service: focus.sync.Forge) -> Desk fails { std.sys.IoError } {
+    let d = desk("en", .Sync)?
+    let of = focus.settings.VaultSettings {}
+    of.sync.service = service
+    of.sync.repository = "someone/notes"
+    d.vault = .Some(of)
+    d.p.facts.root = .Some("/vaults/notes")
+    d.p.refresh(d.settings, d.vault, d.m)
+    d
+}
+
+test "a key is handed over once its field is left, and is nowhere afterwards" {
+    let d = with_provider()?
+    type_secret(mut d, "ai.provider_key", " sk-made-up ")
+    let wishes = act(mut d, .Settle(place(d, "ai.provider_key")))
+    assert wishes == [.Keep(focus.clerk.Typed { secret: .ProviderKey(.OpenAi), text: std.Redacted.new("sk-made-up") })]
+    assert d.p.typed.is_empty() && d.p.typed_for is .None
+    assert said_in(d, "ai.provider_key") == ["Checking…"]
+    assert hear(mut d, .Secret { secret: .ProviderKey(.OpenAi), standing: .Held(.Keyring) }).is_empty()
+    assert said_in(d, "ai.provider_key") == ["Stored in the system keyring"] && buttons_in(d, "ai.provider_key") == ["Remove"]
+}
+
+test "Escape empties the field of a key, and leaving the page keeps it" {
+    let d = with_provider()?
+    type_secret(mut d, "ai.provider_key", "sk-made-up")
+    let at = place(d, "ai.provider_key")
+    assert act(mut d, .Restore(at)).is_empty() && act(mut d, .Settle(at)).is_empty()
+    type_secret(mut d, "ai.provider_key", "sk-made-up")
+    let kept = Wish.Keep(focus.clerk.Typed { secret: .ProviderKey(.OpenAi), text: std.Redacted.new("sk-made-up") })
+    assert act(mut d, .Close) == [kept, .Close]
+}
+
+test "a key that could not be kept says so, and one that others could read is told" {
+    let d = with_provider()?
+    type_secret(mut d, "ai.provider_key", "sk-made-up")
+    let _ = act(mut d, .Settle(place(d, "ai.provider_key")))
+    let _ = hear(mut d, .NotKept(.ProviderKey(.OpenAi)))
+    assert said_in(d, "ai.provider_key").contains("The key could not be stored in the keyring.")
+    let _ = hear(mut d, .Secret { secret: .ProviderKey(.OpenAi), standing: .Held(.Environment) })
+    assert said_in(d, "ai.provider_key").contains("Read from the OPENAI_API_KEY environment variable")
+    assert buttons_in(d, "ai.provider_key").is_empty()
+    let _ = type_in(mut d, "base_url", "http://models.example/v1")
+    assert said_in(d, "ai.provider_key").any { text => text.contains("not encrypted") }
+}
+
+test "a passphrase is refused as it is typed, and neither kept nor tried" {
+    let d = with_provider()?
+    let _ = hear(mut d, .Secret { secret: .ProviderKey(.OpenAi), standing: .Unfit(.Keyring) })
+    assert said_in(d, "ai.provider_key")[0].starts_with("What is kept here is not a key") && buttons_in(d, "ai.provider_key") == ["Remove"]
+    type_secret(mut d, "ai.provider_key", "correct horse")
+    assert said_in(d, "ai.provider_key")[0].starts_with("This is not a key")
+    assert push(mut d, "ai.provider_test", 0).is_empty() && d.p.typed.is_empty()
+    assert said_in(d, "ai.provider_key")[0].starts_with("This is not a key")
+    type_secret(mut d, "ai.provider_key", "sk-made-up")
+    assert !said_in(d, "ai.provider_key").any { text => text.starts_with("This is not a key") }
+    let _ = act(mut d, .Restore(place(d, "ai.provider_key")))
+    let _ = hear(mut d, .Secret { secret: .ProviderKey(.OpenAi), standing: .Unfit(.Environment) })
+    assert said_in(d, "ai.provider_key")[0].contains("OPENAI_API_KEY") && buttons_in(d, "ai.provider_key").is_empty()
+}
+
+test "a test tries what is typed, then the models are chosen from a list" {
+    let d = with_provider()?
+    type_secret(mut d, "ai.provider_key", "sk-made-up")
+    let wishes = push(mut d, "ai.provider_test", 0)
+    assert wishes.len() == 2 && wishes[0] is .Keep(_) && wishes[1] == .Do(.TestProvider)
+    assert buttons_in(d, "ai.provider_test") == ["(Testing…)"] && push(mut d, "ai.provider_test", 0).is_empty()
+    let _ = hear(mut d, .Models { provider: .OpenAi, found: .Ok(["small", "large"]), balance: .None })
+    assert said_in(d, "ai.provider_test")[0] == "Models found: \u{2068}2\u{2069}." || said_in(d, "ai.provider_test")[0] == "Models found: 2."
+    let at = place(d, "ai.provider_models")
+    let _ = act(mut d, .Open { at, from: ui.Rect.zero() })
+    let picked = act(mut d, .Pick(1))
+    assert picked.contains(.Save(.Settings)) && written(d, "model") == ("large", "")
+    assert d.p.lines[place(d, "ai.provider_models")].body is .Models { chosen: .Some(1), .. }
+}
+
+test "the answer of an address says nothing of another one" {
+    let d = with_provider()?
+    let _ = push(mut d, "ai.provider_test", 0)
+    let _ = type_in(mut d, "base_url", "https://models.example/v1")
+    let _ = hear(mut d, .Models { provider: .OpenAi, found: .Err(.InvalidKey("")), balance: .None })
+    assert buttons_in(d, "ai.provider_test") == ["Test"] && said_in(d, "ai.provider_test").len() == 1
+    let _ = push(mut d, "ai.provider_test", 0)
+    let _ = hear(mut d, .Models { provider: .OpenAi, found: .Err(.Server { status: 503, message: "too many people" }), balance: .None })
+    assert said_in(d, "ai.provider_test")[0] == "The API answered with an error. (503)"
+    assert said_in(d, "ai.provider_test")[1].contains("too many people")
+}
+
+test "no key is looked for while the models are off" {
+    let d = desk("en", .General)?
+    d.settings.ai.enabled = false
+    d.settings.ai.provider = .Some(.OpenAi)
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert act(mut d, .Show(.Ai)) == [.Attend(.Page(.Ai))]
+}
+
+test "what nothing takes back is pressed twice, unless something else is done" {
+    let d = desk("en", .Files)?
+    d.p.facts.root = .Some("/vaults/notes")
+    d.p.facts.history = .Some(2048)
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert push(mut d, "files.history_clear", 0).is_empty() && buttons_in(d, "files.history_clear") == ["Confirm"]
+    assert act(mut d, .Back).is_empty() && buttons_in(d, "files.history_clear") == ["Delete"]
+    let _ = push(mut d, "files.history_clear", 0)
+    assert push(mut d, "files.history_clear", 0) == [.Do(.EmptyHistory)]
+    let _ = hear(mut d, .Did { task: .EmptyHistory, outcome: .Running })
+    assert buttons_in(d, "files.history_clear") == ["(Delete)"]
+    let _ = hear(mut d, .Did { task: .EmptyHistory, outcome: .Freed { bytes: 2048 } })
+    assert said_in(d, "files.history_clear").len() == 1 && buttons_in(d, "files.history_clear") == ["Delete"]
+}
+
+test "a vault that is here or gone cannot be opened again" {
+    let d = desk("en", .General)?
+    d.p.facts = Facts { root: .Some("/v/here"), recent: ["/v/here", "/v/gone", "/v/other"], missing: ["/v/gone"], ..Facts {} }
+    d.p.refresh(d.settings, d.vault, d.m)
+    let at = place(d, "general.recent")
+    assert spot_of(d.p, at) == .Control { list: "Page.General", key: "general.recent", part: .Vault(2) }
+    assert act(mut d, .Enter { at, rank: 2 }) == [.OpenVault("/v/other")]
+    seek(mut d, "gone")
+    assert keys(d) == ["general.recent"]
+}
+
+test "a token that is typed is tried at once, and a repository that is missing can be made" {
+    let d = with_vault(.GitHub)?
+    let _ = act(mut d, .Show(.Sync))
+    type_secret(mut d, "sync.token", "made-up")
+    let secret = focus.ai.Secret.SyncToken { server: "github.com" }
+    assert act(mut d, .Settle(place(d, "sync.token"))).len() == 1
+    assert hear(mut d, .Secret { secret, standing: .Held(.Keyring) }) == [.Do(.CheckRepository)]
+    assert buttons_in(d, "sync.connection") == ["(Check)"]
+    let _ = hear(mut d, .Repository { access: .Some(.Ok(focus.sync.Access { login: .None, repository: .None })), branches: .Err(.NotFound { message: "" }) })
+    assert buttons_in(d, "sync.connection") == ["Create the repository", "Check"]
+    assert push(mut d, "sync.connection", 0) == [.Do(.CreateRepository)]
+    let info = focus.sync.RepositoryInfo { full_name: "someone/notes", private: true, default_branch: .None, empty: .Some(true), can_push: .Some(true) }
+    let _ = hear(mut d, .Created(.Ok(info)))
+    assert buttons_in(d, "sync.connection") == ["Open on the server", "Check"]
+}
+
+test "a token that was already there is not tried without being asked" {
+    let d = with_vault(.GitHub)?
+    assert act(mut d, .Show(.Sync)).contains(.Look(.SyncToken { server: "github.com" }))
+    assert hear(mut d, .Secret { secret: .SyncToken { server: "github.com" }, standing: .Held(.Keyring) }).is_empty()
+}
+
+test "a repository of git alone has no token, and one without an address is not asked" {
+    let d = with_vault(.Other)?
+    assert place(d, "sync.token") == 9999
+    if d.vault is .Some(of) {
+        let changed = of.clone()
+        changed.sync.repository = ""
+        d.vault = .Some(changed)
+    }
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert buttons_in(d, "sync.connection").is_empty() && buttons_in(d, "sync.now") == ["(Sync now)"]
+}
+
+test "what is copied says so, until the settings are opened again" {
+    let d = desk("en", .Ai)?
+    d.p.facts.mcp_command = .Some("focus-mcp --vault /vaults/notes")
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert push(mut d, "ai.mcp_command", 0) == [.Copy("focus-mcp --vault /vaults/notes")]
+    assert buttons_in(d, "ai.mcp_command") == ["Copied"]
+    let _ = d.p.show(.Ai, d.settings, d.vault, d.m)
+    assert buttons_in(d, "ai.mcp_command") == ["Copy"]
+}
+
+priv const EXPORTED: str = r#"{"format": "focus-settings", "version": 1, "settings": {"editor.wrap": false, "appearance.theme": 9, "sync.repository": "me/notes", "made.up": 1}}"#
+
+test "an import changes the settings, names what it left out, and can be taken back whole" {
+    let d = with_vault(.GitHub)?
+    let (had, had_sync) = (d.settings.clone(), d.vault.clone())
+    assert hear(mut d, .Document(EXPORTED)) == [.Save(.Settings), .Save(.Vault), .Look(.SyncToken { server: "github.com" })]
+    assert !d.settings.editor.wrap && d.vault is .Some(of) && of.sync.repository == "me/notes"
+    let said = said_in(d, "transfer.settings_import")
+    assert said.len() == 2 && said[1] == "Not applied: ${d.p.lines[place(d, "appearance.theme")].title}, made.up."
+    d.settings.vaults.open("/vaults/notes")
+    if std.mem.take(mut d.vault) is .Some(of) {
+        of.recent_notes = ["Today.md"]
+        d.vault = .Some(of)
+    }
+    assert act(mut d, .Undo) == [.Save(.Settings), .Save(.Vault)]
+    assert d.settings.vaults.recent == ["/vaults/notes"] && d.vault is .Some(back) && back.recent_notes == ["Today.md"] && had_sync is .Some(first) && back.sync == first.sync
+    d.settings.vaults = had.vaults.clone()
+    assert d.settings == had && said_in(d, "transfer.settings_import").is_empty() && !can_undo(d.p)
+}
+
+test "a file that is none of Focus changes nothing, and one that cannot be read says why" {
+    let d = with_provider()?
+    let had = d.settings.clone()
+    for text in ["", "{}", "not JSON"] {
+        assert hear(mut d, .Document(text.clone())).is_empty() && d.settings == had && !can_undo(d.p)
+        assert said_in(d, "transfer.settings_import") == [d.m.text(.SettingsTransferImportFailed).to_owned()]
+    }
+    let _ = hear(mut d, .Did { task: .ImportSettings, outcome: .Failed { why: "no such file" } })
+    assert said_in(d, "transfer.settings_import") == ["The file could not be read: no such file"]
+}
+
+priv fn document(repository: str, servers: [focus.ai.McpServer.Config]) -> str {
+    let list = std.json.encode(std.json.encode(servers.to_vec()))
+    r#"{"format": "focus-settings", "version": 1, "settings": {"sync.enabled": true, "sync.repository": "REPOSITORY", "ai.mcp_json": LIST}}"#.replace("REPOSITORY", repository).replace("LIST", list)
+}
+
+test "a server that an import brings waits to be switched on, and one that was there stays as it was" {
+    let d = with_provider()?
+    let (rests, runs) = (focus.ai.McpServer.Config { enabled: false, ..some_server() }, focus.ai.McpServer.Config { name: "maps", command: "maps", args: [] })
+    d.settings.ai.servers = [rests.clone(), runs.clone()]
+    let had = d.settings.clone()
+    let other = focus.ai.McpServer.Config { name: "search", command: "search", args: [] }
+    let same_name = focus.ai.McpServer.Config { allowed_tools: ["delete"], ..runs.clone() }
+    for (brought, held, off) in [
+        ([some_server(), runs.clone()], [rests.clone(), runs.clone()], "tickets")
+        ([focus.ai.McpServer.Config { enabled: false, ..runs.clone() }, other.clone()], [runs.clone(), focus.ai.McpServer.Config { enabled: false, ..other.clone() }], "search")
+        ([same_name.clone(), other.clone()], [focus.ai.McpServer.Config { enabled: false, ..same_name.clone() }, focus.ai.McpServer.Config { enabled: false, ..other.clone() }], "maps, search")
+    ] {
+        let _ = hear(mut d, .Document(document("", brought)))
+        assert d.settings.ai.servers == held.to_vec()
+        let said = said_in(d, "transfer.settings_import")
+        assert said[said.len() - 1] == "The file switches these on, and an import leaves them off: $off; turn each one on in these settings once you have checked it."
+        let _ = act(mut d, .Undo)
+        assert d.settings.ai.servers == had.ai.servers
+    }
+    let _ = hear(mut d, .Document(document("", [runs.clone()])))
+    assert d.settings.ai.servers == [runs] && !said_in(d, "transfer.settings_import").any({ text => text.contains("leaves them off") })
+}
+
+test "the notes go to no other repository because of an import" {
+    for (repository, was_on, is_on) in [("me/notes", true, true), ("me/notes", false, false), ("someone/else", true, false), ("someone/else", false, false)] {
+        let d = with_vault(.GitHub)?
+        if std.mem.take(mut d.vault) is .Some(of) {
+            of.sync.repository = "me/notes"
+            of.sync.enabled = was_on
+            d.vault = .Some(of)
+        }
+        let had = d.vault.clone()
+        let _ = hear(mut d, .Document(document(repository, [])))
+        assert d.vault is .Some(now) && now.sync.enabled == is_on && now.sync.repository == repository
+        let said = said_in(d, "transfer.settings_import")
+        assert said.any({ text => text.contains("leaves them off: Sync this vault;") }) == !is_on
+        let _ = act(mut d, .Undo)
+        assert d.vault == had
+    }
+}
+
+test "a token goes to no other server because of an import" {
+    let had = "https://git.example.org"
+    for (server, held, is_on) in [(had.clone(), had.clone(), true), ("http://git.example.org", had.clone(), true), ("https://git.example.org/other", "https://git.example.org/other", false), ("https://git.elsewhere.org", "https://git.elsewhere.org", false)] {
+        let d = with_vault(.Forgejo)?
+        let first = r#"{"format": "focus-settings", "version": 1, "settings": {"sync.server": "SERVER"}}"#
+        let _ = hear(mut d, .Document(first.replace("SERVER", had)))
+        let _ = act(mut d, .Flip(place(d, "sync.enabled")))
+        let _ = hear(mut d, .Document(first.replace("SERVER", server)))
+        assert d.vault is .Some(now) && server_of(now.sync) == held && now.sync.enabled == is_on
+    }
+}
+
+test "a key goes to no other address because of an import" {
+    let d = with_provider()?
+    let usual = focus.ai.Provider.OpenAi.spec().base_url
+    let text = r#"{"format": "focus-settings", "version": 1, "settings": {"ai.openai.base_url": "https://models.example.org/v1", "ai.openai.model": "large"}}"#
+    let had = d.settings.clone()
+    let _ = hear(mut d, .Document(text.clone()))
+    let endpoint = d.settings.ai.endpoint(.OpenAi)
+    assert endpoint.address() == usual && endpoint.model_name() == .Some("large")
+    let said = said_in(d, "transfer.settings_import")
+    assert said[said.len() - 1] == "An import does not change where a key is sent: OpenAI: https://models.example.org/v1; type the address in these settings if you trust it."
+    let _ = act(mut d, .Undo)
+    assert d.settings == had
+    let _ = type_in(mut d, "base_url", "http://127.0.0.1:9000/v1")
+    let _ = hear(mut d, .Document(text.replace("https://models.example.org/v1", usual)))
+    assert d.settings.ai.endpoint(.OpenAi).address() == "http://127.0.0.1:9000/v1"
+    let _ = hear(mut d, .Document(text.replace("https://models.example.org/v1", "http://127.0.0.1:9000/v1")))
+    assert !said_in(d, "transfer.settings_import").any({ one => one.contains("where a key is sent") })
+}
+
+test "the lines of an import ask for their secrets, and a key that is typed since is not put back" {
+    let d = with_provider()?
+    let servers = r#"{"format": "focus-settings", "version": 1, "settings": {"ai.mcp_json": "[{\"name\": \"tickets\", \"command\": \"tickets\", \"env\": {\"TOKEN\": \"\"}}]"}}"#
+    let secret: focus.ai.Secret = .ServerVariable { server: "tickets", variable: "TOKEN" }
+    assert hear(mut d, .Document(servers)) == [.Save(.Settings), .Look(secret.clone())]
+    assert can_undo(d.p)
+    let key = d.p.lines[d.p.lines.find_index({ line => line.body is .Secret { secret: of, .. } && of == secret }) ?? 0].key.clone()
+    type_secret(mut d, key, "made-up")
+    let _ = act(mut d, .Settle(place(d, key)))
+    assert !can_undo(d.p)
+}
+
+test "a secret that was cut out of the exported file is told by the name of its setting" {
+    let d = with_provider()?
+    let _ = hear(mut d, .Did { task: .ExportSettings, outcome: .Wrote { path: "/home/me/focus.json", cut: ["ai.preprompt", "ai.mcp_json"] } })
+    let said = said_in(d, "transfer.settings_export")
+    assert said == ["Settings written to /home/me/focus.json.", "A secret was left out of: ${d.p.lines[place(d, "ai.instructions")].title}, ${d.m.text(.SettingsAiMcpServersLabel)}."]
+}
+
+test "a key that the keyring does not let go is told, until it is asked again" {
+    let d = with_provider()?
+    let secret: focus.ai.Secret = .ProviderKey(.OpenAi)
+    let _ = hear(mut d, .Secret { secret: secret.clone(), standing: .Held(.Keyring) })
+    let _ = push(mut d, "ai.provider_key", 0)
+    assert push(mut d, "ai.provider_key", 0) == [.Forget(secret.clone())]
+    let _ = hear(mut d, .NotForgotten(secret.clone()))
+    let _ = hear(mut d, .Secret { secret: secret.clone(), standing: .Held(.Keyring) })
+    assert said_in(d, "ai.provider_key") == [d.m.text(.SettingsSecretForgetFailed).to_owned(), "Stored in the system keyring"]
+    for _ in 0..2 { let _ = push(mut d, "ai.provider_key", 0) }
+    let _ = hear(mut d, .Secret { secret, standing: .Nowhere })
+    assert said_in(d, "ai.provider_key") == [d.m.text(.SettingsAiKeyMissing).to_owned()]
+}
+
+test "nothing of a vault stays once another one is open" {
+    let d = with_vault(.GitHub)?
+    let path = "/vaults/notes/AGENTS.md"
+    let _ = hear(mut d, .Agents(focus.clerk.Agents { command: .Some("focus-mcp --vault /vaults/notes"), skill: .Some(focus.clerk.Installed { path: "/home/me/SKILL.md", state: .Current }), file: .Some(focus.clerk.Installed { path, state: .Outdated }) }))
+    let _ = hear(mut d, .Folder(focus.sync.Inspection { git: .Some("2.50"), repository: .None }))
+    for task in [focus.clerk.Task.WriteAgents, .InstallSkill] { let _ = hear(mut d, .Did { task, outcome: .Running }) }
+    let _ = act(mut d, .Flip(place(d, "sync.enabled")))
+    let _ = act(mut d, .Reset(place(d, "sync.enabled")))
+    assert can_undo(d.p) && buttons_in(d, "ai.agents_md").any({ label => label.starts_with("(") })
+    d.vault = .Some(focus.settings.VaultSettings {})
+    d.p.facts.root = .Some("/vaults/other")
+    d.p.refresh(d.settings, d.vault, d.m)
+    assert !can_undo(d.p) && d.p.facts.mcp_command is .None && d.p.facts.agents is .None && d.p.facts.repository is .None
+    assert outcome_of(d.p.known, .WriteAgents) is .None && outcome_of(d.p.known, .InstallSkill) == .Some(.Running) && d.p.facts.skill is .Some(_)
+}

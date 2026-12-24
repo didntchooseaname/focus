@@ -1,0 +1,395 @@
+namespace focus.view.ops
+
+pub struct Panel {
+    priv settings: focus.settings.Ops
+    priv trash: focus.settings.Trash = .Vault
+    priv size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv now: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    priv listing: focus.operating.Listing = focus.operating.Listing { all: [], unreadable: [] }
+    priv stage: Stage = .Reading
+    priv waits: Vec<(u64, About)> = []
+    priv screen: Option<Screen> = .None
+    priv menu: Option<OpenMenu> = .None
+    priv side: Side = new_side()
+    priv overview: Overview = Overview {}
+    priv hosts: Hosts = Hosts {}
+    priv findings: Findings = Findings {}
+    priv credentials: Credentials = Credentials {}
+    priv commands: Commands = Commands {}
+    priv journal: Journal = Journal {}
+    priv report: Report = Report {}
+    priv create: Option<Create> = .None
+    priv unwanted: Option<Unwanted> = .None
+}
+
+priv struct Unwanted { priv folder: str, priv name: str }
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Yes, No }
+
+priv enum Stage {
+    Reading
+    Empty(str)
+    Open(focus.operating.Board)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Overview, Hosts, Findings, Credentials, Journal, Commands, Report }
+
+@derive(Eq, Show)
+pub enum About {
+    Change
+    Entry
+    Create
+    Proofs(str)
+    Proof
+    Import
+    Targets
+    Added
+    NewFinding
+    Body(str)
+    WroteBody(str)
+    NewCredential
+    Used
+    Commands
+    Journaled
+    Report
+    SavedReport
+}
+
+@derive(Copy)
+priv struct OpenMenu { priv name: MenuName, priv menu: focus.kit.Menu }
+
+@derive(Copy, Eq, Show)
+pub enum MenuName {
+    Engagements
+    Status
+    Target
+    Credential(u64)
+    HostStatus
+    FilterSeverity
+    FilterStatus
+    FindingStatus
+    FindingSeverity
+    NewSeverity
+    SecretKind
+    JournalTarget
+    Kind
+    Exam
+    Steps
+}
+
+pub enum Msg {
+    Show(Screen)
+    Open(str)
+    NewEngagement
+    Hang { menu: MenuName, from: ui.Rect }
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+    Side(SideMsg)
+    Hosts(HostsMsg)
+    Findings(FindingsMsg)
+    Credentials(CredentialsMsg)
+    Journal(JournalMsg)
+    Commands(CommandsMsg)
+    Report(ReportMsg)
+    Create(CreateMsg)
+    Trash(Answer)
+}
+
+pub enum Wish {
+    Do { deed: focus.operating.Deed, about: About }
+    Create { new: focus.ops.NewEngagement, steps: Option<str> }
+    Choose(str)
+    Trash { folder: str, name: str }
+    Show(Screen)
+    Open(str)
+    OpenLine { path: str, line: u64 }
+    Find { words: str, context: Option<focus.ops.Context> }
+    Follow(focus.page.Errand)
+    Copy { text: str, kind: CopyKind }
+    ExportReport { path: str, paper: Paper }
+    SysReptor { folder: str, options: focus.ops.ReportOptions }
+    Export { name: str, text: str }
+    PasteEvidence { folder: str, name: str }
+    ChooseFile(Errand)
+    ReadClipboard(Errand)
+    FindSteps(str)
+    Keep(focus.settings.Ops)
+    Say(Notice)
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyKind { Plain, Secret }
+
+@derive(Eq, Show)
+pub struct Notice { pub tone: focus.kit.Tone, pub words: str }
+
+@derive(Copy, Eq, Show)
+pub enum Spot {
+    Entry
+    Engagement
+    Status
+    Target
+    Variable(u64)
+    NewVariable
+    Hosts
+    HostStatus
+    ProofName
+    ProofValue
+    TargetLine(u64)
+    Findings
+    FilterSeverity
+    FilterStatus
+    SheetTab(u64)
+    FindingText
+    FindingStatus
+    FindingSeverity
+    Asset
+    Weakness
+    Technique
+    Version(u64)
+    Metric { metric: u64, value: u64 }
+    FindingTitle
+    NewSeverity
+    Credentials
+    CredentialUser
+    SecretKind
+    CredentialSecret
+    Commands
+    CommandQuery
+    Journal
+    JournalQuery
+    JournalEntry
+    JournalTarget
+    Report
+    ReportAuthor
+    Name
+    Kind
+    Steps
+    TrashYes
+}
+
+pub fn Panel.new(settings: focus.settings.Ops) -> Panel { Panel { settings: settings.clone() } }
+
+pub fn Panel.follow(mut p: Panel, settings: focus.settings.Ops) {
+    p.settings = settings.clone()
+    settle(mut p)
+}
+
+pub fn Panel.set_trash(mut p: Panel, trash: focus.settings.Trash) { p.trash = trash }
+
+pub fn Panel.folder(p: Panel) -> Option<str> { if p.stage is .Open(board) { .Some(board.engagement.folder.clone()) } else { .None } }
+
+pub fn Panel.context(p: Panel) -> Option<focus.ops.Context> { if p.stage is .Open(board) { .Some(board.context.clone()) } else { .None } }
+
+pub fn Panel.set_screen(mut p: Panel, screen: Option<Screen>) {
+    if screen == p.screen { return }
+    if screen != .Some(.Findings) { p.leave() }
+    p.screen = screen
+}
+
+pub fn Panel.resize(mut p: Panel, size: ui.Size) {
+    p.size = size
+    p.hosts.list.resize(size.h - HEAD - COLUMNS - 1.0, ROW)
+    p.credentials.list.resize(size.h - HEAD - COLUMNS - 1.0, ROW)
+    p.findings.list.resize(size.h - HEAD - FILTERS - COLUMNS - 1.0, ROW)
+    p.commands.list.resize(size.h - HEAD - SEARCH - 1.0, COMMAND_ROW)
+    p.journal.list.resize(size.h - HEAD - SEARCH - 1.0, ROW)
+}
+
+pub fn Panel.wait_for(mut p: Panel, move about: About, number: u64) {
+    if about is .Targets | .Commands | .Report { p.waits = p.waits.filter { wait => wait.1 != about } }
+    p.waits.push((number, about))
+}
+
+pub fn Panel.tick(mut p: Panel, now: std.time.Timestamp) { p.now = now }
+
+pub fn Panel.is_ticking(p: Panel) -> bool { p.stage is .Open(board) && board.timer.state() == .Running }
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Show(screen) => [.Show(screen)]
+        .Open(path) => [.Open(path)]
+        .NewEngagement => open_dialog(mut p)
+        .Hang { menu, from } => hang_menu(mut p, menu, from)
+        .Steer(by) => steer_menu(mut p, by, m)
+        .Pick(at) => pick(mut p, at, m)
+        .CloseMenu => close_menu(mut p)
+        .Side(one) => update_side(mut p, one, m)
+        .Hosts(one) => update_hosts(mut p, one, m)
+        .Findings(one) => update_findings(mut p, one, m)
+        .Credentials(one) => update_credentials(mut p, one, m)
+        .Journal(one) => update_journal(mut p, one)
+        .Commands(one) => update_commands(mut p, one)
+        .Report(one) => update_report(mut p, one)
+        .Create(one) => update_create(mut p, one, m)
+        .Trash(answer) => {
+            let wishes: Vec<Wish> = [.Attend(.Engagement)]
+            if std.mem.take(mut p.unwanted) is .Some(it) && answer == .Yes { wishes.push(.Trash { folder: it.folder.clone(), name: it.name.clone() }) }
+            wishes
+        }
+    }
+}
+
+pub fn Panel.hear(mut p: Panel, move news: focus.operating.News, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move news {
+        .Engagements(listing) => {
+            let lost = [one.clone() for one in listing.unreadable if !p.listing.unreadable.contains(one)]
+            p.listing = listing
+            [say(.Warn, unreadable_in_words(one, m)) for one in lost]
+        }
+        .Open(board) => open_board(mut p, board)
+        .NoneOpen(why) => {
+            p.stage = .Empty(if why is .Some((_, failure)) { failure_in_words(failure, m) } else { "" })
+            p.menu = .None
+            settle_commands(mut p)
+            []
+        }
+        .Created { number, .. } => {
+            let _ = p.answered(number)
+            p.create = .None
+            [.Show(.Overview)]
+        }
+        .Answered { number, answer } => take_answer(mut p, p.answered(number), answer, m)
+        .NotDone { number, why } => miss(mut p, p.answered(number), why, m)
+        .NoHistory(cause) => [say(.Warn, failure_in_words(.Disk(cause), m))]
+        .CommandsRead(count) => {
+            commands_read(mut p, count)
+            []
+        }
+        .CommandsFound { number, found } => {
+            if p.answered(number) == .Commands { take_commands(mut p, found) }
+            []
+        }
+        .NoCommands(why) => {
+            p.commands.shelf = .Lost(why)
+            []
+        }
+    }
+}
+
+priv fn open_board(mut p: Panel, move board: focus.operating.Board) -> Vec<Wish> {
+    let is_other = !(p.stage is .Open(last) && last.engagement.folder == board.engagement.folder)
+    if is_other {
+        p.unwanted = .None
+        p.side = new_side()
+        p.hosts = Hosts {}
+        p.findings = Findings { bodies: unwritten(std.mem.take(mut p.findings.bodies)) }
+        p.credentials = Credentials {}
+        p.commands.cover = .On
+        p.journal = Journal {}
+        p.report = Report {}
+        p.menu = .None
+    }
+    let findings = board.contents.findings.clone()
+    p.stage = .Open(board)
+    settle(mut p)
+    let wishes = read_proofs(p.hosts)
+    if findings.find({ one => one.path == p.findings.chosen }) is .Some(one) {
+        for wish in move begin_finding(mut p.findings, one) { wishes.push(wish) }
+    }
+    wishes
+}
+
+priv fn miss(mut p: Panel, move about: About, why: focus.operating.Failure, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move about {
+        .Create => return refuse(mut p, why, m)
+        .Entry => give_back(mut p.side)
+        .Proof => p.hosts.proof_pace = .Rest
+        .Import => {
+            p.hosts.import_pace = .Rest
+            p.hosts.import_error = failure_in_words(why, m)
+            return []
+        }
+        .Targets | .Added => {
+            p.hosts.targets.pace = .Rest
+            p.hosts.targets.error = failure_in_words(why, m)
+            return []
+        }
+        .NewFinding => {
+            p.findings.new_pace = .Rest
+            p.findings.new_error = failure_in_words(why, m)
+            return []
+        }
+        .WroteBody(path) => if body_refused(mut p.findings, path, failure_in_words(why, m)) == .Seen { return [] }
+        .NewCredential => {
+            credential_refused(mut p.credentials, failure_in_words(why, m))
+            return [.Attend(.CredentialSecret)]
+        }
+        .Report | .SavedReport => {
+            report_refused(mut p.report, failure_in_words(why, m))
+            return []
+        }
+        .Body(path) => end_reading(mut p.findings, path)
+        .Change | .Proofs(_) | .Used | .Commands | .Journaled => ()
+    }
+    [say(.Danger, failure_in_words(why, m))]
+}
+
+priv fn take_answer(mut p: Panel, move about: About, move answer: focus.operating.Answer, m: focus.i18n.Messages) -> Vec<Wish> {
+    match (about, move answer) {
+        (.Proofs(path), .Proofs(proofs)) => if path == p.hosts.chosen { p.hosts.proofs = proofs }
+        (.Proof, _) => {
+            p.hosts.proof_pace = .Rest
+            p.hosts.proof_name.set("")
+            p.hosts.proof_value.set("")
+        }
+        (.Import, done) => {
+            p.hosts.import_pace = .Rest
+            p.hosts.beside = .Nothing
+            return [say(.Ok, imported_in_words(done, m)), .Attend(.Hosts)]
+        }
+        (.Targets, .Targets(list)) => {
+            p.hosts.targets.error = ""
+            p.hosts.targets.list = .Some(list)
+        }
+        (.Added, .Added(count)) => {
+            p.hosts.targets = Targets {}
+            p.hosts.beside = .Nothing
+            return [say(.Ok, m.format(.OpsTargetsCreated(count.to_i64()))), .Attend(.Hosts)]
+        }
+        (.NewFinding, .Made(path)) => {
+            p.findings.awaited = path
+            p.findings.title.set("")
+            p.findings.new_pace = .Rest
+            p.findings.beside = .Finding
+            return [.Attend(.Findings)]
+        }
+        (.NewCredential, .Known) => return credential_added(mut p.credentials, .Already, m)
+        (.NewCredential, _) => return credential_added(mut p.credentials, .Now, m)
+        (.Used, .Following(variables)) => return [say(.Ok, m.format(.OpsCredentialsUsed(std.text.join([one.shown() for one in variables], ", "))))]
+        (.Journaled, _) => return [say(.Ok, m.text(.OpsCommandsJournaled).to_owned())]
+        (.Report, .Report { text, unreadable }) => take_report(mut p.report, text, unreadable)
+        (.SavedReport, .Saved(path)) => return report_saved(mut p.report, path, m)
+        (.Body(path), .Body(text)) => take_body(mut p.findings, path, text)
+        (.WroteBody(path), _) => body_written(mut p.findings, path)
+        _ => ()
+    }
+    []
+}
+
+priv fn Panel.answered(mut p: Panel, number: u64) -> About {
+    let about: About = .Change
+    for (one, what) in p.waits { if one == number { about = what.clone() } }
+    p.waits = p.waits.filter { wait => wait.0 != number }
+    about
+}
+
+priv fn settle(mut p: Panel) {
+    settle_commands(mut p)
+    let .Open(board) = p.stage else { return }
+    settle_side(mut p.side, board)
+    p.overview = overview_of(board)
+    settle_hosts(mut p.hosts, board, p.size)
+    settle_findings(mut p.findings, board, p.size)
+    settle_credentials(mut p.credentials, board, p.size)
+    settle_journal(mut p.journal, board, p.size)
+    settle_report(mut p)
+}
+
+priv fn say(tone: focus.kit.Tone, move words: str) -> Wish { .Say(Notice { tone, words }) }
+
+priv fn do(move deed: focus.operating.Deed) -> Wish { .Do { deed, about: .Change } }

@@ -1,0 +1,125 @@
+namespace focus.view.assistant
+
+priv struct Exchange {
+    priv asked: Asked
+    priv state: ExchangeState = .Running
+    priv order: Vec<Piece> = []
+    priv thoughts: Vec<Thought> = []
+    priv said: Vec<Said> = []
+    priv calls: Vec<Call> = []
+    priv changes: Vec<Change> = []
+    priv remarks: Vec<Remark> = []
+    priv usage: Option<focus.ai.Usage> = .None
+    priv cost: Option<f64> = .None
+    priv offer: Option<Offer> = .None
+    priv trouble: Option<Trouble> = .None
+}
+
+priv struct Asked {
+    priv words: str
+    priv said: Said
+    priv with: Vec<str> = []
+    priv hidden: u64 = 0
+    priv prompt: str
+    priv at: u64 = 0
+    priv run: Option<ActionRun> = .None
+    priv title: str = ""
+}
+
+priv fn new_asked(words: str, prompt: str, with: Vec<str>) -> Asked { Asked { words: words.clone(), said: literal_said(words, .Plain), prompt: prompt.clone(), with: with.clone() } }
+
+@derive(Copy, Eq, Show)
+priv enum ExchangeState { Running, Ended, Stopped }
+
+@derive(Copy, Eq, Show)
+priv enum Piece {
+    Thought(u64)
+    Said(u64)
+    Call(u64)
+    Change(u64)
+    Remark(u64)
+}
+
+priv struct Remark {
+    priv said: Said
+    priv about: About
+}
+
+@derive(Copy, Eq, Show)
+priv enum About { ToolsLeftOut, StepLimit }
+
+priv struct Trouble {
+    priv said: Said
+    priv cure: Cure
+}
+
+@derive(Copy, Eq, Show)
+priv enum Cure {
+    Again
+    Settings
+    Later
+}
+
+priv fn last_piece(x: Exchange) -> Option<Piece> { if x.order.is_empty() { .None } else { .Some(x.order[x.order.len() - 1]) } }
+
+priv fn answer_of(x: Exchange) -> str { std.text.join([said_text(s) for s in x.said], "\n\n").trim() }
+
+priv fn hear_event(mut x: Exchange, event: focus.chat.Event, now: std.time.Timestamp, m: focus.i18n.Messages) {
+    match event {
+        .Hidden(count) => x.asked.hidden = count
+        .Thinks(text) => {
+            if last_piece(x) is .Some(.Thought(at)) { return say_more(mut x.thoughts[at].said, text) }
+            x.order.push(.Thought(x.thoughts.len()))
+            x.thoughts.push(Thought { said: new_said(text, .Small), began: now })
+        }
+        .Says(text) => {
+            if last_piece(x) is .Some(.Said(at)) { return say_more(mut x.said[at], text) }
+            if text.trim_view().is_empty() { return }
+            stop_thinking(mut x, now)
+            x.order.push(.Said(x.said.len()))
+            x.said.push(new_said(text.trim_start(), .Plain))
+        }
+        .Calls(call) => {
+            stop_thinking(mut x, now)
+            x.order.push(.Call(x.calls.len()))
+            x.calls.push(new_call(call, now))
+        }
+        .Called { id, outcome } => {
+            for at in 0..x.calls.len() { if x.calls[at].id == id && x.calls[at].state == .Running { end_call(mut x.calls[at], outcome, now) } }
+            settle_changes(mut x, if outcome is .Ok(_) { .Applied } else { .Failed })
+        }
+        .Asks { question, about } => {
+            x.order.push(.Change(x.changes.len()))
+            x.changes.push(change_of(question, about))
+        }
+        .ToolsLeftOut => add_remark(mut x, .ToolsLeftOut, m.text(.AiToolsDisabled), now)
+        .StepLimit => add_remark(mut x, .StepLimit, m.text(.AiStepLimit), now)
+        .ServerFailed(_) | .Ends(_) => ()
+    }
+}
+
+priv fn add_remark(mut x: Exchange, about: About, words: view str, now: std.time.Timestamp) {
+    stop_thinking(mut x, now)
+    x.order.push(.Remark(x.remarks.len()))
+    x.remarks.push(Remark { said: literal_said(words.to_owned(), .Small), about })
+}
+
+priv fn stop_thinking(mut x: Exchange, now: std.time.Timestamp) {
+    if last_piece(x) is .Some(.Thought(at)) && x.thoughts[at].took is .None { x.thoughts[at].took = .Some(std.time.between(x.thoughts[at].began, now)) }
+}
+
+priv fn settle_changes(mut x: Exchange, to: ChangeState) {
+    for change in mut x.changes { if change.state == .Allowed { change.state = to } }
+}
+
+priv fn end_exchange(mut x: Exchange, state: ExchangeState, now: std.time.Timestamp) {
+    stop_thinking(mut x, now)
+    x.state = state
+    for call in mut x.calls { if call.state == .Running { call.state = .Refused } }
+    for change in mut x.changes { if change.state == .Waiting { change.state = .Refused } }
+}
+
+priv fn waiting_change(x: Exchange) -> Option<u64> {
+    for at in 0..x.changes.len() { if x.changes[at].state == .Waiting { return .Some(at) } }
+    .None
+}

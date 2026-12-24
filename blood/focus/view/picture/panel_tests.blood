@@ -1,0 +1,241 @@
+namespace focus.view.picture
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv const AREA: ui.Size = ui.Size { w: 848.0, h: 648.0 }
+
+priv const NO_WINDOW: u64 = 0
+
+priv fn is_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+priv fn pixels_for(want: focus.pictures.Want, full: Pixels) -> focus.pictures.News {
+    let size = size_turned(full, want.quarter)
+    let h = (size.h * want.w.to_f32() / size.w).round().to_u32()
+    .Pixels { source: want.source.clone(), w: want.w, h, rgba: [0 for _ in 0..want.w.to_u64() * h.to_u64() * 4], quarter: want.quarter, seat: 0 }
+}
+
+priv fn settle(mut p: Panel, move wishes: Vec<Wish>, full: Pixels, m: focus.i18n.Messages) -> Vec<(u32, focus.pictures.Quarter)> needs { ui.WindowHost } {
+    let asked: Vec<(u32, focus.pictures.Quarter)> = []
+    let todo = move wishes
+    while todo.try_pop() is .Some(wish) {
+        let news: focus.pictures.News = match wish {
+            .Measure(source) => .Size { source: source.clone(), w: full.w, h: full.h, seat: 0 }
+            .Want(want) => {
+                asked.push((want.w, want.quarter))
+                pixels_for(want, full)
+            }
+            _ => continue
+        }
+        todo.append_move(p.take(news, NO_WINDOW, m))
+    }
+    asked
+}
+
+test "a picture fits with a margin, a small one keeps its size, and zooming keeps what is under the pointer" {
+    let large = ui.Size { w: 1600.0, h: 1000.0 }
+    let at = place_of(Pose {}, AREA, large)
+    assert is_near(at.w, 800.0) && is_near(at.h, 500.0) && is_near(at.x, 24.0) && is_near(at.y, 74.0)
+    let small = place_of(Pose {}, AREA, ui.Size { w: 40.0, h: 20.0 })
+    assert is_near(small.w, 40.0) && is_near(small.x, 404.0)
+    let pose = zoomed(Pose {}, 2.0, 300.0, 300.0, AREA, large)
+    let after = place_of(pose, AREA, large)
+    assert is_near(after.w, 3200.0) && is_near((300.0 - at.x) / at.w, (300.0 - after.x) / after.w) && is_near((300.0 - at.y) / at.h, (300.0 - after.y) / after.h)
+    let far = place_of(moved(pose, 1e9, -1e9, AREA, large), AREA, large)
+    assert is_near(far.x, 0.0) && is_near(far.y + far.h, AREA.h)
+    assert zoomed(pose, 1e9, 0.0, 0.0, AREA, large).zoom == .By(ZOOM_MAX) && zoomed(pose, 0.0, 0.0, 0.0, AREA, large).zoom == .By(ZOOM_MIN)
+    let huge = ui.Size { w: 100_000.0, h: 500.0 }
+    assert zoomed(Pose {}, 0.0, 0.0, 0.0, AREA, huge).zoom == .By(zoom_in(Pose {}, AREA, huge))
+}
+
+test "a very long picture opens at its top, as wide as fits" {
+    let full = ui.Size { w: 1000.0, h: 20_000.0 }
+    let pose = first_pose(AREA, full)
+    let at = place_of(pose, AREA, full)
+    assert pose.zoom == .Width && is_near(at.w, 800.0) && is_near(at.y, 0.0)
+    assert first_pose(AREA, ui.Size { w: 1000.0, h: 2000.0 }) == Pose {}
+}
+
+test "the pixels are asked for once, and again only when the picture has to be sharper" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let full = Pixels { w: 1600, h: 1000 }
+        let (p, wishes) = Panel.open("/v", "a/b.png")
+        assert wishes == [.Measure(.File { root: "/v", path: "a/b.png" })]
+        assert settle(mut p, move wishes, full, m).is_empty()
+        let wanted = p.resize(AREA, 1.5)
+        assert settle(mut p, move wanted, full, m) == [(1200, .Upright)] && p.state is .Shown && percent(p) == 50
+        assert p.resize(AREA, 1.5).is_empty()
+        let all = settle(mut p, p.update(.Do(.FullSize), m), full, m)
+        assert all == [(1600, .Upright)] && percent(p) == 100
+        for deed in [Deed.ZoomIn, .ZoomIn, .ZoomOut, .ZoomOut] { assert p.update(.Do(deed), m).is_empty() }
+        for _ in 0..40 { let _ = p.update(.Do(.ZoomIn), m) }
+        assert percent(p) == 1600
+        assert settle(mut p, p.update(.Do(.Fit), m), full, m) == [(1200, .Upright)]
+        assert p.take(.Refused { source: .File { root: "/v", path: "other.png" }, why: .Damaged, seat: 0 }, NO_WINDOW, m).is_empty() && p.state is .Shown
+    }
+}
+
+test "a drawing is drawn for the size that it is shown at" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let full = Pixels { w: 100, h: 50 }
+        let (p, wishes) = Panel.open("/v", "a.SVG")
+        let _ = p.resize(AREA, 1.0)
+        assert settle(mut p, move wishes, full, m) == [(100, .Upright)]
+        let _ = p.update(.Do(.FullSize), m)
+        for _ in 0..3 { let _ = settle(mut p, p.update(.Do(.ZoomIn), m), full, m) }
+        assert percent(p) == 195 && p.asked == .Some((Pixels { w: 200, h: 0 }, .Upright))
+    }
+}
+
+test "the picture that shows is turned when its pixels are, and turns back" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let full = Pixels { w: 1600, h: 1000 }
+        let (p, wishes) = Panel.open("/v", "a.jpg")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, full, m)
+        let wanted = p.update(.Do(.TurnRight), m)
+        assert wanted.len() == 1 && seen_size(p) == ui.Size { w: 1600.0, h: 1000.0 }
+        assert settle(mut p, move wanted, full, m) == [(375, .Right)] && seen_size(p) == ui.Size { w: 1000.0, h: 1600.0 } && percent(p) == 38
+        assert settle(mut p, p.update(.Do(.TurnLeft), m), full, m) == [(800, .Upright)]
+    }
+}
+
+test "a picture that is too high for a texture is shown in parts" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let (p, wishes) = Panel.open("/v", "long.png")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, Pixels { w: 20, h: 20_000 }, m)
+        assert p.print is .Some(print) && [part.h for part in print.parts] == [8192, 8192, 3616]
+    }
+}
+
+test "another picture takes the place of this one when it is there, and one that cannot be read says why" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let full = Pixels { w: 1600, h: 1000 }
+        let (p, wishes) = Panel.open("/v", "a.png")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, full, m)
+        assert p.show("a.png").is_empty()
+        let next = p.show("b.png")
+        assert p.state is .Reading && p.print is .Some(_) && p.update(.Do(.ZoomIn), m).is_empty()
+        assert p.take(.Pixels { source: .File { root: "/v", path: "a.png" }, w: 1, h: 1, rgba: [0, 0, 0, 0], quarter: .Upright, seat: 0 }, NO_WINDOW, m).is_empty() && p.state is .Reading
+        assert settle(mut p, move next, Pixels { w: 10, h: 10 }, m) == [(10, .Upright)] && p.state is .Shown && percent(p) == 100
+        let _ = p.show("c.png")
+        let whys: [focus.pictures.Refusal; 6] = [.NotFound, .TooManyPixels { w: 90_000, h: 90_000 }, .TooLarge { most: 1000 }, .UnknownFormat, .Damaged, .System(std.sys.IoError { kind: .Denied, path: "/v/c.png" })]
+        let known: Set<str> = Set.new()
+        for why in whys {
+            let _ = p.take(.Refused { source: p.source(), why: why.clone(), seat: 0 }, NO_WINDOW, m)
+            assert p.state is .Refused(words) && known.insert(words.clone()) && p.print is .None
+        }
+        assert p.update(.Do(.Copy), m).is_empty() && p.update(.Do(.ZoomIn), m).is_empty()
+        assert settle(mut p, p.show("a.png"), full, m) == [(800, .Upright)]
+        p.close(NO_WINDOW)
+        assert p.print is .None
+    }
+}
+
+test "a film is known as one while it shows, and a new image does not ask for another" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let (p, wishes) = Panel.open("/v", "a.gif")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, Pixels { w: 10, h: 10 }, m)
+        assert p.film() is .None
+        for _ in 0..2 {
+            assert p.take(.Pixels { source: p.source(), w: 10, h: 10, rgba: [0 for _ in 0..400], quarter: .Upright, seat: 0, nature: .Moving }, NO_WINDOW, m).is_empty()
+            assert p.film() is .Some(want) && want.source == p.source() && want.w == 10
+        }
+        let _ = p.show("b.gif")
+        assert p.film() is .None
+    }
+}
+
+test "a copy is asked for, and then goes to the clipboard or says why not" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let (p, wishes) = Panel.open("/v", "a.png")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, Pixels { w: 10, h: 10 }, m)
+        assert p.update(.Press(.Copy), m) == [.Copy(p.source()), .Attend]
+        assert p.take(.Copied { source: p.source(), png: .Ok([1, 2]) }, NO_WINDOW, m) == [.Clip([1, 2])]
+        assert p.take(.Copied { source: p.source(), png: .Err(.NotFound) }, NO_WINDOW, m) == [.Say(Notice { tone: .Danger, words: m.text(.MediaPdfMissing).to_owned() })]
+    }
+}
+
+test "the pictures of a folder follow each other as the panel of files shows them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("viewer")?
+        defer temp.close_quiet()
+        for path in ["p/b.png", "p/a.JPG", "p/n.md", "p/doc.pdf", "p/in/c.png", "z.svg"] {
+            let place = std.path.join(temp.path(), path)
+            std.sys.Fs.make_dir_all(std.path.parent(place) ?? temp.path())?
+            std.sys.Fs.write(place, std.bytes.of_str("1234"))?
+        }
+        let vault = focus.core.Vault.open(temp.path(), focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let r = vault.reader()
+        defer r.release()
+        let m = messages()?
+        r.read { s =>
+            assert beside("p/a.JPG", .Next, s) == .Some("p/b.png") && beside("p/b.png", .Previous, s) == .Some("p/a.JPG")
+            assert beside("p/b.png", .Next, s) is .None && beside("p/a.JPG", .Previous, s) is .None
+            assert beside("z.svg", .Next, s) is .None && beside("gone.png", .Next, s) is .None
+            let (p, _) = Panel.open(temp.path(), "p/b.png")
+            p.full = .Some(Pixels { w: 30, h: 20 })
+            assert p.facts(s, m) == ["30 × 20 px", m.bytes(4), "2 / 2"]
+        }
+    }
+}
+
+priv struct Stand {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv heard: Vec<Wish> = []
+}
+
+priv fn stand_draw(s: Stand, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v => view(mut v, focus.kit.Mode.Dark.tokens(), s.m, "viewer", s.p) }
+}
+
+priv fn stand_on(mut s: Stand, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.heard.append_move(s.p.update(msg, s.m))
+    cmds
+}
+
+priv fn shown_in(w: ui.Scene<Msg>) -> ui.Rect { w.rect_of(place(ui.key("root"), "viewer").child("down").index(0)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+test "the keys, the wheel and the pointer move the picture where they say" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let m = messages()?
+        let full = Pixels { w: 1600, h: 1000 }
+        let (p, wishes) = Panel.open("/v", "a.png")
+        let _ = p.resize(AREA, 1.0)
+        let _ = settle(mut p, move wishes, full, m)
+        let s = Stand { p: move p, m }
+        let w = ui.Scene.open<Msg>(256, AREA.w, AREA.h)
+        w.prefer(.Instant)
+        let (shell, text) = (ui.Window.headless(.Dark), ui.OutlineText {})
+        let picture = place(ui.key("root"), "viewer")
+        let _ = w.step_with(s, mut shell, text, stand_draw)
+        w.input_with(mut s, .Focus { id: picture }, stand_draw, stand_on)
+        assert is_near(shown_in(w).x, 24.0) && is_near(shown_in(w).y, 74.0) && is_near(shown_in(w).w, 800.0) && is_near(shown_in(w).h, 500.0)
+        let plain = ui.Mods {}
+        for input in [ui.Input.Commit { text: "1" }, .Key { key: .PageDown, mods: plain }, .Key { key: .Left, mods: ui.Mods { shift: true } }, .Key { key: .Right, mods: plain }, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }] {
+            w.input_with(mut s, input, stand_draw, stand_on)
+            while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+        }
+        assert s.heard.len() == 3 && s.heard[0] is .Want(_) && s.heard[1] == .Turn(.Next) && s.heard[2] is .Copy(_)
+        assert is_near(shown_in(w).w, 1600.0) && is_near(shown_in(w).y, -352.0) && is_near(shown_in(w).x, -316.0)
+        assert is_near(place_of(s.p.pose, AREA, seen_size(s.p)).x, -316.0)
+        for input in [ui.Input.Wheel { x: 400.0, y: 300.0, dy: 0.0, dx: 40.0 }, .Wheel { x: 400.0, y: 300.0, dy: -100.0 }, .Down { x: 400.0, y: 300.0 }, .Move { x: 430.0, y: 280.0 }, .Up { x: 430.0, y: 280.0 }, .Move { x: 100.0, y: 100.0 }] {
+            w.input_with(mut s, input, stand_draw, stand_on)
+            while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+        }
+        assert is_near(shown_in(w).x, -316.0 - 40.0 + 30.0) && is_near(shown_in(w).y, -352.0 + 100.0 - 20.0) && s.heard.len() == 3
+    }
+}

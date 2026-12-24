@@ -1,0 +1,185 @@
+namespace focus.view.settings
+
+pub struct Command {
+    pub name: focus.i18n.Text
+    pub keys: Vec<focus.kit.Stroke> = []
+    pub hold: Hold = .Free
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hold {
+    Free
+    Fixed
+    Local
+}
+
+pub fn Command.strokes(c: Command, chosen: focus.settings.Shortcuts) -> Vec<focus.kit.Stroke> {
+    let id = "${c.name}"
+    if c.hold == .Free {
+        for one in chosen.overrides {
+            if one.command != id { continue }
+            let strokes: Vec<focus.kit.Stroke> = []
+            for keys in one.keys { if focus.kit.Stroke.read(keys) is .Some(stroke) { strokes.push(stroke) } }
+            return strokes
+        }
+    }
+    c.keys.clone()
+}
+
+priv struct Listening {
+    priv command: str
+    priv is_open: bool = true
+    priv heard: Heard = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum Heard {
+    Nothing
+    Bare
+    Taken { stroke: focus.kit.Stroke, by: u64 }
+}
+
+priv fn give(mut chosen: focus.settings.Shortcuts, c: Command, strokes: Vec<focus.kit.Stroke>) {
+    let command = "${c.name}"
+    chosen.overrides.retain { one => one.command != command }
+    if strokes == c.keys { return }
+    let keys: Vec<str> = []
+    for stroke in strokes { if stroke.name() is .Some(name) { keys.push(name) } }
+    chosen.overrides.push(focus.settings.Shortcut { command, keys })
+}
+
+priv fn owner_of(all: [Vec<focus.kit.Stroke>], commands: [Command], of: u64, stroke: focus.kit.Stroke) -> Option<u64> {
+    for i in 0..commands.len() { if i != of && commands[i].hold != .Local && all[i].contains(stroke) { return .Some(i) } }
+    .None
+}
+
+priv fn heard_in(at: u64, event: ui.InputEvent) -> ui.Reply<Msg> {
+    let is_bare = !(event.mods.cmd || event.mods.opt || event.mods.ctrl)
+    match event.kind {
+        .Key { repeat, .. } if repeat => .Take
+        .Key { key, .. } if key == .Escape => .Send(.Back)
+        .Key { key, .. } if key == .Tab && is_bare => .Pass
+        .Key { key, .. } => .Send(press_of(at, key, event))
+        .Text { text } if !text.is_empty() => .Send(press_of(at, .Char { ch: std.text.decode_char(text, 0).c }, event))
+        .Focus => .Send(.Lend { at, is_open: true })
+        .Blur => .Send(.Lend { at, is_open: false })
+        _ => .Pass
+    }
+}
+
+priv fn press_of(at: u64, key: ui.KeyIn, event: ui.InputEvent) -> Msg {
+    let written = focus.kit.Stroke { key, mods: event.mods }.plain()
+    let .Some(base) = event.base else { return .Hear { at, stroke: written } }
+    let bare = focus.kit.Stroke { key: base, mods: event.mods }.plain()
+    if bare == written { return .Hear { at, stroke: written } }
+    let is_digit = key is .Char { ch } && ch >= '0' && ch <= '9'
+    if is_digit { .Hear { at, stroke: written, twin: .Some(bare) } } else { .Hear { at, stroke: bare, twin: .Some(written) } }
+}
+
+priv fn can_ask(stroke: focus.kit.Stroke) -> bool {
+    stroke.mods.cmd || stroke.mods.opt || stroke.mods.ctrl || stroke.key is .F { .. }
+}
+
+priv fn keys_text(stroke: focus.kit.Stroke, m: focus.i18n.Messages) -> str { m.keys(stroke.name() ?? "") }
+
+priv fn command_lines(commands: [Command], known: Known, settings: focus.settings.Settings, m: focus.i18n.Messages) -> Vec<Extra> {
+    let all = [command.strokes(settings.shortcuts) for command in commands]
+    let out: Vec<Extra> = []
+    for is_free in [true, false] {
+        for i in 0..commands.len() {
+            if (commands[i].hold == .Free) != is_free { continue }
+            let id = "${commands[i].name}"
+            let title = m.text(commands[i].name).to_owned()
+            let keys = [keys_text(stroke, m) for stroke in all[i]]
+            let words = focus.text.FoldMode {}.str("$title ${m.text(focus.settings.Page.Shortcuts.label())} ${std.text.join(keys, " ")} ${std.text.join([stroke.name() ?? "" for stroke in all[i]], " ")}")
+            let is_changed = is_free && settings.shortcuts.overrides.any({ one => one.command == id })
+            let body: Body = if is_free {
+                let listening: Option<Listening> = if known.listening.clone() is .Some(on) && on.command == id { .Some(on) } else { .None }
+                let is_open = listening is .Some(on) && on.is_open
+                let (said, acts) = if listening is .Some(on) { answer_to(on, commands, all[i], m) } else { (shared(commands, all, i, is_changed, m), Vec<Act>.new()) }
+                .Keys { keys, is_open, said, acts }
+            } else { .Fixed(keys) }
+            let part = if is_free { "" } else { m.text(.SettingsShortcutsFixed).to_owned() }
+            out.push(Extra { after: "", line: Line { key: id, page: .Shortcuts, setting: if is_free { .Keys(i) } else { .Extra }, title, detail: "", body, access: .Enabled, is_changed, words, part } })
+        }
+    }
+    out
+}
+
+priv fn answer_to(on: Listening, commands: [Command], has: [focus.kit.Stroke], m: focus.i18n.Messages) -> (Vec<Said>, Vec<Act>) {
+    let said: Vec<Said> = []
+    let acts: Vec<Act> = []
+    match on.heard {
+        .Nothing => ()
+        .Bare => said.push(Said { text: m.text(.SettingsShortcutsNeedsModifier).to_owned(), tone: .Bad })
+        .Taken { stroke, by } => {
+            said.push(taken(stroke, commands[by], m))
+            if commands[by].hold == .Free { acts.push(Act { label: m.text(.SettingsShortcutsReplace).to_owned(), does: .TakeKeys }) }
+        }
+    }
+    if !has.is_empty() { acts.push(Act { label: m.text(.SettingsSyncTokenForget).to_owned(), does: .DropKeys, kind: .Ghost, icon: .Some(.Trash) }) }
+    acts.push(Act { label: m.text(.SettingsAiActionsCancel).to_owned(), does: .LeaveKeys, kind: .Ghost })
+    (said, acts)
+}
+
+priv fn taken(stroke: focus.kit.Stroke, by: Command, m: focus.i18n.Messages) -> Said {
+    let (keys, command) = (keys_text(stroke, m), m.text(by.name).to_owned())
+    Said { text: if by.hold == .Free { m.format(.SettingsShortcutsConflict { keys, command }) } else { m.format(.SettingsShortcutsFixedConflict { keys, command }) }, tone: .Bad }
+}
+
+priv fn shared(commands: [Command], all: [Vec<focus.kit.Stroke>], at: u64, is_changed: bool, m: focus.i18n.Messages) -> Vec<Said> {
+    let said: Vec<Said> = []
+    if !is_changed { return said }
+    for stroke in all[at] { if owner_of(all, commands, at, stroke) is .Some(by) { said.push(Said { tone: .Warning, ..taken(stroke, commands[by], m) }) } }
+    said
+}
+
+priv fn command_at(p: Panel, at: u64) -> Option<u64> { if at < p.lines.len() && p.lines[at].setting is .Keys(i) { .Some(i) } else { .None } }
+
+priv fn is_for_keys(p: Panel, msg: Msg) -> bool {
+    match msg {
+        .Listen(_) | .Lend { .. } | .Hear { .. } => true
+        .Press { at, .. } => command_at(p, at) is .Some(_)
+        _ => false
+    }
+}
+
+priv fn listen(mut p: Panel, at: u64) -> Vec<Wish> {
+    let i = command_at(p, at) ?? return []
+    p.known.listening = .Some(Listening { command: "${p.facts.commands[i].name}" })
+    [.Attend(spot_of(p, at))]
+}
+
+priv fn hear_keys(mut p: Panel, at: u64, pressed: focus.kit.Stroke, twin: Option<focus.kit.Stroke>, mut settings: focus.settings.Settings) -> Vec<Wish> {
+    let i = command_at(p, at) ?? return []
+    let stroke = if twin is .Some(other) && p.facts.commands[i].keys.contains(other) { other } else { pressed }
+    let .Some(on) = p.known.listening.clone() else { return [] }
+    if stroke.name() is .None { return [] }
+    let all = [command.strokes(settings.shortcuts) for command in p.facts.commands]
+    let heard: Heard = if can_ask(stroke) { .Nothing } else { .Bare }
+    for name in [Option<focus.kit.Stroke>.Some(pressed), twin] {
+        if heard == .Nothing && name is .Some(known) && owner_of(all, p.facts.commands, i, known) is .Some(by) { heard = .Taken { stroke: known, by } }
+    }
+    if heard == .Nothing { return set_keys(mut p, [(i, [stroke])], at, mut settings) }
+    p.known.listening = .Some(Listening { heard, is_open: true, ..on })
+    []
+}
+
+priv fn take_keys(mut p: Panel, at: u64, mut settings: focus.settings.Settings) -> Vec<Wish> {
+    let i = command_at(p, at) ?? return []
+    if p.known.listening.clone() is .Some(on) && on.heard is .Taken { stroke, by } {
+        let left = [other for other in p.facts.commands[by].strokes(settings.shortcuts) if other != stroke]
+        return set_keys(mut p, [(by, left), (i, [stroke])], at, mut settings)
+    }
+    []
+}
+
+priv fn set_keys(mut p: Panel, given: Vec<(u64, Vec<focus.kit.Stroke>)>, at: u64, mut settings: focus.settings.Settings) -> Vec<Wish> {
+    let had = settings.shortcuts.clone()
+    for (i, strokes) in given { give(mut settings.shortcuts, p.facts.commands[i], strokes) }
+    p.known.listening = .None
+    forget_undone(mut p)
+    if settings.shortcuts == had { return [.Attend(spot_of(p, at))] }
+    p.undone_keys = .Some(had)
+    [.Save(.Settings), .Attend(spot_of(p, at))]
+}

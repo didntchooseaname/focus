@@ -1,0 +1,241 @@
+namespace focus.view.ops
+
+priv fn typed(text: str) -> ui.FieldChange { ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: text.clone() } }
+
+test "what the reader writes stays when the notes change" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let e = engagement()
+        let p = opened_panel(e, m)
+        assert p.side.scope.field.value == "10.0.0.0/24, acme.lan"
+        p.side.scope.field.set("10.0.0.0/24;  acme.lan\nacme.lan 10.1.0.0/24")
+        e.status = .Reporting
+        assert p.hear(.Open(board_with(e, contents())), m).is_empty()
+        assert p.side.scope.field.value.ends_with("10.1.0.0/24")
+        assert tell(p.update(.Side(.EndScope), m)) == ["scope 10.0.0.0/24|acme.lan|10.1.0.0/24"]
+        assert p.update(.Side(.EndScope), m).is_empty()
+        p.side.scope.field.set("x")
+        let _ = p.update(.Side(.RestoreScope), m)
+        assert p.side.scope.field.value.ends_with("10.1.0.0/24")
+        let other = focus.ops.Engagement { folder: "/vault/Engagements/Lab", kind: .Lab }
+        p.side.entry.set("half a sentence")
+        let _ = p.hear(.Open(board_with(other, contents())), m)
+        assert p.side.scope.field.value == "" && p.side.entry.value == ""
+    } }
+}
+
+test "an entry of the journal that cannot be written comes back" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert p.update(.Side(.WriteEntry), m).is_empty()
+        p.side.entry.set("  shell as bob ")
+        assert tell(p.update(.Side(.WriteEntry), m)) == ["journal shell as bob @10.0.0.5"]
+        assert p.side.entry.value == ""
+        p.wait_for(.Entry, 7)
+        let told = tell(p.hear(.NotDone { number: 7, why: .NoneOpen }, m))
+        assert told.len() == 1 && told[0].starts_with("say ") && p.side.entry.value == "shell as bob"
+        let _ = p.update(.Side(.WriteEntry), m)
+        p.wait_for(.Entry, 8)
+        p.side.entry.set("next")
+        let _ = p.hear(.NotDone { number: 8, why: .NoneOpen }, m)
+        assert p.side.entry.value == "next" && p.waits.is_empty()
+        assert tell(p.update(.Side(.PasteEvidence), m)) == ["paste $FOLDER/Evidence 10.0.0.5"]
+    } }
+}
+
+test "the variables hide their secrets, and follow a credential" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let e = engagement()
+        let p = opened_panel(e, m)
+        let keys = [row.key.clone() for row in p.side.variables]
+        let at = (keys.find_index { key => key == "PASS" }) ?? 0
+        assert keys.len() >= 6 && p.side.variables[at].value.kept == "hunter2hunter2"
+        assert is_hidden(p.side, p.side.variables[at], p.settings)
+        let _ = p.update(.Side(.Reveal(at)), m)
+        assert !is_hidden(p.side, p.side.variables[at], p.settings)
+        p.side.variables[at].value.field.set("")
+        let _ = p.update(.Side(.Variable { at, change: typed("other") }), m)
+        assert tell(p.update(.Side(.EndVariable(at)), m)) == ["PASS=other"] && p.update(.Side(.EndVariable(at)), m).is_empty()
+        assert p.side.variables[at].choices == 1
+        let from = ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }
+        let _ = p.update(.Hang { menu: .Credential(at), from }, m)
+        assert items_of(p, m).len() == 1
+        assert tell(p.update(.Pick(0), m)) == ["to ${Spot.Variable(at)}", "follow Variable.Password"]
+        e.var_links.insert("PASS", "acme.lan/admin")
+        let _ = p.hear(.Open(board_with(e, contents())), m)
+        let _ = p.update(.Hang { menu: .Credential(at), from }, m)
+        assert items_of(p, m).len() == 3
+        assert tell(p.update(.Pick(2), m)) == ["to ${Spot.Variable(at)}", "unfollow Variable.Password"]
+        let bare = engagement()
+        let _ = bare.vars.remove("PASS")
+        let _ = p.hear(.Open(board_with(bare, contents())), m)
+        let _ = p.hear(.Open(board_with(engagement(), contents())), m)
+        assert is_hidden(p.side, p.side.variables[at], p.settings)
+    } }
+}
+
+test "a new variable has a name that a command can use" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        for bad in ["", "1ST", "a-b", "é", "a b"] {
+            p.side.new_name.set("")
+            let _ = p.update(.Side(.NewName(typed(bad))), m)
+            p.side.new_value.set("x")
+            assert tell(p.update(.Side(.AddVariable), m)) == ["to Spot.NewVariable"]
+            assert p.side.new_state == .Refused
+        }
+        p.side.new_name.set(" web_port ")
+        assert tell(p.update(.Side(.AddVariable), m)) == ["WEB_PORT=x", "to Spot.NewVariable"] && p.side.new_name.value == ""
+        assert tell(p.update(.Side(.Substitute), m)) == ["keep ${!focus.settings.Ops {}.substitute}"]
+    } }
+}
+
+test "the menus change the engagement, its state and its target" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let from = ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }
+        let cases: Vec<(MenuName, u64, Vec<str>)> = [
+            (.Engagements, 1, ["to Spot.Engagement", "choose /vault/Engagements/Lab"])
+            (.Engagements, 4, ["to Spot.TrashYes"])
+            (.Status, 1, ["to Spot.Status"])
+            (.Status, 3, ["to Spot.Status", "status Status.Done"])
+            (.Target, 0, ["to Spot.Target", "target -"])
+            (.Target, 2, ["to Spot.Target", "target $FOLDER/Hosts/10.0.0.12.md"])
+        ]
+        for (menu, at, wanted) in cases {
+            assert p.update(.Hang { menu, from }, m).is_empty()
+            assert at < items_of(p, m).len()
+            assert tell(p.update(.Pick(at), m)) == wanted
+            assert p.menu is .None
+        }
+        let _ = p.update(.Hang { menu: .Status, from }, m)
+        let _ = p.update(.Hang { menu: .Status, from }, m)
+        assert p.menu is .None && p.update(.Pick(0), m).is_empty()
+        let _ = p.update(.Hang { menu: .Engagements, from }, m)
+        assert tell(p.update(.Pick(3), m)) == ["to Spot.Name"] && p.create is .Some(_)
+    } }
+}
+
+test "the clock counts the time that is worked, or what is left of an exam" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let e = engagement()
+        let hour = std.time.seconds(3600)
+        assert clock_of(board_with(e, contents()), focus.settings.Ops {}, std.sys.Clock.wall(), m) is .None
+        e.start()
+        std.sys.Clock.Test.advance(hour)
+        let clock = clock_of(board_with(e, contents()), focus.settings.Ops {}, std.sys.Clock.wall(), m)
+        assert clock is .Some(worked) && worked.words == "1:00:00" && worked.tone == .Calm
+        let later = std.time.Timestamp { ns: std.sys.Clock.wall().ns + hour.ns * 53 }
+        let long = clock_of(board_with(e, contents()), focus.settings.Ops {}, later, m)
+        assert long is .Some(days) && days.words == "2 d 6 h"
+        e.kind = .Exam
+        e.exam = .Some("bscp")
+        let board = board_with(e, contents())
+        let start = std.sys.Clock.wall()
+        let cases: Vec<(i64, str, ClockTone)> = [(0, "3:00:00", .Calm), (2 * 3600 + 1, "0:59:59", .Late), (4 * 3600, "0:00:00", .Late)]
+        for (later, words, tone) in cases {
+            let now = std.time.Timestamp { ns: start.ns + std.time.seconds(later).ns }
+            let clock = clock_of(board, focus.settings.Ops {}, now, m)
+            assert clock is .Some(left) && left.words == words && left.tone == tone
+        }
+        let p = opened_panel(e, m)
+        let stages: Vec<Option<ExamStage>> = []
+        for (later, _, _) in cases {
+            p.tick(std.time.Timestamp { ns: start.ns + std.time.seconds(later).ns })
+            stages.push(p.exam_stage())
+        }
+        assert stages == [.Some(ExamStage.Practical), .Some(.PracticalEnds), .Some(.Over)]
+        assert p.is_ticking() && tell(p.update(.Side(.Clock(.Pause)), m)) == ["clock Turn.Pause"]
+        e.pause()
+        let _ = p.hear(.Open(board_with(e, contents())), m)
+        assert !p.is_ticking()
+    } }
+}
+
+test "an engagement is made from the dialog, which tells what is wrong" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = Panel.new(focus.settings.Ops { exam: .Some(.Crto) })
+        let _ = p.hear(.NoneOpen(.None), m)
+        assert tell(p.update(.NewEngagement, m)) == ["to Spot.Name"]
+        assert tell(p.update(.Create(.Go), m)) == ["to Spot.Name"]
+        assert p.create is .Some(open) && open.error == m.text(.OpsNewNameRequired)
+        let _ = p.update(.Create(.Name(typed("ACME"))), m)
+        let _ = p.update(.Create(.Client(typed("Acme"))), m)
+        let _ = p.update(.Create(.Scope(typed("10.0.0.0/24, acme.lan"))), m)
+        assert p.create is .Some(open) && open.error == ""
+        let from = ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }
+        assert tell(p.update(.Create(.Search(typed("ste"))), m)) == ["find ste"]
+        p.offer_steps("ste", [StepsNote { path: "/vault/Steps.md", title: "Steps" }])
+        p.offer_steps("old", [])
+        let _ = p.update(.Create(.Take(0)), m)
+        let _ = p.update(.Hang { menu: .Steps, from }, m)
+        assert items_of(p, m).len() == 4 && p.update(.Pick(3), m).len() == 1
+        assert tell(p.update(.Create(.Go), m)) == ["create ACME Acme [10.0.0.0/24 acme.lan] /vault/Steps.md"]
+        assert p.update(.Create(.Go), m).is_empty()
+        p.wait_for(.Create, 3)
+        assert tell(p.hear(.NotDone { number: 3, why: .Taken("/vault/Engagements/ACME") }, m)) == ["to Spot.Name"]
+        assert p.create is .Some(open) && open.error.contains("ACME") && open.pace == .Rest
+        let _ = p.update(.Create(.Go), m)
+        p.wait_for(.Create, 4)
+        assert tell(p.hear(.Created { number: 4, folder: "/vault/Engagements/ACME" }, m)) == ["show Screen.Overview"] && p.create is .None
+        let _ = p.update(.NewEngagement, m)
+        let _ = p.update(.Create(.Name(typed("Try"))), m)
+        let _ = p.update(.Hang { menu: .Kind, from }, m)
+        let _ = p.update(.Pick(5), m)
+        let wishes = p.update(.Create(.Go), m)
+        assert wishes.len() == 1 && wishes[0] is .Create { new, .. } && new.kind == .Exam && new.exam == .Some(.Crto)
+    } }
+}
+
+test "the overview has the worst and the furthest first" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert [f.id.clone() for f in p.overview.findings] == ["F-002", "F-001"]
+        assert [h.ip.clone() for h in p.overview.hosts] == ["10.0.0.12", "10.0.0.5", "10.0.0.9"]
+        assert p.overview.events.len() == 6 && p.overview.events[0].text == "event 7"
+        assert p.overview.next is .Some((title, task)) && title == "Recon" && task == "Scan the ports"
+        let lost = focus.operating.Listing { all: [], unreadable: [focus.ops.Unreadable { path: "/v/E/README.md", problem: .NotText }] }
+        assert p.hear(.Engagements(lost.clone()), m).len() == 1 && p.hear(.Engagements(lost), m).is_empty()
+    } }
+}
+
+test "another part of the window begins things in the engagement, and none without one" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let finding = "$FOLDER/Findings/F-002.md"
+        let cases: Vec<(focus.view.Begin, str, Vec<str>)> = [
+            (.Journal, "", ["to Spot.Entry"]), (.Variable, "", ["to Spot.NewVariable"]), (.Command, "", ["show Screen.Commands", "to Spot.CommandQuery"])
+            (.Finding, "", ["show Screen.Findings", "to Spot.FindingTitle"]), (.Credential, "", ["show Screen.Credentials", "to Spot.CredentialUser"])
+            (.Host, "", ["show Screen.Hosts", "to ${Spot.TargetLine(0)}"]), (.Evidence, "", ["paste $FOLDER/Evidence 10.0.0.5"])
+            (.Score, "", ["show Screen.Findings", "to Spot.Findings"])
+        ]
+        for (what, note, wanted) in cases {
+            let p = opened_panel(engagement(), m)
+            assert tell(p.begin(what, note)) == wanted
+            assert tell(p.begin(what, note)) == wanted
+            let none = Panel.new(focus.settings.Ops {})
+            assert none.begin(what, note).is_empty()
+        }
+        let p = opened_panel(engagement(), m)
+        let told = tell(p.begin(.Score, finding))
+        assert told[0] == "show Screen.Findings" && told[told.len() - 1] == "to ${Spot.SheetTab(2)}" && p.findings.chosen == finding && p.findings.tab == .Score
+    } }
+}
+
+test "a list of choices has the hosts and the variables, and no secret" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert p.host_lines()[0].path.starts_with("$FOLDER/Hosts/") && p.host_lines().len() == hosts().len()
+        assert p.variable_lines().contains(("TARGET", "10.0.0.5"))
+        for (name, value) in p.variable_lines() { assert !focus.ops.VarName.of(name).is_secret() || value == focus.ops.MASK }
+        assert Panel.new(focus.settings.Ops {}).host_lines().is_empty() && Panel.new(focus.settings.Ops {}).variable_lines().is_empty()
+    } }
+}

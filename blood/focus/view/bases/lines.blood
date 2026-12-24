@@ -1,0 +1,165 @@
+namespace focus.view.bases
+
+priv const CARD: f32 = 220.0
+priv const CARD_GAP: f32 = 12.0
+priv const CARD_LINE: f32 = 22.0
+priv const CARD_PAD: f32 = 10.0
+priv const CARD_LINES: u64 = 8
+
+priv fn is_cards(p: Panel) -> bool { p.table is .Some(table) && table.kind == "cards" }
+
+priv fn remarks(p: Panel, m: focus.i18n.Messages) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if p.stored == .InPart { out.push(("kept", m.text(.BasesUnkept).to_owned())) }
+    if p.table is .Some(table) && table.kind != "table" && table.kind != "cards" { out.push(("kind", m.format(.BasesViewKind(table.kind)))) }
+    out
+}
+
+priv fn above(p: Panel, m: focus.i18n.Messages) -> f32 {
+    let room = BAR + (if is_cards(p) || p.table is .None { 0.0 } else { HEAD })
+    for (_, words) in remarks(p, m) { room += room_of_remark(p, words) }
+    room
+}
+
+priv fn under(p: Panel, m: focus.i18n.Messages) -> f32 { if p.edit is .Some(edit) && edit.error is .Some(error) { room_of_remark(p, focus.view.props.told_value(m, error)) } else if has_foot(p) { FOOT } else { 0.0 } }
+
+priv fn room_of_remark(p: Panel, words: str) -> f32 {
+    let room = std.f32.max(p.size.w - focus.kit.S3 * 2.0 - focus.kit.S2 - focus.kit.ICON_DENSE, 40.0)
+    let lines = (focus.view.list.room_of(words) * 1.15 / room).ceil()
+    REMARK + (std.f32.max(lines, 1.0) - 1.0) * focus.kit.Type.UiSm.line()
+}
+
+priv fn has_foot(p: Panel) -> bool { p.table is .Some(table) && !table.summaries.is_empty() && table.grouped_by is .None && !is_cards(p) }
+
+priv enum Here { Group(str), File(str) }
+
+priv fn here(p: Panel) -> Option<Here> {
+    let .Some(table) = p.table else { return .None }
+    let at = p.list.cursor()?
+    if at >= p.lines.len() { return .None }
+    match p.lines[at] {
+        .Group(group) => .Some(.Group(key_of(table, group)))
+        _ => .Some(.File(table.rows[row_here(p)?].file.path.clone()))
+    }
+}
+
+priv fn key_of(table: focus.bases.Table, group: u64) -> str { table.groups[group].key.text(table.now) }
+
+priv fn row_here(p: Panel) -> Option<u64> { row_on(p, p.list.cursor()?, p.column) }
+
+priv fn row_on(p: Panel, line: u64, column: u64) -> Option<u64> {
+    if line >= p.lines.len() { return .None }
+    match p.lines[line] {
+        .Group(_) => .None
+        .Row(row) => .Some(row)
+        .Cards { group, from, to } => {
+            let .Some(table) = p.table else { return .None }
+            if from + column < to { .Some(table.groups[group].rows[from + column]) } else { .None }
+        }
+    }
+}
+
+priv fn row_at(p: Panel, row: u64) -> Option<focus.bases.Row> {
+    let .Some(table) = p.table else { return .None }
+    if row < table.rows.len() { .Some(table.rows[row].clone()) } else { .None }
+}
+
+priv fn line_of_note(p: Panel, note: focus.core.NoteId) -> Option<u64> {
+    let .Some(table) = p.table else { return .None }
+    p.lines.find_index { line => line is .Row(row) && table.rows[row].file.note == .Some(note) }
+}
+
+priv fn lay(mut p: Panel, m: focus.i18n.Messages) {
+    let on = here(p)
+    lay_on(mut p, m, on)
+}
+
+priv fn lay_on(mut p: Panel, m: focus.i18n.Messages, on: Option<Here>) {
+    let was = p.list.cursor()
+    let height = p.size.h - above(p, m) - under(p, m)
+    p.lines = []
+    p.labels = []
+    let table = std.mem.take(mut p.table)
+    if table is .Some(shown) {
+        p.labels = [label_of(m, column) for column in shown.columns]
+        let room = std.f32.max(p.size.w - focus.kit.SCROLLBAR, 0.0)
+        let cards = shown.kind == "cards"
+        p.needs = if cards { [] } else { needs_of(m, shown, p.labels) }
+        p.across.room = room
+        p.abreast = if cards { cards_abreast(room, card_width(shown_look(p))) } else { 1 }
+        for group in 0..shown.groups.len() {
+            if shown.grouped_by is .Some(_) {
+                p.lines.push(.Group(group))
+                if p.folded.contains(key_of(shown, group)) { continue }
+            }
+            let rows: [u64] = shown.groups[group].rows
+            if cards {
+                let from: u64 = 0
+                while from < rows.len() {
+                    p.lines.push(.Cards { group, from, to: std.num.min(from + p.abreast, rows.len()) })
+                    from += p.abreast
+                }
+            } else { for row in rows { p.lines.push(.Row(row)) } }
+        }
+    }
+    p.table = table
+    flow(mut p, .None)
+    p.across.slide_to(p.across.slid)
+    p.list.resize(height, p.density.row())
+    let cursor = place_of(p, on)
+    if cursor is .None && was is .Some(at) && on is .Some(_) && !p.lines.is_empty() { cursor = .Some((std.num.min(at, p.lines.len() - 1), p.column)) }
+    let line: Option<u64> = if cursor is .Some((at, _)) { .Some(at) } else { .None }
+    if is_cards(p) {
+        let tall = card_height(p) / p.density.row()
+        let spans: Vec<f32> = []
+        for one in p.lines { spans.push(if one is .Cards { .. } { tall } else { 1.0 }) }
+        p.list.fill_spans(spans, line)
+    } else { p.list.fill(p.lines.len(), line) }
+    if cursor is .Some((_, column)) { p.column = column }
+    p.column = std.num.min(p.column, columns_on(p).saturating_sub(1))
+}
+
+priv fn place_of(p: Panel, on: Option<Here>) -> Option<(u64, u64)> {
+    let .Some(table) = p.table else { return .None }
+    match on? {
+        .Group(key) => .Some((p.lines.find_index { line => line is .Group(group) && key_of(table, group) == key }?, p.column))
+        .File(path) => {
+            for at in 0..p.lines.len() {
+                match p.lines[at] {
+                    .Group(_) => ()
+                    .Row(row) => if table.rows[row].file.path == path { return .Some((at, p.column)) }
+                    .Cards { group, from, to } => for i in from..to { if table.rows[table.groups[group].rows[i]].file.path == path { return .Some((at, i - from)) } }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn columns_on(p: Panel) -> u64 {
+    if !is_cards(p) { return p.across.widths.len() }
+    if p.list.cursor() is .Some(at) && at < p.lines.len() && p.lines[at] is .Cards { from, to, .. } { to - from } else { p.abreast }
+}
+
+priv fn shown_look(p: Panel) -> focus.bases.CardLook { if view_here(p) is .Some(shown) { shown.cards } else { focus.bases.CardLook {} } }
+
+priv fn card_width(look: focus.bases.CardLook) -> f32 { if look.width is .Some(points) { std.f32.clamp(points.to_f32(), 120.0, 800.0) } else { CARD } }
+
+priv fn cards_abreast(room: f32, width: f32) -> u64 { std.num.max(((room + CARD_GAP) / (width + CARD_GAP)).to_u64(), 1) }
+
+priv fn picture_height(p: Panel, width: f32) -> f32 {
+    let look = shown_look(p)
+    if look.image is .None { return 0.0 }
+    let ratio = if look.ratio is .Some(ratio) { std.f32.clamp(ratio.to_f32(), 0.2, 3.0) } else { 0.6 }
+    (width * ratio).round()
+}
+
+priv fn card_room(p: Panel) -> f32 {
+    let count = p.abreast.to_f32()
+    std.f32.max((p.across.room - focus.kit.S3 * 2.0 - CARD_GAP * (count - 1.0)) / count, 60.0)
+}
+
+priv fn card_height(p: Panel) -> f32 {
+    let lines = std.num.clamp(p.labels.len(), 1, CARD_LINES)
+    picture_height(p, card_room(p)) + CARD_LINE * lines.to_f32() + CARD_PAD * 2.0 + CARD_GAP
+}

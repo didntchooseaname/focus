@@ -1,0 +1,184 @@
+namespace focus.view.bases
+
+priv struct Piece {
+    priv value: focus.bases.Value
+    priv goal: Option<Goal> = .None
+}
+
+priv enum Goal {
+    File(focus.bases.File)
+    Address(str)
+}
+
+priv fn pieces_of(value: focus.bases.Value) -> Vec<Piece> from {} {
+    match value {
+        .List(items) => {
+            let out: Vec<Piece> = []
+            for item in items { out.append_move(pieces_of(item)) }
+            out
+        }
+        .Link(link) => [Piece { value: value.clone(), goal: if link.file is .Some(file) { .Some(.File(file.clone())) } else { .None } }]
+        .File(file) => [Piece { value: value.clone(), goal: .Some(.File(file.clone())) }]
+        .Url(url) => [Piece { value: value.clone(), goal: .Some(.Address(url.address.clone())) }]
+        _ => [Piece { value: value.clone() }]
+    }
+}
+
+priv fn cell_value(table: focus.bases.Table, row: u64, column: u64) -> Option<focus.bases.Value> {
+    if table.columns[column].is_link() { return .Some(.File(table.rows[row].file.clone())) }
+    if table.rows[row].cells[column] is .Ok(value) { .Some(value.clone()) } else { .None }
+}
+
+priv fn cell_here(p: Panel) -> Option<focus.bases.Value> {
+    let .Some(table) = p.table else { return .None }
+    let row = row_here(p)?
+    if is_cards(p) { return .Some(.File(table.rows[row].file.clone())) }
+    if p.column < table.columns.len() { cell_value(table, row, p.column) } else { .None }
+}
+
+priv struct Slot {
+    priv note: focus.core.NoteId
+    priv row: u64
+    priv name: str
+    priv kind: focus.core.PropertyType
+    priv seen: Option<focus.core.PropValue>
+}
+
+priv fn slot_here(p: Panel) -> Option<Slot> {
+    let .Some(table) = p.table else { return .None }
+    let row = row_here(p)?
+    if is_cards(p) || p.column >= table.columns.len() { return .None }
+    slot_at(table, row, p.column)
+}
+
+priv fn slot_at(table: focus.bases.Table, row: u64, column: u64) -> Option<Slot> {
+    let .Note(name) = table.columns[column].property else { return .None }
+    let seen = table.rows[row].written[column].clone()
+    let note = table.rows[row].file.note?
+    if focus.core.is_canvas(table.rows[row].file.path) { return .None }
+    .Some(Slot { note, row, name: name.clone(), kind: focus.view.props.kind_for(table.columns[column].kind, seen), seen })
+}
+
+priv fn is_written(p: Panel) -> bool { slot_here(p) is .Some(_) }
+
+priv fn is_checkbox(p: Panel) -> bool { slot_here(p) is .Some(slot) && slot.kind == .Checkbox }
+
+priv fn edit_here(mut p: Panel, m: focus.i18n.Messages, move begins: Option<str>) -> Vec<Wish> {
+    let .Some(slot) = slot_here(p) else { return if row_here(p) is .Some(_) && !is_cards(p) && begins is .None { [.Attend(.Rows)] } else { [] } }
+    if slot.kind == .Checkbox { return toggle_here(mut p, m) }
+    if slot.seen is .Some(.Map(_)) { return [.Say(m.text(.BasesOdd).to_owned())] }
+    let field = ui.TextField {}
+    match begins {
+        .Some(text) => {
+            if !slot.kind.accepts_typing(text) { return [] }
+            field.set(text)
+            field.select(text.len(), text.len())
+        }
+        .None => {
+            field.set(focus.view.props.typed(slot.seen))
+            field.select_all()
+        }
+    }
+    p.edit = .Some(Editing { note: slot.note, name: slot.name, kind: slot.kind, seen: slot.seen, field })
+    p.across.reveal(p.column)
+    [.Attend(.Cell { line: p.list.cursor() ?? 0, column: p.column, stays: p.column < p.across.pinned() })]
+}
+
+priv fn type_here(mut p: Panel, m: focus.i18n.Messages, text: str, now: u64) -> Vec<Wish> {
+    if p.stage == .Head { return [] }
+    if is_written(p) && !is_checkbox(p) { return edit_here(mut p, m, .Some(text.clone())) }
+    let .Some(table) = p.table else { return [] }
+    let names = [match line { .Row(row) => focus.core.stem(table.rows[row].file.path).to_owned(), .Group(_) | .Cards { .. } => "" } for line in p.lines]
+    p.list.reach(text, now, names)
+    []
+}
+
+priv fn keep(mut p: Panel, m: focus.i18n.Messages, next: Next) -> Vec<Wish> {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return [.Attend(.Rows)] }
+    let value = match (try focus.view.props.read_value(edit.kind, edit.field.value, edit.seen)) {
+        .Ok(value) => value
+        .Err(error) => {
+            edit.error = .Some(error)
+            p.edit = .Some(edit)
+            lay(mut p, m)
+            return []
+        }
+    }
+    let wishes: Vec<Wish> = []
+    let is_same = edit.seen == .Some(value.clone()) || (edit.seen is .None && (value is .Null || value == .List([])))
+    if !is_same { wishes = write(mut p, focus.core.PropertyChange { note: edit.note, name: edit.name, seen: edit.seen, to: .Some(value) }) }
+    match next {
+        .Below => p.list.put((p.list.cursor() ?? 0) + 1)
+        .Beside => put(mut p, p.list.cursor() ?? 0, p.column + 1)
+        .Before => put(mut p, p.list.cursor() ?? 0, p.column.saturating_sub(1))
+    }
+    let _ = m
+    wishes.push(.Attend(.Rows))
+    wishes
+}
+
+priv fn toggle_here(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(slot) = slot_here(p) else { return [] }
+    if slot.kind != .Checkbox { return edit_here(mut p, m, .None) }
+    write(mut p, focus.core.PropertyChange { note: slot.note, name: slot.name, seen: slot.seen.clone(), to: .Some(.Bool(slot.seen != .Some(.Bool(true)))) })
+}
+
+priv fn set_here(mut p: Panel, m: focus.i18n.Messages, move value: focus.core.PropValue) -> Vec<Wish> {
+    let .Some(slot) = slot_here(p) else { return if row_here(p) is .Some(_) && !is_cards(p) { [.Say(m.text(.BasesFixed).to_owned())] } else { [] } }
+    if slot.seen is .None || slot.seen == .Some(value.clone()) { return [] }
+    write(mut p, focus.core.PropertyChange { note: slot.note, name: slot.name, seen: slot.seen, to: .Some(value) })
+}
+
+priv fn write(mut p: Panel, change: focus.core.PropertyChange) -> Vec<Wish> {
+    p.done.push(.Cell(change.clone()))
+    p.undone = []
+    show_change(mut p, change)
+    [.Act(.SetProperty(change.clone()))]
+}
+
+priv fn show_change(mut p: Panel, change: focus.core.PropertyChange) {
+    let .Some(table) = std.mem.take(mut p.table) else { return }
+    let column = table.columns.find_index { one => one.property is .Note(name) && name == change.name }
+    let row = table.rows.find_index { one => one.file.note == .Some(change.note) }
+    if column is .Some(column) && row is .Some(row) {
+        table.rows[row].written[column] = change.to.clone()
+        table.rows[row].cells[column] = .Ok(at_once(change.to.clone() ?? .Null))
+    }
+    p.table = .Some(table)
+}
+
+priv fn take_back(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(step) = (try p.done.pop()).ok() else { return [] }
+    let wishes = match step {
+        .Cell(change) => {
+            show_change(mut p, change.back())
+            [Wish.Act(.SetProperty(change.back()))]
+        }
+        .View { from, to } => go_to_view(mut p, m, to, from)
+    }
+    p.undone.push(step)
+    wishes
+}
+
+priv fn do_again(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(step) = (try p.undone.pop()).ok() else { return [] }
+    let wishes = match step {
+        .Cell(change) => {
+            show_change(mut p, change)
+            [Wish.Act(.SetProperty(change.clone()))]
+        }
+        .View { from, to } => go_to_view(mut p, m, from, to)
+    }
+    p.done.push(step)
+    wishes
+}
+
+priv fn at_once(value: focus.core.PropValue) -> focus.bases.Value {
+    match value {
+        .Null | .Map(_) => .Null
+        .Bool(is_on) => .Bool(is_on)
+        .Number(n) => .Number(n)
+        .Text(text) => .Text(text.clone())
+        .List(items) => .List([at_once(item) for item in items])
+    }
+}

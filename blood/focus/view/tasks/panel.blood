@@ -1,0 +1,334 @@
+namespace focus.view.tasks
+
+pub struct Panel {
+    priv filter: ui.TextField = ui.TextField {}
+    priv show: Kind = .Open
+    priv groups: Vec<Group> = []
+    priv digests: Map<focus.core.NoteId, u64> = Map.new()
+    priv folded: Set<focus.core.NoteId> = Set.new()
+    priv templates: str = ""
+    priv rows: Vec<Row> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv density: focus.kit.Density = .Comfortable
+    priv state: State = .Stale
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Open, Done, All }
+
+priv const KINDS: [Kind; 3] = [.Open, .Done, .All]
+
+@derive(Copy, Eq, Show)
+priv enum Row {
+    Note { group: u64, count: u64 }
+    Task { group: u64, at: u64 }
+}
+
+pub enum Msg {
+    Press(u64)
+    Fold(u64)
+    Toggle(u64)
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Filter(ui.FieldChange)
+    EndFilter
+    Down
+    Show(Kind)
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Open(focus.view.Opening)
+    Act(focus.desk.Act)
+    Copy(str)
+    Say(str)
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Filter, Rows }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    match spot {
+        .Filter => panel.child("head").child("filter").child("box").child("field")
+        .Rows => panel.child("tasks").child("rows")
+    }
+}
+
+priv const WIDE: f32 = 520.0
+priv const BEFORE: f32 = 44.0
+priv const AFTER: f32 = focus.kit.S3
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+priv fn is_wide_panel(p: Panel) -> bool { p.size.w >= WIDE }
+
+priv fn head_high(p: Panel) -> f32 { if is_wide_panel(p) { 44.0 } else { 80.0 } }
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.leave_out(mut p: Panel, templates: str) {
+    if templates == p.templates { return }
+    let on = task_here(p)
+    p.templates = templates.clone()
+    show_rows(mut p, on)
+}
+
+pub fn Panel.resize(mut p: Panel, size: ui.Size, density: focus.kit.Density) {
+    if size.w == p.size.w && size.h == p.size.h && density == p.density { return }
+    p.size = size
+    p.density = density
+    lay(mut p, p.list.cursor())
+}
+
+pub fn Panel.list_tasks(mut p: Panel, s: focus.core.Snapshot) needs { std.tasks.Tasks } {
+    let on = task_here(p)
+    let digests: Map<focus.core.NoteId, u64> = Map.new()
+    let changed: Vec<focus.core.NoteId> = []
+    for (note, digest) in s.digests() {
+        if !(p.digests.get_view(note) is .Some(before) && before.to_owned() == digest) { changed.push(note) }
+        digests.insert(note, digest)
+    }
+    let read = s.tasks_in(changed)
+    let again: Set<focus.core.NoteId> = Set.new()
+    for note in changed { let _ = again.insert(note) }
+    let before: Map<focus.core.NoteId, Vec<Item>> = Map.new()
+    let groups: Vec<Group> = []
+    for group in move std.mem.take(mut p.groups) {
+        if again.contains(group.note) { before.insert(group.note, group.items) } else if named(group, s) is .Some(same) { groups.push(same) }
+    }
+    let parser = focus.md.Parser.new()
+    for (note, tasks) in move read {
+        if tasks.is_empty() { continue }
+        let items = if before.get_view(note) is .Some(old) { items_of(mut parser, tasks, old.view_of()) } else { items_of(mut parser, tasks, []) }
+        if named(Group { note, path: "", title: "", items }, s) is .Some(group) { groups.push(group) }
+    }
+    groups.sort_by { a, b => focus.core.natural_order(a.path, b.path) }
+    p.groups = move groups
+    p.digests = move digests
+    p.state = .Fresh
+    show_rows(mut p, on)
+}
+
+priv fn named(move group: Group, s: focus.core.Snapshot) -> Option<Group> {
+    let path = s.path(group.note)?.to_owned()
+    let title = s.title(group.note)?.to_owned()
+    .Some(Group { path, title, ..group })
+}
+
+priv fn show_rows(mut p: Panel, on: Option<Here>) {
+    let mode = focus.text.FoldMode {}
+    let wanted = [mode.str(word) for word in p.filter.value.split_whitespace()]
+    let rows: Vec<Row> = []
+    let cursor: Option<u64> = .None
+    for group in 0..p.groups.len() {
+        let of = p.groups[group]
+        if is_in(of.path, p.templates) { continue }
+        let found = [at for at in 0..of.items.len() if shows(of.items[at], p.show) && has_all(mode, "${of.items[at].words} ${of.title}", wanted)]
+        if found.is_empty() { continue }
+        if on is .Some(here) && here.note == of.note { cursor = .Some(rows.len()) }
+        rows.push(.Note { group, count: found.len() })
+        if p.folded.contains(of.note) && wanted.is_empty() { continue }
+        for at in found {
+            if on is .Some(here) && here.note == of.note && here.line is .Some(line) && of.items[at].task.line <= line { cursor = .Some(rows.len()) }
+            rows.push(.Task { group, at })
+        }
+    }
+    p.rows = move rows
+    lay(mut p, cursor)
+}
+
+priv fn shows(item: Item, show: Kind) -> bool {
+    match show {
+        .All => true
+        .Open => !item.task.done || item.stay == .Kept
+        .Done => item.task.done || item.stay == .Kept
+    }
+}
+
+priv fn has_all(mode: focus.text.FoldMode, text: str, wanted: Vec<str>) -> bool {
+    if wanted.is_empty() { return true }
+    let folded = mode.str(text)
+    wanted.all({ word => folded.contains(word) })
+}
+
+priv fn lay(mut p: Panel, cursor: Option<u64>) {
+    let row = p.density.row()
+    let spans: Vec<f32> = [1.0 + (lines_at(p, one) - 1).to_f32() * focus.kit.Type.Ui.line() / row for one in p.rows]
+    p.list.resize(p.size.h - head_high(p), row)
+    p.list.fill_spans(spans, cursor)
+}
+
+priv fn lines_at(p: Panel, row: Row) -> u64 {
+    match row {
+        .Note { .. } => 1
+        .Task { group, at } => lines_of(p.groups[group].items[at].words, p.size.w - BEFORE - AFTER)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Here { priv note: focus.core.NoteId, priv line: Option<u64> }
+
+priv fn row_here(p: Panel) -> Option<Row> {
+    let at = p.list.cursor()?
+    if at < p.rows.len() { .Some(p.rows[at]) } else { .None }
+}
+
+priv fn task_here(p: Panel) -> Option<Here> {
+    match row_here(p)? {
+        .Note { group, .. } => .Some(Here { note: p.groups[group].note, line: .None })
+        .Task { group, at } => .Some(Here { note: p.groups[group].note, line: .Some(p.groups[group].items[at].task.line) })
+    }
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg) -> Vec<Wish> {
+    match move msg {
+        .Press(row) => {
+            p.list.put(row)
+            return open_here(p, .Here)
+        }
+        .Fold(row) => {
+            p.list.put(row)
+            fold(mut p, .Turn)
+            return [.Attend(.Rows)]
+        }
+        .Toggle(row) => {
+            p.list.put(row)
+            let wishes = toggle_here(p)
+            wishes.push(.Attend(.Rows))
+            return wishes
+        }
+        .Input(event) => return take_input(mut p, event)
+        .Slide(pull) => p.list.slide(pull)
+        .Filter(change) => {
+            let on = task_here(p)
+            let _ = p.filter.apply_change(change)
+            show_rows(mut p, on)
+        }
+        .EndFilter => {
+            let on = task_here(p)
+            p.filter.set("")
+            show_rows(mut p, on)
+            return [.Attend(.Rows)]
+        }
+        .Down => {
+            p.list.put(p.list.cursor() ?? 0)
+            return [.Attend(.Rows)]
+        }
+        .Show(show) => {
+            let on = task_here(p)
+            p.show = show
+            p.groups = [Group { items: [Item { stay: .Free, ..item.clone() } for item in group.items], ..group.clone() } for group in p.groups]
+            show_rows(mut p, on)
+        }
+    }
+    []
+}
+
+priv fn open_here(p: Panel, place: focus.view.Place) -> Vec<Wish> {
+    let .Some(here) = task_here(p) else { return [] }
+    [.Open(focus.view.Opening { note: here.note, line: here.line, place })]
+}
+
+priv fn toggle_here(p: Panel) -> Vec<Wish> {
+    let .Some(.Task { group, at }) = row_here(p) else { return [] }
+    [.Act(.ToggleTask { note: p.groups[group].note, task: p.groups[group].items[at].task.clone() })]
+}
+
+pub fn Panel.acted(mut p: Panel, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .ToggleTask { note, task } = act else { return [] }
+    p.state = .Stale
+    match outcome {
+        .Err(why) => {
+            let detail = focus.view.refusal_words(m, why)
+            [.Say(m.format(.VaultTasksNotChanged { detail }))]
+        }
+        .Ok(.Toggled(done)) => {
+            keep(mut p, note, task, done)
+            []
+        }
+        .Ok(_) => []
+    }
+}
+
+priv fn keep(mut p: Panel, note: focus.core.NoteId, task: focus.core.TaskLine, done: bool) {
+    let on = task_here(p)
+    let .Some(group) = p.groups.find_index { one => one.note == note } else { return }
+    p.groups[group].items = [if item.task == task { Item { stay: .Kept, task: focus.core.TaskLine { done, ..item.task.clone() }, words: item.words.clone() } } else { item.clone() } for item in p.groups[group].items]
+    show_rows(mut p, on)
+}
+
+@derive(Copy, Eq)
+priv enum Way { Open, Shut, Turn }
+
+priv fn fold(mut p: Panel, way: Way) {
+    let .Some(here) = task_here(p) else { return }
+    let is_open = !p.folded.contains(here.note)
+    if way == .Shut || (way == .Turn && is_open) { let _ = p.folded.insert(here.note) } else { let _ = p.folded.remove(here.note) }
+    show_rows(mut p, .Some(here))
+}
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    if focus.view.list.List.wants(event) || focus.view.list.opens_a_tab(event) { return true }
+    match event.kind {
+        .Text { .. } => true
+        .Key { key: .Left | .Right | .Enter | .Space, .. } => event.mods == ui.Mods {}
+        .Key { key: .Char { ch: 'f' | 'c' }, .. } => event.mods == ui.Mods { cmd: true }
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    if focus.view.list.opens_a_tab(event) {
+        if p.list.row_under(event) is .Some(row) && event.kind is .Down { .. } { p.list.put(row) }
+        return open_here(p, .NewTab)
+    }
+    match event.kind {
+        .Text { text } => {
+            if text.trim().is_empty() { return [] }
+            let on = task_here(p)
+            p.filter.set("${p.filter.value}$text")
+            p.filter.select(p.filter.value.len(), p.filter.value.len())
+            show_rows(mut p, on)
+            return [.Attend(.Filter)]
+        }
+        .Key { key: .Char { ch: 'f' }, .. } => return [.Attend(.Filter)]
+        .Key { key: .Char { ch: 'c' }, .. } => return copy_here(p)
+        .Key { key: .Enter, .. } => return open_here(p, .Here)
+        .Key { key: .Space, .. } => {
+            if row_here(p) is .Some(.Task { .. }) { return toggle_here(p) }
+            fold(mut p, .Turn)
+        }
+        .Key { key: .Right, .. } => go_in(mut p)
+        .Key { key: .Left, .. } => go_out(mut p)
+        _ => p.list.take(event)
+    }
+    []
+}
+
+priv fn copy_here(p: Panel) -> Vec<Wish> {
+    match row_here(p) {
+        .Some(.Note { group, .. }) => [.Copy(p.groups[group].title.clone())]
+        .Some(.Task { group, at }) => [.Copy(p.groups[group].items[at].task.text.clone())]
+        .None => []
+    }
+}
+
+priv fn go_in(mut p: Panel) {
+    let (.Some(row), .Some(.Note { group, .. })) = (p.list.cursor(), row_here(p)) else { return }
+    if p.folded.contains(p.groups[group].note) { fold(mut p, .Open) } else { p.list.put(row + 1) }
+}
+
+priv fn go_out(mut p: Panel) {
+    match row_here(p) {
+        .Some(.Note { .. }) => fold(mut p, .Shut)
+        .Some(.Task { group, .. }) => if (p.rows.find_index { row => row is .Note { group: one, .. } && one == group }) is .Some(row) { p.list.put(row) }
+        .None => ()
+    }
+}

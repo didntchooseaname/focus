@@ -1,0 +1,290 @@
+namespace focus.view.settings
+
+@derive(Eq)
+priv enum ActionDeed {
+    Add
+    Edit(str)
+    Copy(str)
+    Remove(str)
+}
+
+priv const ACTIONS: str = "ai.actions"
+priv const ACTIONS_FILE: str = "ai.actions_file"
+
+priv fn action_key(id: str) -> str { "ai.action.$id" }
+
+priv const VARIABLES: Vec<str> = ["selection", "note", "title", "path", "tags", "date", "language"]
+
+priv fn listed_actions(settings: focus.settings.Settings) -> Vec<focus.ai.Template> {
+    let of_focus = focus.ai.builtin_templates()
+    let all = [focus.ai.Template { builtin: of_focus.any({ own => own.id == one.id }), ..one.clone() } for one in focus.ai.merged_templates(settings.ai.actions)]
+    let out = [one.clone() for one in all if !one.builtin]
+    out.append_move([one.clone() for one in all if one.builtin])
+    out
+}
+
+priv fn own_action(id: str) -> Option<focus.ai.Template> {
+    for own in focus.ai.builtin_templates() { if own.id == id { return .Some(own.clone()) } }
+    .None
+}
+
+priv fn shown_text(text: str, m: focus.i18n.Messages) -> str { if text.starts_with("ai-action-") { m.look_up(text, []) ?? text.clone() } else { text.clone() } }
+
+priv fn kept_text(text: str, own: str, m: focus.i18n.Messages) -> str {
+    let typed = text.trim()
+    if own != "" && typed == shown_text(own, m) { own.clone() } else { typed.clone() }
+}
+
+priv fn unknown_variables(prompt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while prompt.find_sub_in(at, prompt.len(), "{{") is .Some(open) {
+        let .Some(close) = prompt.find_sub_in(open + 2, prompt.len(), "}}") else { break }
+        let name = prompt[open + 2..close].trim()
+        let whole = short(prompt[open..close + 2])
+        if name != "langue" && !VARIABLES.contains(name) && !out.contains(whole) { out.push(whole) }
+        at = close + 2
+    }
+    out
+}
+
+priv fn said_of_variables(prompt: str, m: focus.i18n.Messages) -> Vec<Said> {
+    let unknown = unknown_variables(prompt)
+    if unknown.is_empty() { return [] }
+    let names = in_line(unknown, m)
+    [Said { text: m.format(.SettingsAiActionsUnknownVariable(names)), tone: .Warning }]
+}
+
+priv const SCOPES: Vec<focus.ai.Scope> = [.Selection, .Note]
+priv const OUTPUTS: Vec<focus.ai.Output> = [.Chat, .Replace, .Insert, .Note]
+
+priv fn scope_words(m: focus.i18n.Messages) -> Vec<str> { [m.text(.SettingsAiActionsScopeSelection).to_owned(), m.text(.SettingsAiActionsScopeNote).to_owned()] }
+
+priv fn output_words(m: focus.i18n.Messages) -> Vec<str> {
+    [m.text(one).to_owned() for one in [focus.i18n.Text.SettingsAiActionsOutputChat, .SettingsAiActionsOutputReplace, .SettingsAiActionsOutputInsert, .SettingsAiActionsOutputNote]]
+}
+
+priv fn rank_of<T: Eq>(all: [T], one: T) -> u64 { all.find_index({ other => other == one }) ?? 0 }
+
+priv fn action_lines(known: Known, settings: focus.settings.Settings, m: focus.i18n.Messages) -> Vec<Extra> {
+    let access: focus.kit.Use = if settings.ai.enabled { .Enabled } else { .Disabled }
+    let actions = listed_actions(settings)
+    let said: Vec<Said> = []
+    for told in known.outcomes { if told.task is .ExportActions | .ImportActions { said = said_of(known, told.task, m) } }
+    let export = act_of(.SettingsAiActionsExport, .ExportActions, if settings.ai.actions.is_empty() { .Disabled } else { access }, known, m)
+    let add = Act { label: m.text(.SettingsAiActionsAdd).to_owned(), does: .Action(.Add), icon: .Some(.Plus), access }
+    let file = extra(AFTER_LISTS, ACTIONS_FILE, .Ai, m.text(focus.settings.Page.label(.Transfer)), m.text(.SettingsAiActionsFileDesc), .Told { said, acts: [act_of(.SettingsAiActionsImport, .ImportActions, access, known, m), export] }, access, m)
+    file.line.depth = 1
+    let out: Vec<Extra> = [extra(AFTER_LISTS, ACTIONS, .Ai, m.text(.SettingsAiActionsLabel), m.text(.SettingsAiActionsDesc), .Told { said: [], acts: [add] }, access, m), file]
+    for of in 0..known.drafts.len() {
+        if !(known.drafts[of].form is .Action(_)) { continue }
+        let id = known.drafts[of].of ?? ""
+        if !actions.any({ one => one.id == id }) { out.append_move(action_form(known, of, "$ACTIONS new $id", 1, access, m)) }
+    }
+    for i in 0..actions.len() {
+        let one = actions[i]
+        let form = known.drafts.find_index({ d => is_of_action(d, one.id) })
+        let is_changed = one.builtin && own_action(one.id) != .Some(one.clone())
+        let body = action_body(one, is_changed, form is .Some(_), access, m)
+        let line = extra(AFTER_LISTS, action_key(one.id), .Ai, short(shown_text(one.label, m)), short(shown_text(one.description, m)), body, access, m)
+        line.line.setting = .Action(i)
+        line.line.depth = 1
+        line.line.is_changed = is_changed
+        out.push(line)
+        if form is .Some(of) { out.append_move(action_form(known, of, action_key(one.id), 2, access, m)) }
+    }
+    out
+}
+
+priv fn action_body(one: focus.ai.Template, is_changed: bool, is_edited: bool, access: focus.kit.Use, m: focus.i18n.Messages) -> Body {
+    let words: Vec<str> = [scope_words(m)[rank_of(SCOPES, one.scope)].clone(), output_words(m)[rank_of(OUTPUTS, one.output)].clone()]
+    if one.builtin { words.push(m.text(.SettingsAiActionsBuiltin).to_owned()) }
+    if is_changed { words.push(m.text(.SettingsAiActionsModified).to_owned()) }
+    if one.ops_only { words.push(m.text(.SettingsAiActionsOps).to_owned()) }
+    let said = [quiet(std.text.join(words, m.text(.UiListSeparator)))].to_vec()
+    let acts: Vec<Act> = []
+    if !is_edited {
+        said.append_move(said_of_variables(one.prompt, m))
+        acts.push(Act { label: m.text(.SettingsAiActionsEdit).to_owned(), does: .Action(.Edit(one.id.clone())), kind: .Ghost, access })
+    }
+    acts.push(Act { label: m.text(.SettingsAiActionsDuplicate).to_owned(), does: .Action(.Copy(one.id.clone())), kind: .Ghost, access })
+    if !one.builtin { acts.push(Act { label: m.text(.SettingsAiActionsDelete).to_owned(), does: .Action(.Remove(one.id.clone())), kind: .Ghost, icon: .Some(.Trash), access }) }
+    .Toggled { is_on: one.enabled, said, acts }
+}
+
+priv fn action_form(known: Known, of: u64, key: str, depth: u64, access: focus.kit.Use, m: focus.i18n.Messages) -> Vec<Extra> {
+    let .Action(d) = known.drafts[of].form else { return [] }
+    let missing: Option<(Slot, focus.i18n.Text)> = if known.drafts[of].is_told { missing_in_action(d) } else { .None }
+    let help = std.text.join(["{{$name}}" for name in VARIABLES], ", ")
+    let why = if error_at(missing, .Prompt) is .Some(text) { m.text(text).to_owned() } else { "" }
+    let out: Vec<Extra> = [
+        draft_line(key, depth, of, .Name, m.text(.SettingsAiActionsFieldLabel), "", draft_field(known, of, .Name, error_at(missing, .Name), "", m), access, m)
+        draft_line(key, depth, of, .Description, m.text(.SettingsAiActionsFieldDescription), "", draft_field(known, of, .Description, .None, "", m), access, m)
+        draft_line(key, depth, of, .Prompt, m.text(.SettingsAiActionsFieldPrompt), m.format(.SettingsAiActionsPromptHelp(help)), .Prose { text: d.prompt.clone(), kept: d.prompt.clone(), error: why }, access, m)
+    ]
+    let said = said_of_variables(d.prompt, m)
+    if !said.is_empty() {
+        let one = extra(AFTER_LISTS, "$key variables", .Ai, "", "", .Told { said, acts: [] }, access, m)
+        one.line.depth = depth
+        out.push(one)
+    }
+    out.push(draft_line(key, depth, of, .Scope, m.text(.SettingsAiActionsFieldScope), "", .Choice { words: scope_words(m), chosen: rank_of(SCOPES, d.scope) }, access, m))
+    out.push(draft_line(key, depth, of, .Output, m.text(.SettingsAiActionsFieldOutput), "", .Choice { words: output_words(m), chosen: rank_of(OUTPUTS, d.output) }, access, m))
+    out.push(draft_line(key, depth, of, .Model, m.text(.SettingsAiActionsFieldModel), "", draft_field(known, of, .Model, .None, m.text(.SettingsAiActionsModelPlaceholder), m), access, m))
+    out.push(draft_line(key, depth, of, .OpsOnly, m.text(.SettingsAiActionsFieldOps), "", .Switch(d.ops_only), access, m))
+    out.push(draft_end(key, depth, of, access, m))
+    out
+}
+
+priv fn drafted_action(d: focus.ai.Template, slot: Slot) -> focus.settings.Value {
+    match slot {
+        .Name => .Text(d.label.clone())
+        .Description => .Text(d.description.clone())
+        .Prompt => .Text(d.prompt.clone())
+        .Scope => .Choice(rank_of(SCOPES, d.scope))
+        .Output => .Choice(rank_of(OUTPUTS, d.output))
+        .Model => .Text(d.model.clone() ?? "")
+        .OpsOnly => .Toggle(d.ops_only)
+        _ => .Text("")
+    }
+}
+
+priv fn with_drafted_action(d: focus.ai.Template, slot: Slot, value: focus.settings.Value) -> focus.ai.Template {
+    let made = d.clone()
+    match (slot, value) {
+        (.Name, .Text(text)) => made.label = text.clone()
+        (.Description, .Text(text)) => made.description = text.clone()
+        (.Prompt, .Text(text)) => made.prompt = text.clone()
+        (.Model, .Text(text)) => made.model = if text == "" { .None } else { .Some(text.clone()) }
+        (.Scope, .Choice(rank)) if rank < SCOPES.len() => made.scope = SCOPES[rank]
+        (.Output, .Choice(rank)) if rank < OUTPUTS.len() => made.output = OUTPUTS[rank]
+        (.OpsOnly, .Toggle(is_on)) => made.ops_only = is_on
+        _ => ()
+    }
+    made
+}
+
+priv fn missing_in_action(d: focus.ai.Template) -> Option<(Slot, focus.i18n.Text)> {
+    if d.label.trim() == "" { return .Some((.Name, .SettingsAiActionsErrorLabel)) }
+    if d.prompt.trim() == "" { return .Some((.Prompt, .SettingsAiActionsErrorPrompt)) }
+    .None
+}
+
+priv fn new_id(label: str, taken: [focus.ai.Template]) -> str {
+    let plain = focus.text.FoldMode {}.str(label)
+    let slug = ""
+    for (_, c) in plain.char_indices() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { slug.push_char(c) } else if slug != "" && !slug.ends_with("-") { slug.push("-") }
+    }
+    let base: str = if slug.ends_with("-") { slug[..slug.len() - 1].clone() } else if slug == "" { "action" } else { slug }
+    let id = base.clone()
+    let next: u64 = 2
+    while taken.any({ one => one.id == id }) {
+        id = "$base-$next"
+        next += 1
+    }
+    id
+}
+
+priv fn with_action(saved: [focus.ai.Template], made: focus.ai.Template) -> Vec<focus.ai.Template> {
+    let own = own_action(made.id)
+    let kept = focus.ai.Template { builtin: own is .Some(_), ..made.clone() }
+    let is_there = own == .Some(kept.clone())
+    let out: Vec<focus.ai.Template> = []
+    for one in saved {
+        if one.id != kept.id { out.push(one.clone()) } else if !is_there {
+            out.push(kept.clone())
+            is_there = true
+        }
+    }
+    if !is_there { out.push(kept) }
+    out
+}
+
+priv fn change_actions(mut p: Panel, mut settings: focus.settings.Settings, move actions: Vec<focus.ai.Template>) {
+    forget_undone(mut p)
+    p.undone_actions = .Some(std.mem.replace(mut settings.ai.actions, move actions))
+}
+
+priv fn do_action(mut p: Panel, deed: ActionDeed, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let all = listed_actions(settings)
+    let of: Option<str> = match deed { .Add => .None, .Edit(id) | .Copy(id) | .Remove(id) => .Some(id.clone()) }
+    let blank = focus.ai.Template { id: "", label: "", prompt: "", scope: .Selection, output: .Chat, model: .None }
+    let found: focus.ai.Template = if of is .Some(id) { all[all.find_index({ one => one.id == id }) ?? return []].clone() } else { blank }
+    let one = focus.ai.Template { label: shown_text(found.label, m), description: shown_text(found.description, m), ..found }
+    let wishes: Vec<Wish> = []
+    match deed {
+        .Add | .Edit(_) => {
+            let at = p.known.drafts.find_index({ d => d.form is .Action(_) && d.of == of }) ?? p.known.drafts.len()
+            if at == p.known.drafts.len() { p.known.drafts.push(Draft { of: of.clone(), form: .Action(one) }) }
+            p.refresh(settings, vault, m)
+            attend_draft(p, at, .Name, mut wishes)
+        }
+        .Copy(_) => {
+            let label = "${one.label} ${m.text(.SettingsAiActionsCopySuffix)}"
+            let id = new_id(label, all)
+            change_actions(mut p, mut settings, with_action(settings.ai.actions, focus.ai.Template { id: id.clone(), label, enabled: true, ..one }))
+            p.refresh(settings, vault, m)
+            wishes.push(.Save(.Settings))
+            wishes.push(.Attend(.Control { list: list_of(p), key: action_key(id), part: .Act(0) }))
+        }
+        .Remove(id) => {
+            change_actions(mut p, mut settings, without_action(settings.ai.actions, id))
+            p.known.drafts.retain { d => !is_of_action(d, id) }
+            p.refresh(settings, vault, m)
+            wishes.push(.Save(.Settings))
+            attend(p, ACTIONS, mut wishes)
+        }
+    }
+    wishes
+}
+
+priv fn without_action(saved: [focus.ai.Template], id: str) -> Vec<focus.ai.Template> { [one.clone() for one in saved if one.id != id] }
+
+priv fn flip_action(mut p: Panel, i: u64, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let all = listed_actions(settings)
+    if i >= all.len() { return [] }
+    settings.ai.actions = with_action(settings.ai.actions, focus.ai.Template { enabled: !all[i].enabled, ..all[i].clone() })
+    forget_undone(mut p)
+    p.refresh(settings, vault, m)
+    [.Save(.Settings)]
+}
+
+priv fn save_action(mut p: Panel, d: focus.ai.Template, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let all = listed_actions(settings)
+    let own = own_action(d.id)
+    let (own_label, own_description): (str, str) = if own is .Some(of) { (of.label.clone(), of.description.clone()) } else { ("", "") }
+    let model = (d.model ?? "").trim().clone()
+    let made = focus.ai.Template {
+        id: if d.id == "" { new_id(d.label, all) } else { d.id.clone() }
+        label: kept_text(d.label, own_label, m), description: kept_text(d.description, own_description, m), prompt: d.prompt.trim().clone()
+        model: if model == "" { .None } else { .Some(model) }
+        enabled: if all.find_index({ one => one.id == d.id }) is .Some(i) { all[i].enabled } else { d.enabled }
+        ..d.clone()
+    }
+    let key = action_key(made.id)
+    let actions = with_action(settings.ai.actions, made)
+    let wishes: Vec<Wish> = []
+    if actions != settings.ai.actions {
+        change_actions(mut p, mut settings, move actions)
+        wishes.push(.Save(.Settings))
+    }
+    p.refresh(settings, vault, m)
+    attend(p, key, mut wishes)
+    wishes
+}
+
+priv fn import_actions(mut p: Panel, mut wishes: Vec<Wish>, text: str, mut settings: focus.settings.Settings) {
+    let read = focus.settings.read_actions(text) catch {
+        focus.settings.NoActions { .. } => {
+            note(mut p.known, .ImportActions, .Failed { why: "" })
+            return
+        }
+    }
+    note(mut p.known, .ImportActions, .Imported { taken: read.actions.len(), refused: read.refused.clone() })
+    let actions = settings.ai.actions.clone()
+    for one in read.actions { actions = with_action(actions, one) }
+    if actions == settings.ai.actions { return }
+    change_actions(mut p, mut settings, move actions)
+    wishes.push(.Save(.Settings))
+}

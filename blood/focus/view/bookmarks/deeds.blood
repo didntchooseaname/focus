@@ -1,0 +1,150 @@
+namespace focus.view.bookmarks
+
+@derive(Copy, Eq, Show)
+priv enum Deed { OpenTab, Mark, Remove, Up, Down, CopyPath, Clear }
+
+priv struct OpenMenu {
+    priv menu: focus.kit.Menu
+    priv lines: Vec<Option<Deed>>
+    priv kind: Kind
+}
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+priv const ALT: ui.Mods = ui.Mods { opt: true }
+
+priv fn deed_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Deed> {
+    match key {
+        .Delete if mods == PLAIN => .Some(.Remove)
+        .Enter if mods == CTRL => .Some(.OpenTab)
+        .Up if mods == ALT => .Some(.Up)
+        .Down if mods == ALT => .Some(.Down)
+        .Char { ch: 'c' } if mods == CTRL => .Some(.CopyPath)
+        _ => .None
+    }
+}
+
+priv fn keys_of(deed: Deed) -> str {
+    match deed { .OpenTab => "ctrl-enter", .Remove => "delete", .Up => "alt-up", .Down => "alt-down", .CopyPath => "ctrl-c", .Mark | .Clear => "" }
+}
+
+priv fn lines_for(p: Panel) -> (Kind, Vec<Option<Deed>>) {
+    let clear: Vec<Option<Deed>> = if p.recent.entries.is_empty() { [] } else { [.Some(.Clear)] }
+    match row_here(p) {
+        .Some(.Item { kind: .Bookmarks, .. }) => (.Bookmarks, [.Some(.OpenTab), .Some(.CopyPath), .None, .Some(.Up), .Some(.Down), .None, .Some(.Remove)])
+        .Some(.Item { kind: .Recent, .. }) => {
+            let lines: Vec<Option<Deed>> = [.Some(.OpenTab), .Some(.CopyPath), .None]
+            if path_here(p) is .Some(path) && !p.is_marked(path) { lines.push(.Some(.Mark)) }
+            lines.push(.Some(.Remove))
+            lines.push(.Some(.Clear))
+            (.Recent, lines)
+        }
+        .Some(.Head(.Recent)) => (.Recent, clear)
+        _ => (.Bookmarks, [])
+    }
+}
+
+priv fn open_menu(mut p: Panel, from: ui.Rect) {
+    let (kind, lines) = lines_for(p)
+    if !lines.is_empty() { p.menu = .Some(OpenMenu { menu: focus.kit.Menu { from }, lines, kind }) }
+}
+
+priv fn label_of(deed: Deed, kind: Kind) -> focus.i18n.Text {
+    match deed {
+        .OpenTab => .VaultMenuOpenTab
+        .Mark => .VaultMenuBookmark
+        .Remove => if kind == .Bookmarks { .VaultMenuUnbookmark } else { .VaultRecentRemove }
+        .Up => .VaultMenuUp
+        .Down => .VaultMenuDown
+        .CopyPath => .VaultMenuCopyPath
+        .Clear => .VaultRecentClear
+    }
+}
+
+priv fn items_of(open: OpenMenu, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    [if line is .Some(deed) {
+        focus.kit.MenuItem.Row(focus.kit.MenuRow { label: m.text(label_of(deed, open.kind)).to_owned(), keys: if keys_of(deed) == "" { "" } else { m.keys(keys_of(deed)) } })
+    } else { focus.kit.MenuItem.Line } for line in open.lines]
+}
+
+priv fn pick(mut p: Panel, line: u64, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(open) = std.mem.take(mut p.menu) else { return [] }
+    let deed: Option<Deed> = if line < open.lines.len() { open.lines[line] } else { .None }
+    let wishes: Vec<Wish> = if deed is .Some(one) { do_deed(mut p, one, m) } else { [] }
+    if !wishes.any({ wish => wish is .Open(_) }) { wishes.push(.Attend(.Rows)) }
+    wishes
+}
+
+priv fn do_deed(mut p: Panel, deed: Deed, m: focus.i18n.Messages) -> Vec<Wish> {
+    if deed == .Clear {
+        let undo = Paths { kind: .Recent, paths: paths_of(p.recent.entries) }
+        return [replace(mut p, .Recent, []), .Say(Notice { words: m.text(.VaultRecentCleared).to_owned(), undo: .Some(undo) })]
+    }
+    let .Some(.Item { kind, at }) = row_here(p) else { return [] }
+    let path = path_here(p) ?? ""
+    match deed {
+        .OpenTab => press(mut p, .NewTab, m)
+        .Mark => p.toggle(path, m)
+        .Remove => remove(mut p, kind, at, m)
+        .Up => if kind == .Bookmarks && at > 0 { put_at(mut p, at, at - 1) } else { [] }
+        .Down => if kind == .Bookmarks { put_at(mut p, at, at + 1) } else { [] }
+        .CopyPath => [.Copy(path)]
+        .Clear => []
+    }
+}
+
+priv fn is_menu_key(event: ui.InputEvent) -> bool { event.kind is .Key { key: .F { n: 10 }, .. } && event.mods == ui.Mods { shift: true } }
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    if focus.view.list.List.wants(event) || focus.view.list.opens_a_tab(event) || is_menu_key(event) { return true }
+    match event.kind {
+        .Text { .. } => true
+        .Key { key, .. } => deed_of(key, event.mods) is .Some(_) || (event.mods == PLAIN && key is .Left | .Right | .Enter | .Space)
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, m: focus.i18n.Messages) -> Vec<Wish> {
+    if is_menu_key(event) {
+        open_menu(mut p, p.list.place(event.rect))
+        return []
+    }
+    match event.kind {
+        .Text { text } => {
+            let names = [if entry_at(p, .Some(row)) is .Some(entry) { entry.name.clone() } else { "" } for row in p.rows]
+            if text.trim() != "" { p.list.reach(text, event.time_ns, names) }
+            return []
+        }
+        .Down { button: .Left | .Middle, .. } => {
+            let .Some(row) = p.list.row_under(event) else { return [] }
+            p.list.put(row)
+            return press(mut p, .NewTab, m)
+        }
+        .Down { button: .Right, .. } => {
+            p.list.take(event)
+            open_menu(mut p, focus.kit.point_of(event))
+            return []
+        }
+        .Key { key, .. } => {
+            if deed_of(key, event.mods) is .Some(deed) { return do_deed(mut p, deed, m) }
+            if key is .Enter { return press(mut p, .Here, m) }
+            if key is .Left | .Right | .Space {
+                fold_by(mut p, key)
+                return []
+            }
+        }
+        _ => ()
+    }
+    p.list.take(event)
+    []
+}
+
+priv fn fold_by(mut p: Panel, key: ui.KeyIn) {
+    let .Some(row) = row_here(p) else { return }
+    let kind = match row { .Head(kind) | .Nothing(kind) => kind, .Item { kind, .. } => kind }
+    if key is .Left && !(row is .Head(_)) {
+        for at in 0..p.rows.len() { if p.rows[at] == .Head(kind) { return p.list.put(at) } }
+    }
+    if key is .Space && !(row is .Head(_)) { return }
+    fold(mut p, kind, match key { .Left => .Closed, .Right => .Open, _ => part(p, kind).fold.other() })
+}

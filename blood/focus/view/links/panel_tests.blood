@@ -1,0 +1,369 @@
+namespace focus.view.links
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv width: f32 = 300.0
+    priv opened: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv acts: Vec<focus.desk.Act> = []
+    priv asked: Vec<Wish> = []
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct Silence {}
+
+priv const FILES: [(str, str); 7] = [
+    ("Kerberos.md", "# Kerberos\nSee [[Tickets#Golden]], ![[pic.png]], [site](https://example.org) and [[Tikets]].")
+    ("Tickets.md", "# Tickets\nAbout [[Kerberos|the protocol]].\n\nMore [[Kerberos]], and Kerberos."), ("a/Same.md", "[[Kerberos]]"), ("b/Same.md", "[[Kerberos]]")
+    ("Notes.md", "KERBEROS here\nand Kerberos there"), ("pic.png", "p"), ("Alone.md", "nothing")
+]
+
+priv fn made_in(temp: std.test.TempDir) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let root = temp.join("vault")?
+    for folder in ["a", "b"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    for (name, text) in FILES { std.sys.Fs.write("$root/$name", std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn note_at(vault: focus.core.Vault, path: str) -> focus.core.NoteId {
+    let reader = vault.reader()
+    defer reader.release()
+    reader.read { s => s.note_at(path) } ?? focus.core.NoteId { raw: 999 }
+}
+
+priv fn desk(code: str, vault: focus.core.Vault, path: str) -> Desk needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { Silence, std.os.Errno, std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(), m }
+    d.p.resize(ui.Size { w: 300.0, h: 500.0 }, .Comfortable)
+    d.p.show(.Some(note_at(vault, path)), focus.core.stem(path).to_owned())
+    answer(mut d, vault)?
+    d
+}
+
+priv fn answer(mut d: Desk, vault: focus.core.Vault) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Silence, std.os.Errno } {
+    if d.p.is_stale() { d.asked = d.p.ask() }
+    if d.asked.is_empty() { return }
+    let l = focus.linking.Linking.new()?
+    defer l.release()
+    let asked = std.mem.take(mut d.asked)
+    let news: Vec<focus.linking.News> = scope {
+        let tasks = fork { l.serve() }
+        defer {
+            l.close()
+            tasks.join_ok()
+        }
+        l.open(focus.index.Index.open(vault.reader(), .None))
+        for wish in asked {
+            match wish {
+                .Around(note) => d.p.wait_for_around(l.around(note))
+                .Mentions(note) => d.p.wait_for_mentions(l.mentions(note))
+                _ => ()
+            }
+        }
+        let news: Vec<focus.linking.News> = []
+        for _ in 0..2000 {
+            for told in move l.news() { news.push(told) }
+            if news.len() == asked.len() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        news
+    }
+    if news.len() < asked.len() { fail Silence {} }
+    for told in move news {
+        match move told {
+            .Around { number, around } => d.p.take_around(number, around)
+            .Mentioned { number, mentions } => d.p.take_mentions(number, mentions)
+            .Renaming { .. } | .Broken { .. } => ()
+        }
+    }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) {
+    for wish in move d.p.update(move msg, d.m) {
+        match move wish {
+            .Open(opening) => d.opened.push("${opening.note.raw} ${opening.line ?? 99} ${opening.place}")
+            .OpenFile(path) => d.opened.push(path)
+            .OpenAddress(address) => d.opened.push(address)
+            .Around(note) => d.asked.push(.Around(note))
+            .Mentions(note) => d.asked.push(.Mentions(note))
+            .Act(act) => d.acts.push(act)
+            .Copy(text) => d.copied.push(text)
+            .Attend(spot) => d.attend = .Some(spot)
+        }
+    }
+}
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 500.0 }, mods, time_ns: 0 }
+}
+
+priv fn Desk.press(mut d: Desk, keys: [ui.KeyIn]) { for key in keys { d.hear(.Input(pressed(key, PLAIN))) } }
+
+priv fn Desk.go(mut d: Desk, words: str) { for at in 0..d.p.rows.len() { if told_row(d.p, at) == words { return d.p.list.put(at) } } }
+
+priv fn told_row(p: Panel, at: u64) -> str {
+    match p.rows[at] {
+        .Head(part) => "${"$part"["Part.".len()..]} ${if count_of(p, part) is .Some(count) { "$count" } else { "?" }}"
+        .Nothing(_) => "nothing"
+        .LinkAll => "link all"
+        .Partial => "partial"
+        .Line { .. } => if excerpt_of(p, p.rows[at]) is .Some(line) { "- ${line.text}" } else { "" }
+        row => title_of(p, row)
+    }
+}
+
+priv fn seen(d: Desk) -> Vec<str> { [if d.p.list.cursor() == .Some(at) { "[${told_row(d.p, at)}]" } else { told_row(d.p, at) } for at in 0..d.p.rows.len()] }
+
+test "the notes that link here show with their lines, then where the links lead and those that are broken" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Kerberos.md")?
+        assert seen(d) == [
+            "From 3", "Same", "- Kerberos", "Same", "- Kerberos", "Tickets", "- About the protocol.", "- More Kerberos, and Kerberos."
+            "Named ?", "To 3", "Tickets", "pic.png", "https://example.org", "Lost 1", "Tikets"
+        ]
+        assert d.p.twins.contains("Same") && !d.p.twins.contains("Tickets")
+        for words in ["- More Kerberos, and Kerberos.", "Tickets", "pic.png", "https://example.org", "Tikets"] {
+            d.go(words)
+            d.press([.Enter])
+        }
+        let (tickets, here) = (note_at(vault, "Tickets.md").raw, note_at(vault, "Kerberos.md").raw)
+        assert d.opened == ["$tickets 3 Place.Here", "$tickets 99 Place.Here", "pic.png", "https://example.org", "$here 1 Place.Here"]
+    }
+}
+
+test "the mentions are looked for once their part is open, and become links one by one, by note or all" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Kerberos.md")?
+        d.go("Named ?")
+        d.press([.Enter])
+        assert d.asked.len() == 1 && seen(d).contains("nothing")
+        answer(mut d, vault)?
+        let after = seen(d)
+        assert after[8..15] == ["[Named 3]", "link all", "Notes", "- KERBEROS here", "- and Kerberos there", "Tickets", "- More Kerberos, and Kerberos."]
+        d.go("- and Kerberos there")
+        d.press([.Space])
+        assert d.acts.len() == 1 && seen(d).contains("Named 2") && !seen(d).contains("- and Kerberos there")
+        d.go("link all")
+        d.press([.Enter])
+        assert count_of(d.p, .Named) == .Some(0) && d.acts.len() == 2
+        for act in d.acts {
+            let .LinkWords { to, words, style } = act else { fail Silence {} }
+            let report = vault.link_words(to, words, style) { _ => true }?
+            let told = focus.view.mending.told(d.m, act, .Ok(.Rewritten(report))) ?? fail Silence {}
+            assert told.tone == .Ok && told.undo is .Some(_) && told.words.contains("${words.len()}")
+        }
+        assert std.sys.Fs.read_text("${vault.root()}/Notes.md")? == "[[Kerberos|KERBEROS]] here\nand [[Kerberos]] there"
+        d.p.vault_changed()
+        answer(mut d, vault)?
+        assert count_of(d.p, .From) == .Some(4) && count_of(d.p, .Named) == .Some(0)
+    }
+}
+
+test "the menu of a broken link proposes the near name and the new note, and a button does each" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Kerberos.md")?
+        let style = d.p.style
+        d.p.write_with(style, "inbox")
+        d.go("Tikets")
+        d.hear(.Input(pressed(.F { n: 10 }, ui.Mods { shift: true })))
+        let labels = if d.p.menu is .Some(open) { [row.label.clone() for (_, row) in open.lines] } else { [] }
+        assert labels.len() == 4 && labels[2].contains("Tickets")
+        d.hear(.Pick(2))
+        let at = d.p.list.cursor() ?? 0
+        d.hear(.Mend { row: at, way: .Make })
+        assert d.acts == [.PointLinks { key: "tikets", to: "Tickets.md" }, .Create { path: "inbox/Tikets.md", text: "", clash: .Refuse }]
+    }
+}
+
+test "the keyboard folds and unfolds, and stays on its line when the vault changes" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Kerberos.md")?
+        d.go("- More Kerberos, and Kerberos.")
+        let _ = vault.create("A first one.md", "[[Kerberos]]")?
+        d.p.vault_changed()
+        answer(mut d, vault)?
+        assert seen(d)[0] == "From 4" && seen(d).contains("[- More Kerberos, and Kerberos.]")
+        d.press([.Left])
+        assert seen(d).contains("[Tickets]")
+        d.press([.Left])
+        assert seen(d).contains("[Tickets]") && !seen(d).contains("- About the protocol.")
+        d.press([.Left, .Left])
+        assert seen(d)[..3] == ["[From 4]", "Named ?", "To 3"]
+        d.press([.Right, .Right])
+        assert seen(d)[1] == "[A first one]"
+        d.hear(.Input(pressed(.Char { ch: 'c' }, CTRL)))
+        assert d.copied == ["A first one.md"]
+        d.go("pic.png")
+        std.sys.Fs.write("${vault.root()}/Kerberos.md", std.bytes.of_str("![[pic.png]] [[Tickets]] [[Zebra]]"))?
+        let _ = vault.scan()
+        d.p.vault_changed()
+        answer(mut d, vault)?
+        let after = seen(d)
+        assert after[after.len() - 5..] == ["To 2", "[pic.png]", "Tickets", "Lost 1", "Zebra"]
+    }
+}
+
+test "a note without links says what to do, and an answer about another note is not taken" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Alone.md")?
+        assert seen(d) == ["From 0", "nothing", "Named ?", "To 0", "nothing"] && nothing_words(d.p, d.m, .From).contains("[[Alone]]")
+        d.p.show(.Some(note_at(vault, "Kerberos.md")), "Kerberos")
+        assert d.p.rows.is_empty() && d.p.is_stale()
+        let _ = d.p.ask()
+        d.p.wait_for_around(7)
+        d.p.take_around(6, .None)
+        assert d.p.around_awaited == .Some(7)
+        d.p.show(.None, "")
+        assert !d.p.is_stale() && d.p.ask().is_empty()
+    }
+}
+
+test "the start of a long line goes so that the link in it is in sight" {
+    let text = "a long way before the ticket of Kerberos is named"
+    let mark = focus.core.Span { from: 32, to: 40 }
+    let line = in_sight(focus.linking.Excerpt { line: 4, text, mark }, 160.0)
+    assert line.text == "…the ticket of Kerberos is named" && line.mark.of(line.text) == "Kerberos" && line.line == 4
+    assert in_sight(line, 400.0) == line
+    assert in_sight(line, 10.0).text == "…Kerberos is named"
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(d.width), h: .Fill }) { mut v => panel(mut v, t, d.m, "links", d.p) }
+        over(mut v, t, d.p)
+    }
+}
+
+priv fn side() -> ui.Id { ui.key("root").child("side").child("links") }
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.text_of(g: Stage, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(side()) }) }
+}
+
+priv fn Stage.give(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window the list is one stop of Tab, and the buttons at the end of a row reach the panel" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", vault, "Kerberos.md")?
+        let stage = staged(d)
+        stage.send(mut d, .Focus { id: Spot.Rows.id(side()) })
+        stage.send(mut d, .Key { key: .Home })
+        for at in 0..d.p.rows.len() {
+            assert d.p.list.cursor() == .Some(at)
+            stage.send(mut d, .Key { key: .Tab })
+            assert stage.w.eph.focus == Spot.Rows.id(side())
+            stage.send(mut d, .Key { key: .Down })
+        }
+        let y = d.p.density.row() * (d.p.rows.len().to_f32() - 0.5)
+        let x = d.width - focus.kit.S2 - 8.0
+        for event in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { stage.send(mut d, event) }
+        assert d.acts == [.Create { path: "Tikets.md", text: "", clash: .Refuse }] && d.opened.is_empty()
+    }
+}
+
+priv fn Desk.go_to(mut d: Desk, step: u64) {
+    match step {
+        0 => d.press([.Home, .Down, .Down])
+        1 => d.hear(.Input(pressed(.F { n: 10 }, ui.Mods { shift: true })))
+        2 => {
+            d.hear(.CloseMenu)
+            d.press([.End])
+            d.hear(.Input(pressed(.F { n: 10 }, ui.Mods { shift: true })))
+        }
+        _ => {
+            d.hear(.CloseMenu)
+            d.p.show(.None, "")
+        }
+    }
+}
+
+test "it is laid out in every language, in a narrow panel too, and can be read in both themes" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("links")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for (path, width) in [("Kerberos.md", 240.0f32), ("Alone.md", 240.0), ("Kerberos.md", 420.0)] {
+                let d = desk(code, vault, path)?
+                d.width = width
+                d.p.resize(ui.Size { w: width, h: 500.0 }, .Comfortable)
+                d.mode = if width > 300.0 { .Dark } else { .Light }
+                d.go("Named ?")
+                d.press([.Enter])
+                answer(mut d, vault)?
+                let stage = staged(d)
+                for step in 0..4 {
+                    d.go_to(step)
+                    stage.draw(d)
+                    let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+                    ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if d.mode == .Light { .Light } else { .Dark } }, mut found)
+                    let faults = [finding.clone() for finding in found if finding.rule.slug() != "zero_size_draw" && !(finding.detail.starts_with("single-line") && stage.text_of(finding.node.to_u64()).contains("Kerberos"))]
+                    assert std.text.join(["$code $width $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in faults], "; ") == ""
+                }
+            }
+        }
+    }
+}

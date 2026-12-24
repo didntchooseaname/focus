@@ -1,0 +1,155 @@
+namespace focus.view.settings
+
+priv struct Draft {
+    priv of: Option<str>
+    priv form: Form
+    priv is_told: bool = false
+}
+
+priv enum Form {
+    Server(ServerDraft)
+    Action(focus.ai.Template)
+}
+
+priv fn is_of_server(d: Draft, name: str) -> bool { d.form is .Server(_) && d.of == .Some(name.clone()) }
+
+priv fn is_of_action(d: Draft, id: str) -> bool { d.form is .Action(_) && d.of == .Some(id.clone()) }
+
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    Name
+    Command
+    Arguments
+    Variables
+    Allowed
+    Tool(u64)
+    Description
+    Prompt
+    Scope
+    Output
+    Model
+    OpsOnly
+}
+
+priv fn drafted(k: Known, of: u64, slot: Slot) -> focus.settings.Value {
+    if of >= k.drafts.len() { return .Text("") }
+    let d: view ServerDraft = match k.drafts[of].form {
+        .Server(server) => server
+        .Action(action) => return drafted_action(action, slot)
+    }
+    match slot {
+        .Name => .Text(d.name.clone())
+        .Command => .Text(d.command.clone())
+        .Arguments => .Text(d.arguments.clone())
+        .Variables => .Text(d.variables.clone())
+        .Allowed => .Text(d.allowed.clone())
+        .Tool(i) => .Toggle(if tool_named(k, k.drafts[of], i) is .Some(name) { listed(d.allowed).contains(name) } else { false })
+        _ => .Text("")
+    }
+}
+
+priv fn put_draft(mut k: Known, of: u64, slot: Slot, value: focus.settings.Value) {
+    if of >= k.drafts.len() { return }
+    let d = match k.drafts[of].form.clone() {
+        .Server(server) => server
+        .Action(action) => {
+            k.drafts[of].form = .Action(with_drafted_action(action, slot, value))
+            return
+        }
+    }
+    if slot is .Tool(i) && tool_named(k, k.drafts[of], i) is .Some(name) {
+        let others = [other.clone() for other in listed(d.allowed) if other != name]
+        if value == .Toggle(true) { others.push(name.clone()) }
+        d.allowed = std.text.join(others, " ")
+    }
+    if value is .Text(text) {
+        match slot {
+            .Name => d.name = text.clone()
+            .Command => d.command = text.clone()
+            .Arguments => d.arguments = text.clone()
+            .Variables => {
+                if text.contains("=") { d.has_cut = true }
+                d.variables = names_only(text)
+            }
+            .Allowed => d.allowed = text.clone()
+            _ => ()
+        }
+    }
+    k.drafts[of].form = .Server(d)
+}
+
+priv fn listed(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.replace(",", " ").replace("\n", " ").replace("\t", " ").split(" ") { if word != "" && !out.contains(word) { out.push(word.clone()) } }
+    out
+}
+
+priv fn slot_key(key: str, slot: Slot) -> str { "$key $slot" }
+
+priv fn draft_line(key: str, depth: u64, of: u64, slot: Slot, title: view str, detail: view str, body: Body, access: focus.kit.Use, m: focus.i18n.Messages) -> Extra {
+    let one = extra(AFTER_LISTS, slot_key(key, slot), .Ai, title, detail, body, access, m)
+    one.line.setting = .Draft { of, slot }
+    one.line.depth = depth
+    one
+}
+
+priv const AFTER_LISTS: str = "ai.agent_socket"
+
+priv fn draft_end(key: str, depth: u64, of: u64, access: focus.kit.Use, m: focus.i18n.Messages) -> Extra {
+    let acts = [
+        Act { label: m.text(.SettingsAiActionsSave).to_owned(), does: .SaveDraft(of), kind: .Primary, access }
+        Act { label: m.text(.SettingsAiActionsCancel).to_owned(), does: .DropDraft(of), kind: .Ghost, access }
+    ]
+    let one = extra(AFTER_LISTS, "$key end", .Ai, "", "", .Told { said: [], acts: acts.to_vec() }, access, m)
+    one.line.depth = depth
+    one
+}
+
+priv fn draft_field(k: Known, of: u64, slot: Slot, error: Option<focus.i18n.Text>, hint: view str, m: focus.i18n.Messages) -> Body {
+    let text = written_as(m, drafted(k, of, slot))
+    .Field(Written { field: field_of(text), kept: text, error: if error is .Some(why) { m.text(why).to_owned() } else { "" }, hint: hint.to_owned(), kind: .Text })
+}
+
+priv fn draft_at(p: Panel, at: u64) -> Option<u64> { if at < p.lines.len() && p.lines[at].setting is .Draft { of, .. } { .Some(of) } else { .None } }
+
+priv fn save_draft(mut p: Panel, of: u64, mut settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if of >= p.known.drafts.len() { return [] }
+    if missing_in(p.known.drafts[of], settings) is .Some((slot, _)) {
+        p.known.drafts[of].is_told = true
+        p.refresh(settings, vault, m)
+        let wishes: Vec<Wish> = []
+        attend_draft(p, of, slot, mut wishes)
+        return wishes
+    }
+    let gone = p.known.drafts.remove(of) catch { NotFound => return [] }
+    match gone.form {
+        .Server(d) => save_server(mut p, gone.of, d, mut settings, vault, m)
+        .Action(d) => save_action(mut p, d, mut settings, vault, m)
+    }
+}
+
+priv fn missing_in(d: Draft, settings: focus.settings.Settings) -> Option<(Slot, focus.i18n.Text)> {
+    match d.form {
+        .Server(server) => missing_in_server(d.of, server, settings)
+        .Action(action) => missing_in_action(action)
+    }
+}
+
+priv fn attend_draft(p: Panel, of: u64, slot: Slot, mut wishes: Vec<Wish>) {
+    if p.lines.find_index({ line => line.setting == .Draft { of, slot } }) is .Some(at) { wishes.push(.Attend(spot_of(p, at))) }
+}
+
+priv fn drop_draft(mut p: Panel, of: u64, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Wish> {
+    if of >= p.known.drafts.len() { return [] }
+    let gone = p.known.drafts.remove(of) catch { NotFound => return [] }
+    p.refresh(settings, vault, m)
+    let wishes: Vec<Wish> = []
+    if gone.form is .Action(_) {
+        let key = if gone.of is .Some(id) { action_key(id) } else { ACTIONS }
+        attend(p, if p.lines.any({ line => line.key == key }) { key } else { ACTIONS }, mut wishes)
+        return wishes
+    }
+    let at: Option<u64> = if gone.of is .Some(name) { settings.ai.servers.find_index { server => server.name == name } } else { .None }
+    attend(p, if at is .Some(i) { server_key(settings.ai.servers, i) } else { SERVERS }, mut wishes)
+    wishes
+}

@@ -1,0 +1,208 @@
+namespace focus.view.search
+
+priv struct Leaf {
+    priv q: Queries = Queries.new()
+    priv page: focus.page.Page
+    priv m: focus.i18n.Messages
+    priv width: f32 = 700.0
+    priv asked: u64 = 0
+    priv heard: Vec<QueryMsg> = []
+    priv at_page: u64 = 0
+}
+
+priv const HOME: str = "home.md"
+priv const GARDEN: [(str, str); 5] = [
+    (HOME, "# Home\n\nzebra\n\n```query\nzebra\n```\n"), ("One.md", "zebra\n\nnothing\n\nzebra again\n"), ("in/Two.md", "the zebra of the garden\n"), ("Three.md", "no animal\n")
+    ("Four.md", "zebra 1\nzebra 2\nzebra 3\nzebra 4\nzebra 5\nzebra 6\nzebra 7\n")
+]
+
+priv fn leaf(code: str, text: str) -> Leaf needs { ui.WindowHost } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = provide { std.sys.MemFs, std.sys.Random.Fixed } { focus.i18n.Messages.load(.None)?.messages }
+    m.set_language(code)?
+    let page = focus.page.Page.new(text.clone(), .Kept, focus.page.Typesetting { dir: if m.direction() == .Rtl { .Rtl } else { .Ltr } }, .Write)
+    page.set_rooms([QUERY])
+    let l = Leaf { page, m }
+    l.sized()
+    l
+}
+
+priv fn Leaf.sized(mut l: Leaf) needs { ui.WindowHost } {
+    l.page.resize(ui.Size { w: l.width, h: 900.0 })
+    let _ = l.page.settle(0)
+    while l.q.follow(HOME, mut l.page, EASY, l.m) == .Changed { let _ = l.page.settle(0) }
+}
+
+priv fn Leaf.type_in(mut l: Leaf, i: u64, seen: str, text: str) needs { ui.WindowHost } {
+    assert l.page.rewrite_room(l.q.held[i].room, seen, text)
+    l.sized()
+}
+
+priv fn answered(mut l: Leaf, b: Bench) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+    let count: u64 = 0
+    b.index.catch_up()
+    while l.q.ask(l.page, focus.text.Exact {}) is .Some((query, how)) {
+        l.asked += 1
+        count += 1
+        l.q.wait_for(l.asked)
+        assert l.q.awaits() && l.q.ask(l.page, focus.text.Exact {}) is .None
+        let stop = std.tasks.CancelSource.new()
+        let results = provide { NotesOnDisk(b.index.reader()) } { b.index.search(query.root, how, stop.token()) }
+        stop.close()
+        let reader = b.vault.reader()
+        defer reader.release()
+        reader.read { s => l.q.answer(l.asked, results.clone(), s) }
+        l.sized()
+    }
+    count
+}
+
+priv fn listing(l: Leaf, i: u64) -> str {
+    let h: view HeldQuery = l.q.held[i]
+    std.text.join([match row { .Note(note) => "${h.found[note].title} ${h.found[note].count}", .Line { note, line } => "${h.found[note].lines[line].line + 1}", .More(count) => "+$count" } for row in h.rows], ", ")
+}
+
+priv fn leaf_draw(l: Leaf, mut v: ui.View<Option<QueryMsg>>) {
+    let t = focus.kit.Mode.Light.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, dir: if l.m.direction() == .Rtl { .Rtl } else { .Ltr }, style: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.zero() }) }) { mut v =>
+        focus.page.housing_page(mut v, t, "page", l.page, { move _event => .None }) { mut v, room => leaf_block(mut v, t, l, room) }
+    }
+}
+
+priv fn leaf_block(mut v: ui.View<Option<QueryMsg>>, t: focus.kit.Tokens, l: Leaf, room: u32) {
+    v.scope(QUERY, { (move msg: QueryMsg) -> Option<QueryMsg> => .Some(msg) }) { mut v => query_block(mut v, t, l.m, l.q, room) }
+}
+
+priv fn heard_by(mut l: Leaf, move act: ui.InputKind, mods: ui.Mods) -> Vec<QueryWish> {
+    let event = ui.InputEvent { kind: act, x: 1.0, y: 1.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }, time_ns: 0, mods }
+    if !wants_event(l.q.held[0], event) { return [] }
+    l.q.update(mut l.page, QueryMsg { room: l.q.held[0].room, act: .Input(event) })
+}
+
+test "a block lists the other notes that have its words, and follows the vault without moving them" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("queries")?
+        defer temp.close_quiet()
+        let b = bench_of(temp.join("vault")?, GARDEN)?
+        defer put_away(move b)
+        let l = leaf("en", GARDEN[0].1)?
+        assert l.q.held.len() == 1 && l.q.held[0].told == QUERY_HEAD + none_room("Searching", 600.0)
+        assert answered(mut l, b) == 1
+        let before = listing(l, 0)
+        assert before.contains("Four 7, 1, 2, 3, 4, 5") && before.contains("One 2, 1, 5") && before.contains("Two 1, 1") && !before.contains("Home")
+        assert l.q.held[0].totals.notes == 3 && l.q.held[0].totals.matches == 10
+        assert l.q.held[0].told == QUERY_HEAD + EASY.row() * l.q.held[0].rows.len().to_f32()
+        assert answered(mut l, b) == 0
+        std.sys.Fs.write("${b.vault.root()}/A new one.md", std.bytes.of_str("zebra zebra zebra\n"))?
+        let _ = b.vault.scan()
+        l.q.vault_changed()
+        assert answered(mut l, b) == 1
+        assert listing(l, 0).starts_with(before) && listing(l, 0).contains("A new one")
+    }
+}
+
+test "what is typed in a block is looked for, and a query that is wrong says why" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("queries")?
+        defer temp.close_quiet()
+        let b = bench_of(temp.join("vault")?, GARDEN)?
+        defer put_away(move b)
+        for (text, asked, says) in [
+            ("nothing", 1u64, ""), ("aardvark", 1, "No results"), ("", 0, "Type words"), ("/(/", 0, "Invalid regular expression"), ("  zebra again  ", 1, "")
+        ] {
+            let l = leaf("en", "Before\n\n```query\n$text\n```\n")?
+            assert answered(mut l, b) == asked
+            let told = if words_for_none(l.q.held[0], l.m) is .Some((words, _)) { words.clone() } else { "" }
+            assert told.starts_with(says) && (says != "" || told == "")
+        }
+        let l = leaf("en", "```query\nzebra\n```\n\n```query\nnothing\n```\n")?
+        assert answered(mut l, b) == 2 && listing(l, 1) == "One 1, 3"
+        l.type_in(0, "zebra", " zebra")
+        assert answered(mut l, b) == 0
+        l.type_in(0, " zebra", "animal")
+        assert answered(mut l, b) == 1 && listing(l, 0) == "Three 1, 1"
+        l.q.vault_changed()
+        let _ = l.q.ask(l.page, focus.text.Exact {})
+        l.q.ask_again()
+        assert !l.q.awaits() && l.q.ask(l.page, focus.text.Exact {}) is .Some(_) && l.q.has(l.q.held[0].room) && !l.q.has(900)
+        l.q.wait_for(90)
+        l.type_in(0, "animal", "garden")
+        let reader = b.vault.reader()
+        defer reader.release()
+        reader.read { s => l.q.answer(90, focus.search.Results {}, s) }
+        assert !l.q.held[0].is_known && !l.q.awaits() && answered(mut l, b) == 2 && listing(l, 0) == "Two 1, 1"
+    }
+}
+
+test "the keyboard goes through the notes and their lines, folds them, and opens one here or in a new tab" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("queries")?
+        defer temp.close_quiet()
+        let b = bench_of(temp.join("vault")?, GARDEN)?
+        defer put_away(move b)
+        let l = leaf("en", "```query\nzebra again\n```\n")?
+        let _ = answered(mut l, b)
+        assert listing(l, 0) == "One 3, 1, 5"
+        let note = l.q.held[0].found[0].id
+        let plain = ui.Mods {}
+        let wheel: ui.InputKind = .Wheel { dx: 0.0, dy: 5.0, precise: true }
+        assert !wants_event(l.q.held[0], ui.InputEvent { kind: wheel, x: 1.0, y: 1.0, rect: ui.Rect.zero(), time_ns: 0, mods: plain })
+        let _ = heard_by(mut l, .Focus, plain)
+        assert l.q.held[0].has_keys && l.q.held[0].list.cursor() == .Some(0)
+        let _ = heard_by(mut l, .Key { key: .Right, repeat: false }, plain)
+        let _ = heard_by(mut l, .Key { key: .Down, repeat: false }, plain)
+        assert heard_by(mut l, .Key { key: .Enter, repeat: false }, plain) == [.Open(focus.view.Opening { note, line: .Some(4) })]
+        assert heard_by(mut l, .Key { key: .Enter, repeat: false }, ui.Mods { cmd: true }) == [.Open(focus.view.Opening { note, line: .Some(4), place: .NewTab })]
+        for (key, left, at) in [(ui.KeyIn.Left, "One 3, 1, 5", 0u64), (.Left, "One 3", 0), (.Right, "One 3, 1, 5", 0), (.Space, "One 3", 0)] {
+            let _ = heard_by(mut l, .Key { key, repeat: false }, plain)
+            assert listing(l, 0) == left && l.q.held[0].list.cursor() == .Some(at)
+        }
+        assert heard_by(mut l, .Key { key: .Enter, repeat: false }, plain) == [.Open(focus.view.Opening { note })]
+        let room = l.q.held[0].room
+        assert l.q.update(mut l.page, QueryMsg { room, act: .ShowAll }) == [.LookFor("zebra again")] && l.q.update(mut l.page, QueryMsg { room, act: .Code }) == [.ShowCode]
+        let _ = heard_by(mut l, .Blur, plain)
+        assert !l.q.held[0].has_keys
+    }
+}
+
+test "a block is pressed and laid out in every language, in a narrow page too" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("queries")?
+        defer temp.close_quiet()
+        let b = bench_of(temp.join("vault")?, GARDEN)?
+        defer put_away(move b)
+        for (code, width) in [("en", 700.0f32), ("fr", 330.0), ("ar", 700.0), ("zh-CN", 330.0)] {
+            for text in ["zebra", "aardvark", ""] {
+                let l = leaf(code, "Before\n\n```query\n$text\n```\n\nAfter")?
+                l.width = width
+                l.sized()
+                let _ = answered(mut l, b)
+                if text == "zebra" {
+                    l.q.held[0].totals.notes = 40
+                    list_shown(mut l.q.held[0], .None)
+                    l.sized()
+                }
+                let w = ui.Scene.open<Option<QueryMsg>>(4096, width, 900.0)
+                w.prefer(.Instant)
+                let shell = ui.Window.headless(.Light)
+                let _ = w.step_with(l, mut shell, ui.OutlineText {}, leaf_draw)
+                let faults = ["$code $text ${finding.rule.slug()} ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in ui.lint_layout(w, ui.LayoutLintConfig {})]
+                assert std.text.join(faults, "; ") == ""
+                if text != "zebra" { continue }
+                let .Some(place) = l.q.place(l.q.held[0].room, l.page, ui.key("root").child("page")) else { return assert false }
+                let .Some(at) = w.rect_of(place) else { return assert false }
+                for (x, y) in [(at.x + at.w / 2.0, at.y + 10.0), (at.x + at.w / 2.0, at.y - QUERY_HEAD + 3.0)] {
+                    for event in [ui.Input.Down { x, y }, .Up { x, y }] {
+                        w.input_with(mut l, event, leaf_draw) { mut l, move said, move cmds =>
+                            if move said is .Some(msg) { l.heard.push(msg) } else { l.at_page += 1 }
+                            cmds
+                        }
+                        w.invalidate()
+                        let _ = w.step_with(l, mut shell, ui.OutlineText {}, leaf_draw)
+                    }
+                }
+                let presses = [match one.act { .Press(row) => "press $row", _ => "other" } for one in l.heard]
+                assert l.at_page == 0 && std.text.join(presses, ", ") == "press 0"
+            }
+        }
+    }
+}

@@ -1,0 +1,132 @@
+namespace focus.view.update
+
+priv fn offer(program: Option<str>) -> focus.updating.News {
+    .Found(focus.updating.Offer { version: "1.2.0", running: "1.0.0", page: "https://releases.example/tag/v1.2.0", program: program.clone() })
+}
+
+priv fn image() -> Option<str> { .Some("/a/Focus.AppImage") }
+
+priv fn with_panel<T>(news: [focus.updating.News], body: (mut Panel, focus.i18n.Messages) -> T) -> T needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let texts = focus.i18n.Messages.load(.None)?.messages
+    let p = Panel.new()
+    for one in news { let _ = p.hear(one, texts) }
+    body(mut p, texts)
+}
+
+test "a version is installed when the reader wants it, then started when they want it" {
+    provide { std.sys.Host } {
+        let wishes = with_panel([offer(image())]) { mut p, m =>
+            let out = p.update(.Get, m)
+            out.append_move(p.update(.Get, m))
+            out.append_move(p.update(.Restart, m))
+            out.append_move(p.hear(.Installed, m))
+            out.append_move(p.update(.Restart, m))
+            out
+        }?
+        assert wishes == [.Install, .Restart("/a/Focus.AppImage")]
+    }
+}
+
+test "the page of the version opens where Focus cannot install it, or could not" {
+    provide { std.sys.Host } {
+        let page: Wish = .OpenAddress("https://releases.example/tag/v1.2.0")
+        assert with_panel([offer(.None)]) { mut p, m => p.update(.Get, m) }? == [page.clone()]
+        let refusal: focus.update.Error = .Disk(std.sys.io(.Denied, "/a/.Focus.AppImage"))
+        assert with_panel([offer(image()), .NotInstalled(refusal)]) { mut p, m => p.update(.Get, m) }? == [page]
+        let network: focus.update.Error = .Network { url: "u", detail: "d" }
+        assert with_panel([offer(image()), .NotInstalled(network)]) { mut p, m => p.update(.Get, m) }? == [.Install]
+    }
+}
+
+test "a version that is put away is not offered again, unless the reader takes it back" {
+    provide { std.sys.Host } {
+        let (away, back, is_shown) = with_panel([offer(image())]) { mut p, m =>
+            let away = p.update(.Dismiss, m)
+            let back = p.update(.BringBack, m)
+            (away, back, p.stage is .Offered)
+        }?
+        assert away.len() == 3
+        assert away[0] == .Skip(.Some("1.2.0"))
+        assert away[2] == .LeaveKeyboard
+        assert away[1] is .Say(notice) && notice.words.contains("1.2.0") && notice.act is .Some(act) && act.msg == .BringBack
+        assert back == [.Skip(.None)]
+        assert is_shown
+        assert with_panel([offer(image()), .Installed]) { mut p, m => p.update(.Dismiss, m) }? == [.LeaveKeyboard]
+    }
+}
+
+test "a version that did not start is told of once, and not offered again by itself" {
+    provide { std.sys.Host } {
+        let wishes = with_panel([]) { mut p, m => p.hear(.PutBack("1.2.0"), m) }?
+        assert wishes.len() == 2
+        assert wishes[0] == .Skip(.Some("1.2.0"))
+        assert wishes[1] is .Say(notice) && notice.words.contains("1.2.0") && notice.tone is .Danger
+        assert with_panel([offer(image()), .NotInstalled(.Foreign("/a/focus/Notes.md"))]) { mut p, m => p.update(.Get, m) }? == [.Install]
+        assert with_panel([offer(image()), .NotInstalled(.Unfit("glibc"))]) { mut p, m => p.update(.Get, m) }? == [.OpenAddress("https://releases.example/tag/v1.2.0")]
+    }
+}
+
+test "a stop offers the version again, and what comes late does not hide it" {
+    provide { std.sys.Host } {
+        let (asked, is_offered) = with_panel([offer(image())]) { mut p, m =>
+            let _ = p.update(.Get, m)
+            let _ = p.hear(.Received(focus.update.Progress { received: 5, total: .Some(10) }), m)
+            let asked = p.update(.Stop, m)
+            let _ = p.hear(.Stopped, m)
+            let _ = p.hear(.Received(focus.update.Progress { received: 6, total: .Some(10) }), m)
+            (asked, p.stage is .Offered)
+        }?
+        assert asked == [.Stop]
+        assert is_offered
+    }
+}
+
+test "how much has come is known when the server says how much there is" {
+    assert share_of(focus.update.Progress { received: 5, total: .Some(10) }) == .Some(0.5)
+    assert share_of(focus.update.Progress { received: 12, total: .Some(10) }) == .Some(1.0)
+    assert share_of(focus.update.Progress { received: 5, total: .None }) is .None
+    assert share_of(focus.update.Progress { received: 5, total: .Some(0) }) is .None
+}
+
+priv struct Scenery { priv p: Panel, priv m: focus.i18n.Messages, priv wishes: Vec<Wish> = [] }
+
+priv fn stage_draw(s: Scenery, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v => banner(mut v, focus.kit.Mode.Dark.tokens(), s.m, "update", s.p) }
+}
+
+priv fn stage_on(mut s: Scenery, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.wishes.append_move(s.p.update(msg, s.m))
+    cmds
+}
+
+test "the keyboard does it all, and stays on the button that goes on" {
+    provide { std.sys.Host } {
+        let texts = focus.i18n.Messages.load(.None)?.messages
+        let s = Scenery { p: Panel.new(), m: texts }
+        let _ = s.p.hear(offer(image()), s.m)
+        let w = ui.Scene.open<Msg>(128, 900.0, 300.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, stage_draw)
+        for key in [ui.KeyIn.Tab, .Enter, .Tab, .Enter, .Enter] {
+            w.input_with(mut s, .Key { key }, stage_draw, stage_on)
+            while w.wants_frame_now() { let _ = w.step_with(s, mut shell, ui.OutlineText {}, stage_draw) }
+        }
+        assert s.wishes == [.OpenAddress("https://releases.example/tag/v1.2.0"), .Install, .Stop]
+    }
+}
+
+test "who looked for a version gets the keyboard on the button that goes on" {
+    provide { std.sys.Host } {
+        let texts = focus.i18n.Messages.load(.None)?.messages
+        let s = Scenery { p: Panel.new(), m: texts }
+        let _ = s.p.hear(offer(image()), s.m)
+        let w = ui.Scene.open<Msg>(128, 900.0, 300.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, stage_draw)
+        w.input_with(mut s, .Focus { id: go_place(ui.key("root"), "update") }, stage_draw, stage_on)
+        w.input_with(mut s, .Key { key: .Enter }, stage_draw, stage_on)
+        assert s.wishes == [.Install]
+    }
+}

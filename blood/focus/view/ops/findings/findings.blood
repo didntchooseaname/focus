@@ -1,0 +1,231 @@
+namespace focus.view.ops
+
+priv struct Findings {
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv order: Vec<u64> = []
+    priv by: FindingColumn = .Severity
+    priv way: Way = .Down
+    priv severity: Option<focus.ops.Severity> = .None
+    priv status: Option<focus.ops.Finding.Status> = .None
+    priv weakness: ui.TextField = ui.TextField {}
+    priv chosen: str = ""
+    priv begun: str = ""
+    priv awaited: str = ""
+    priv beside: FindingsAside = .Nothing
+    priv tab: SheetTab = .Text
+    priv bodies: Vec<Body> = []
+    priv entries: Entries = Entries {}
+    priv rating: Rating = Rating {}
+    priv title: ui.TextField = ui.TextField {}
+    priv new_severity: focus.ops.Severity = .Medium
+    priv new_pace: Pace = .Rest
+    priv new_error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum FindingColumn { Number, Severity, Title, Score, Status }
+
+@derive(Copy, Eq, Show)
+pub enum FindingsAside { Nothing, Finding, New }
+
+@derive(Copy, Eq, Show)
+pub enum SheetTab { Text, Properties, Score }
+
+pub enum FindingsMsg {
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Press(u64)
+    Sort(FindingColumn)
+    Weakness(ui.FieldChange)
+    Show(FindingsAside)
+    Tab(SheetTab)
+    Body(ui.InputEvent)
+    Reload
+    Entry { list: focus.operating.FindingList, change: ui.FieldChange }
+    AddEntry(focus.operating.FindingList)
+    Take { list: focus.operating.FindingList, word: str }
+    Remove { list: focus.operating.FindingList, word: str }
+    Version(focus.ops.Cvss.Version)
+    Pick { metric: u64, value: u64 }
+    Vector(ui.FieldChange)
+    CopyVector
+    Rate
+    Title(ui.FieldChange)
+    NewSeverity(focus.ops.Severity)
+    Make
+}
+
+priv const SEVERITIES: Vec<focus.ops.Severity> = [.Critical, .High, .Medium, .Low, .Info]
+priv const FINDING_STATUSES: Vec<focus.ops.Finding.Status> = [.Draft, .Confirmed, .Reported, .Fixed, .Accepted]
+
+priv const FILTERS: f32 = 40.0
+
+priv fn chosen_finding(f: Findings, board: focus.operating.Board) -> Option<focus.ops.Finding> {
+    if f.chosen == "" { return .None }
+    board.contents.findings.find { one => one.path == f.chosen }
+}
+
+priv fn settle_findings(mut f: Findings, board: focus.operating.Board, size: ui.Size) {
+    let findings = board.contents.findings
+    if f.awaited != "" && findings.any({ one => one.path == f.awaited }) {
+        f.chosen = std.mem.take(mut f.awaited)
+        f.tab = .Text
+        if chosen_finding(f, board) is .Some(one) && !passes(f, one) {
+            f.severity = .None
+            f.status = .None
+            f.weakness.set("")
+        }
+    }
+    let keys = [FindingKey.of(one, f.by) for one in findings]
+    let order = [i for i in 0..findings.len() if passes(f, findings[i])]
+    let way = f.way
+    order.sort_by { a, b => compare_findings(keys[a], keys[b], way) }
+    if !findings.any({ one => one.path == f.chosen }) {
+        f.chosen = ""
+        if f.beside == .Finding { f.beside = .Nothing }
+    }
+    let place = order.find_index { at => findings[at].path == f.chosen }
+    f.order = order
+    f.list.fill(f.order.len(), place)
+    f.list.resize(size.h - HEAD - FILTERS - COLUMNS - 1.0, ROW)
+}
+
+priv struct FindingKey { priv rank: u64, priv score: u64, priv text: str, priv number: u64 }
+
+priv fn FindingKey.of(one: focus.ops.Finding, by: FindingColumn) -> FindingKey {
+    let score: u64 = if one.score is .Some(score) { score.tenths.to_u64() + 1 } else { 0 }
+    let number = number_in(one.id)
+    match by {
+        .Number => FindingKey { rank: 0, score: 0, text: "", number }
+        .Severity => FindingKey { rank: SEVERITIES.len() - (SEVERITIES.find_index({ s => s == one.severity }) ?? 0), score, text: "", number: u64.MAX - number }
+        .Score => FindingKey { rank: 0, score, text: "", number: u64.MAX - number }
+        .Title => FindingKey { rank: 0, score: 0, text: std.text.lower(one.title), number }
+        .Status => FindingKey { rank: FINDING_STATUSES.find_index({ s => s == one.status }) ?? 0, score: 0, text: "", number }
+    }
+}
+
+priv fn compare_findings(a: FindingKey, b: FindingKey, way: Way) -> Ordering {
+    let order = a.rank.cmp(b.rank).then(a.score.cmp(b.score)).then(a.text.cmp(b.text)).then(a.number.cmp(b.number))
+    if way == .Up { order } else { order.reverse() }
+}
+
+priv fn number_in(id: str) -> u64 {
+    let from = id.find_byte_from(0) { b => std.text.is_ascii_digit(b) } ?? { return 0 }
+    (try std.num.parse_u64(id[from..])).ok() ?? 0
+}
+
+priv fn passes(f: Findings, one: focus.ops.Finding) -> bool {
+    if f.severity is .Some(severity) && severity != one.severity { return false }
+    if f.status is .Some(status) && status != one.status { return false }
+    let asked = f.weakness.value.trim()
+    if asked == "" { return true }
+    if focus.ops.Cwe.parse(asked) is .Some(wanted) { return one.weaknesses().any({ cwe => cwe.number == wanted.number }) }
+    one.weaknesses().any { cwe => cwe.is_about(asked) }
+}
+
+priv fn update_findings(mut p: Panel, move msg: FindingsMsg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Open(board) = p.stage else { return [] }
+    match move msg {
+        .Input(event) => return take_finding_input(mut p, event, board)
+        .Slide(pull) => p.findings.list.slide(pull)
+        .Press(row) => {
+            p.findings.list.put(row)
+            p.findings.beside = .Finding
+            return with_rows(choose_finding(mut p.findings, board), .Findings)
+        }
+        .Sort(by) => {
+            let first: Way = if by is .Severity | .Score { .Down } else { .Up }
+            p.findings.way = if p.findings.by == by { other_way(p.findings.way) } else { first }
+            p.findings.by = by
+            settle_findings(mut p.findings, board, p.size)
+        }
+        .Weakness(change) => {
+            let _ = p.findings.weakness.apply_change(change)
+            settle_findings(mut p.findings, board, p.size)
+        }
+        .Show(beside) => return show_findings_aside(mut p.findings, beside)
+        .Tab(tab) => {
+            p.findings.tab = tab
+            save_later(mut p.findings, p.findings.chosen.clone())
+            return [.Attend(.SheetTab(tab_place(tab)))]
+        }
+        .Body(event) => return take_body_input(mut p.findings, move event)
+        .Reload => return reload_body(mut p.findings)
+        .Entry { list, change } => write_entry(mut p.findings.entries, list, change)
+        .AddEntry(list) => return add_entry(mut p.findings, list, m)
+        .Take { list, word } => return take_entry(mut p.findings, list, word)
+        .Remove { list, word } => return [change(p.findings, .Remove { list, word })]
+        .Version(version) => {
+            if version != p.findings.rating.cvss.version { rate_as(mut p.findings.rating, focus.ops.Cvss.new(version)) }
+            return [.Attend(.Version(if version == .V31 { 0 } else { 1 }))]
+        }
+        .Pick { metric, value } => {
+            let cvss = p.findings.rating.cvss.clone()
+            cvss.set_pick(metric, value)
+            rate_as(mut p.findings.rating, cvss)
+            return [.Attend(.Metric { metric, value })]
+        }
+        .Vector(change) => write_vector(mut p.findings.rating, change)
+        .CopyVector => return [.Copy { text: p.findings.rating.cvss.text(), kind: .Plain }]
+        .Rate => return if p.findings.rating.reading == .Wrong { [] } else { [change(p.findings, .Rate(p.findings.rating.cvss.clone()))] }
+        .Title(change) => {
+            let _ = p.findings.title.apply_change(change)
+            p.findings.new_error = ""
+        }
+        .NewSeverity(severity) => p.findings.new_severity = severity
+        .Make => return make_finding(mut p.findings)
+    }
+    []
+}
+
+priv fn take_finding_input(mut p: Panel, event: ui.InputEvent, board: focus.operating.Board) -> Vec<Wish> {
+    match event.kind {
+        .Key { key: .Enter, .. } => return if p.findings.chosen == "" { [] } else { [.Open(p.findings.chosen.clone())] }
+        .Key { key: .Escape, .. } => return show_findings_aside(mut p.findings, .Nothing)
+        .Key { key: .Char { .. }, .. } => return []
+        .Text { text } => {
+            let names = [board.contents.findings[at].title.clone() for at in p.findings.order]
+            p.findings.list.reach(text, event.time_ns, names)
+        }
+        _ => p.findings.list.take(event)
+    }
+    choose_finding(mut p.findings, board)
+}
+
+priv fn choose_finding(mut f: Findings, board: focus.operating.Board) -> Vec<Wish> {
+    let .Some(row) = f.list.cursor() else { return [] }
+    choose_note(mut f, board.contents.findings[f.order[row]])
+}
+
+priv fn choose_note(mut f: Findings, one: focus.ops.Finding) -> Vec<Wish> {
+    if one.path == f.chosen { return [] }
+    save_later(mut f, f.chosen.clone())
+    f.chosen = one.path.clone()
+    if f.beside == .Nothing { f.beside = .Finding }
+    begin_finding(mut f, one)
+}
+
+priv fn begin_finding(mut f: Findings, one: focus.ops.Finding) -> Vec<Wish> {
+    if f.begun == one.path { return read_body(f) }
+    f.begun = one.path.clone()
+    f.entries = Entries {}
+    f.rating = Rating {}
+    if one.vector is .Some(text) && (try focus.ops.Cvss.parse(text)).ok() is .Some(cvss) { rate_as(mut f.rating, cvss) }
+    read_body(f)
+}
+
+priv fn show_findings_aside(mut f: Findings, beside: FindingsAside) -> Vec<Wish> {
+    save_later(mut f, f.chosen.clone())
+    f.beside = if f.beside == beside { .Nothing } else { beside }
+    match f.beside { .New => [.Attend(.FindingTitle)], .Nothing => [.Attend(.Findings)], .Finding => [] }
+}
+
+priv fn change(f: Findings, move change: focus.operating.FindingChange) -> Wish { do(.Finding { path: f.chosen.clone(), change }) }
+
+priv fn make_finding(mut f: Findings) -> Vec<Wish> {
+    let title = f.title.value.trim()
+    if title == "" { return [.Attend(.FindingTitle)] }
+    if f.new_pace == .Making { return [] }
+    f.new_pace = .Making
+    [.Do { deed: .NewFinding { title, severity: f.new_severity }, about: .NewFinding }]
+}

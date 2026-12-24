@@ -1,0 +1,313 @@
+namespace focus.view.bases
+
+priv const NUDGE: f32 = 16.0
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .View(at) => return show_view(mut p, at)
+        .Views(from) => hang(mut p, m, .Views, from)
+        .Columns(from) => hang(mut p, m, .Columns, from)
+        .Filter(change) => {
+            let before = p.filter.value.trim()
+            let _ = p.filter.apply_change(change)
+            if p.filter.value.trim() != before { return p.ask() }
+        }
+        .EndFilter => return end_filter(mut p)
+        .Down => {
+            p.stage = .Rows
+            p.list.put(p.list.cursor() ?? 0)
+            return [.Attend(.Rows)]
+        }
+        .Input(event, dir) => return take_input(mut p, event, dir, m)
+        .Press { line, column } => return press_cell(mut p, m, line, column)
+        .Toggle { line, column } => return toggle_cell(mut p, m, line, column)
+        .Follow { line, column, piece } => {
+            put(mut p, line, column)
+            return follow(p, piece, .Here)
+        }
+        .Fold(line) => {
+            put(mut p, line, p.column)
+            fold(mut p, m, .Turn)
+            return [.Attend(.Rows)]
+        }
+        .Head(column) => {
+            p.column = column
+            return turn_order(mut p, m, column)
+        }
+        .HeadMenu { column, from } => {
+            p.column = column
+            p.stage = .Head
+            hang(mut p, m, .Column(column), from)
+        }
+        .Edge { column, hold } => return hold_edge(mut p, m, column, hold)
+        .Slide(pull) => p.list.slide(pull)
+        .Write(change) => write_cell(mut p, m, change)
+        .Keep(next) => return keep(mut p, m, next)
+        .Drop => {
+            p.edit = .None
+            return [.Attend(.Rows)]
+        }
+        .Steer(to) => steer_menu(mut p, m, to)
+        .Pick(line) => return pick(mut p, m, line)
+        .Code => return [.ShowCode]
+        .File => return if p.home is .Some(path) { [.OpenFile { path: path.clone(), place: .Here }] } else { [] }
+        .CloseMenu => {
+            p.menu = .None
+            return [.Attend(.Rows)]
+        }
+    }
+    []
+}
+
+priv fn end_filter(mut p: Panel) -> Vec<Wish> {
+    if p.filter.value == "" { return [.Attend(.Rows)] }
+    p.filter.set("")
+    let wishes = p.ask()
+    wishes.push(.Attend(.Rows))
+    wishes
+}
+
+priv fn press_cell(mut p: Panel, m: focus.i18n.Messages, line: u64, column: u64) -> Vec<Wish> {
+    if is_cards(p) {
+        put(mut p, line, column)
+        return open_here(p, .Here)
+    }
+    let was_here = p.stage == .Rows && p.list.cursor() == .Some(line) && p.column == column
+    put(mut p, line, column)
+    if was_here { edit_here(mut p, m, .None) } else { [.Attend(.Rows)] }
+}
+
+priv fn toggle_cell(mut p: Panel, m: focus.i18n.Messages, line: u64, column: u64) -> Vec<Wish> {
+    put(mut p, line, column)
+    let wishes = toggle_here(mut p, m)
+    wishes.push(.Attend(.Rows))
+    wishes
+}
+
+priv fn write_cell(mut p: Panel, m: focus.i18n.Messages, change: ui.FieldChange) {
+    let .Some(edit) = std.mem.take(mut p.edit) else { return }
+    let before = edit.field.clone()
+    let _ = edit.field.apply_change(change)
+    if edit.field.value != before.value && !edit.kind.accepts_typing(edit.field.value) { edit.field = before }
+    let was_wrong = edit.error is .Some(_)
+    edit.error = .None
+    p.edit = .Some(edit)
+    if was_wrong { lay(mut p, m) }
+}
+
+priv fn steer_menu(mut p: Panel, m: focus.i18n.Messages, move to: focus.kit.MenuMove) {
+    let .Some(open) = std.mem.take(mut p.menu) else { return }
+    let items = [item.clone() for (item, _) in lines_of(p, m, open.kind)]
+    open.menu.move_by(items, to)
+    p.menu = .Some(open)
+}
+
+priv fn show_view(mut p: Panel, at: u64) -> Vec<Wish> {
+    p.menu = .None
+    if at == p.at && p.table is .Some(_) { return [.Attend(.Rows)] }
+    p.which = .At(at)
+    p.at = at
+    p.edit = .None
+    p.column = 0
+    p.across.slid = 0.0
+    let wishes = p.ask()
+    wishes.push(.Attend(.Rows))
+    wishes
+}
+
+priv fn put(mut p: Panel, line: u64, column: u64) {
+    p.stage = .Rows
+    p.list.put(line)
+    p.column = std.num.min(column, columns_on(p).saturating_sub(1))
+    p.across.reveal(p.column)
+}
+
+priv fn is_ours(p: Panel, event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Wheel { dx, dy, .. } => {
+            let track = p.list.track()
+            if dx != 0.0 || event.mods.shift { return p.across.most() > 0.0 }
+            if is_in_page(p) && !p.has_keys { return false }
+            if dy < 0.0 { track.top > 0.0 } else { track.top + track.view < track.total }
+        }
+        .Text { .. } | .Focus | .Blur | .Down { button: .Right | .Middle, .. } => true
+        .Down { button: .Left, .. } => focus.view.list.opens_a_tab(event)
+        .Key { key: .Escape, .. } => p.stage == .Head || p.filter.value != ""
+        .Key { key, .. } => is_our_key(key, event.mods)
+        _ => false
+    }
+}
+
+priv fn is_our_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Up | .Down | .Left | .Right => mods == ui.Mods {} || mods == ui.Mods { opt: true }
+        .Home | .End => mods == ui.Mods {} || mods == ui.Mods { cmd: true }
+        .PageUp | .PageDown | .Space | .Delete | .Backspace | .F { n: 2 } => mods == ui.Mods {}
+        .Enter => mods == ui.Mods {} || mods == ui.Mods { cmd: true }
+        .F { n: 10 } => mods == ui.Mods { shift: true }
+        .Char { ch: 'c' | 'z' | 'y' } => mods == ui.Mods { cmd: true }
+        .Char { ch: 'Z' } => mods == ui.Mods { cmd: true, shift: true }
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent, dir: ui.Dir, m: focus.i18n.Messages) -> Vec<Wish> {
+    match event.kind {
+        .Wheel { dx, dy, .. } => {
+            let across = if event.mods.shift && dx == 0.0 { dy } else { dx }
+            if across != 0.0 { p.across.slide_to(p.across.slid + across) } else { p.list.take(event) }
+            []
+        }
+        .Blur => {
+            p.has_keys = false
+            []
+        }
+        .Focus => {
+            p.has_keys = true
+            if p.list.cursor() is .None { p.list.put(0) }
+            []
+        }
+        .Down { button, .. } => press_with(mut p, event, dir, button, m)
+        .Text { text } => type_here(mut p, m, text, event.time_ns)
+        .Key { key, .. } => if p.stage == .Head { key_on_head(mut p, m, key, event, dir) } else { key_on_rows(mut p, m, key, event, dir) }
+        _ => []
+    }
+}
+
+priv fn press_with(mut p: Panel, event: ui.InputEvent, dir: ui.Dir, button: ui.Button, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(line) = p.list.row_under(event) else { return [.Attend(.Rows)] }
+    let x = if dir is .Rtl { event.rect.w - event.x } else { event.x }
+    let column = if is_cards(p) { card_at(p, x) } else { p.across.column_at(x) }
+    put(mut p, line, column ?? p.column)
+    if button != .Right { return open_here(p, .NewTab) }
+    if row_here(p) is .Some(_) { hang(mut p, m, .Cell, ui.Rect { x: event.rect.x + event.x, y: event.rect.y + event.y, w: 0.0, h: 0.0 }) }
+    []
+}
+
+priv fn card_at(p: Panel, x: f32) -> Option<u64> {
+    let at = x - focus.kit.S3
+    if at < 0.0 { .None } else { .Some((at / (card_room(p) + CARD_GAP)).to_u64()) }
+}
+
+priv fn key_on_rows(mut p: Panel, m: focus.i18n.Messages, key: ui.KeyIn, event: ui.InputEvent, dir: ui.Dir) -> Vec<Wish> {
+    let last = columns_on(p).saturating_sub(1)
+    match key {
+        .Up if event.mods.opt || p.list.cursor() == .Some(0) => {
+            if !is_cards(p) && !p.labels.is_empty() { p.stage = .Head }
+        }
+        .Up | .Down | .PageUp | .PageDown => {
+            p.list.take(event)
+            p.column = std.num.min(p.column, columns_on(p).saturating_sub(1))
+        }
+        .Home | .End if event.mods.cmd => p.list.put(if key is .Home { 0 } else { p.list.len() })
+        .Home => move_to(mut p, 0)
+        .End => move_to(mut p, last)
+        .Left => if on_group(p) { fold(mut p, m, .Shut) } else { move_to(mut p, p.column.saturating_sub(1)) }
+        .Right => if on_group(p) { fold(mut p, m, .Open) } else { move_to(mut p, std.num.min(p.column + 1, last)) }
+        .Enter => return if on_group(p) { fold(mut p, m, .Turn); [] } else if event.mods.cmd { open_here(p, .NewTab) } else { enter_here(mut p, m) }
+        .Space => if on_group(p) { fold(mut p, m, .Turn) } else { return toggle_here(mut p, m) }
+        .F { n: 2 } => return edit_here(mut p, m, .None)
+        .Delete | .Backspace => return set_here(mut p, m, .Null)
+        .F { .. } => hang(mut p, m, .Cell, cell_place(p, event.rect, dir))
+        .Char { ch: 'c' } => return copy_here(p, m)
+        .Char { ch: 'z' } => return take_back(mut p, m)
+        .Char { .. } => return do_again(mut p, m)
+        .Escape => return p.update(.EndFilter, m)
+        _ => ()
+    }
+    []
+}
+
+priv fn key_on_head(mut p: Panel, m: focus.i18n.Messages, key: ui.KeyIn, event: ui.InputEvent, dir: ui.Dir) -> Vec<Wish> {
+    let last = columns_on(p).saturating_sub(1)
+    match key {
+        .Down | .Escape => p.stage = .Rows
+        .Left if event.mods.opt => return nudge(mut p, m, -NUDGE)
+        .Right if event.mods.opt => return nudge(mut p, m, NUDGE)
+        .Left => move_to(mut p, p.column.saturating_sub(1))
+        .Right => move_to(mut p, std.num.min(p.column + 1, last))
+        .Home => move_to(mut p, 0)
+        .End => move_to(mut p, last)
+        .Enter => return turn_order(mut p, m, p.column)
+        .Space | .F { .. } => hang(mut p, m, .Column(p.column), head_place(p, event.rect, dir))
+        .Char { ch: 'z' } => return take_back(mut p, m)
+        .Char { ch: 'y' | 'Z' } => return do_again(mut p, m)
+        _ => ()
+    }
+    []
+}
+
+priv fn move_to(mut p: Panel, column: u64) {
+    p.column = column
+    p.across.reveal(column)
+}
+
+priv fn on_group(p: Panel) -> bool { p.list.cursor() is .Some(at) && at < p.lines.len() && p.lines[at] is .Group(_) }
+
+@derive(Copy, Eq)
+priv enum Turning { Open, Shut, Turn }
+
+priv fn fold(mut p: Panel, m: focus.i18n.Messages, way: Turning) {
+    let .Some(.Group(key)) = here(p) else { return }
+    let is_open = !p.folded.contains(key)
+    if way == .Shut || (way == .Turn && is_open) { let _ = p.folded.insert(key) } else { let _ = p.folded.remove(key) }
+    lay(mut p, m)
+}
+
+priv fn cell_place(p: Panel, frame: ui.Rect, dir: ui.Dir) -> ui.Rect {
+    let (x, w) = place_in(p, frame, dir)
+    ui.Rect { x, y: p.list.place(frame).y, w, h: p.density.row() }
+}
+
+priv fn head_place(p: Panel, frame: ui.Rect, dir: ui.Dir) -> ui.Rect {
+    let (x, w) = place_in(p, frame, dir)
+    ui.Rect { x, y: frame.y - HEAD, w, h: HEAD }
+}
+
+priv fn place_in(p: Panel, frame: ui.Rect, dir: ui.Dir) -> (f32, f32) {
+    let (at, width) = place_across(p)
+    (if dir is .Rtl { frame.x + frame.w - at - width } else { frame.x + at }, width)
+}
+
+priv fn place_across(p: Panel) -> (f32, f32) {
+    if is_cards(p) { return (focus.kit.S3 + p.column.to_f32() * (card_room(p) + CARD_GAP), card_room(p)) }
+    if p.column >= p.across.widths.len() { return (0.0, 0.0) }
+    let slid = if p.column < p.across.pinned() { 0.0 } else { p.across.slid }
+    (std.f32.max(p.across.span(0, p.column) - slid, 0.0), p.across.widths[p.column])
+}
+
+priv fn open_here(p: Panel, place: focus.view.Place) -> Vec<Wish> {
+    if link_count(p) > 0 { return follow(p, 0, place) }
+    let .Some(row) = row_here(p) else { return [] }
+    if row_at(p, row) is .Some(one) { open_file(one.file, place) } else { [] }
+}
+
+priv fn open_file(file: focus.bases.File, place: focus.view.Place) -> Vec<Wish> {
+    if file.note is .Some(note) { [.Open(focus.view.Opening { note, place })] } else { [.OpenFile { path: file.path.clone(), place }] }
+}
+
+priv fn follow(p: Panel, piece: u64, place: focus.view.Place) -> Vec<Wish> {
+    let .Some(cell) = cell_here(p) else { return [] }
+    let goals = [goal.clone() for one in pieces_of(cell) if one.goal is .Some(goal)]
+    if piece >= goals.len() { return [] }
+    match goals[piece] {
+        .File(file) => open_file(file, place)
+        .Address(address) => [.Browse(address.clone())]
+    }
+}
+
+priv fn link_count(p: Panel) -> u64 { if cell_here(p) is .Some(cell) { (pieces_of(cell).filter { one => one.goal is .Some(_) }).len() } else { 0 } }
+
+priv fn enter_here(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    if is_cards(p) || !is_written(p) { return open_here(p, .Here) }
+    if is_checkbox(p) { return toggle_here(mut p, m) }
+    edit_here(mut p, m, .None)
+}
+
+priv fn copy_here(p: Panel, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(table) = p.table else { return [] }
+    let .Some(row) = row_here(p) else { return [] }
+    let column = if is_cards(p) { 0u64 } else { p.column }
+    if column >= table.columns.len() { return [] }
+    [.Copy(cell_text(m, table.columns[column], table.rows[row].cells[column], table.now))]
+}

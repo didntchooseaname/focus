@@ -1,0 +1,206 @@
+namespace focus.view.search
+
+@derive(Eq, Show)
+priv struct Near {
+    priv id: focus.core.NoteId
+    priv title: str
+    priv folder: str
+    priv line: u64
+    priv passage: str
+    priv lines: Vec<str> = []
+    priv score: f32
+}
+
+priv struct Meaning {
+    priv state: focus.semantic.State = .Off
+    priv service: str = ""
+    priv missed: Option<focus.semantic.Failure> = .None
+    priv awaited: Option<u64> = .None
+    priv asked: str = ""
+    priv near: Vec<Near> = []
+    priv others: Vec<u64> = []
+    priv section: Section = .Open
+}
+
+@derive(Copy, Eq)
+priv enum Section { Open, Folded }
+
+pub const MOST_NEAR: u64 = 20
+
+priv const CLOSE_ENOUGH: f32 = 0.6
+
+@derive(Copy, Eq, Show)
+pub enum Page { Search, Ai }
+
+@derive(Copy, Eq, Show)
+pub enum Remedy {
+    TryAgain
+    FetchModel
+    StopFetching
+    OpenSettings(Page)
+    Ask
+    Stop
+    Trust
+}
+
+priv fn can_answer(state: focus.semantic.State) -> bool { state is .Ready | .Indexing { .. } | .Waiting { .. } | .Spent { .. } }
+
+priv fn is_out_of_reach(state: focus.semantic.State) -> bool {
+    state is .Off | .AiOff | .NotLocal { .. } | .NotSealed { .. } | .Unfinished | .Untrusted { .. } | .Unasked(_) | .Declined { .. }
+}
+
+priv fn is_sent_away(p: Panel) -> bool { p.meaning.service != "" && can_answer(p.meaning.state) }
+
+pub fn Panel.meaning_question(p: Panel) -> view str from { p } { p.meaning.asked }
+
+pub fn Panel.wait_for_meaning(mut p: Panel, number: u64) { p.meaning.awaited = .Some(number) }
+
+pub fn Panel.vault_replaced(mut p: Panel) {
+    let (height, width, state, service) = (p.height, p.width, p.meaning.state.clone(), p.meaning.service.clone())
+    let (accents, most, assistant) = (p.how.exact.accents, p.how.max_files, p.assistant)
+    p = Panel.new()
+    p.assistant = assistant
+    p.how.exact.accents = accents
+    p.how.max_files = most
+    p.height = height
+    p.width = width
+    p.meaning.state = state
+    p.meaning.service = service
+}
+
+pub fn Panel.hear_meaning(mut p: Panel, state: focus.semantic.State, density: focus.kit.Density) -> Vec<Wish> {
+    let could = can_answer(p.meaning.state)
+    p.meaning.state = state.clone()
+    if is_out_of_reach(state) { forget_near(mut p) }
+    let wishes: Vec<Wish> = if can_answer(state) && !could { ask_near(mut p) } else { [] }
+    lay(mut p, density)
+    wishes
+}
+
+pub fn Panel.refresh_meaning(mut p: Panel) -> Vec<Wish> { if can_answer(p.meaning.state) && p.meaning.asked != "" { [.AskMeaning] } else { [] } }
+
+pub fn Panel.answer_meaning(mut p: Panel, number: u64, found: [focus.semantic.Near], s: focus.core.Snapshot, density: focus.kit.Density) {
+    if p.meaning.awaited != .Some(number) { return }
+    p.meaning.awaited = .None
+    p.meaning.missed = .None
+    let best = if found.is_empty() { 0.0 } else { found[0].score }
+    p.meaning.near = [near_of(one, s) for one in found if one.score > 0.0 && one.score >= best * CLOSE_ENOUGH]
+    wrap_passages(mut p)
+    lay(mut p, density)
+}
+
+pub fn Panel.miss_meaning(mut p: Panel, number: u64, failure: focus.semantic.Failure, density: focus.kit.Density) {
+    if p.meaning.awaited != .Some(number) { return }
+    p.meaning.awaited = .None
+    p.meaning.missed = .Some(failure.clone())
+    p.meaning.near.clear()
+    lay(mut p, density)
+}
+
+priv fn near_of(found: focus.semantic.Near, s: focus.core.Snapshot) -> Near {
+    let path = s.path(found.note) ?? ""
+    Near { id: found.note, title: (s.title(found.note) ?? path).to_owned(), folder: focus.core.parent_dir(path).to_owned(), line: found.line, passage: found.excerpt.clone(), score: found.score }
+}
+
+priv const PASSAGE_LINES: u64 = 2
+
+priv fn wrap_passages(mut p: Panel) {
+    let room = p.width - focus.kit.S2 - focus.kit.S3
+    for near in mut p.meaning.near { near.lines = lines_of(near.passage, room) }
+}
+
+priv fn lines_of(text: str, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while out.len() < PASSAGE_LINES {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at == text.len() { break }
+        if width_of_text(text[at..]) <= room {
+            out.push(text[at..].clone())
+            break
+        }
+        let is_last = out.len() + 1 == PASSAGE_LINES
+        let stop = at + line_end(text[at..], if is_last { room - width_of_text(CUT) } else { room })
+        out.push(if is_last { "${text[at..stop]}$CUT" } else { text[at..stop].clone() })
+        at = stop
+    }
+    out
+}
+
+priv fn line_end(text: str, room: f32) -> u64 {
+    let end = std.num.max(fitting(text, room), text.next_grapheme(0))
+    if end == text.len() || text.byte(end) == ' ' { return end }
+    match try text[..end].rfind(" ") {
+        .Ok(space) if space > 0 => space
+        _ => end
+    }
+}
+
+priv fn width_of_text(text: str) -> f32 { focus.view.list.room_of(text) * BOLDER }
+priv const BOLDER: f32 = 1.03
+
+priv fn fitting(text: str, room: f32) -> u64 {
+    let (at, width) = (0u64, 0.0f32)
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        width += width_of_text(text[at..next])
+        if width > room { return at }
+        at = next
+    }
+    at
+}
+
+priv fn ask_near(mut p: Panel) -> Vec<Wish> {
+    let words = if is_replacing(p) || p.reading == .Regex || p.meaning.section == .Folded || !can_answer(p.meaning.state) { "" } else { words_of(p.query) ?? "" }
+    if words == "" { return forget_near(mut p) }
+    p.meaning.asked = words
+    [.AskMeaning]
+}
+
+priv fn forget_near(mut p: Panel) -> Vec<Wish> {
+    let was_asked = p.meaning.asked != ""
+    p.meaning.asked = ""
+    p.meaning.awaited = .None
+    p.meaning.missed = .None
+    p.meaning.near.clear()
+    p.meaning.others.clear()
+    if was_asked { [.ForgetMeaning] } else { [] }
+}
+
+priv fn words_of(q: focus.search.Query) -> Option<str> {
+    let words: Vec<str> = []
+    gather_words(q.root, mut words)
+    if words.is_empty() || !has_only_words(q.root) { .None } else { .Some(std.text.join(words, " ")) }
+}
+
+priv fn has_only_words(node: focus.search.Node) -> bool {
+    match node {
+        .And(parts) | .Or(parts) => parts.all { part => has_only_words(part) }
+        .Term { field: .Any, pattern: .Text(_) | .Phrase(_) } | .Empty => true
+        .Not(_) | .Term { .. } => false
+    }
+}
+
+priv fn gather_words(node: focus.search.Node, mut words: Vec<str>) {
+    match node {
+        .And(parts) | .Or(parts) => for part in parts { gather_words(part, mut words) }
+        .Term { field: .Any, pattern: .Text(text) | .Phrase(text) } => words.push(text.clone())
+        .Not(_) | .Term { .. } | .Empty => ()
+    }
+}
+
+priv fn sort_out(mut p: Panel) {
+    let found: Set<u32> = []
+    for note in p.found { let _ = found.insert(note.id.raw) }
+    p.meaning.others = [at for at in 0..p.meaning.near.len() if !found.contains(p.meaning.near[at].id.raw)]
+}
+
+priv fn remedy(mut p: Panel, what: Remedy, density: focus.kit.Density) -> Vec<Wish> {
+    let wishes: Vec<Wish> = [.Remedy(what)]
+    if what == .TryAgain && p.meaning.missed is .Some(_) {
+        p.meaning.missed = .None
+        wishes.append_move(ask_near(mut p))
+        lay(mut p, density)
+    }
+    wishes
+}

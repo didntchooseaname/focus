@@ -1,0 +1,287 @@
+namespace focus.view.album
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv fn vault_of(root: str, files: [str]) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    for path in files {
+        let place = std.path.join(root, path)
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? root)?
+        std.sys.Fs.write(place, std.bytes.of_str(path))?
+    }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv const SEAT: u32 = 1
+
+priv const NO_WINDOW: u64 = 0
+
+priv fn place_in(root: str, note: str, remote: Remote) -> Place { Place { root: root.clone(), note: note.clone(), remote, scale: 2.0, window: NO_WINDOW } }
+
+priv fn near(target: str) -> focus.page.Wanted { focus.page.Wanted { note: "", target: target.clone(), box: .Some(ui.Size { w: 100.0, h: 50.0 }), nearness: .Near } }
+
+priv fn unknown(target: str) -> focus.page.Wanted { focus.page.Wanted { note: "", target: target.clone(), box: .None, nearness: .Near } }
+
+priv fn far(target: str) -> focus.page.Wanted { focus.page.Wanted { note: "", target: target.clone(), box: .None, nearness: .Far } }
+
+priv fn tended(mut a: Album, number: u64, wanted: Vec<focus.page.Wanted>, pressed: Vec<focus.page.PictureCalled>, place: Place, vault: focus.core.Vault, m: focus.i18n.Messages) -> str needs { ui.WindowHost } {
+    let r = vault.reader()
+    defer r.release()
+    let out: Vec<str> = []
+    for (called, fact) in answer(mut a, number, wanted, pressed, place, r, m) { out.push("${called.target} ${in_words(fact)}") }
+    for wish in wishes_of(mut a) {
+        out.push(match wish {
+            .Measure(source) => "measure ${name_of(source)}"
+            .Want(want) => "want ${name_of(want.source)} ${want.w}"
+            .Keep(sources) => "keep ${std.text.join([name_of(source) for source in sources], " ")}"
+        })
+    }
+    sweep(mut a, place.window)
+    std.text.join(out, ", ")
+}
+
+priv fn in_words(fact: focus.page.PictureFact) -> str {
+    match fact {
+        .Awaited => "is awaited"
+        .Size { w, h } => "is $w x $h"
+        .Held(_) => "is held"
+        .Missing(_) => "is missing"
+        .Refused(_) => "is refused"
+        .Textures(parts) => "has ${parts.len()} parts"
+    }
+}
+
+priv fn name_of(source: focus.pictures.Source) -> str { match source { .File { path, .. } => path.clone(), .Address(url) => url.clone() } }
+
+priv fn file_in(root: str, path: str) -> focus.pictures.Source { .File { root: root.clone(), path: path.clone() } }
+
+priv fn hear_size(mut a: Album, source: focus.pictures.Source, w: u32, h: u32) -> News needs { ui.WindowHost } { a.take(.Size { source: source.clone(), w, h, seat: SEAT }, NO_WINDOW) }
+
+priv fn hear_pixels(mut a: Album, source: focus.pictures.Source, w: u32, h: u32) -> News needs { ui.WindowHost } {
+    a.take(.Pixels { source: source.clone(), w, h, rgba: [0 for _ in 0..w.to_u64() * h.to_u64() * 4], quarter: .Upright, seat: SEAT }, NO_WINDOW)
+}
+
+test "a picture is measured, then asked for at its width, then given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["notes/a.md", "p.png", "notes/q.png", "far.png"])?)
+        defer vault.release()
+        let place = place_in(root, "notes/a.md", .OnPress)
+        let a = Album.new(SEAT)
+        assert tended(mut a, 7, [far("far.png"), unknown("p.png"), unknown("../notes/q.png"), unknown("no.png"), unknown("../../etc/p.png")], [], place, vault, m) == "far.png is awaited, p.png is awaited, ../notes/q.png is awaited, no.png is missing, ../../etc/p.png is missing, keep far.png p.png notes/q.png, measure p.png, measure notes/q.png, measure far.png"
+        assert tended(mut a, 7, [far("far.png"), unknown("p.png"), unknown("../notes/q.png")], [], place, vault, m) == ""
+        assert hear_size(mut a, file_in(root, "p.png"), 400, 200) == .Something && hear_size(mut a, file_in(root, "p.png"), 400, 200) == .Nothing
+        assert tended(mut a, 7, [far("far.png"), unknown("p.png"), unknown("../notes/q.png")], [], place, vault, m) == "p.png is 400 x 200, keep far.png notes/q.png"
+        assert tended(mut a, 7, [near("p.png")], [], place, vault, m) == "keep p.png, want p.png 200"
+        assert tended(mut a, 7, [near("p.png")], [], place, vault, m) == ""
+        assert hear_pixels(mut a, file_in(root, "p.png"), 200, 100) == .Something
+        assert tended(mut a, 7, [near("p.png")], [], place, vault, m) == "p.png is 400 x 200, p.png has 1 parts"
+        assert tended(mut a, 7, [near("p.png")], [], place, vault, m) == ""
+        assert a.take(.Refused { source: file_in(root, "p.png"), why: .Damaged, seat: 0 }, NO_WINDOW) == .Nothing
+        let _ = a.take(.Refused { source: file_in(root, "p.png"), why: .Damaged, seat: SEAT }, NO_WINDOW)
+        assert tended(mut a, 7, [near("p.png")], [], place, vault, m) == "p.png is refused, p.png has 0 parts, keep "
+        assert a.leaving.is_empty() && a.shown.is_empty()
+    }
+}
+
+test "two pages share a picture at the largest of their widths, and it stays until both are gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["a.md", "b.md", "p.png"])?)
+        defer vault.release()
+        let (one, other) = (place_in(root, "a.md", .OnPress), place_in(root, "b.md", .OnPress))
+        let wide = focus.page.Wanted { box: .Some(ui.Size { w: 150.0, h: 75.0 }), ..near("p.png") }
+        let a = Album.new(SEAT)
+        let _ = tended(mut a, 1, [unknown("p.png")], [], one, vault, m)
+        let _ = hear_size(mut a, file_in(root, "p.png"), 400, 200)
+        assert tended(mut a, 1, [near("p.png")], [], one, vault, m) == "p.png is 400 x 200, want p.png 200"
+        assert tended(mut a, 2, [wide.clone()], [], other, vault, m) == "p.png is 400 x 200, want p.png 300"
+        let _ = hear_pixels(mut a, file_in(root, "p.png"), 300, 150)
+        let _ = tended(mut a, 1, [near("p.png")], [], one, vault, m)
+        let _ = tended(mut a, 2, [wide.clone()], [], other, vault, m)
+        let (page, next) = (focus.page.Page.new("![[p.png]]", .Kept, focus.page.Typesetting {}, .Write), focus.page.Page.new("![[p.png]]", .Kept, focus.page.Typesetting {}, .Write))
+        a.rest(2, mut page, NO_WINDOW)
+        assert a.shown.len() == 1
+        a.leave(2)
+        a.rest(1, mut next, NO_WINDOW)
+        assert a.shown.is_empty() && a.leaving.is_empty()
+        assert tended(mut a, 1, [near("p.png")], [], one, vault, m).ends_with("want p.png 200")
+        a.close(NO_WINDOW)
+        assert a.entries.is_empty() && a.stands.is_empty()
+    }
+}
+
+test "a film plays while its page has it in sight, at the width that was asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["a.md", "f.gif", "p.png"])?)
+        defer vault.release()
+        let place = place_in(root, "a.md", .OnPress)
+        let a = Album.new(SEAT)
+        let (film, still) = (file_in(root, "f.gif"), file_in(root, "p.png"))
+        let _ = tended(mut a, 1, [unknown("f.gif"), unknown("p.png")], [], place, vault, m)
+        for source in [film.clone(), still.clone()] { let _ = hear_size(mut a, source, 80, 40) }
+        let _ = tended(mut a, 1, [near("f.gif"), near("p.png")], [], place, vault, m)
+        let _ = hear_pixels(mut a, still, 80, 40)
+        for _ in 0..2 {
+            let _ = a.take(.Pixels { source: film.clone(), w: 60, h: 30, rgba: [0 for _ in 0..7200], quarter: .Upright, seat: SEAT, nature: .Moving }, NO_WINDOW)
+            assert !tended(mut a, 1, [near("f.gif"), near("p.png")], [], place, vault, m).contains("want")
+        }
+        assert a.films().is_empty()
+        see(mut a, 0, [focus.page.PictureCalled { note: "", target: target.clone() } for target in ["f.gif", "p.png", "no.png", "f.gif"]])
+        assert a.films() == [focus.pictures.Want { source: film.clone(), w: 80, h: 0, seat: SEAT }]
+        let page = focus.page.Page.new("![[f.gif]]", .Kept, focus.page.Typesetting {}, .Write)
+        a.rest(1, mut page, NO_WINDOW)
+        assert a.films().is_empty()
+    }
+}
+
+test "a server is asked when the settings or the reader say so, and never for what is far" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["a.md"])?)
+        defer vault.release()
+        let (url, other) = ("https://pictures.test/a.png", "https://pictures.test/b.png")
+        let source: focus.pictures.Source = .Address(url.clone())
+        let a = Album.new(SEAT)
+        let wanted: Vec<focus.page.Wanted> = [unknown(url), far(other)]
+        assert tended(mut a, 1, wanted, [], place_in(root, "a.md", .Never), vault, m) == "$url is refused, $other is refused"
+        assert tended(mut a, 1, wanted, [], place_in(root, "a.md", .OnPress), vault, m) == "$url is held, $other is held"
+        assert tended(mut a, 1, wanted, [focus.page.PictureCalled { note: "", target: url.clone() }], place_in(root, "a.md", .OnPress), vault, m) == "$url is awaited, $other is awaited, keep $url, measure $url"
+        let _ = a.take(.Refused { source, why: .NoServer, seat: SEAT }, NO_WINDOW)
+        assert tended(mut a, 1, [far(other)], [], place_in(root, "a.md", .OnPress), vault, m) == "$url is held, keep "
+        assert tended(mut a, 1, [far(other)], [focus.page.PictureCalled { note: "", target: url.clone() }], place_in(root, "a.md", .OnPress), vault, m) == "$url is awaited"
+        assert tended(mut a, 1, wanted, [], place_in(root, "a.md", .OnPress), vault, m) == "keep $url, measure $url"
+        assert tended(mut a, 2, [unknown(url)], [], place_in(root, "a.md", .OnPress), vault, m) == "$url is held"
+        assert tended(mut a, 3, [unknown(url), far(other)], [], place_in(root, "a.md", .Always), vault, m) == "$url is awaited, $other is awaited"
+    }
+}
+
+test "a file that was written again is read again, and the picture of before shows until then" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["a.md", "p.png"])?)
+        defer vault.release()
+        let place = place_in(root, "a.md", .OnPress)
+        let a = Album.new(SEAT)
+        let _ = tended(mut a, 1, [unknown("p.png"), unknown("late.png")], [], place, vault, m)
+        let _ = hear_size(mut a, file_in(root, "p.png"), 400, 200)
+        let _ = tended(mut a, 1, [near("p.png")], [], place, vault, m)
+        let _ = hear_pixels(mut a, file_in(root, "p.png"), 200, 100)
+        let _ = tended(mut a, 1, [near("p.png")], [], place, vault, m)
+        std.sys.Fs.write("$root/p.png", std.bytes.of_str("another picture"))?
+        std.sys.Fs.write("$root/late.png", std.bytes.of_str("it comes later"))?
+        let _ = vault.scan()
+        assert tended(mut a, 1, [near("p.png")], [], place, vault, m) == "p.png is 400 x 200, late.png is awaited, want p.png 200"
+        assert a.shown.len() == 1
+        let _ = hear_size(mut a, file_in(root, "p.png"), 100, 100)
+        let _ = hear_pixels(mut a, file_in(root, "p.png"), 100, 100)
+        assert tended(mut a, 1, [near("p.png"), unknown("late.png")], [], place, vault, m) == "p.png is 100 x 100, p.png has 1 parts, keep p.png late.png, measure late.png"
+    }
+}
+
+test "what is far is given back beyond a limit, the oldest first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let names = ["$i.png" for i in 0..12]
+        let files = names.clone()
+        files.push("a.md")
+        let (m, vault) = (messages()?, vault_of(root, files)?)
+        defer vault.release()
+        let place = Place { scale: 10.0, ..place_in(root, "a.md", .OnPress) }
+        let a = Album.new(SEAT)
+        let _ = tended(mut a, 1, [far(name) for name in names], [], place, vault, m)
+        for name in names { let _ = hear_size(mut a, file_in(root, name), 1000, 2000) }
+        for name in names {
+            let _ = tended(mut a, 1, [near(name)], [], place, vault, m)
+            let _ = hear_pixels(mut a, file_in(root, name), 1000, 2000)
+            let _ = tended(mut a, 1, [near(name)], [], place, vault, m)
+            assert a.shown.len() <= 5 && a.leaving.is_empty()
+        }
+        assert a.shown == [7, 8, 9, 10, 11]
+        assert a.stands[0].links[0].shot == 0 && a.stands[0].links[11].shot != 0
+        assert tended(mut a, 1, [near("0.png")], [], place, vault, m).contains("want 0.png 1000")
+    }
+}
+
+test "what is near takes no more than the limit, whatever a note holds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let names = ["$i.png" for i in 0..300]
+        let files = names.clone()
+        files.push("a.md")
+        let (m, vault) = (messages()?, vault_of(root, files)?)
+        defer vault.release()
+        let a = Album.new(SEAT)
+        let place = Place { scale: 4.0, ..place_in(root, "a.md", .OnPress) }
+        let _ = tended(mut a, 1, [far(name) for name in names], [], place, vault, m)
+        for name in names { let _ = hear_size(mut a, file_in(root, name), 8000, 8000) }
+        let all = [focus.page.Wanted { note: "", target: name.clone(), box: .Some(ui.Size { w: 1000.0, h: 1000.0 }), nearness: .Near } for name in names]
+        let _ = tended(mut a, 1, all, [], place, vault, m)
+        let total: u64 = 0
+        for entry in a.entries { total += bytes_at(entry, entry.asked ?? 0) }
+        assert total <= MOST && total > MOST / 8
+    }
+}
+
+test "a picture is asked for as large as its box, and no larger than it is" {
+    let box = ui.Size { w: 100.0, h: 50.0 }
+    assert width_for(box, (400, 200), 1.5, false) == 150 && width_for(box, (60, 30), 1.5, false) == 60 && width_for(box, (60, 30), 1.5, true) == 150
+    assert width_for(ui.Size { w: 100.0, h: 100.0 }, (400, 200), 1.0, false) == 200
+    assert width_for(ui.Size { w: 1000.0, h: 50_000.0 }, (1000, 50_000), 2.0, false) == 490
+    assert width_for(ui.Size { w: 1.0, h: 1.0 }, (1, 60_000), 1.0, false) == 1
+}
+
+test "the server of an address is named, whatever the address is" {
+    assert host_of("https://pictures.test:8080/a.png?b") == "pictures.test" && host_of("data:image/png;base64,${"é".repeat(400)}").len() <= 40 && host_of("") == ""
+}
+
+test "a picture has a source once its size is known, unless it is refused or not allowed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let vault = vault_of(temp.path(), ["One.md", "a.png", "b.png"])?
+        defer vault.release()
+        let (a, m) = (Album.new(SEAT), messages()?)
+        let root = temp.path()
+        let url = "https://example.org/c.png"
+        let wanted: Vec<focus.page.Wanted> = [unknown("a.png"), unknown("b.png"), unknown("gone.png"), unknown(url)]
+        for (remote, allowed) in [(Remote.Never, ""), (.Always, url.clone()), (.OnPress, "")] {
+            let _ = tended(mut a, 1, wanted, [], place_in(root, "One.md", remote), vault, m)
+            for source in [file_in(root, "a.png"), file_in(root, "b.png"), .Address(url.clone())] { let _ = hear_size(mut a, source, 40, 20) }
+            let _ = a.take(.Refused { source: file_in(root, "b.png"), why: .Damaged, seat: SEAT }, NO_WINDOW)
+            let shown = [if a.source_of(1, one.target) is .Some(source) { name_of(source) } else { "" } for one in wanted]
+            assert shown == ["a.png", "", "", allowed.clone()]
+        }
+        assert a.source_of(2, "a.png") is .None && a.source_of(1, "other.png") is .None
+    }
+}
+
+test "a picture is found with the coded characters of a Markdown link and without them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_of(root, ["notes/a.md", "a b.png", "n#1.png", "50%25.png", "notes/é.png"])?)
+        defer vault.release()
+        let (a, place) = (Album.new(SEAT), place_in(root, "notes/a.md", .OnPress))
+        let lost = [target.clone() for target in ["a%20b.png", "a b.png", "../a%20b.png", "n%231.png", "50%2525.png", "50%25.png", "%C3%A9.png"] if !tended(mut a, 7, [unknown(target)], [], place, vault, m).contains("is awaited")]
+        assert std.text.join(lost, ", ") == ""
+        assert tended(mut a, 7, [unknown("no%20.png")], [], place, vault, m).contains("no%20.png is missing")
+    }
+}

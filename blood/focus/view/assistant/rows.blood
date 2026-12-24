@@ -1,0 +1,189 @@
+namespace focus.view.assistant
+
+@derive(Copy, Eq, Show)
+priv struct Row { priv x: u64, priv kind: RowKind }
+
+@derive(Copy, Eq, Show)
+priv enum RowKind {
+    Question
+    Thought(u64)
+    Said(u64)
+    Call(u64)
+    Run { first: u64, count: u64 }
+    Change(u64)
+    Remark(u64)
+    Waiting
+    Trouble
+    Offer
+    Foot
+}
+
+priv const LINE: f32 = 24.0
+priv const BUTTONS: f32 = 36.0
+priv const DIFF: f32 = 18.0
+priv const RESULT_H: f32 = 160.0
+priv const CARD_GAP: f32 = 6.0
+priv const AHEAD: f32 = 400.0
+priv const RUN: u64 = 3
+
+priv fn rows_of(all: [Exchange]) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for x in 0..all.len() {
+        let exchange: view Exchange = all[x]
+        rows.push(Row { x, kind: .Question })
+        let at: u64 = 0
+        while at < exchange.order.len() {
+            let run = run_at(exchange, at)
+            if run >= RUN && exchange.order[at] is .Call(first) {
+                rows.push(Row { x, kind: .Run { first, count: run } })
+                if exchange.calls[first].run == .Open { for call in first..first + run { rows.push(Row { x, kind: .Call(call) }) } }
+                at += run
+                continue
+            }
+            rows.push(Row { x, kind: match exchange.order[at] { .Thought(i) => .Thought(i), .Said(i) => .Said(i), .Call(i) => .Call(i), .Change(i) => .Change(i), .Remark(i) => .Remark(i) } })
+            at += 1
+        }
+        if exchange.state == .Running { if is_silent(exchange) { rows.push(Row { x, kind: .Waiting }) } } else {
+            if exchange.trouble is .Some(_) { rows.push(Row { x, kind: .Trouble }) }
+            if exchange.offer is .Some(_) { rows.push(Row { x, kind: .Offer }) }
+            rows.push(Row { x, kind: .Foot })
+        }
+    }
+    rows
+}
+
+priv fn run_at(x: Exchange, at: u64) -> u64 {
+    let count: u64 = 0
+    while at + count < x.order.len() && x.order[at + count] is .Call(i) && x.calls[i].state != .Running { count += 1 }
+    count
+}
+
+priv fn is_silent(x: Exchange) -> bool {
+    match last_piece(x) {
+        .None | .Some(.Remark(_)) => true
+        .Some(.Call(i)) => x.calls[i].state != .Running
+        .Some(.Change(i)) => x.changes[i].state != .Waiting
+        .Some(.Thought(_)) | .Some(.Said(_)) => false
+    }
+}
+
+priv fn with_text(mut x: Exchange, text: Text, with: (mut Said) -> ()) {
+    match text {
+        .Question => with(mut x.asked.said)
+        .Thought(i) => if i < x.thoughts.len() { with(mut x.thoughts[i].said) }
+        .Said(i) => if i < x.said.len() { with(mut x.said[i]) }
+        .Remark(i) => if i < x.remarks.len() { with(mut x.remarks[i].said) }
+        .Trouble => {
+            let .Some(trouble) = std.mem.take(mut x.trouble) else { return }
+            with(mut trouble.said)
+            x.trouble = .Some(trouble)
+        }
+    }
+}
+
+priv fn text_of(all: [Exchange], row: Row) -> Option<Text> {
+    match row.kind {
+        .Question => .Some(.Question)
+        .Said(i) => .Some(.Said(i))
+        .Remark(i) => .Some(.Remark(i))
+        .Trouble => .Some(.Trouble)
+        .Thought(i) => if all[row.x].thoughts[i].fold == .Open { .Some(.Thought(i)) } else { .None }
+        .Call(_) | .Run { .. } | .Change(_) | .Waiting | .Offer | .Foot => .None
+    }
+}
+
+priv fn beside_text(t: Thread, row: Row) -> f32 {
+    let x: view Exchange = t.all[row.x]
+    match row.kind {
+        .Question => focus.kit.S3 + (if x.asked.with.is_empty() && x.asked.hidden == 0 { 0.0 } else { LINE })
+        .Said(_) => 0.0
+        .Remark(i) => if x.remarks[i].about == .StepLimit && row.x + 1 == t.all.len() && can_continue(t) { BUTTONS } else { 0.0 }
+        .Trouble => if row.x + 1 == t.all.len() { BUTTONS } else { 0.0 }
+        .Thought(_) | .Run { .. } | .Waiting => LINE
+        .Call(i) => LINE + (if x.calls[i].fold == .Open { result_h(x.calls[i]) + CARD_GAP } else { 0.0 })
+        .Change(i) => change_h(x.changes[i])
+        .Offer => if x.offer is .Some(offer) { change_h(offer.change) } else { 0.0 }
+        .Foot => LINE + focus.kit.S2
+    }
+}
+
+priv fn result_h(call: Call) -> f32 {
+    let lines = std.num.max(std.bytes.count_byte(result_of(call), '\n') + 1, 2)
+    std.f32.min(lines.to_f32() * DIFF + focus.kit.S2 * 2.0, RESULT_H)
+}
+
+priv fn change_h(c: Change) -> f32 {
+    let words = if c.words == "" { 0.0 } else { DIFF * 2.0 }
+    let more = if c.more + c.left == 0 { 0.0 } else { DIFF }
+    CARD_GAP * 2.0 + 2.0 + focus.kit.CONTROL + words + DIFF * c.rows.len().to_f32() + more + BUTTONS
+}
+
+priv const LETTER: f32 = 6.9
+priv const BESIDE_WORDS: f32 = focus.kit.S3 * 3.0 + focus.kit.S2 * 2.0 + focus.kit.S1 + 2.0 + LETTER
+
+priv fn lay_changes(mut p: Panel) {
+    let columns = std.num.max((std.f32.max(p.size.w - BESIDE_WORDS, 0.0) / LETTER).to_u64(), LEAST_COLUMNS)
+    for x in mut p.thread.all {
+        for c in mut x.changes { lay_change(mut c, columns) }
+        if move std.mem.replace(mut x.offer, .None) is .Some(offer) {
+            lay_change(mut offer.change, columns)
+            x.offer = .Some(offer)
+        }
+    }
+}
+
+priv fn lay_rows(mut p: Panel) {
+    lay_changes(mut p)
+    p.rows = rows_of(p.thread.all)
+    let heights: Vec<i64> = []
+    for row in p.rows {
+        let height = beside_text(p.thread, row)
+        if text_of(p.thread.all, row) is .Some(text) { height += text_height(mut p.thread.all[row.x], text, p.size.w) }
+        heights.push(ui.engine.height_units(height))
+    }
+    let offset = p.list.offset()
+    p.list = ui.VList.from(p.rows.len(), 0, heights, [false for _ in p.rows], thread_h(p), AHEAD)
+    let _ = p.list.scroll_to(if p.tail == .Followed { i64.MAX } else { offset })
+}
+
+priv fn text_height(mut x: Exchange, text: Text, width: f32) -> f32 {
+    let height: f32 = 0.0
+    with_text(mut x, text) { mut said => height = said_height(mut said, width) }
+    height
+}
+
+priv fn way_to_show(p: Panel, i: u64) -> f32 {
+    let track = track_of(p)
+    let foot = ui.engine.points(p.list.rows.top(i) + p.list.rows.height(i))
+    if foot > track.top + track.view { foot - track.top - track.view } else if foot - BUTTONS < track.top { foot - BUTTONS - track.top } else { 0.0 }
+}
+
+priv const PAST_ROW: f32 = 42.0
+
+priv fn past_of(p: Panel, cursor: u64) -> focus.view.list.List {
+    let list = focus.view.list.List.new()
+    list.resize(thread_h(p), PAST_ROW)
+    list.fill(p.kept.len(), .None)
+    list.put(cursor)
+    list
+}
+
+priv fn track_of(p: Panel) -> focus.kit.Track { focus.kit.Track { top: ui.engine.points(p.list.offset()), view: thread_h(p), total: ui.engine.points(p.list.rows.total()) } }
+
+priv fn scroll_thread(mut p: Panel, event: ui.InputEvent) {
+    let page = std.f32.max(thread_h(p) - LINE * 2.0, LINE)
+    let far = 1e7f32
+    let by = match event.kind {
+        .Wheel { dy, .. } => dy
+        .Key { key: .Down, .. } => LINE
+        .Key { key: .Up, .. } => 0.0 - LINE
+        .Key { key: .PageDown, .. } => page
+        .Key { key: .PageUp, .. } => 0.0 - page
+        .Key { key: .End, .. } => far
+        .Key { key: .Home, .. } => 0.0 - far
+        _ => return
+    }
+    let _ = p.list.scroll_by(by)
+    let track = track_of(p)
+    p.tail = if track.top + track.view + 2.0 >= track.total { .Followed } else { .Left }
+}

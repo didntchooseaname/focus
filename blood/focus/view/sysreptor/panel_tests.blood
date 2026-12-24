@@ -1,0 +1,108 @@
+namespace focus.view.sysreptor
+
+priv const FOLDER: str = "/vault/Engagements/Orchard"
+
+priv fn outcome(move left_out: Vec<focus.sysreptor.Loss>) -> focus.exporting.News {
+    let summary = focus.sysreptor.Summary { findings: 2, images: 1, proofs: 1, masked: 4, left_out, adjusted: [.Merged { finding: "F-001", section: "Retest" }] }
+    focus.exporting.News { folder: FOLDER, outcome: .Written { path: "$FOLDER/SysReptor/orchard-sysreptor.tar.gz", summary } }
+}
+
+test "an export starts with what the settings say, and what the reader changed goes with it" {
+    let p = Panel.new()
+    assert p.open(FOLDER, focus.sysreptor.ExportOptions { author: " A. Tester " }) == [.Attend]
+    assert p.secrets == .Hidden
+    assert p.credentials == .Off
+    assert p.update(.Secrets).is_empty()
+    assert p.update(.Credentials).is_empty()
+    assert p.update(.Export) == [.Export { folder: FOLDER, options: focus.sysreptor.ExportOptions { author: "A. Tester", credentials: true, secrets: .Shown } }]
+    assert p.update(.Export).is_empty()
+    assert p.update(.Close) == [.LeaveKeyboard]
+    let _ = p.open(FOLDER, focus.sysreptor.ExportOptions {})
+    assert p.secrets == .Hidden
+    assert p.credentials == .Off
+    assert p.stage is .Writing
+}
+
+test "what to correct comes before what is never exported" {
+    provide { std.sys.Host } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let p = Panel.new()
+        let _ = p.open(FOLDER, focus.sysreptor.ExportOptions {})
+        let losses: Vec<focus.sysreptor.Loss> = [.Journal(12), .MissingImage { note: "F-002", target: "Evidence/gone.png" }, .Variables(3), .RefusedImage { note: "F-002", target: "big.png", why: .TooLarge }]
+        assert p.hear(outcome(losses), m).is_empty()
+        let .Written(report) = p.stage else { assert false; return }
+        assert [part.lines.len() for part in report.parts] == [2, 2, 1]
+        assert report.parts[0].lines[0].contains("Evidence/gone.png")
+        assert report.parts[1].lines[0].contains("12")
+        assert report.written.contains("SysReptor/orchard-sysreptor.tar.gz")
+        assert !report.written.contains("/vault")
+        assert p.update(.Show) == [.ShowFile("$FOLDER/SysReptor/orchard-sysreptor.tar.gz")]
+        let copied = p.update(.Copy)
+        assert copied.len() == 1 && copied[0] is .Copy(text) && text.contains("Evidence/gone.png") && text.contains("Retest")
+    }
+}
+
+test "an export that ends once the card is away is told in a message" {
+    provide { std.sys.Host } {
+        let m = focus.i18n.Messages.load(.None)?.messages
+        let p = Panel.new()
+        let _ = p.open(FOLDER, focus.sysreptor.ExportOptions {})
+        let _ = p.update(.Export)
+        let _ = p.update(.Close)
+        let said = p.hear(outcome([]), m)
+        assert said.len() == 1 && said[0] is .Say(notice) && notice.tone == .Ok && notice.file is .Some(_)
+        let _ = p.open("/vault/Engagements/Other", focus.sysreptor.ExportOptions {})
+        let failed = focus.exporting.News { folder: FOLDER, outcome: .NotWritten(.Note { note: "README.md", problem: .UnknownValue { key: "type", value: "hunter2" } }) }
+        let told = p.hear(failed, m)
+        assert told.len() == 1 && told[0] is .Say(notice) && notice.tone == .Danger && notice.file is .None
+        assert told[0] is .Say(notice) && notice.words.contains("README.md") && !notice.words.contains("hunter2")
+        assert p.stage is .Ready
+    }
+}
+
+priv struct Stand {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv wishes: Vec<Wish> = []
+}
+
+priv fn stand_draw(s: Stand, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v => over(mut v, focus.kit.Mode.Dark.tokens(), s.m, s.p) }
+}
+
+priv fn stand_on(mut s: Stand, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.wishes.append_move(s.p.update(move msg))
+    cmds
+}
+
+priv fn play(mut s: Stand, inputs: [ui.Input]) {
+    let w = ui.Scene.open<Msg>(256, 900.0, 700.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut shell, text, stand_draw)
+    w.input_with(mut s, .Focus { id: card_place(ui.key("root")) }, stand_draw, stand_on)
+    for input in inputs {
+        w.input_with(mut s, input, stand_draw, stand_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+    }
+}
+
+test "all of it is done with the keyboard" {
+    provide { std.sys.Host } {
+        let s = Stand { p: Panel.new(), m: focus.i18n.Messages.load(.None)?.messages }
+        let _ = s.p.open(FOLDER, focus.sysreptor.ExportOptions {})
+        let back = ui.Mods { shift: true }
+        play(mut s, [.Key { key: .Tab, mods: back }, .Key { key: .Space }, .Key { key: .Tab, mods: back }, .Key { key: .Space }])
+        assert s.p.credentials == .On
+        assert s.p.secrets == .Shown
+        play(mut s, [.Key { key: .Tab, mods: back }, .Key { key: .Tab, mods: back }, .Key { key: .Space }, .Key { key: .Tab, mods: back }, .Key { key: .Enter }])
+        assert s.wishes.len() == 1 && s.wishes[0] is .Export { options, .. } && options.credentials && options.secrets == .Hidden
+        let _ = s.p.hear(outcome([.Journal(2)]), s.m)
+        play(mut s, [.Key { key: .Tab, mods: back }, .Key { key: .Enter }, .Key { key: .Escape }])
+        assert s.wishes.len() == 3
+        assert s.wishes[1] is .ShowFile(_)
+        assert s.wishes[2] == .LeaveKeyboard
+        assert !s.p.is_open()
+    }
+}

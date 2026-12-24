@@ -1,0 +1,152 @@
+namespace focus.view.pdf
+
+@derive(Copy, Eq, Show)
+priv enum Zoom {
+    Width
+    Page
+    By(f32)
+}
+
+priv const GAP: f32 = 12.0
+priv const SMALLEST: f32 = 0.1
+priv const LARGEST: f32 = 8.0
+priv const TILE: u32 = 2_048
+priv const MOST_PIXELS: u64 = 48_000_000
+priv const AHEAD: f32 = 300.0
+
+priv fn factor_of(p: Panel, page: u64) -> f32 {
+    let (w, h) = (p.area.w - 2.0 * GAP, p.area.h - 2.0 * GAP)
+    let wide: f32 = 1.0
+    for one in p.pages { wide = std.f32.max(wide, one.w) }
+    let factor = match p.zoom {
+        .Width => w / wide
+        .Page => if p.pages.get_view(page) is .Some(size) { std.f32.min(w / size.w, h / size.h) } else { 1.0 }
+        .By(own) => own
+    }
+    std.f32.clamp(factor, SMALLEST, LARGEST)
+}
+
+priv fn lay_pages(mut p: Panel) {
+    let page = page_in_view(p)
+    p.factor = factor_of(p, page.to_u64())
+    p.tops = []
+    let y: f32 = GAP
+    let heights: Vec<i64> = []
+    for i in 0..p.pages.len() {
+        p.tops.push(y)
+        let end = y + p.pages[i].h * p.factor + GAP
+        heights.push(ui.engine.height_units(end - (if i == 0 { 0.0 } else { y })))
+        y = end
+    }
+    p.tops.push(y)
+    p.rows = ui.VList.from(p.pages.len(), 0, heights, [false for _ in 0..p.pages.len()], std.f32.max(p.area.h, 0.0), AHEAD)
+    p.aside = held_aside(p, p.aside)
+}
+
+priv fn offset(p: Panel) -> f32 { ui.engine.points(p.rows.offset()) }
+
+priv fn held_aside(p: Panel, aside: f32) -> f32 {
+    let wide: f32 = 0.0
+    for one in p.pages { wide = std.f32.max(wide, one.w * p.factor) }
+    let most = std.f32.max((wide + 2.0 * GAP - p.area.w) / 2.0, 0.0)
+    std.f32.clamp(aside, 0.0 - most, most)
+}
+
+priv fn frame_of(p: Panel, page: u64) -> ui.Rect {
+    let (w, h) = (p.pages[page].w * p.factor, p.pages[page].h * p.factor)
+    ui.Rect { x: (p.area.w - w) / 2.0 + p.aside, y: p.tops[page] - offset(p), w, h }
+}
+
+priv fn page_at(p: Panel, y: f32) -> u32 {
+    let count = std.num.min(p.pages.len(), p.tops.len() - 1)
+    if count == 0 { return 0 }
+    let at = y + offset(p)
+    let (low, high) = (0u64, count)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if p.tops[middle] - GAP / 2.0 <= at { low = middle } else { high = middle }
+    }
+    low.to_u32()
+}
+
+priv fn page_in_view(p: Panel) -> u32 { page_at(p, p.area.h / 2.0) }
+
+priv fn spot_in_view(p: Panel) -> focus.pdf.Spot {
+    if p.goal is .Some(goal) { return goal }
+    if p.pages.is_empty() { return focus.pdf.Spot { page: 0, top: .None } }
+    let page = page_at(p, GAP).to_u64()
+    let below = offset(p) - p.tops[page]
+    focus.pdf.Spot { page, top: if below < 0.0 { .None } else { .Some(below / p.factor) } }
+}
+
+priv fn go_to(mut p: Panel, spot: focus.pdf.Spot) {
+    if p.pages.is_empty() { return }
+    let page = std.num.min(spot.page, p.pages.len() - 1)
+    if p.zoom is .Page { lay_pages(mut p) }
+    let _ = p.rows.scroll_to(ui.engine.height_units(p.tops[page] + (if spot.top is .Some(top) { top * p.factor } else { 0.0 - GAP })))
+}
+
+priv fn zoom_to(mut p: Panel, zoom: Zoom, x: f32, y: f32) {
+    if p.pages.is_empty() { return }
+    let page = page_at(p, y).to_u64()
+    let was = frame_of(p, page)
+    let (u, v) = ((x - was.x) / p.factor, (y - was.y) / p.factor)
+    p.zoom = zoom
+    lay_pages(mut p)
+    let _ = p.rows.scroll_to(ui.engine.height_units(std.f32.max(p.tops[page] + v * p.factor - y, 0.0)))
+    p.aside = held_aside(p, 0.0)
+    let now = frame_of(p, page)
+    p.aside = held_aside(p, p.aside + x - (now.x + u * p.factor))
+}
+
+priv fn near_pages(p: Panel) -> Vec<u32> {
+    if p.area.w <= 0.0 || p.area.h <= 0.0 { return [] }
+    let shown = p.rows.shown()
+    [i.to_u32() for i in shown.first..std.num.min(shown.end, p.pages.len())]
+}
+
+priv fn needed_tiles(p: Panel) -> Vec<focus.papers.Tile> {
+    let (all, room) = (near_tiles(p), MOST_PIXELS)
+    for i in 0..all.len() {
+        let own = all[i].area.w.to_u64() * all[i].area.h.to_u64()
+        if own > room { return all[..i].to_vec() }
+        room -= own
+    }
+    all
+}
+
+priv fn near_tiles(p: Panel) -> Vec<focus.papers.Tile> {
+    let (seen, near): (Vec<focus.papers.Tile>, Vec<focus.papers.Tile>) = ([], [])
+    let fine = p.factor * p.scale
+    for page in near_pages(p) {
+        let frame = frame_of(p, page.to_u64())
+        let (w, h) = (std.num.max((frame.w * p.scale).round().to_u32(), 1), std.num.max((frame.h * p.scale).round().to_u32(), 1))
+        for row in 0..(h + TILE - 1) / TILE {
+            for column in 0..(w + TILE - 1) / TILE {
+                let (x, y) = (column * TILE, row * TILE)
+                let area = focus.pdf.Region { scale: fine, x, y, w: std.num.min(w - x, TILE), h: std.num.min(h - y, TILE) }
+                let at = ui.Rect { x: frame.x + x.to_f32() / p.scale, y: frame.y + y.to_f32() / p.scale, w: area.w.to_f32() / p.scale, h: area.h.to_f32() / p.scale }
+                let is_seen = at.x < p.area.w && at.x + at.w > 0.0 && at.y < p.area.h && at.y + at.h > 0.0
+                let is_near = at.x < p.area.w + AHEAD && at.x + at.w > 0.0 - AHEAD && at.y < p.area.h + AHEAD && at.y + at.h > 0.0 - AHEAD
+                if is_seen { seen.push(focus.papers.Tile { page, area }) } else if is_near { near.push(focus.papers.Tile { page, area }) }
+            }
+        }
+    }
+    seen.append_move(near)
+    seen
+}
+
+priv fn frame_of_tile(p: Panel, tile: focus.papers.Tile) -> ui.Rect {
+    let frame = frame_of(p, tile.page.to_u64())
+    let k = p.factor / tile.area.scale
+    ui.Rect { x: frame.x + tile.area.x.to_f32() * k, y: frame.y + tile.area.y.to_f32() * k, w: tile.area.w.to_f32() * k, h: tile.area.h.to_f32() * k }
+}
+
+priv fn point_on_page(p: Panel, x: f32, y: f32) -> (u32, f32, f32) {
+    let page = page_at(p, y)
+    if p.pages.is_empty() { return (0, 0.0, 0.0) }
+    let frame = frame_of(p, page.to_u64())
+    (page, (x - frame.x) / p.factor, (y - frame.y) / p.factor)
+}
+
+priv fn track(p: Panel) -> focus.kit.Track { focus.kit.Track { top: offset(p), view: p.area.h, total: p.tops[p.tops.len() - 1] } }

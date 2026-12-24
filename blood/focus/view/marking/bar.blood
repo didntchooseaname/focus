@@ -1,0 +1,168 @@
+namespace focus.view.marking
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Kind, Mark(focus.page.Mark), Link, Ask, Extract }
+
+@derive(Copy, Eq, Show)
+pub enum Assistant { Off, On }
+
+@derive(Copy, Eq, Show)
+pub enum Heard { Passed, Taken, Pressed(Tool) }
+
+pub struct Bar {
+    priv about: Option<About> = .None
+    priv looks: focus.page.Looks = focus.page.Looks {}
+    priv tools: Vec<Tool> = []
+    priv place: Option<ui.Rect> = .None
+    priv cursor: Option<u64> = .None
+    priv hush: Hush = .No
+    priv entering: Entering = .No
+}
+
+@derive(Copy, Eq)
+priv struct About {
+    priv tab: u64
+    priv version: u64
+    priv span: focus.md.Span
+    priv assistant: Assistant
+}
+
+@derive(Copy, Eq)
+priv enum Hush { No, Typed, For { tab: u64, span: focus.md.Span } }
+
+@derive(Copy, Eq)
+priv enum Entering { No, Asked }
+
+priv const AWAY: f32 = 8.0
+priv const EDGE: f32 = 4.0
+priv const PAD: f32 = 3.0
+priv const KIND_W: f32 = 44.0
+priv const RULE_W: f32 = 9.0
+
+pub fn Bar.new() -> Bar { Bar {} }
+
+pub fn Bar.is_shown(b: Bar) -> bool { b.place is .Some(_) }
+
+pub fn Bar.place(b: Bar) -> Option<ui.Rect> { b.place }
+
+pub fn Bar.kind(b: Bar) -> Option<focus.page.BlockShape> { b.looks.shape }
+
+pub fn Bar.hide(mut b: Bar) {
+    b.about = .None
+    b.place = .None
+    b.cursor = .None
+}
+
+pub fn Bar.enter(mut b: Bar) {
+    b.hush = .No
+    b.entering = .Asked
+}
+
+pub fn Bar.follow(mut b: Bar, page: focus.page.Page, tab: u64, assistant: Assistant) { stand_by(mut b, page, page.chosen(), tab, assistant) }
+
+priv fn stand_by(mut b: Bar, page: focus.page.Page, found: Option<focus.page.Chosen>, tab: u64, assistant: Assistant) {
+    let entering = std.mem.replace(mut b.entering, .No)
+    let .Some(chosen) = found else {
+        if page.selection().is_empty() { b.hush = .No }
+        return b.hide()
+    }
+    if b.hush == .Typed { b.hush = .For { tab, span: chosen.span } }
+    let is_hushed = b.hush is .For { tab: hushed, span } && hushed == tab && span == chosen.span
+    if is_hushed { return b.hide() }
+    b.hush = .No
+    let about = About { tab, version: page.version(), span: chosen.span, assistant }
+    if b.about != .Some(about) {
+        b.looks = page.looks()
+        b.tools = tools_with(assistant)
+        b.about = .Some(about)
+    }
+    b.place = placed_by(chosen, ui.Size { w: width_of(b.tools), h: focus.kit.ICON_HIT + PAD * 2.0 })
+    if b.place is .None { b.cursor = .None } else if entering == .Asked { b.cursor = usable_from(b, 0, .Forward) }
+}
+
+priv fn tools_with(assistant: Assistant) -> Vec<Tool> {
+    let tools: Vec<Tool> = [.Kind, .Mark(.Strong), .Mark(.Emphasis), .Mark(.Strike), .Mark(.Highlight), .Mark(.Code), .Link]
+    if assistant == .On { tools.push(.Ask) }
+    tools.push(.Extract)
+    tools
+}
+
+priv fn starts_group(tools: [Tool], i: u64) -> bool { i > 0 && (tools[i] is .Mark(.Strong) | .Link | .Ask || (tools[i] == .Extract && tools[i - 1] == .Link)) }
+
+priv fn width_of(tools: [Tool]) -> f32 {
+    let w = PAD * 2.0
+    for i in 0..tools.len() { w += (if tools[i] == .Kind { KIND_W } else { focus.kit.ICON_HIT }) + (if starts_group(tools, i) { RULE_W } else { 0.0 }) }
+    w
+}
+
+priv fn placed_by(chosen: focus.page.Chosen, size: ui.Size) -> Option<ui.Rect> {
+    let room = chosen.room
+    if chosen.first is .Some(line) && line.y - AWAY - size.h >= room.y + EDGE { return .Some(centered(line, line.y - AWAY - size.h, size, room)) }
+    let line = chosen.last?
+    let y = line.y + line.h + AWAY
+    if y + size.h > room.y + room.h - EDGE { .None } else { .Some(centered(line, y, size, room)) }
+}
+
+priv fn centered(line: ui.Rect, y: f32, size: ui.Size, room: ui.Rect) -> ui.Rect {
+    let spare = room.w - EDGE * 2.0 - size.w
+    let x = if spare < 0.0 { room.x + (room.w - size.w) * 0.5 } else { std.f32.clamp(line.x + (line.w - size.w) * 0.5, room.x + EDGE, room.x + EDGE + spare) }
+    ui.Rect { x: std.f32.round(x), y: std.f32.round(y), w: size.w, h: size.h }
+}
+
+priv fn can_use(b: Bar, tool: Tool) -> bool {
+    match tool {
+        .Kind => b.looks.shape is .Some(_)
+        .Mark(_) | .Link => b.looks.marks is .Some(_)
+        .Ask | .Extract => true
+    }
+}
+
+priv fn is_on(b: Bar, tool: Tool) -> bool { tool is .Mark(mark) && b.looks.marks is .Some(marks) && marks.contains(mark) }
+
+@derive(Copy, Eq)
+priv enum Way { Back, Forward }
+
+priv fn usable_from(b: Bar, from: u64, way: Way) -> Option<u64> {
+    let n = b.tools.len()
+    for step in 0..n {
+        let i = if way == .Forward { (from + step) % n } else { (from + n - step) % n }
+        if can_use(b, b.tools[i]) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Bar.hear(mut b: Bar, kind: ui.InputKind, mods: ui.Mods, dir: ui.Dir) -> Heard {
+    if b.place is .None { return .Passed }
+    if kind is .Text { .. } | .Composing { .. } {
+        b.hush = .Typed
+        return .Passed
+    }
+    let .Key { key, .. } = kind else { return .Passed }
+    if mods.cmd || mods.opt || mods.ctrl { return .Passed }
+    let .Some(at) = b.cursor else {
+        if key != .Escape || mods.shift { return .Passed }
+        if b.about is .Some(about) { b.hush = .For { tab: about.tab, span: about.span } }
+        b.hide()
+        return .Taken
+    }
+    let n = b.tools.len()
+    let (onward, backward): (ui.KeyIn, ui.KeyIn) = if dir == .Rtl { (.Left, .Right) } else { (.Right, .Left) }
+    if mods.shift && key != .Tab {
+        b.cursor = .None
+        return .Passed
+    }
+    if key == onward || (key == .Tab && !mods.shift) { b.cursor = usable_from(b, (at + 1) % n, .Forward) } else if key == backward || key == .Tab { b.cursor = usable_from(b, (at + n - 1) % n, .Back) } else {
+        match key {
+            .Home => b.cursor = usable_from(b, 0, .Forward)
+            .End => b.cursor = usable_from(b, n - 1, .Back)
+            .Escape => b.cursor = .None
+            .Enter | .Space => return .Pressed(b.tools[at])
+            .Down | .Up => return if b.tools[at] == .Kind { .Pressed(.Kind) } else { .Taken }
+            _ => {
+                b.cursor = .None
+                return .Passed
+            }
+        }
+    }
+    .Taken
+}

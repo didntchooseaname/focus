@@ -1,0 +1,266 @@
+namespace focus.view.settings
+
+priv struct Extra { priv after: str, priv line: Line }
+
+priv struct Said { priv text: str, priv tone: Tone = .Plain, priv is_code: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum Tone { Plain, Quiet, Good, Warning, Bad }
+
+priv struct Act {
+    priv label: str
+    priv does: Does
+    priv icon: Option<focus.kit.Icon> = .None
+    priv kind: focus.kit.ButtonKind = .Secondary
+    priv access: focus.kit.Use = .Enabled
+    priv asks: bool = false
+}
+
+@derive(Eq)
+priv enum Does {
+    Do(focus.clerk.Task)
+    Forget(focus.ai.Secret)
+    Browse(str)
+    Copy(str)
+    TakeKeys
+    DropKeys
+    LeaveKeys
+    Server(ServerDeed)
+    Meaning(MeaningDeed)
+    Action(ActionDeed)
+    SaveDraft(u64)
+    DropDraft(u64)
+}
+
+priv struct Vault { priv path: str, priv name: str, priv note: str, priv access: focus.kit.Use }
+
+priv struct Known {
+    priv places: Vec<Placed> = []
+    priv looked: Vec<focus.ai.Secret> = []
+    priv not_kept: Option<focus.ai.Secret> = .None
+    priv unfit: Option<focus.ai.Secret> = .None
+    priv not_forgotten: Option<focus.ai.Secret> = .None
+    priv root: Option<str> = .None
+    priv kept: Vec<focus.ai.Secret> = []
+    priv tested: Option<Tested> = .None
+    priv reached: Option<Reached> = .None
+    priv outcomes: Vec<Told> = []
+    priv asked: Option<Does> = .None
+    priv copied: str = ""
+    priv listening: Option<Listening> = .None
+    priv drafts: Vec<Draft> = []
+    priv checks: Vec<Checked> = []
+}
+
+priv struct Placed { priv secret: focus.ai.Secret, priv standing: focus.ai.Secret.Standing }
+
+priv struct Told { priv task: focus.clerk.Task, priv outcome: focus.clerk.Outcome }
+
+priv fn seen(k: Known, secret: focus.ai.Secret) -> Option<focus.ai.Secret.Standing> {
+    for held in k.places { if held.secret == secret { return .Some(held.standing) } }
+    .None
+}
+
+priv fn outcome_of(k: Known, task: focus.clerk.Task) -> Option<focus.clerk.Outcome> {
+    for told in k.outcomes { if told.task == task { return .Some(told.outcome.clone()) } }
+    .None
+}
+
+priv fn told_in(body: Body) -> Vec<Said> {
+    match body {
+        .Told { said, .. } => said.clone()
+        .Toggled { said, .. } => said.clone()
+        .Secret { said, .. } => said.clone()
+        .Keys { said, .. } => said.clone()
+        _ => []
+    }
+}
+
+priv fn quiet(text: view str) -> Said { Said { text: text.to_owned(), tone: .Quiet } }
+
+priv fn extra(after: str, key: str, page: focus.settings.Page, title: view str, detail: view str, body: Body, access: focus.kit.Use, m: focus.i18n.Messages) -> Extra {
+    let words = "$title $detail ${m.text(page.label())} $key"
+    if body is .Told { .. } | .Toggled { .. } { for one in told_in(body) { words.push(" ${one.text}") } }
+    if body is .Vaults(all) { for one in all { words.push(" ${one.path}") } }
+    Extra { after: after.clone(), line: Line {
+        key: key.clone(), page, setting: .Extra, title: title.to_owned(), detail: detail.to_owned(), body: body.clone(), access, is_changed: false, words: focus.text.FoldMode {}.str(words)
+    } }
+}
+
+priv fn task_line(after: str, key: str, page: focus.settings.Page, title: focus.i18n.Text, detail: focus.i18n.Text, act: Act, known: Known, m: focus.i18n.Messages) -> Extra {
+    let access = act.access
+    let said = if act.does is .Do(task) { said_of(known, task, m) } else { [] }
+    extra(after, key, page, m.text(title), m.text(detail), .Told { said, acts: [act.clone()] }, access, m)
+}
+
+priv fn act_of(label: focus.i18n.Text, task: focus.clerk.Task, access: focus.kit.Use, known: Known, m: focus.i18n.Messages) -> Act {
+    let is_busy = outcome_of(known, task) == .Some(.Running)
+    Act { label: m.text(label).to_owned(), does: .Do(task), access: if is_busy { .Disabled } else { access } }
+}
+
+priv fn asking(act: Act, known: Known, m: focus.i18n.Messages) -> Act {
+    if known.asked == .Some(act.does.clone()) { Act { label: m.text(.SettingsAiClearConfirm).to_owned(), kind: .Danger, asks: true, ..act.clone() } } else { Act { asks: true, ..act.clone() } }
+}
+
+priv fn said_of(known: Known, task: focus.clerk.Task, m: focus.i18n.Messages) -> Vec<Said> {
+    let .Some(outcome) = outcome_of(known, task) else { return [] }
+    match outcome {
+        .Running => [quiet(m.text(if task == .Synchronize { .SettingsSyncRunning } else { .SettingsAiKeyChecking }))]
+        .Done => [Said { text: m.text(.SettingsActionDone).to_owned(), tone: .Good }]
+        .Failed(why) => [Said { text: failure_of(task, why, m), tone: .Bad }]
+        .Wrote { path, cut } => {
+            let is_actions = task == .ExportActions
+            let said = [Said { text: if is_actions { m.format(.SettingsAiActionsExported(path)) } else { m.format(.SettingsTransferExported(path)) }, tone: .Good }]
+            if !cut.is_empty() {
+                let settings = if is_actions { names_of_actions(cut, m) } else { titles_of(cut, m) }
+                said.push(Said { text: m.format(.SettingsTransferCut(settings)), tone: .Warning })
+            }
+            said
+        }
+        .Imported { taken, refused, servers_off, is_sync_off, is_meaning_off, addresses_left } => {
+            let count = m.number(refused.len().to_i64())
+            let is_actions = task == .ImportActions
+            let text = if is_actions { m.format(.SettingsAiActionsImported { count: taken.to_i64(), refused: count }) } else { m.format(.SettingsTransferImported { count: taken.to_i64(), refused: count }) }
+            let said: Vec<Said> = [Said { text, tone: .Good }]
+            if !refused.is_empty() {
+                let settings = if is_actions { names_of_actions(refused, m) } else { titles_of(refused, m) }
+                said.push(Said { text: m.format(.SettingsTransferIgnored(settings)), tone: .Warning })
+            }
+            let off: Vec<str> = if is_sync_off { [m.text(.SettingsSyncEnabledLabel).to_owned()] } else { [] }
+            if is_meaning_off { off.push(m.text(.SettingsSearchSemanticLabel).to_owned()) }
+            off.append_move([short(name) for name in servers_off])
+            if !off.is_empty() {
+                let names = in_line(off, m)
+                said.push(Said { text: m.format(.SettingsTransferLeftOff(names)), tone: .Warning })
+            }
+            if !addresses_left.is_empty() {
+                let left: Vec<str> = [short(one) for one in addresses_left]
+                let names = in_line(left, m)
+                said.push(Said { text: m.format(.SettingsTransferAddressLeft(names)), tone: .Warning })
+            }
+            said
+        }
+        .Freed(bytes) => {
+            let size = m.bytes(bytes)
+            [Said { text: m.format(.SettingsFilesHistoryCleared(size)), tone: .Good }]
+        }
+        .Removed(count) => [Said { text: m.format(.SettingsAiCleared(count.to_i64())), tone: .Good }]
+    }
+}
+
+priv fn is_of_vault(task: focus.clerk.Task) -> bool { !(task is .PickVault | .LookForUpdate | .TestProvider | .InstallSkill | .ExportSettings | .ExportActions | .ImportActions) }
+
+priv const MOST_NAMED: u64 = 8
+
+priv fn titles_of(keys: [str], m: focus.i18n.Messages) -> str {
+    let rows = every_row()
+    let titles: Vec<str> = []
+    for key in keys {
+        let title = title_of(rows, key[..key.find("[") ?? key.len()], m)
+        if !titles.contains(title) { titles.push(title) }
+    }
+    in_line(titles, m)
+}
+
+priv fn names_of_actions(labels: [str], m: focus.i18n.Messages) -> str {
+    let names: Vec<str> = [short(shown_text(label, m)) for label in labels]
+    in_line(names, m)
+}
+
+priv fn in_line(names: [str], m: focus.i18n.Messages) -> str {
+    let named = names[..std.num.min(names.len(), MOST_NAMED)].to_vec()
+    if names.len() > MOST_NAMED { named.push("…") }
+    std.text.join(named, m.text(.UiListSeparator))
+}
+
+priv fn title_of(rows: Rows, key: view str, m: focus.i18n.Messages) -> str {
+    for row in rows.app { if row.was == key { return m.text(row.label).to_owned() } }
+    for row in rows.vault { if row.was == key { return m.text(row.label).to_owned() } }
+    match key {
+        "ai.actions_json" => m.text(.SettingsAiActionsLabel).to_owned()
+        "ai.mcp_json" => m.text(.SettingsAiMcpServersLabel).to_owned()
+        "shortcuts.overrides" => m.text(focus.settings.Page.label(.Shortcuts)).to_owned()
+        _ => short(key)
+    }
+}
+
+pub fn failure_of(task: focus.clerk.Task, why: str, m: focus.i18n.Messages) -> str {
+    let text: focus.i18n.Text = match task {
+        .InstallSkill => return m.format(.SettingsAiSkillFailedDetail(why))
+        .WriteAgents => return m.format(.SettingsAiAgentsFailed(why))
+        .EmptyHistory => .SettingsFilesHistoryClearFailed
+        .EmptyConversations => .SettingsAiClearFailed
+        .ExportSettings => .SettingsTransferExportFailed
+        .ExportActions => .SettingsAiActionsExportFailed
+        .ImportActions => if why == "" { .SettingsAiActionsImportFailed } else { return m.format(.SettingsTransferUnreadable(why)) }
+        .ImportSettings => if why == "" { .SettingsTransferImportFailed } else { return m.format(.SettingsTransferUnreadable(why)) }
+        _ => return why.clone()
+    }
+    if why == "" { m.text(text).to_owned() } else { "${m.text(text)} $why" }
+}
+
+priv fn extras_of(facts: Facts, known: Known, settings: focus.settings.Settings, vault: Option<focus.settings.VaultSettings>, m: focus.i18n.Messages) -> Vec<Extra> {
+    let out = general_lines(facts, known, m)
+    out.append_move(note_lines(facts, known, m))
+    out.append_move(meaning_lines(facts, known, settings, m))
+    out.append_move(provider_lines(known, settings, m))
+    out.append_move(agent_lines(facts, known, settings, m))
+    out.append_move(server_lines(known, settings, m))
+    out.append_move(action_lines(known, settings, m))
+    out.append_move(repository_lines(facts, known, vault, m))
+    out.append_move(transfer_lines(known, if facts.root is .Some(_) { .Enabled } else { .Disabled }, m))
+    out.append_move(command_lines(facts.commands, known, settings, m))
+    for (label, text) in facts.about {
+        out.push(extra("", "about.$label", .About, m.text(label), "", .Told { said: [Said { text: text.clone(), is_code: true }], acts: [] }, .Enabled, m))
+    }
+    out
+}
+
+priv fn general_lines(facts: Facts, known: Known, m: focus.i18n.Messages) -> Vec<Extra> {
+    let none = m.text(.UiNone).to_owned()
+    let root = if facts.root is .Some(path) { Said { text: path.clone(), is_code: true } } else { quiet(none) }
+    let vaults: Vec<Vault> = []
+    for path in facts.recent {
+        let is_here = facts.root == .Some(path.clone())
+        let is_missing = facts.missing.contains(path)
+        vaults.push(Vault {
+            path: path.clone(), name: std.path.file_name(path) ?? path.clone()
+            note: if is_here { m.text(.SettingsRecentOpen).to_owned() } else if is_missing { m.text(.SettingsRecentMissing).to_owned() } else { "" }
+            access: if is_here || is_missing { .Disabled } else { .Enabled }
+        })
+    }
+    let recent: Body = if vaults.is_empty() { .Told { said: [quiet(none)], acts: [] } } else { .Vaults(vaults) }
+    [
+        extra("general.language", "general.vault", .General, m.text(.SettingsGeneralVaultLabel), m.text(.SettingsGeneralVaultDesc), .Told { said: [root], acts: [] }, .Enabled, m)
+        task_line("general.language", "general.open", .General, .SettingsGeneralOpenLabel, .SettingsGeneralOpenDesc, act_of(.SettingsGeneralOpenAction, .PickVault, .Enabled, known, m), known, m)
+        extra("general.language", "general.recent", .General, m.text(.SettingsGeneralRecentLabel), m.text(.SettingsGeneralRecentDesc), recent, .Enabled, m)
+        task_line("general.update_check", "general.update_now", .General, .SettingsGeneralUpdateNowLabel, .SettingsGeneralUpdateNowDesc, act_of(.SettingsGeneralUpdateNowAction, .LookForUpdate, .Enabled, known, m), known, m)
+    ]
+}
+
+priv fn note_lines(facts: Facts, known: Known, m: focus.i18n.Messages) -> Vec<Extra> {
+    let none = m.text(.UiNone).to_owned()
+    let has_vault: focus.kit.Use = if facts.root is .Some(_) { .Enabled } else { .Disabled }
+    let has_history: focus.kit.Use = if facts.history is .Some(_) { .Enabled } else { .Disabled }
+    let used = if facts.history is .Some(bytes) { Said { text: m.bytes(bytes) } } else { quiet(none) }
+    let notes = if facts.notes is .Some(count) { Said { text: m.format(.SettingsSearchIndexCount(count.to_i64())) } } else { quiet(none) }
+    let engagement = if facts.engagement is .Some(name) { Said { text: name.clone() } } else { quiet(none) }
+    let empty = asking(act_of(.SettingsFilesHistoryClearAction, .EmptyHistory, has_history, known, m), known, m)
+    [
+        extra("files.history_size_mb", "files.history_used", .Files, m.text(.SettingsFilesHistoryUsedLabel), m.text(.SettingsFilesHistoryUsedDesc), .Told { said: [used], acts: [] }, .Enabled, m)
+        task_line("files.history_size_mb", "files.history_clear", .Files, .SettingsFilesHistoryClearLabel, .SettingsFilesHistoryClearDesc, empty, known, m)
+        extra("search.limit", "search.index", .Search, m.text(.SettingsSearchIndexLabel), m.text(.SettingsSearchIndexDesc), .Told { said: [notes], acts: [] }, .Enabled, m)
+        task_line("search.limit", "search.rebuild", .Search, .SettingsSearchRebuildLabel, .SettingsSearchRebuildDesc, act_of(.SettingsSearchRebuildAction, .RebuildIndex, has_vault, known, m), known, m)
+        task_line("graph.labels_percent", "graph.reset", .Graph, .SettingsGraphResetLabel, .SettingsGraphResetDesc, act_of(.SettingsGraphResetAction, .ResetGraph, has_vault, known, m), known, m)
+        extra("ops.enabled", "ops.active", .Ops, m.text(.SettingsOpsActiveLabel), m.text(.SettingsOpsActiveDesc), .Told { said: [engagement], acts: [] }, .Enabled, m)
+    ]
+}
+
+priv fn transfer_lines(known: Known, has_vault: focus.kit.Use, m: focus.i18n.Messages) -> Vec<Extra> {
+    [
+        task_line("", "transfer.import", .Transfer, .SettingsTransferImportLabel, .SettingsTransferImportDesc, act_of(.SettingsTransferImportAction, .ImportNotes, has_vault, known, m), known, m)
+        task_line("", "transfer.export_vault", .Transfer, .SettingsTransferExportVaultLabel, .SettingsTransferExportVaultDesc, act_of(.SettingsTransferExportVaultAction, .ExportVault, has_vault, known, m), known, m)
+        task_line("transfer.pdf_engine", "transfer.settings_export", .Transfer, .SettingsTransferSettingsExportLabel, .SettingsTransferSettingsExportDesc, act_of(.SettingsTransferSettingsExportAction, .ExportSettings, .Enabled, known, m), known, m)
+        task_line("transfer.pdf_engine", "transfer.settings_import", .Transfer, .SettingsTransferSettingsImportLabel, .SettingsTransferSettingsImportDesc, act_of(.SettingsTransferSettingsImportAction, .ImportSettings, .Enabled, known, m), known, m)
+    ]
+}

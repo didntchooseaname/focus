@@ -1,0 +1,129 @@
+namespace focus.view.update
+
+pub struct Panel {
+    priv stage: Stage = .Hidden
+    priv offer: Option<focus.updating.Offer> = .None
+}
+
+@derive(Eq, Show)
+priv enum Stage {
+    Hidden
+    Offered
+    Downloading(focus.update.Progress)
+    Installed
+    Failed { why: str, remedy: Remedy }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Remedy { Again, FromPage }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Get
+    Stop
+    Restart
+    OpenPage
+    Dismiss
+    BringBack
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Install
+    Stop
+    OpenAddress(str)
+    Restart(str)
+    Skip(Option<str>)
+    Say(Notice)
+    LeaveKeyboard
+}
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub act: Option<Act> = .None
+}
+
+@derive(Eq, Show)
+pub struct Act {
+    pub label: str
+    pub msg: Msg
+}
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.update(mut p: Panel, msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Some(offer) = p.offer else { return [] }
+    let (version, page, program) = (offer.version.clone(), offer.page.clone(), offer.program.clone())
+    match msg {
+        .Get => p.get(page, program)
+        .Stop => if p.stage is .Downloading(_) { [.Stop] } else { [] }
+        .Restart => if p.stage is .Installed && program is .Some(path) { [.Restart(path.clone())] } else { [] }
+        .OpenPage => [.OpenAddress(page)]
+        .Dismiss => p.dismiss(version, m)
+        .BringBack => {
+            if !(p.stage is .Hidden) { return [] }
+            p.stage = .Offered
+            [.Skip(.None)]
+        }
+    }
+}
+
+priv fn Panel.get(mut p: Panel, move page: str, program: Option<str>) -> Vec<Wish> {
+    let can_try = p.stage is .Offered | .Failed { remedy: .Again, .. }
+    if !can_try && !(p.stage is .Failed { .. }) { return [] }
+    if !can_try || program is .None { return [.OpenAddress(page)] }
+    p.stage = .Downloading(focus.update.Progress { received: 0, total: .None })
+    [.Install]
+}
+
+priv fn Panel.dismiss(mut p: Panel, version: str, m: focus.i18n.Messages) -> Vec<Wish> {
+    match std.mem.replace(mut p.stage, .Hidden) {
+        .Hidden => []
+        .Downloading(step) => {
+            p.stage = .Downloading(step)
+            []
+        }
+        .Offered => {
+            let act = Act { label: m.text(.UiFixedUndo).to_owned(), msg: .BringBack }
+            [.Skip(.Some(version.clone())), .Say(Notice { tone: .Neutral, words: m.format(.UpdateHidden(version)), act: .Some(act) }), .LeaveKeyboard]
+        }
+        .Installed | .Failed { .. } => [.LeaveKeyboard]
+    }
+}
+
+pub fn Panel.hear(mut p: Panel, news: focus.updating.News, m: focus.i18n.Messages) -> Vec<Wish> {
+    match news {
+        .Found(offer) => {
+            p.offer = .Some(offer.clone())
+            p.stage = .Offered
+        }
+        .Latest(version) => return [.Say(Notice { tone: .Ok, words: m.format(.UiUpdateCurrent(version)) })]
+        .NotChecked(why) => return [.Say(Notice { tone: .Danger, words: failure_words(m, why) })]
+        .Received(step) => if p.stage is .Downloading(_) { p.stage = .Downloading(step) }
+        .Installed => p.stage = .Installed
+        .NotInstalled(why) => p.stage = .Failed { why: failure_words(m, why), remedy: remedy_of(why) }
+        .Stopped => p.stage = .Offered
+        .PutBack(version) => return [.Skip(.Some(version.clone())), .Say(Notice { tone: .Danger, words: m.format(.UpdatePutBack(version)) })]
+    }
+    []
+}
+
+priv fn failure_words(m: focus.i18n.Messages, why: focus.update.Error) -> str {
+    match why {
+        .Network { .. } | .Cancelled => m.text(.ErrorsUpdateNetwork).to_owned()
+        .Unsigned => m.text(.ErrorsUpdateUnsigned).to_owned()
+        .Signature => m.text(.ErrorsUpdateSignature).to_owned()
+        .Malformed(_) | .Checksum(_) | .Damaged(_) | .Incomplete(_) => m.text(.ErrorsUpdateDamaged).to_owned()
+        .Missing(_) => m.text(.ErrorsUpdateMissing).to_owned()
+        .Foreign(path) => m.format(.UpdateForeign(path))
+        .Unfit(detail) => m.format(.UpdateUnfit(detail))
+        .Disk(refusal) => {
+            let (folder, detail) = (std.path.parent(refusal.path) ?? refusal.path.clone(), refusal.kind.message())
+            m.format(.ErrorsUpdateWrite { folder, detail })
+        }
+    }
+}
+
+priv fn remedy_of(why: focus.update.Error) -> Remedy { if why is .Missing(_) | .Disk(_) | .Unfit(_) { .FromPage } else { .Again } }

@@ -1,0 +1,138 @@
+namespace focus.view.bases
+
+pub const BLOCK: str = "base"
+pub const EMBED: str = ".base"
+
+pub struct Blocks {
+    priv note: str = ""
+    priv held: Vec<HeldBlock> = []
+    priv ended: Vec<Panel> = []
+}
+
+priv struct HeldBlock {
+    priv room: u32
+    priv panel: Panel
+    priv told: f32 = 0.0
+}
+
+pub struct BlockMsg {
+    pub room: u32
+    pub msg: Msg
+}
+
+@derive(Eq, Show)
+pub struct Asked {
+    pub seat: u64
+    pub wish: Wish
+}
+
+priv const MOST: f32 = 440.0
+priv const LINE: f32 = 1.0
+priv const BLOCK_RADIUS: f32 = 8.0
+
+pub fn Blocks.new() -> Blocks { Blocks {} }
+
+pub fn Blocks.follow(mut b: Blocks, note: str, mut page: focus.page.Page, density: focus.kit.Density, m: focus.i18n.Messages, mut last: u64) -> focus.page.Outcome {
+    let rooms: Vec<focus.page.Room> = [room.clone() for room in page.rooms() if room.name == BLOCK || room.name == EMBED]
+    if rooms.is_empty() && b.held.is_empty() { return .Same }
+    let has_moved = b.note != note
+    b.note = note.clone()
+    let before = std.mem.take(mut b.held)
+    for one in move before { if rooms.any({ room => room.number == one.room }) { b.held.push(one) } else { b.ended.push(one.panel) } }
+    let outcome: focus.page.Outcome = .Same
+    for room in rooms {
+        let there = held_at(b, room.number)
+        if there is .None && room.nearness == .Far { continue }
+        if there is .None {
+            last += 1
+            let of: Subject = if room.name == EMBED { .Embed { note: note.clone(), link: room.text.clone() } } else { .Block { note: note.clone(), text: room.text.clone() } }
+            b.held.push(HeldBlock { room: room.number, panel: Panel.new(last, of, .None) })
+        }
+        let i = there ?? b.held.len() - 1
+        if has_moved { follow_note(mut b.held[i].panel, note) }
+        b.held[i].panel.block_changed(room.text)
+        let width = std.f32.max(room.width - LINE * 2.0, 1.0)
+        b.held[i].panel.resize(ui.Size { w: width, h: b.held[i].panel.size.h }, density, m)
+        let height = std.f32.min(b.held[i].panel.wanted_height(m), MOST)
+        b.held[i].panel.resize(ui.Size { w: width, h: height }, density, m)
+        if std.f32.abs(height - b.held[i].told) < 0.5 { continue }
+        b.held[i].told = height
+        page.tell_room(room.number, height + LINE * 2.0)
+        outcome = .Changed
+    }
+    outcome
+}
+
+pub fn Blocks.ask(mut b: Blocks, page: focus.page.Page) -> Vec<Asked> {
+    let out: Vec<Asked> = []
+    if b.held.is_empty() { return out }
+    let near: Vec<u32> = [room.number for room in page.rooms() if room.nearness == .Near]
+    for one in mut b.held { if one.panel.is_stale() && near.contains(one.room) { out.append_move(asked_by(one.panel.seat, one.panel.ask())) } }
+    out
+}
+
+pub fn Blocks.update(mut b: Blocks, mut page: focus.page.Page, move said: BlockMsg, m: focus.i18n.Messages) -> Vec<Asked> {
+    let BlockMsg { room, msg } = move said
+    let .Some(i) = held_at(b, room) else { return [] }
+    let wishes = b.held[i].panel.update(msg, m)
+    let left: Vec<Wish> = []
+    for wish in move wishes {
+        match move wish {
+            .Rewrite { seen, text } => {
+                let refusal: Option<str> = if page.rewrite_room(room, seen, text) { .None } else { .Some(m.text(.BasesNotRewritten).to_owned()) }
+                left.append_move(b.held[i].panel.rewritten(refusal))
+            }
+            .ShowCode => {
+                page.open_room(room)
+                left.push(.ShowCode)
+            }
+            other => left.push(other)
+        }
+    }
+    asked_by(b.held[i].panel.seat, left)
+}
+
+pub fn Blocks.with(mut b: Blocks, seat: u64, m: focus.i18n.Messages, body: (mut Panel, focus.i18n.Messages) -> Vec<Wish>) -> Vec<Asked> {
+    for one in mut b.held { if one.panel.seat == seat { return asked_by(seat, body(mut one.panel, m)) } }
+    []
+}
+
+pub fn Blocks.each(mut b: Blocks, body: (mut Panel) -> ()) { for one in mut b.held { body(mut one.panel) } }
+
+pub fn Blocks.seats(b: Blocks) -> Vec<u64> { [one.panel.seat for one in b.held] }
+
+pub fn Blocks.end_all(mut b: Blocks) { for one in move std.mem.take(mut b.held) { b.ended.push(one.panel) } }
+
+pub fn Blocks.ended(mut b: Blocks) -> Vec<Panel> { std.mem.take(mut b.ended) }
+
+pub fn Blocks.place(b: Blocks, seat: u64, spot: Spot, page: focus.page.Page, at: ui.Id) -> Option<ui.Id> {
+    for one in b.held { if one.panel.seat == seat { return .Some(spot.id(page.room_place(at, one.room)?.child(BLOCK).child("block").child("table").child("panel"))) } }
+    .None
+}
+
+pub fn block(mut v: ui.View<BlockMsg>, t: focus.kit.Tokens, m: focus.i18n.Messages, b: Blocks, room: u32) {
+    let style = ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: LINE, radius: BLOCK_RADIUS, clip_children: true, pad: ui.Insets.all(LINE) }
+    v.col("block", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: v.style(style) }) { mut v =>
+        if held_at(b, room) is .Some(i) {
+            v.scope("table", { move msg => BlockMsg { room, msg } }) { mut v => panel(mut v, t, m, "panel", b.held[i].panel) }
+        }
+    }
+    v.on_input { move event => if event.kind is .Down { button: .Left, .. } { .Take } else { .Pass } }
+    v.cursor(.Default)
+}
+
+pub fn blocks_over(mut v: ui.View<BlockMsg>, t: focus.kit.Tokens, m: focus.i18n.Messages, b: Blocks) {
+    for one in b.held {
+        if one.panel.menu is .None { continue }
+        let room = one.room
+        v.scope("block", { move msg => BlockMsg { room, msg } }) { mut v => over(mut v, t, m, one.panel) }
+    }
+}
+
+priv fn held_at(b: Blocks, room: u32) -> Option<u64> { b.held.find_index { one => one.room == room } }
+
+priv fn asked_by(seat: u64, move wishes: Vec<Wish>) -> Vec<Asked> {
+    let out: Vec<Asked> = []
+    for wish in move wishes { out.push(Asked { seat, wish }) }
+    out
+}

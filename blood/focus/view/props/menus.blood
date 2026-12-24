@@ -1,0 +1,122 @@
+namespace focus.view.props
+
+priv const TYPES: [focus.core.PropertyType; 6] = [.Text, .Multitext, .Number, .Checkbox, .Date, .Datetime]
+
+@derive(Copy, Eq)
+priv enum Deed {
+    Nothing
+    Hold(Option<focus.core.PropertyType>)
+    Rename
+    Up
+    Down
+    AsText
+    Remove
+}
+
+priv fn hang(mut p: Panel, row: u64, from: ui.Rect) -> Vec<Wish> {
+    if p.access == .Enabled && row < p.rows.len() { p.menu = .Some(OpenMenu { row, menu: focus.kit.Menu { from } }) }
+    []
+}
+
+priv fn type_words(m: focus.i18n.Messages, kind: focus.core.PropertyType) -> view str from { m } {
+    m.text(match kind {
+        .Text => .ReadingPropTypeText
+        .Multitext => .ReadingPropTypeMultitext
+        .Number => .ReadingPropTypeNumber
+        .Checkbox => .ReadingPropTypeCheckbox
+        .Date => .ReadingPropTypeDate
+        .Datetime => .ReadingPropTypeDatetime
+        .Tags => .ReadingPropTypeTags
+        .Aliases => .ReadingPropTypeAliases
+    })
+}
+
+priv fn icon_of(kind: focus.core.PropertyType) -> focus.kit.Icon {
+    match kind {
+        .Text => .Pilcrow
+        .Multitext => .List
+        .Number => .Hash
+        .Checkbox => .CheckCircle
+        .Date => .Calendar
+        .Datetime => .Clock
+        .Tags => .Tag
+        .Aliases => .Bookmark
+    }
+}
+
+priv fn lines_of(p: Panel, m: focus.i18n.Messages, at: u64) -> Vec<(focus.kit.MenuItem, Deed)> {
+    let out: Vec<(focus.kit.MenuItem, Deed)> = []
+    if at >= p.rows.len() { return out }
+    let kind = p.rows[at].kind
+    if !(kind.kind is .Tags | .Aliases) {
+        for one in TYPES {
+            let words = type_words(m, one)
+            let label = if kind.origin == .Obsidian && one == kind.kind { m.format(.ReadingPropTypeFromObsidian(words)) } else { words.to_owned() }
+            out.push((.Row(focus.kit.MenuRow { label, icon: .Some(icon_of(one)), kind: .Choice(if one == kind.kind { .On } else { .Off }) }), .Hold(.Some(one))))
+        }
+        if kind.origin == .Focus {
+            let label = if kind.obsidian is .Some(other) { m.format(.ReadingPropTypeBackObsidian(type_words(m, other))) } else { m.text(.ReadingPropTypeBackValue).to_owned() }
+            out.push((plain_line(label, .Reset, ""), .Hold(.None)))
+        }
+        out.push((.Line, .Nothing))
+    }
+    out.push((plain_line(m.text(.VaultMenuRename).to_owned(), .Pencil, m.keys("f2")), .Rename))
+    if at > 0 { out.push((plain_line(m.text(.ReadingPropUp).to_owned(), .ArrowUp, m.keys("alt-up")), .Up)) }
+    if at + 1 < p.rows.len() { out.push((plain_line(m.text(.ReadingPropDown).to_owned(), .ArrowDown, m.keys("alt-down")), .Down)) }
+    out.push((plain_line(m.text(.ReadingPropAsText).to_owned(), .Code, ""), .AsText))
+    out.push((.Line, .Nothing))
+    out.push((.Row(focus.kit.MenuRow { label: m.text(.ReadingPropRemove).to_owned(), icon: .Some(.Trash), keys: m.keys("delete"), kind: .Danger }), .Remove))
+    out
+}
+
+priv fn plain_line(move label: str, icon: focus.kit.Icon, move keys: str) -> focus.kit.MenuItem { .Row(focus.kit.MenuRow { label, icon: .Some(icon), keys }) }
+
+priv fn steer(mut p: Panel, m: focus.i18n.Messages, move to: focus.kit.MenuMove) {
+    let .Some(open) = std.mem.take(mut p.menu) else { return }
+    let items = [item.clone() for (item, _) in lines_of(p, m, open.row)]
+    open.menu.move_by(items, to)
+    p.menu = .Some(open)
+}
+
+priv fn pick(mut p: Panel, mut page: focus.page.Page, m: focus.i18n.Messages, line: u64) -> Vec<Wish> {
+    let .Some(open) = std.mem.take(mut p.menu) else { return [] }
+    let row = open.row
+    let lines = lines_of(p, m, row)
+    if line >= lines.len() { return [] }
+    match lines[line].1 {
+        .Nothing => []
+        .Hold(kind) => hold(mut p, mut page, row, kind, m)
+        .Rename => begin_name(mut p, mut page, row, m)
+        .Up => move_row(mut p, mut page, row, row - 1, .Sign, m)
+        .Down => move_row(mut p, mut page, row, row + 1, .Sign, m)
+        .AsText => as_text(mut p, mut page, row)
+        .Remove => remove_row(mut p, mut page, row, m)
+    }
+}
+
+priv fn hold(mut p: Panel, mut page: focus.page.Page, row: u64, kind: Option<focus.core.PropertyType>, m: focus.i18n.Messages) -> Vec<Wish> {
+    let name = p.rows[row].prop.name.clone()
+    let chosen = if kind is .Some(one) && p.rows[row].kind.obsidian == .Some(one) { Option<focus.core.PropertyType>.None } else { kind }
+    let wishes: Vec<Wish> = [.Hold { name: name.clone(), kind: chosen }, .Attend(.At { row, column: .Sign })]
+    if chosen is .Some(one) { let _ = p.kinds.chosen.insert(name, one) } else { let _ = p.kinds.chosen.remove(name) }
+    let as_new = if kind is .Some(one) && p.rows[row].prop.form == .Plain { turned_value(p.rows[row].prop.value, one) } else { Option<focus.core.PropValue>.None }
+    if as_new is .Some(value) { wishes.append_move(set_row(mut p, mut page, row, .Some(value), m)) }
+    make_rows(mut p)
+    wishes
+}
+
+priv fn turned_value(value: focus.core.PropValue, kind: focus.core.PropertyType) -> Option<focus.core.PropValue> {
+    if kind.fits(value) { return .None }
+    match value {
+        .Null | .Map(_) => .None
+        .List(items) => if items.len() == 1 && kind.fits(items[0]) { .Some(items[0].clone()) } else if items.is_empty() { .Some(.Null) } else { .None }
+        .Bool(_) | .Number(_) | .Text(_) => {
+            if is_list(kind) { return .Some(.List([value.clone()])) }
+            let text = typed(.Some(value.clone()))
+            if kind == .Datetime && day_in(text) is .Some(_) { return .Some(.Text("${text}T00:00")) }
+            let is_box = text == "true" || text == "false"
+            if kind == .Checkbox && !is_box { return .None }
+            (try read_value(kind, text, .None)).ok()
+        }
+    }
+}

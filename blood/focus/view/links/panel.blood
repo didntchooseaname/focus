@@ -1,0 +1,242 @@
+namespace focus.view.links
+
+pub struct Panel {
+    priv note: Option<focus.core.NoteId> = .None
+    priv title: str = ""
+    priv around: Option<focus.linking.Around> = .None
+    priv mentions: Option<focus.linking.Mentions> = .None
+    priv around_awaited: Option<u64> = .None
+    priv mentions_awaited: Option<u64> = .None
+    priv shut: Set<Part> = shut_at_first()
+    priv folded: Set<focus.core.NoteId> = Set.new()
+    priv style: focus.core.LinkStyle = focus.core.LinkStyle { markup: .Wiki, path: .Shortest }
+    priv folder: str = ""
+    priv rows: Vec<Row> = []
+    priv twins: Set<str> = Set.new()
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv width: f32 = 0.0
+    priv density: focus.kit.Density = .Comfortable
+    priv state: State = .Fresh
+    priv menu: Option<OpenMenu> = .None
+}
+
+priv fn shut_at_first() -> Set<Part> {
+    let shut: Set<Part> = Set.new()
+    let _ = shut.insert(.Named)
+    shut
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+pub enum Msg {
+    Press(u64)
+    Fold(u64)
+    Link(u64)
+    Mend { row: u64, way: focus.view.mending.Mend }
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Open(focus.view.Opening)
+    OpenFile(str)
+    OpenAddress(str)
+    Around(focus.core.NoteId)
+    Mentions(focus.core.NoteId)
+    Act(focus.desk.Act)
+    Copy(str)
+    Attend(Spot)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Rows }
+
+pub fn Spot.id(_spot: Spot, panel: ui.Id) -> ui.Id { panel.child("rows") }
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.show(mut p: Panel, note: Option<focus.core.NoteId>, title: str) {
+    if note == p.note && title == p.title { return }
+    if note != p.note {
+        p.around = .None
+        p.mentions = .None
+        p.around_awaited = .None
+        p.mentions_awaited = .None
+        p.menu = .None
+        p.folded = Set.new()
+        p.rows = []
+        p.list.fill(0, .None)
+        p.state = .Stale
+    }
+    p.note = note
+    p.title = title.clone()
+    fill(mut p, p.list.cursor())
+}
+
+pub fn Panel.write_with(mut p: Panel, style: focus.core.LinkStyle, folder: str) {
+    p.style = style
+    p.folder = folder.clone()
+}
+
+pub fn Panel.resize(mut p: Panel, size: ui.Size, density: focus.kit.Density) {
+    let is_same = size.w == p.width && density == p.density
+    p.width = size.w
+    p.density = density
+    p.list.resize(size.h, density.row())
+    if !is_same { fill(mut p, p.list.cursor()) }
+}
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale && p.note is .Some(_) }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.ask(mut p: Panel) -> Vec<Wish> {
+    p.state = .Fresh
+    let .Some(note) = p.note else { return [] }
+    if is_open_part(p, .Named) { [.Around(note), .Mentions(note)] } else {
+        p.mentions = .None
+        [.Around(note)]
+    }
+}
+
+pub fn Panel.wait_for_around(mut p: Panel, number: u64) { p.around_awaited = .Some(number) }
+pub fn Panel.wait_for_mentions(mut p: Panel, number: u64) { p.mentions_awaited = .Some(number) }
+
+pub fn Panel.take_around(mut p: Panel, number: u64, move around: Option<focus.linking.Around>) {
+    if p.around_awaited != .Some(number) { return }
+    p.around_awaited = .None
+    p.menu = .None
+    let on = here(p)
+    p.around = move around
+    show_rows(mut p, on)
+}
+
+pub fn Panel.take_mentions(mut p: Panel, number: u64, move mentions: focus.linking.Mentions) {
+    if p.mentions_awaited != .Some(number) { return }
+    p.mentions_awaited = .None
+    p.menu = .None
+    let on = here(p)
+    p.mentions = .Some(move mentions)
+    show_rows(mut p, on)
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    match move msg {
+        .Press(row) => {
+            p.list.put(row)
+            return press(mut p, .Here)
+        }
+        .Fold(row) => {
+            p.list.put(row)
+            let wishes = fold(mut p, .Turn)
+            wishes.push(.Attend(.Rows))
+            return wishes
+        }
+        .Link(row) => {
+            p.list.put(row)
+            let wishes = link_here(mut p)
+            wishes.push(.Attend(.Rows))
+            return wishes
+        }
+        .Mend { row, way } => {
+            p.list.put(row)
+            let wishes = mend_here(p, way)
+            wishes.push(.Attend(.Rows))
+            return wishes
+        }
+        .Input(event) => return take_input(mut p, event, m)
+        .Slide(pull) => p.list.slide(pull)
+        .Steer(to) => if move std.mem.take(mut p.menu) is .Some(open) {
+            open.menu.move_by(items_of(open), to)
+            p.menu = .Some(open)
+        }
+        .Pick(line) => return pick(mut p, line)
+        .CloseMenu => {
+            p.menu = .None
+            return [.Attend(.Rows)]
+        }
+    }
+    []
+}
+
+priv fn press(mut p: Panel, place: focus.view.Place) -> Vec<Wish> {
+    let .Some(row) = row_here(p) else { return [] }
+    match row {
+        .Head(_) => {
+            let wishes = fold(mut p, .Turn)
+            wishes.push(.Attend(.Rows))
+            return wishes
+        }
+        .LinkAll => return link_here(mut p)
+        .Way(at) => if p.around is .Some(around) {
+            match around.to[at].end {
+                .File(path) => return [.OpenFile(path.clone())]
+                .Address(address) => return [.OpenAddress(address.clone())]
+                .Note(_) => ()
+            }
+        }
+        _ => ()
+    }
+    let .Some(note) = note_of(p, row) else { return [] }
+    [.Open(focus.view.Opening { note, line: line_of(p, row), place })]
+}
+
+@derive(Copy, Eq)
+priv enum Turning { Open, Shut, Turn }
+
+priv fn fold(mut p: Panel, way: Turning) -> Vec<Wish> {
+    let .Some(row) = row_here(p) else { return [] }
+    let on = here(p)
+    if (row is .Note { .. } | .Line { .. }) && note_of(p, row) is .Some(note) {
+        let is_open = !p.folded.contains(note)
+        if way == .Shut || (way == .Turn && is_open) { let _ = p.folded.insert(note) } else { let _ = p.folded.remove(note) }
+        show_rows(mut p, on)
+        return []
+    }
+    let part = part_of(row)
+    let is_open = is_open_part(p, part)
+    if way == .Shut || (way == .Turn && is_open) { let _ = p.shut.insert(part) } else { let _ = p.shut.remove(part) }
+    show_rows(mut p, on)
+    if part == .Named && is_open_part(p, .Named) && p.mentions is .None && p.mentions_awaited is .None && p.note is .Some(note) { [.Mentions(note)] } else { [] }
+}
+
+priv fn words_of(p: Panel, row: Row) -> Vec<focus.core.Words> {
+    let .Some(mentions) = p.mentions else { return [] }
+    match row {
+        .LinkAll | .Head(.Named) => {
+            let words: Vec<focus.core.Words> = []
+            for note in mentions.from { for place in note.places { words.push(place.words.clone()) } }
+            words
+        }
+        .Note { part: .Named, at } => [place.words.clone() for place in mentions.from[at].places]
+        .Line { part: .Named, at, line } => [mentions.from[at].places[line].words.clone()]
+        _ => []
+    }
+}
+
+priv fn link_here(mut p: Panel) -> Vec<Wish> {
+    let .Some(row) = row_here(p) else { return [] }
+    let words = words_of(p, row)
+    let .Some(to) = p.note else { return [] }
+    if words.is_empty() { return [] }
+    let on = here(p)
+    if move std.mem.take(mut p.mentions) is .Some(mentions) {
+        let left: Vec<focus.linking.Mentioning> = []
+        for note in mentions.from {
+            let places = [place.clone() for place in note.places if !words.contains(place.words)]
+            if !places.is_empty() { left.push(focus.linking.Mentioning { places, ..note.clone() }) }
+        }
+        p.mentions = .Some(focus.linking.Mentions { total: mentions.total - words.len(), from: left, ..mentions })
+    }
+    show_rows(mut p, on)
+    [.Act(.LinkWords { to, words, style: p.style })]
+}
+
+priv fn mend_here(p: Panel, way: focus.view.mending.Mend) -> Vec<Wish> {
+    if row_here(p) is .Some(.Lost(at)) && p.around is .Some(around) && focus.view.mending.act_of(around.lost[at], way, p.folder) is .Some(act) { [.Act(act)] } else { [] }
+}

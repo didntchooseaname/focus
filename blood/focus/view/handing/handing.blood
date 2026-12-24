@@ -1,0 +1,106 @@
+namespace focus.view.handing
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub undo: Option<focus.desk.Act> = .None
+}
+
+pub fn told(m: focus.i18n.Messages, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>) -> Option<Notice> {
+    if !(act is .Attach { .. } | .BringIn { .. } | .TakeBack(_)) { return .None }
+    match outcome {
+        .Ok(.Arrived(arrived)) => told_of(m, act, arrived)
+        .Ok(.TakenBack(back)) => told_back(m, back)
+        .Ok(_) => .None
+        .Err(why) => {
+            let detail = focus.view.refusal_words(m, why)
+            .Some(Notice { tone: .Danger, words: m.format(.PanelsGivenNothing(detail)) })
+        }
+    }
+}
+
+pub fn copying_words(m: focus.i18n.Messages, sum: focus.core.ImportProgress) -> str {
+    m.format(.PanelsGivenCopying { count: sum.files.to_i64(), size: m.bytes(sum.bytes) })
+}
+
+@derive(Default)
+priv struct Tally { priv count: i64 = 0, priv first: str = "" }
+
+priv fn Tally.add(mut t: Tally, said: str) {
+    if t.count == 0 { t.first = said[..].clone() }
+    t.count += 1
+}
+
+priv fn told_of(m: focus.i18n.Messages, act: focus.desk.Act, arrived: Vec<focus.core.Arrived>) -> Option<Notice> {
+    let (made, there, refused) = (Tally {}, Tally {}, Tally {})
+    let (files, left): (i64, i64) = (0, 0)
+    for n in 0..arrived.len() {
+        match arrived[n] {
+            .Made { made: one, files: count, missing } => {
+                made.add(one.path)
+                files += count.to_i64()
+                for each in missing { refused.add(refused_words(m, act, focus.core.file_name(each.path).to_owned(), each.why)) }
+            }
+            .Here(path) => there.add(path)
+            .Refused(why) => refused.add(refused_words(m, act, given_name(m, act, n), why))
+            .Left => left += 1
+        }
+    }
+    let said: Vec<str> = []
+    if act is .BringIn { folder, .. } {
+        let shown = if folder.is_empty() { m.text(.VaultRoot).to_owned() } else { folder.clone() }
+        if made.count > 0 { said.push(m.format(.VaultImported { count: files, folder: shown })) }
+        if there.count > 0 { said.push(m.format(.PanelsGivenThere { count: there.count, name: shown_name(there.first) })) }
+    } else {
+        if made.count > 0 { said.push(if made.count == 1 { m.format(.UiAttachmentSaved(made.first)) } else { m.format(.PanelsGivenAttached(made.count)) }) }
+        if there.count > 0 { said.push(m.format(.UiAttachmentReused(there.first))) }
+    }
+    if refused.count > 0 { said.push(refused.first.clone()) }
+    if refused.count > 1 { said.push(m.format(.PanelsGivenOthers(refused.count - 1))) }
+    if left > 0 { said.push(m.format(.PanelsGivenStopped(left))) }
+    if said.is_empty() { return .None }
+    let undo: Option<focus.desk.Act> = if made.count > 0 { .Some(.TakeBack(focus.core.made_of(arrived))) } else { .None }
+    .Some(Notice { tone: if refused.count + left == 0 { .Ok } else { .Warn }, words: std.text.join(said, " "), undo })
+}
+
+priv fn told_back(m: focus.i18n.Messages, back: focus.core.TakenBack) -> Option<Notice> {
+    let (gone, stays) = (Tally {}, Tally {})
+    for one in back.gone { gone.add(shown_name(one.path)) }
+    for one in back.stays { stays.add(shown_name(one.path)) }
+    let said: Vec<str> = []
+    if gone.count > 0 { said.push(m.format(.PanelsGivenBack { count: gone.count, name: gone.first })) }
+    if stays.count > 0 { said.push(m.format(.PanelsGivenStays { count: stays.count, name: stays.first })) }
+    if said.is_empty() { return .None }
+    .Some(Notice { tone: if stays.count == 0 { .Ok } else { .Warn }, words: std.text.join(said, " ") })
+}
+
+priv fn shown_name(path: str) -> str { (if focus.core.is_markdown(path) { focus.core.stem(path) } else { focus.core.file_name(path) }).to_owned() }
+
+priv fn given_name(m: focus.i18n.Messages, act: focus.desk.Act, n: u64) -> str {
+    match act {
+        .BringIn { files, .. } if n < files.len() => focus.core.file_name(files[n]).to_owned()
+        .Attach { what, .. } if n < what.len() => match what[n] {
+            .File(path) => focus.core.file_name(path).to_owned()
+            .Bytes { .. } => m.text(.PanelsGivenPicture).to_owned()
+        }
+        _ => ""
+    }
+}
+
+priv fn refused_words(m: focus.i18n.Messages, act: focus.desk.Act, name: str, why: focus.core.SkipReason) -> str {
+    let detail = match why {
+        .Folder => return m.format(.UiAttachmentFolder(name))
+        .TooLarge { most, .. } => return m.format(.UiAttachmentTooLarge { path: name, limit: m.bytes(most) })
+        .Failed(.Io(error)) => focus.view.system_words(m, error)
+        .Failed(error) => return focus.view.refusal_words(m, error)
+        .Special => {
+            if act is .Attach { .. } { return m.format(.UiAttachmentNotFile(name)) }
+            m.text(.ImportSkipSpecial).to_owned()
+        }
+        .Link => m.text(.ImportSkipSymlink).to_owned()
+        .NoName => m.text(.ImportSkipNoName).to_owned()
+        .IntoItself | .Stays => return m.text(.ErrorsCoreIntoItself).to_owned()
+    }
+    m.format(.PanelsGivenRefused { name, detail })
+}

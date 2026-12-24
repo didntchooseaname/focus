@@ -1,0 +1,134 @@
+namespace focus.view.ops
+
+priv fn addresses(p: Panel) -> str {
+    let .Open(board) = p.stage else { return "" }
+    std.text.join([board.contents.hosts[at].ip.clone() for at in p.hosts.order], " ")
+}
+
+priv fn key(key: ui.KeyIn) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0 }
+}
+
+test "the hosts are in the order of their addresses, or of the column that is pressed" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert addresses(p) == "10.0.0.5 10.0.0.9 10.0.0.12"
+        let cases: Vec<(HostColumn, str)> = [
+            (.Address, "10.0.0.12 10.0.0.9 10.0.0.5")
+            (.Address, "10.0.0.5 10.0.0.9 10.0.0.12")
+            (.Status, "10.0.0.9 10.0.0.5 10.0.0.12")
+            (.Ports, "10.0.0.9 10.0.0.12 10.0.0.5")
+            (.Name, "10.0.0.5 10.0.0.9 10.0.0.12")
+            (.Name, "10.0.0.5 10.0.0.12 10.0.0.9")
+        ]
+        for (column, wanted) in cases {
+            let _ = p.update(.Hosts(.Sort(column)), m)
+            assert addresses(p) == wanted
+        }
+        let all = contents()
+        all.hosts.push(focus.ops.Host { path: "$FOLDER/Hosts/web.md", ip: "web.acme.lan" })
+        all.hosts.push(focus.ops.Host { path: "$FOLDER/Hosts/net.md", ip: "10.0.0.8/29" })
+        let _ = p.hear(.Open(board_with(engagement(), all)), m)
+        let _ = p.update(.Hosts(.Sort(.Address)), m)
+        assert addresses(p) == "10.0.0.5 10.0.0.8/29 10.0.0.9 10.0.0.12 web.acme.lan"
+        let many = focus.ops.Host { ip: "1.1.1.1", services: [focus.ops.Service { port, state: if port == 3 { "closed" } else { "open" } } for port in [1u16, 2, 3, 4, 5, 6, 7, 8]] }
+        assert ports_of(many) == "1 2 4 5 6 7 +1"
+    } }
+}
+
+test "the host that is chosen shows its proofs, and stays chosen" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert tell(p.update(.Hosts(.Input(key(.Down))), m)) == ["proofs 10.0.0.5.md"]
+        assert p.hosts.beside == .Host
+        assert tell(p.update(.Hosts(.Input(key(.Down))), m)) == ["proofs 10.0.0.9.md"]
+        assert tell(p.update(.Hosts(.Press(1)), m)) == ["to Spot.Hosts"] && tell(p.update(.Hosts(.Input(key(.Enter))), m)) == ["open $FOLDER/Hosts/10.0.0.9.md"]
+        p.wait_for(.Proofs("$FOLDER/Hosts/10.0.0.5.md"), 1)
+        p.wait_for(.Proofs("$FOLDER/Hosts/10.0.0.9.md"), 2)
+        let proof = focus.ops.Proof { name: "user.txt", value: "3f5a" }
+        let _ = p.hear(.Answered { number: 1, answer: .Proofs([]) }, m)
+        let _ = p.hear(.Answered { number: 2, answer: .Proofs([proof]) }, m)
+        assert p.hosts.proofs.len() == 1 && p.hosts.cover == .On
+        let _ = p.update(.Hosts(.Sort(.Status)), m)
+        assert p.hosts.list.cursor() == .Some(0)
+        assert tell(p.hear(.Open(board_with(engagement(), contents())), m)) == ["proofs 10.0.0.9.md"]
+        assert tell(p.update(.Hosts(.Aim), m)) == ["target $FOLDER/Hosts/10.0.0.9.md"]
+        let _ = p.update(.Hang { menu: .HostStatus, from: ui.Rect.zero() }, m)
+        assert tell(p.update(.Pick(4), m)) == ["to Spot.HostStatus", "host 10.0.0.9.md ${focus.ops.Host.Status.Owned}"]
+        let fewer = contents()
+        fewer.hosts.truncate(1)
+        assert p.hear(.Open(board_with(engagement(), fewer)), m).is_empty()
+        assert p.hosts.chosen == "" && p.hosts.proofs.is_empty() && p.hosts.beside == .Nothing
+        let _ = p.update(.Hosts(.Press(0)), m)
+        assert tell(p.update(.Hosts(.Aim), m)) == ["target -"]
+        assert tell(p.update(.Hosts(.Input(key(.Escape))), m)) == ["to Spot.Hosts"] && p.hosts.beside == .Nothing
+    } }
+}
+
+test "a proof that cannot be written stays in its fields" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let _ = p.update(.Hosts(.Press(0)), m)
+        assert tell(p.update(.Hosts(.AddProof), m)) == ["to Spot.ProofName"]
+        assert tell(p.update(.Hosts(.OfferName("proof.txt")), m)) == ["to Spot.ProofValue"]
+        assert tell(p.update(.Hosts(.AddProof), m)) == ["to Spot.ProofValue"]
+        let _ = p.update(.Hosts(.ProofValue(typed(" 9b1c "))), m)
+        let _ = p.update(.Hosts(.Machine(2)), m)
+        assert tell(p.update(.Hosts(.AddProof), m)) == ["proof proof.txt=9b1c true"] && p.update(.Hosts(.AddProof), m).is_empty()
+        p.wait_for(.Proof, 5)
+        assert p.hear(.NotDone { number: 5, why: .NoneOpen }, m).len() == 1 && p.hosts.proof_value.value == " 9b1c "
+        let _ = p.update(.Hosts(.AddProof), m)
+        p.wait_for(.Proof, 6)
+        let _ = p.hear(.Answered { number: 6, answer: .Done }, m)
+        assert p.hosts.proof_value.value == "" && p.hosts.proof_name.value == "" && p.hosts.proof_pace == .Rest
+    } }
+}
+
+test "a list of hosts is read while it is written" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert tell(p.update(.Hosts(.Show(.Targets)), m)) == ["to ${Spot.TargetLine(0)}"]
+        assert tell(p.update(.Hosts(.Line { at: 0, input: .Write(typed("10.0.0.7 web\n10.0.0.5\n!")) }), m)) == ["to ${Spot.TargetLine(2)}", "read 10.0.0.7 web|10.0.0.5|!"]
+        p.wait_for(.Targets, 1)
+        let _ = p.update(.Hosts(.Line { at: 2, input: .Join }), m)
+        p.wait_for(.Targets, 2)
+        let list = focus.ops.targets_in("10.0.0.7 web\n10.0.0.5\n!", contents().hosts)?
+        let _ = p.hear(.Answered { number: 1, answer: .Targets(focus.ops.TargetList {}) }, m)
+        assert p.hosts.targets.list is .None
+        let _ = p.hear(.Answered { number: 2, answer: .Targets(list) }, m)
+        assert p.hosts.targets.list is .Some(shown) && shown.new.len() == 1 && shown.known.len() == 1 && shown.refused.len() == 1
+        assert tell(p.update(.Hosts(.AddTargets), m)) == ["add 10.0.0.7"] && p.update(.Hosts(.AddTargets), m).is_empty()
+        p.wait_for(.Added, 3)
+        assert p.hear(.NotDone { number: 3, why: .Targets(.TooLarge) }, m).is_empty() && p.hosts.targets.error != "" && p.hosts.beside == .Targets
+        let _ = p.update(.Hosts(.AddTargets), m)
+        p.wait_for(.Added, 4)
+        let told = tell(p.hear(.Answered { number: 4, answer: .Added(1) }, m))
+        assert told == ["say ${m.format(.OpsTargetsCreated(1))}", "to Spot.Hosts"] && p.hosts.beside == .Nothing && p.hosts.targets.list is .None
+        let long = std.text.join(["10.1.${n / 250}.${n % 250}" for n in 0..3000], "\n")
+        let wishes = p.update(.Hosts(.Line { at: 0, input: .Write(typed(long)) }), m)
+        assert wishes.len() == 2 && wishes[1] is .Do { deed, .. } && deed is .ReadTargets(source) && source == .Text(long)
+        assert p.hosts.targets.lines.len() == 1
+    } }
+}
+
+test "a scan is read from a file or from the clipboard" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        assert tell(p.update(.Hosts(.Choose(.Scan)), m)) == ["file Errand.Scan"] && tell(p.update(.Hosts(.Paste(.Scan)), m)) == ["clipboard Errand.Scan"]
+        assert p.take_source(.Scan, .Text(" \n")).is_empty()
+        assert tell(p.take_source(.Scan, .File("/scans/a.xml"))) == ["import /scans/a.xml"] && p.hosts.import_pace == .Making
+        p.wait_for(.Import, 1)
+        assert p.hear(.NotDone { number: 1, why: .Scan(.Unknown) }, m).is_empty() && p.hosts.import_error != "" && p.hosts.beside == .Import
+        let _ = p.take_source(.Scan, .Text("Nmap scan"))
+        assert p.hosts.import_error == ""
+        p.wait_for(.Import, 2)
+        let told = tell(p.hear(.Answered { number: 2, answer: .Issues(focus.ops.BurpImported { created: ["a"], known: 3 }) }, m))
+        assert told.len() == 2 && told[0].contains("3") && p.hosts.beside == .Nothing
+        assert tell(p.take_source(.Targets, .File("/scans/a.csv"))) == ["read a file"] && p.hosts.beside == .Targets
+    } }
+}

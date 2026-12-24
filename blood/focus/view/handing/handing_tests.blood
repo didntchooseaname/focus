@@ -1,0 +1,56 @@
+namespace focus.view.handing
+
+priv fn english() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language("en")?
+    m
+}
+
+priv fn dropped(files: Vec<str>) -> (Vec<focus.core.Arrived>, focus.core.TakenBack, Option<focus.core.NoteId>)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    for folder in ["/v/In", "/home/trip"] { std.sys.Fs.make_dir_all(folder)? }
+    for (path, text) in [("/v/In/here.md", ""), ("/home/plan.md", "plan"), ("/home/trip/a.png", "a")] { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+    std.sys.Fs.symlink("/etc/secret", "/home/trip/link")?
+    std.sys.Fs.symlink("/etc/secret", "/home/link")?
+    let vault = focus.core.Vault.open("/v", focus.core.VaultOptions {})?
+    defer vault.release()
+    let _ = vault.scan()
+    let what: Vec<focus.core.Handed> = [.File(path.clone()) for path in files]
+    let arrived = vault.deliver(.Folder("In"), what) { _ => true }?
+    let back = vault.take_back(focus.core.made_of(arrived))
+    let reader = vault.reader()
+    defer reader.release()
+    (arrived, back, reader.read { s => s.note_at("In/here.md") })
+}
+
+test "files that came are told by name or by number, with the way back" {
+    let (one, back, _) = provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } { dropped(["/home/plan.md"])? }
+    provide { std.sys.Host } {
+        let m = english()?
+        let act: focus.desk.Act = .BringIn { folder: "In", files: ["/home/plan.md"] }
+        let notice = told(m, act, .Ok(.Arrived(one))) ?? Notice { tone: .Danger, words: "" }
+        assert notice.words == "Copied 1 file into In." && notice.tone == .Ok && notice.undo is .Some(.TakeBack(made)) && made.len() == 1
+        let undone = told(m, .TakeBack([]), .Ok(.TakenBack(back))) ?? Notice { tone: .Danger, words: "" }
+        assert undone == Notice { tone: .Ok, words: "plan is in the trash of the vault." }
+        assert told(m, .Trash("a.md"), .Err(.NoText("a.md"))) is .None
+    }
+}
+
+test "what did not come is told with its reason" {
+    let files = ["/home/trip", "/home/link", "/v/In/here.md"]
+    let (arrived, _, note) = provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } { dropped(files.to_vec())? }
+    provide { std.sys.Host } {
+        let m = english()?
+        let notice = told(m, .BringIn { folder: "In", files: files.to_vec() }, .Ok(.Arrived(arrived))) ?? Notice { tone: .Danger, words: "" }
+        assert notice.tone == .Warn
+        assert notice.words == "Copied 1 file into In. here is there already. link was not copied: symbolic link. 1 other was not copied either."
+        let .Some(id) = note else { fail std.sys.io(.NotFound, "In/here.md") }
+        let attach: focus.desk.Act = .Attach { note: id, what: [.Bytes { bytes: [], extension: "png" }, .File("/home/trip")] }
+        let large: Vec<focus.core.Arrived> = [.Refused(.TooLarge { size: 3 << 30, most: 1 << 30 }), .Refused(.Folder), .Left]
+        let told_large = told(m, attach, .Ok(.Arrived(large))) ?? Notice { tone: .Ok, words: "" }
+        assert told_large.words == "The picture is larger than ${m.bytes(1 << 30)}: not attached. 1 other was not copied either. Stopped: 1 was not copied."
+        assert told_large.undo is .None
+        assert told(m, attach, .Ok(.Arrived([.Here("Map.png")]))) == .Some(Notice { tone: .Ok, words: "Same file already in the vault, linked: Map.png" })
+        assert told(m, attach, .Err(.NotAFolder("/v/x"))) is .Some(refused) && refused.words.starts_with("Nothing was copied: ")
+    }
+}

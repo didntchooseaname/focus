@@ -1,0 +1,170 @@
+namespace focus.view.ops
+
+priv struct Side {
+    priv scope: Kept = Kept {}
+    priv entry: ui.TextField = ui.TextField {}
+    priv sent: str = ""
+    priv variables: Vec<VariableRow> = []
+    priv revealed: Set<str> = Set.new()
+    priv new_name: ui.TextField = ui.TextField {}
+    priv new_value: ui.TextField = ui.TextField {}
+    priv new_state: Naming = .Fine
+    priv rules: focus.kit.Fold = .Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum Naming { Fine, Refused }
+
+priv struct Kept { priv field: ui.TextField = ui.TextField {}, priv kept: str = "" }
+
+priv struct VariableRow {
+    priv name: focus.ops.VarName
+    priv key: str
+    priv shown: str
+    priv value: Kept
+    priv follows: str
+    priv choices: u64
+}
+
+pub enum SideMsg {
+    Scope(ui.FieldChange)
+    EndScope
+    RestoreScope
+    Entry(ui.FieldChange)
+    WriteEntry
+    PasteEvidence
+    Variable { at: u64, change: ui.FieldChange }
+    EndVariable(u64)
+    RestoreVariable(u64)
+    Reveal(u64)
+    NewName(ui.FieldChange)
+    NewValue(ui.FieldChange)
+    AddVariable
+    Substitute
+    Clock(focus.operating.Turn)
+    ExamItem(str)
+    Rules
+}
+
+priv fn new_side() -> Side { Side {} }
+
+priv const FIRST: Vec<focus.ops.Variable> = [.Target, .Attacker, .ListeningPort, .Domain, .User, .Password]
+
+priv fn take_kept(mut k: Kept, value: str) {
+    if k.field.value == k.kept && k.field.value != value { k.field.set(value) }
+    k.kept = value.clone()
+}
+
+priv fn is_edited(k: Kept) -> bool { k.field.value != k.kept }
+
+priv fn settle_side(mut s: Side, board: focus.operating.Board) {
+    take_kept(mut s.scope, std.text.join(board.engagement.scope, ", "))
+    let names: Vec<focus.ops.VarName> = [focus.ops.VarName.Standard(v) for v in FIRST]
+    for name in board.context.names() { if !names.contains(name) { names.push(name.clone()) } }
+    let last = std.mem.take(mut s.variables)
+    for name in names {
+        let key = name.key()
+        let field = Kept {}
+        for row in last { if row.key == key { field = Kept { field: row.value.field.clone(), kept: row.value.kept.clone() } } }
+        take_kept(mut field, board.context.value(name) ?? "")
+        let choices: u64 = if name is .Standard(v) { focus.ops.choices_for(v, board.contents.credentials).len() } else { 0 }
+        s.variables.push(VariableRow {
+            shown: name.shown()
+            follows: board.engagement.var_links.get_cloned(key) ?? ""
+            name: name.clone(), value: field, choices, key
+        })
+    }
+    for row in s.variables { if row.value.kept == "" { let _ = s.revealed.remove(row.key) } }
+}
+
+priv fn is_hidden(s: Side, row: VariableRow, settings: focus.settings.Ops) -> bool {
+    settings.mask && row.name.is_secret() && row.value.kept != "" && !s.revealed.contains(row.key)
+}
+
+priv fn update_side(mut p: Panel, move msg: SideMsg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let .Open(board) = p.stage else { return [] }
+    match move msg {
+        .Scope(change) => { let _ = p.side.scope.field.apply_change(change) }
+        .EndScope => if is_edited(p.side.scope) {
+            p.side.scope.kept = p.side.scope.field.value.clone()
+            return [do(.Scope(scope_in(p.side.scope.field.value)))]
+        }
+        .RestoreScope => p.side.scope.field.set(p.side.scope.kept.clone())
+        .Entry(change) => { let _ = p.side.entry.apply_change(change) }
+        .WriteEntry => {
+            let text = p.side.entry.value.trim()
+            if text == "" { return [] }
+            let target: Option<str> = if board.target() is .Some(host) { .Some(host.ip.clone()) } else { .None }
+            p.side.sent = text.clone()
+            p.side.entry.set("")
+            return [.Do { deed: .Journal { text, target }, about: .Entry }]
+        }
+        .PasteEvidence => return [evidence_wish(board)]
+        .Variable { at, change } => if at < p.side.variables.len() { let _ = p.side.variables[at].value.field.apply_change(change) }
+        .EndVariable(at) => return end_variable(mut p.side, at)
+        .RestoreVariable(at) => if at < p.side.variables.len() {
+            let kept = p.side.variables[at].value.kept.clone()
+            p.side.variables[at].value.field.set(kept)
+        }
+        .Reveal(at) => if at < p.side.variables.len() {
+            let key = p.side.variables[at].key.clone()
+            if p.side.revealed.contains(key) { let _ = p.side.revealed.remove(key) } else { let _ = p.side.revealed.insert(key) }
+        }
+        .NewName(change) => {
+            let _ = p.side.new_name.apply_change(change)
+            p.side.new_state = .Fine
+        }
+        .NewValue(change) => { let _ = p.side.new_value.apply_change(change) }
+        .AddVariable => return add_variable(mut p.side)
+        .Substitute => {
+            p.settings.substitute = !p.settings.substitute
+            return [.Keep(p.settings.clone())]
+        }
+        .Clock(turn) => return [do(.Clock(turn))]
+        .ExamItem(item) => return [do(.ExamItem(item))]
+        .Rules => p.side.rules = p.side.rules.other()
+    }
+    []
+}
+
+priv fn evidence_wish(board: focus.operating.Board) -> Wish {
+    let target = if board.target() is .Some(host) { host.ip.clone() } else { "no-target" }
+    .PasteEvidence { folder: std.path.join(board.engagement.folder, "Evidence"), name: target }
+}
+
+priv fn end_variable(mut s: Side, at: u64) -> Vec<Wish> {
+    if at >= s.variables.len() || !is_edited(s.variables[at].value) { return [] }
+    let value = s.variables[at].value.field.value.trim()
+    s.variables[at].value.field.set(value)
+    s.variables[at].value.kept = value.clone()
+    [do(.Variable { name: s.variables[at].key.clone(), value })]
+}
+
+priv fn add_variable(mut s: Side) -> Vec<Wish> {
+    let name = std.text.ascii_upper_str(s.new_name.value.trim())
+    let value = s.new_value.value.trim()
+    if !is_variable_name(name) {
+        s.new_state = .Refused
+        return [.Attend(.NewVariable)]
+    }
+    if value == "" { return [] }
+    s.new_name.set("")
+    s.new_value.set("")
+    [do(.Variable { name, value }), .Attend(.NewVariable)]
+}
+
+priv fn is_variable_name(name: str) -> bool {
+    if name == "" || std.text.is_ascii_digit(name.byte(0)) { return false }
+    name.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b == '_' } == name.len()
+}
+
+priv fn give_back(mut s: Side) {
+    if s.entry.value == "" { s.entry.set(s.sent.clone()) }
+    s.sent = ""
+}
+
+priv fn scope_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace(",", " ").replace(";", " ").split_whitespace() { if !out.contains(part) { out.push(part.clone()) } }
+    out
+}

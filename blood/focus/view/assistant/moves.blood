@@ -1,0 +1,133 @@
+namespace focus.view.assistant
+
+priv fn follow_thread(mut p: Panel, x: u64, move what: InThread, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if x >= p.thread.all.len() { return [] }
+    match move what {
+        .Page { text, event } => {
+            if moves_thread(event) { scroll_thread(mut p, event) } else { with_text(mut p.thread.all[x], text) { mut said => said.page.take(event.clone()) } }
+            return []
+        }
+        .Thought(i) => if i < p.thread.all[x].thoughts.len() { p.thread.all[x].thoughts[i].fold = p.thread.all[x].thoughts[i].fold.other() }
+        .Call(i) => if i < p.thread.all[x].calls.len() { p.thread.all[x].calls[i].fold = p.thread.all[x].calls[i].fold.other() }
+        .Run(i) => if i < p.thread.all[x].calls.len() { p.thread.all[x].calls[i].run = p.thread.all[x].calls[i].run.other() }
+        .Decide { change, decision } => {
+            if change >= p.thread.all[x].changes.len() || p.thread.all[x].changes[change].state != .Waiting { return [] }
+            p.thread.all[x].changes[change].state = if decision == .Allow { .Allowed } else { .Refused }
+            lay_rows(mut p)
+            return [.Decide { question: p.thread.all[x].changes[change].question, decision }, .Attend(.Composer)]
+        }
+        .Copy => return [.Copy(answer_of(p.thread.all[x]))]
+        .Insert => {
+            let path = if p.context.near.note is .Some(note) { note.path.clone() } else { "" }
+            return [.Write { path, place: .Caret, text: answer_of(p.thread.all[x]) }]
+        }
+        .SaveNote => {
+            let text = answer_of(p.thread.all[x])
+            return [.Create { name: name_for(text, cut(first_line(p.thread.all[x].asked.words), TITLE)), text }]
+        }
+        .Again => return ask_again(mut p, m)
+        .Continue => {
+            if !can_continue(p.thread) || !is_ready(p) { return [] }
+            return ask_model(mut p, new_asked(m.text(.AiContinue).to_owned(), m.text(.AiContinuePrompt).to_owned(), []), m)
+        }
+        .Take => return take_offer(mut p, x)
+        .Leave => p.thread.all[x].offer = .None
+    }
+    let tail = p.tail
+    p.tail = .Left
+    lay_rows(mut p)
+    let track = track_of(p)
+    if tail == .Followed && track.top + track.view + 2.0 >= track.total { p.tail = .Followed }
+    []
+}
+
+priv fn moves_thread(event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Wheel { .. } => true
+        .Key { key, .. } => event.mods == ui.Mods {} && key is .Up | .Down | .PageUp | .PageDown | .Home | .End
+        _ => false
+    }
+}
+
+priv fn take_offer(mut p: Panel, x: u64) -> Vec<Wish> {
+    let .Some(offer) = std.mem.take(mut p.thread.all[x].offer) else { return [] }
+    lay_rows(mut p)
+    let run = offer.run
+    let wish: Wish = match run.output {
+        .Replace => .Write { path: run.path.clone(), place: .Instead(run.target.clone()), text: offer.text.clone() }
+        .Insert => .Write { path: run.path.clone(), place: .Under(run.target.clone()), text: offer.text.clone() }
+        .Note => .Create { name: name_for(offer.text, p.thread.all[x].asked.words), text: offer.text.clone() }
+        .Chat => return []
+    }
+    [wish, .Attend(.Composer)]
+}
+
+priv fn effort_texts(effort: focus.ai.Effort) -> (focus.i18n.Text, focus.i18n.Text) {
+    match effort {
+        .Off => (.AiEffortOff, .AiEffortOffHint)
+        .Low => (.AiEffortLow, .AiEffortLowHint)
+        .High => (.AiEffortHigh, .AiEffortHighHint)
+        .Max => (.AiEffortMax, .AiEffortMaxHint)
+    }
+}
+
+priv fn model_choices(p: Panel) -> Vec<str> {
+    let name = model_name(p)
+    let all: Vec<str> = if name == "" || p.models.contains(name) { [] } else { [name] }
+    for model in p.models { all.push(model.clone()) }
+    all
+}
+
+priv fn menu_items(p: Panel, name: MenuName, m: focus.i18n.Messages) -> Vec<focus.kit.MenuItem> {
+    match name {
+        .Models => {
+            let now = model_name(p)
+            [.Row(focus.kit.MenuRow { label: model.clone(), kind: .Choice(if model == now { .On } else { .Off }) }) for model in model_choices(p)]
+        }
+        .Efforts => [
+            .Row(focus.kit.MenuRow {
+                label: m.text(effort_texts(effort).0).to_owned(), keys: m.text(effort_texts(effort).1).to_owned()
+                kind: .Choice(if effort == p.manner.ai.effort { .On } else { .Off })
+            })
+            for effort in focus.ai.EFFORTS
+        ]
+        .Actions => [
+            .Row(focus.kit.MenuRow {
+                label: action.label.clone(), keys: if action.missing is .Some(why) { m.text(why).to_owned() } else { "" }
+                access: if action.missing is .Some(_) { .Disabled } else { .Enabled }
+            })
+            for action in p.actions
+        ]
+    }
+}
+
+priv fn hang_menu(mut p: Panel, name: MenuName, from: ui.Rect) -> Vec<Wish> {
+    let is_open = p.menu is .Some(open) && open.name == name
+    if is_open {
+        p.menu = .None
+        return []
+    }
+    p.menu = .Some(OpenMenu { name, menu: focus.kit.Menu { from } })
+    if name == .Models && p.models.is_empty() && is_ready(p) && p.manner.ai.provider is .Some(provider) { return [.ListModels(config_of(p, provider))] }
+    []
+}
+
+priv fn steer_menu(mut p: Panel, move by: focus.kit.MenuMove, m: focus.i18n.Messages) {
+    let .Some(open) = std.mem.take(mut p.menu) else { return }
+    open.menu.move_by(menu_items(p, open.name, m), by)
+    p.menu = .Some(open)
+}
+
+priv fn pick_row(mut p: Panel, at: u64, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let .Some(open) = std.mem.take(mut p.menu) else { return [] }
+    match open.name {
+        .Models => {
+            let models = model_choices(p)
+            let .Some(provider) = p.manner.ai.provider else { return [] }
+            if at >= models.len() { return [] }
+            [.Choose(focus.settings.Endpoint { model: .Some(models[at].clone()), ..p.manner.ai.endpoint(provider) }), .Attend(.Composer)]
+        }
+        .Efforts => if at < focus.ai.EFFORTS.len() { [.ChooseEffort(focus.ai.EFFORTS[at]), .Attend(.Composer)] } else { [] }
+        .Actions => if at < p.actions.len() && p.actions[at].missing is .None { run_action(mut p, p.actions[at].id.clone(), m) } else { [] }
+    }
+}

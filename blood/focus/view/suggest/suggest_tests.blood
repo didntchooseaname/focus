@@ -1,0 +1,172 @@
+namespace focus.view.suggest
+
+priv fn ground(text: str, kind: focus.page.GroundKind) -> focus.page.Ground { focus.page.Ground { at: text.len(), start: 0, kind } }
+
+priv fn kind_in(text: str) -> Option<CueKind> { if cue_in(text, ground(text, .Words)) is .Some(cue) { .Some(cue.kind) } else { .None } }
+
+priv fn with_texts(body: focus.i18n.Messages -> ()) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { body(focus.i18n.Messages.load(.None)?.messages) }
+
+priv fn typed(mut s: Suggestions, text: str, m: focus.i18n.Messages) -> Need {
+    let need: Need = .Nothing
+    for at in 1..=text.len() { if text.is_char_boundary(at) { need = s.follow(text[..at].clone(), .Some(ground(text[..at].clone(), .Words)), .Typed, m) } }
+    need
+}
+
+priv fn named(raw: u32, text: str) -> focus.search.Found { focus.search.Found { note: .Some(raw), text: text.clone(), positions: [], score: 1, line: .None } }
+
+priv fn led_to(s: Suggestions) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for offer in s.offers { if offer.gives is .Target(to) { out.push(to.clone()) } }
+    out
+}
+
+priv fn written(text: str, chosen: Option<Chosen>) -> str {
+    let .Some(.Text { span, text: words, caret }) = chosen else { return "nothing" }
+    "${text[..span.start]}${words[..caret]}|${words[caret..]}${text[span.end..]}"
+}
+
+test "what the last words ask for is seen, and a sentence asks for nothing" {
+    assert kind_in("See [[Pla") == .Some(.Link)
+    assert kind_in("![[Pla") == .Some(.Embed)
+    assert kind_in("one /ta") == .Some(.Insert)
+    assert kind_in("a #red") == .Some(.Tag)
+    assert kind_in("> [!ti") == .Some(.Callout)
+    for text in ["[!ti", "> [!tip] a", "> a [!ti", "[[Plan|a"] { assert kind_in(text) is .None }
+    assert cue_in("```ru", focus.page.Ground { at: 5, start: 3, kind: .Language }) == .Some(Cue { kind: .Language, span: focus.md.Span { start: 3, end: 5 }, asked: "ru" })
+    for text in ["See [[Plan]] and", "and/or", "http://", "# Title", "##", "#", "C#", "a b", "", "`````"] { assert kind_in(text) is .None }
+    assert cue_in("/ta", ground("/ta", .Literal)) is .None
+}
+
+test "a letter that is not ASCII before a mark stops nothing" {
+    assert kind_in("é [[É") == .Some(.Link)
+    assert kind_in("日本 /é") == .Some(.Insert)
+    assert kind_in("é/") is .None
+}
+
+test "a list opens on what is typed, not on what is gone by" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            let _ = s.follow("one / two", .Some(ground("one / two", .Words)), .Typed, m)
+            assert !s.is_open()
+            let _ = s.follow("[[a", .Some(ground("[[a", .Words)), .Moved, m)
+            assert !s.is_open()
+            let _ = typed(mut s, "one /tab", m)
+            assert s.is_open()
+            let _ = s.follow("one /tab", .None, .Moved, m)
+            assert !s.is_open()
+        }?
+    }
+}
+
+test "a list that was closed stays closed for the same words" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            let _ = typed(mut s, "/", m)
+            s.dismiss()
+            let _ = s.follow("/t", .Some(ground("/t", .Words)), .Typed, m)
+            assert !s.is_open()
+            let _ = s.follow("/t ", .Some(ground("", .Words)), .Moved, m)
+            let _ = typed(mut s, "/", m)
+            assert s.is_open()
+        }?
+    }
+}
+
+test "a block goes on lines of its own" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            for (before, after) in [("/h2", "## |"), ("words /h2", "words \n## |"), ("> /h2", "> ## |"), ("a\n/rule", "a\n\n---\n\n|"), ("words /bold", "words **|**"), ("- /h2", "- ## |"), ("2. /rule", "2. ---\n\n|"), ("- a /h2", "- a \n## |")] {
+                let s = Suggestions.new()
+                let _ = typed(mut s, before, m)
+                assert written(before, s.choose(.None, before)) == after
+            }
+        }?
+    }
+}
+
+test "a language is found by its other names, and one that is written whole asks for nothing" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            for (name, language) in [("ps1", focus.md.Language.PowerShell), ("py", .Python)] {
+                let text = "```$name"
+                let _ = s.follow(text, .Some(focus.page.Ground { at: text.len(), start: 3, kind: .Language }), .Typed, m)
+                assert s.choose(.None, text) == .Some(.Language(language))
+                s = Suggestions.new()
+            }
+            let _ = s.follow("```python", .Some(focus.page.Ground { at: 9, start: 3, kind: .Language }), .Typed, m)
+            assert !s.is_open()
+        }?
+    }
+}
+
+test "the notes come from the window, and a link takes the brackets that are there" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            let text = "See [[Pla]]"
+            let place = focus.page.Ground { at: 9, start: 0, kind: .Words }
+            assert s.follow(text, .Some(place), .Typed, m) == .Targets("Pla")
+            assert !s.is_open()
+            s.give_targets([named(3, "Plan")], [], m) { _ => "Projects" }
+            assert s.is_open()
+            let chosen = s.choose(.None, text)
+            assert chosen == .Some(.Link { span: focus.md.Span { start: 4, end: 11 }, to: .Note(focus.core.NoteId { raw: 3 }), words: "Plan", shows: .Link })
+        }?
+    }
+}
+
+test "a name that no note has is offered as a new one, and a file once it is named" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let files = ["Images/Plan.png", "Images/chat.png"]
+            for (typing, wanted) in [
+                ("[[Pla", [Target.Note(focus.core.NoteId { raw: 3 }), .File("Images/Plan.png"), .New("Pla")].to_vec())
+                ("[[plan", [Target.Note(focus.core.NoteId { raw: 3 }), .File("Images/Plan.png")].to_vec())
+                ("[[", [Target.Note(focus.core.NoteId { raw: 3 })].to_vec())
+                ("[[a:b", [Target.Note(focus.core.NoteId { raw: 3 })].to_vec())
+                ("![[", [Target.File("Images/Plan.png"), .File("Images/chat.png"), .Note(focus.core.NoteId { raw: 3 })].to_vec())
+            ] {
+                let s = Suggestions.new()
+                let _ = typed(mut s, typing, m)
+                s.give_targets([named(3, "Plan")], files, m) { _ => "" }
+                let found = led_to(s)
+                assert found.len() == wanted.len()
+                for one in wanted { assert found.contains(one) }
+                assert typing != "![[" || found == wanted
+            }
+        }?
+    }
+}
+
+test "the headings of a note come after its name" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let headings = [focus.core.Heading { level: 1, text: "Plan", line: 0 }, focus.core.Heading { level: 2, text: "Costs", line: 4 }]
+            let note = focus.core.NoteId { raw: 3 }
+            let s = Suggestions.new()
+            assert typed(mut s, "[[Plan#", m) == .Headings { of: "Plan" }
+            s.give_headings(note, headings)
+            assert led_to(s) == [Target.Heading { note, text: "Plan" }, .Heading { note, text: "Costs" }]
+            assert typed(mut s, "[[Plan#co", m) == .Headings { of: "Plan" }
+            s.give_headings(note, headings)
+            let chosen = s.choose(.None, "[[Plan#co]]")
+            assert chosen == .Some(.Link { span: focus.md.Span { start: 0, end: 11 }, to: .Heading { note, text: "Costs" }, words: "Costs", shows: .Link })
+        }?
+    }
+}
+
+test "the kind of a callout is chosen by its name, and takes the bracket that is there" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            for (typing, kind) in [("> [!warn", "warning"), ("> [!suc", "success"), ("> - [!", "")] {
+                let s = Suggestions.new()
+                let _ = typed(mut s, typing, m)
+                assert s.is_open() == (kind != "")
+                if kind != "" { assert written("$typing]", s.choose(.None, "$typing]")) == "> [!$kind] |" }
+            }
+        }?
+    }
+}

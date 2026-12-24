@@ -1,0 +1,377 @@
+namespace focus.view.assistant
+
+pub struct Panel {
+    priv manner: Manner
+    priv standing: Option<focus.chat.Standing> = .None
+    priv thread: Thread = Thread {}
+    priv context: Context = Context {}
+    priv composer: Composer = new_composer()
+    priv guide: Option<Guide> = .None
+    priv past: Option<focus.view.list.List> = .None
+    priv kept: Vec<Kept> = []
+    priv models: Vec<str> = []
+    priv menu: Option<OpenMenu> = .None
+    priv actions: Vec<ActionRow> = []
+    priv rows: Vec<Row> = []
+    priv list: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    priv tail: Tail = .Followed
+    priv size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+
+@derive(Eq, Show)
+pub struct Manner {
+    pub ai: focus.settings.Ai
+    pub mode: focus.ai.Mode = .Notes
+    pub vault: Trust = .Trusted
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trust { Trusted, Restricted }
+
+@derive(Copy, Eq, Show)
+priv enum Tail { Followed, Left }
+
+@derive(Copy)
+priv struct OpenMenu { priv name: MenuName, priv menu: focus.kit.Menu }
+
+pub enum Msg {
+    Write(ui.InputEvent)
+    Send
+    Stop
+    Escape
+    Recall
+    Mention(MentionStep)
+    Mentioned(u64)
+    AddNote
+    Drop(Source)
+    New
+    Ask(str)
+    ShowPast
+    Past(ui.InputEvent)
+    SlidePast(focus.kit.Pull)
+    Open(u64)
+    Remove(u64)
+    Restore(focus.ai.Conversation)
+    SaveNote
+    Settings
+    Guide(GuideMsg)
+    Hang { menu: MenuName, from: ui.Rect }
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+    Action(str)
+    In { x: u64, what: InThread }
+    Scroll(ui.InputEvent)
+    ToEnd
+    Leave(Step)
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuName { Models, Efforts, Actions }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Next, Previous }
+
+@derive(Copy, Eq, Show)
+pub enum MentionStep { Next, Previous, Take, Dismiss }
+
+pub enum InThread {
+    Page { text: Text, event: ui.InputEvent }
+    Thought(u64)
+    Call(u64)
+    Run(u64)
+    Decide { change: u64, decision: focus.chat.Decision }
+    Copy
+    Insert
+    SaveNote
+    Again
+    Continue
+    Take
+    Leave
+}
+
+@derive(Copy, Eq, Show)
+pub enum Text {
+    Question
+    Thought(u64)
+    Said(u64)
+    Remark(u64)
+    Trouble
+}
+
+pub enum Wish {
+    Ask(focus.chat.Question)
+    Stop
+    Decide { question: u64, decision: focus.chat.Decision }
+    FindKey(focus.ai.Provider)
+    KeepKey { provider: focus.ai.Provider, key: focus.ai.ApiKey }
+    ListModels(focus.ai.Config)
+    Choose(focus.settings.Endpoint)
+    ChooseEffort(focus.ai.Effort)
+    Names(str)
+    Read(str)
+    List
+    Open(str)
+    Keep(focus.ai.Conversation)
+    Remove(str)
+    Settings
+    Follow(focus.page.Errand)
+    Copy(str)
+    Write { path: str, place: Place, text: str }
+    Create { name: str, text: str }
+    Say(Notice)
+    Attend(Spot)
+}
+
+@derive(Eq, Show)
+pub enum Place {
+    Instead(str)
+    Under(str)
+    Caret
+}
+
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub act: Option<(str, Msg)> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot {
+    Composer
+    Head
+    Bar
+    Past
+    Thread
+    Decision(u64)
+    GuideStart
+    GuideProvider
+    GuideKey
+    GuideAddress
+    GuideModel(u64)
+}
+
+pub fn Panel.new(manner: Manner) -> Panel { Panel { manner: manner.clone() } }
+
+pub fn Panel.wait_for(mut p: Panel, number: u64) { p.thread.turn = .Some(number) }
+
+pub fn Panel.follow(mut p: Panel, manner: Manner, m: focus.i18n.Messages) -> Vec<Wish> {
+    let same_provider = p.manner.ai.provider == manner.ai.provider && p.standing is .Some(_)
+    let same_place = same_provider && p.manner.ai.endpoint(manner.ai.provider ?? .Compatible).address() == manner.ai.endpoint(manner.ai.provider ?? .Compatible).address()
+    p.manner = manner.clone()
+    p.actions = list_actions(p, m)
+    if !same_place { p.models.clear() }
+    if same_provider { return [] }
+    p.standing = .None
+    if manner.ai.provider is .Some(provider) { [.FindKey(provider)] } else { [] }
+}
+
+pub fn Panel.on_question<T>(mut p: Panel, body: (mut focus.page.Page) -> T) -> T { body(mut p.composer.page) }
+
+pub fn Panel.see(mut p: Panel, near: Nearby, m: focus.i18n.Messages) {
+    if near == p.context.near { return }
+    see_near(mut p.context, near)
+    p.actions = list_actions(p, m)
+}
+
+priv fn is_ready(p: Panel) -> bool { p.manner.ai.provider is .Some(_) && p.standing is .Some(.Ready | .KeyNotKept) }
+
+priv fn access_of(p: Panel) -> focus.tools.Access { if p.manner.ai.write_tools && p.manner.vault == .Trusted { .Write } else { .Read } }
+
+priv fn config_of(p: Panel, provider: focus.ai.Provider) -> focus.ai.Config {
+    let ai = p.manner.ai
+    let endpoint = ai.endpoint(provider)
+    let temperature: Option<f64> = if ai.temperature == 1.0 { .None } else { .Some(ai.temperature) }
+    focus.ai.Config {
+        base_url: endpoint.address(), model: endpoint.model_name(), effort: ai.effort, max_tokens: .Some(ai.max_tokens)
+        temperature, session: .Some(p.thread.id.clone()), ..focus.ai.Config.for_provider(provider, .None)
+    }
+}
+
+priv fn ask_model(mut p: Panel, move asked: Asked, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let .Some(provider) = p.manner.ai.provider else { return [] }
+    if is_running(p.thread) { return [] }
+    let ai = p.manner.ai
+    let reply: focus.ai.ReplyIn = if asked.run is .Some(run) { .Named(action_language(p, m, run.target)) } else {
+        reply_language(p, m, if p.context.near.note is .Some(note) { note.text.clone() } else { "" })
+    }
+    add_question(mut p.thread, asked, std.sys.Clock.wall())
+    p.tail = .Followed
+    p.past = .None
+    let system = focus.ai.system_prompt(p.manner.mode, ai.instructions, reply)
+    let messages: Vec<focus.ai.Message> = [focus.ai.Message { role: .System, content: system }]
+    for message in p.thread.messages { messages.push(message.clone()) }
+    let hide: Option<focus.redact.Redactor.Options> = if ai.redact { .Some(focus.redact.Redactor.Options { ip_addresses: ai.redact_ips, hostnames: false }) } else { .None }
+    lay_rows(mut p)
+    [.Ask(focus.chat.Question {
+        conversation: p.thread.id.clone(), messages, config: config_of(p, provider), max_steps: ai.max_steps
+        servers: [s.clone() for s in ai.servers if s.enabled], access: access_of(p), hide
+    })]
+}
+
+priv fn send_question(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let question = question_text(p.composer).trim()
+    if question == "" || is_running(p.thread) { return [] }
+    if !is_ready(p) { return [say(.Warn, m.text(.AiSetupTip).to_owned())] }
+    let asked = new_asked(question, prompt_of(p.context, question), context_names(p.context, m))
+    clear_question(mut p.composer)
+    p.context.added.clear()
+    list_chips(mut p.context)
+    ask_model(mut p, asked, m)
+}
+
+priv fn say(tone: focus.kit.Tone, move words: str) -> Wish { .Say(Notice { tone, words }) }
+
+priv fn start_over(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let wishes: Vec<Wish> = if is_running(p.thread) { stop_turn(mut p, m) } else { [] }
+    p.thread = Thread {}
+    p.past = .None
+    lay_rows(mut p)
+    wishes.push(.Attend(.Composer))
+    wishes
+}
+
+priv fn ask_alone(mut p: Panel, words: str, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if !is_ready(p) { return [say(.Warn, m.text(.AiSetupTip).to_owned())] }
+    ask_model(mut p, new_asked(words, words, []), m)
+}
+
+priv fn ask_again(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if is_running(p.thread) || !is_ready(p) { return [] }
+    let .Some(asked) = take_back(mut p.thread) else { return [] }
+    asked.hidden = 0
+    ask_model(mut p, asked, m)
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if acts_on_question(msg) && !p.composer.waits.is_empty() {
+        p.composer.waits.push(.Then(msg))
+        return []
+    }
+    match move msg {
+        .Write(event) => p.composer.waits.push(.Input(event))
+        .Send => return send_question(mut p, m)
+        .Stop => return stop_turn(mut p, m)
+        .Escape => return escape(mut p, m)
+        .Recall => if !p.thread.all.is_empty() { write_question(mut p.composer, p.thread.all[p.thread.all.len() - 1].asked.words.clone()) }
+        .Mention(step) => return step_mention(mut p, step)
+        .Mentioned(at) => return take_mention(mut p, at)
+        .AddNote => {
+            open_mention(mut p.composer)
+            return [.Attend(.Composer)]
+        }
+        .Drop(source) => {
+            drop_source(mut p.context, source)
+            return [.Attend(.Composer)]
+        }
+        .New => return start_over(mut p, m)
+        .Ask(words) => return ask_anew(mut p, words, m)
+        .ShowPast => return turn_past(mut p)
+        .Past(event) => if move std.mem.take(mut p.past) is .Some(list) {
+            list.take(event)
+            p.past = .Some(list)
+        }
+        .SlidePast(pull) => if move std.mem.take(mut p.past) is .Some(list) {
+            list.slide(pull)
+            p.past = .Some(list)
+        }
+        .Open(at) => return open_kept(mut p, at, m)
+        .Remove(at) => if at < p.kept.len() { return [.Remove(p.kept[at].id.clone())] }
+        .Restore(conversation) => return [.Keep(conversation)]
+        .SaveNote => return save_note(p, m)
+        .Settings => return [.Settings]
+        .Guide(step) => return follow_guide(mut p, step, m)
+        .Hang { menu, from } => return hang_menu(mut p, menu, from)
+        .Steer(by) => steer_menu(mut p, by, m)
+        .Pick(at) => return pick_row(mut p, at, m)
+        .CloseMenu => {
+            p.menu = .None
+            return [.Attend(.Composer)]
+        }
+        .Action(id) => return run_action(mut p, id, m)
+        .In { x, what } => return follow_thread(mut p, x, what, m)
+        .Scroll(event) => scroll_thread(mut p, event)
+        .ToEnd => p.tail = .Followed
+        .Leave(.Next) => return [.Attend(.Bar)]
+        .Leave(.Previous) => return [.Attend(above_box(mut p))]
+    }
+    []
+}
+
+priv fn escape(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if p.past is .Some(_) {
+        p.past = .None
+        return [.Attend(.Composer)]
+    }
+    if is_running(p.thread) { stop_turn(mut p, m) } else { [.Attend(.Composer)] }
+}
+
+priv fn ask_anew(mut p: Panel, words: str, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    let wishes = start_over(mut p, m)
+    for wish in move ask_alone(mut p, words, m) { wishes.push(move wish) }
+    wishes
+}
+
+priv fn turn_past(mut p: Panel) -> Vec<Wish> {
+    if p.past is .Some(_) {
+        p.past = .None
+        return [.Attend(.Composer)]
+    }
+    p.past = .Some(past_of(p, 0))
+    [.List, .Attend(.Past)]
+}
+
+priv fn open_kept(mut p: Panel, at: u64, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if at >= p.kept.len() { return [] }
+    let wishes: Vec<Wish> = if is_running(p.thread) { stop_turn(mut p, m) } else { [] }
+    wishes.push(.Open(p.kept[at].id.clone()))
+    wishes
+}
+
+priv fn save_note(p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if p.thread.messages.is_empty() { return [] }
+    let kept = to_keep(p.thread, "", std.sys.Clock.wall())
+    [.Create { name: name_for("", if kept.title == "" { m.text(.AiHistoryUntitled).to_owned() } else { kept.title }), text: kept.to_markdown() }]
+}
+
+priv fn above_box(mut p: Panel) -> Spot {
+    if p.past is .Some(_) { return .Past }
+    if p.guide is .Some(_) || p.thread.all.is_empty() { return .Head }
+    let last = p.thread.all.len() - 1
+    let .Some(change) = waiting_change(p.thread.all[last]) else { return .Thread }
+    let wanted = Row { x: last, kind: .Change(change) }
+    for i in 0..p.rows.len() {
+        if p.rows[i] != wanted { continue }
+        let _ = p.list.scroll_by(way_to_show(p, i))
+        return .Decision(i)
+    }
+    .Thread
+}
+
+priv fn run_action(mut p: Panel, id: str, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    p.menu = .None
+    if is_running(p.thread) { return [say(.Neutral, m.text(.AiActionsRunning).to_owned())] }
+    if !is_ready(p) { return [say(.Warn, m.text(.AiSetupTip).to_owned())] }
+    let .Some(asked) = question_of_action(p, id, m) else { return [] }
+    let wishes = ask_model(mut p, asked, m)
+    wishes.push(.Attend(.Composer))
+    wishes
+}
+
+priv fn stop_turn(mut p: Panel, m: focus.i18n.Messages) -> Vec<Wish> needs { std.sys.Clock } {
+    if !is_running(p.thread) { return [] }
+    let last = p.thread.all.len() - 1
+    end_exchange(mut p.thread.all[last], .Stopped, std.sys.Clock.wall())
+    drop_answer(mut p.thread)
+    p.thread.ending = m.text(.AiStopped).to_owned()
+    p.thread.turn = .None
+    lay_rows(mut p)
+    let wishes: Vec<Wish> = [.Stop, .Attend(.Composer)]
+    if p.manner.ai.history { wishes.push(.Keep(to_keep(p.thread, model_name(p), std.sys.Clock.wall()))) }
+    wishes
+}
+
+priv fn model_name(p: Panel) -> str {
+    let .Some(provider) = p.manner.ai.provider else { return "" }
+    p.manner.ai.endpoint(provider).model_name() ?? ""
+}

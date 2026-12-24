@@ -1,0 +1,179 @@
+namespace focus.view.import
+
+priv fn messages() -> focus.i18n.Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { focus.i18n.Messages.load(.None)?.messages }
+
+priv fn hears(mut p: Panel, move what: focus.transfer.Told, m: focus.i18n.Messages) -> Vec<Wish> { p.hear(focus.transfer.News { number: p.number, what }, m) }
+
+priv fn typed(field: ui.TextField, text: str) -> ui.FieldChange {
+    let end = field.value.len()
+    ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: end, caret: end }, text: text.clone() }
+}
+
+priv fn preview(path: str) -> focus.transfer.Preview {
+    focus.transfer.Preview { kind: .Notion, path: path.clone(), notes: 250, others: 3, bytes: 4096, first: ["a.md", "b.md"], refused: [focus.md.Refused { path: ".git", why: .Hidden }] }
+}
+
+priv fn landed(notes: u64) -> focus.transfer.Landed {
+    focus.transfer.Landed { path: "New/in", notes, refused: [], report: focus.core.ImportReport { files: notes + 1, bytes: 10, brought: [focus.core.Brought { from: "/cache/in", path: "New" }] } }
+}
+
+priv fn seen(m: focus.i18n.Messages) -> Panel {
+    let p = Panel.new()
+    p.resize(ui.Size { w: 900.0, h: 700.0 })
+    let _ = p.open("", "/home/me")
+    let _ = p.choose("/in")
+    p.asked(1)
+    let _ = hears(mut p, .Looked(.Ok(preview("in"))), m)
+    p
+}
+
+test "what is chosen is read, and only what was seen is brought" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = Panel.new()
+        assert p.open("Labs", "/home/me") == [.Attend(.Source)]
+        assert p.update(.Go, m).is_empty()
+        assert p.update(.Read, m) == [.Attend(.Source)]
+        p.source.set(" ~/Downloads/x.zip")
+        assert p.update(.Read, m) == [.Look { path: "/home/me/Downloads/x.zip", into: "Labs" }, .Attend(.Go)]
+        p.asked(4)
+        assert p.update(.Go, m).is_empty()
+        assert p.hear(focus.transfer.News { number: 3, what: .Looked(.Ok(preview("Labs/x"))) }, m).is_empty()
+        assert p.stage is .Reading
+        let _ = hears(mut p, .Looked(.Ok(preview("Labs/x"))), m)
+        let .Seen(shown) = p.stage else { assert false; return }
+        assert shown.path.contains("Labs/x")
+        assert shown.counts.len() == 4
+        assert shown.counts[0].0 == "250"
+        assert p.files.text().contains("- .git: ")
+        assert p.files.text().contains("- a.md\n")
+        assert p.files.text().contains("251")
+        assert p.update(.Go, m) == [.Bring("Labs")]
+        assert p.update(.Go, m).is_empty()
+        p.asked(5)
+        assert p.update(.Stop, m) == [.Stop(5)]
+    }
+}
+
+test "another source or another folder is looked at again" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = seen(m)
+        assert p.update(.Into(typed(p.into, "x")), m) == [.Aim("x")]
+        p.asked(2)
+        let _ = hears(mut p, .Looked(.Err(.Folder(.OutsideVault("..")))), m)
+        assert !p.trouble.is_empty()
+        assert p.stage is .Seen(_)
+        assert p.update(.Go, m).is_empty()
+        assert p.update(.Into(typed(p.into, "y")), m) == [.Aim("xy")]
+        assert p.trouble.is_empty()
+        assert p.update(.Source(typed(p.source, "2")), m).is_empty()
+        assert p.stage is .Asking
+        assert p.update(.Go, m).is_empty()
+        assert p.update(.Read, m) == [.Look { path: "/in2", into: "xy" }, .Attend(.Go)]
+    }
+}
+
+test "what came is told, shown in the vault, and in a message when the card is away" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let p = seen(m)
+        let _ = p.update(.Go, m)
+        let _ = hears(mut p, .Reached(focus.transfer.Stage { phase: .Copying, done: 1, total: 4 }), m)
+        assert p.stage is .Bringing { words, share } && share == 0.25 && words.contains("4")
+        assert hears(mut p, .Brought(.Ok(landed(3))), m) == [.Attend(.Go)] && p.stage is .Done(shown) && shown.title.contains("3") && shown.path == "New/in"
+        assert p.update(.Show, m) == [.Show("New/in")]
+        assert !p.is_open()
+        let away = seen(m)
+        let _ = away.update(.Go, m)
+        assert away.update(.Close, m) == [.LeaveKeyboard]
+        assert away.open("", "/home/me") == [.Attend(.Go)]
+        assert away.stage is .Bringing { .. }
+        let _ = away.update(.Close, m)
+        let said = hears(mut away, .Brought(.Ok(landed(1))), m)
+        assert said.len() == 1 && said[0] is .Say(notice) && notice.tone == .Ok && notice.path == .Some("New/in")
+        assert away.open("", "/home/me") == [.Attend(.Source)]
+    }
+}
+
+test "a stop and a failure are told, and the source has to be read again" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        for (why, tone) in [(focus.transfer.ImportError.Stopped, focus.kit.Tone.Neutral), (.Disk(std.sys.IoError { kind: .Denied, path: "/v" }), .Danger)] {
+            let p = seen(m)
+            let _ = p.update(.Go, m)
+            assert hears(mut p, .Brought(.Err(why.clone())), m) == [.Attend(.Go)] && p.stage is .Refused { tone: said, .. } && said == tone
+            assert p.update(.Go, m).is_empty()
+            assert p.update(.Read, m) == [.Look { path: "/in", into: "" }, .Attend(.Go)]
+        }
+        let p = seen(m)
+        let _ = p.update(.Go, m)
+        let report = focus.core.ImportReport { skipped: [focus.core.Skipped { path: "/cache/imports/x/in", why: .Failed(.TooLarge("in", 7)) }] }
+        let _ = hears(mut p, .Brought(.Ok(focus.transfer.Landed { path: "", notes: 1, refused: [], report })), m)
+        assert p.stage is .Refused { tone: .Danger, .. }
+        assert p.update(.Close, m) == [.LeaveKeyboard, .Forget]
+    }
+}
+
+test "every reason has words" {
+    provide { std.sys.Host } {
+        let m = messages()?
+        let whys: [focus.md.RefusedWhy; 11] = [.Hidden, .Outside, .Link, .Special, .TooLarge, .TooDeep, .NameTooLong, .Twice, .Damaged, .Unread, .NoName]
+        let known: Set<str> = Set.new()
+        for why in whys { assert known.insert(refusal_words(why, m)) }
+        let disk = std.sys.IoError { kind: .NotFound, path: "/in" }
+        let errors: [focus.md.ArrivalError; 8] = [
+            .Unread(disk.clone()), .UnknownKind, .NotText, .TooLarge, .Archive(.Unsupported { feature: .Encrypted }), .Archive(.Unsupported { feature: .PatchedData }), .Archive(.CrcMismatch), .NotAFile
+        ]
+        for error in errors { let _ = known.insert(failure_words(.Source(error.clone()), m)) }
+        for why in [focus.transfer.ImportError.Nothing, .Folder(.NotAFolder("a.md")), .Disk(disk), .Stopped] { let _ = known.insert(failure_words(why, m)) }
+        assert known.len() == 11 + 7 + 3
+        assert !known.contains("")
+    }
+}
+
+priv struct Stand {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv wishes: Vec<Wish> = []
+}
+
+priv fn stand_draw(s: Stand, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v => over(mut v, focus.kit.Mode.Dark.tokens(), s.m, s.p) }
+}
+
+priv fn stand_on(mut s: Stand, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.wishes.append_move(s.p.update(move msg, s.m))
+    cmds
+}
+
+priv fn play(mut s: Stand, spot: Spot, inputs: [(ui.KeyIn, bool)]) {
+    let w = ui.Scene.open<Msg>(512, 900.0, 700.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut shell, text, stand_draw)
+    w.input_with(mut s, .Focus { id: spot.id(ui.key("root")) }, stand_draw, stand_on)
+    while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+    for (key, shift) in inputs {
+        w.input_with(mut s, .Key { key, mods: ui.Mods { shift } }, stand_draw, stand_on)
+        while w.wants_frame_now() { let _ = w.step_with(s, mut shell, text, stand_draw) }
+    }
+}
+
+test "all of it is done with the keyboard" {
+    provide { std.sys.Host } {
+        let s = Stand { p: Panel.new(), m: messages()? }
+        s.p.resize(ui.Size { w: 900.0, h: 700.0 })
+        let _ = s.p.open("", "/home/me")
+        play(mut s, .Source, [(.Tab, false), (.Enter, false), (.Tab, false), (.Enter, false)])
+        assert s.wishes == [.ChooseFile, .ChooseFolder]
+        s.p.source.set("/in")
+        play(mut s, .Source, [(.Enter, false)])
+        assert s.wishes.len() == 4
+        assert s.wishes[2] == .Look { path: "/in", into: "" }
+        let _ = hears(mut s.p, .Looked(.Ok(preview("in"))), s.m)
+        play(mut s, .Go, [(.Enter, false), (.Tab, true), (.Enter, false), (.Escape, false)])
+        assert s.wishes[4..] == [.Bring(""), .Stop(0), .LeaveKeyboard]
+    }
+}

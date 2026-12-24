@@ -1,0 +1,306 @@
+namespace focus.view.search
+
+pub const QUERY: str = "query"
+
+pub struct Queries {
+    priv note: str = ""
+    priv held: Vec<HeldQuery> = []
+    priv awaited: Option<(u32, u64)> = .None
+    priv exact: focus.text.Exact = focus.text.Exact {}
+    priv density: focus.kit.Density = .Comfortable
+}
+
+priv struct HeldQuery {
+    priv room: u32
+    priv text: str
+    priv query: focus.search.Query
+    priv stage: QueryStage = .Stale
+    priv is_known: bool = false
+    priv found: Vec<Note> = []
+    priv totals: Totals = Totals {}
+    priv folded: Set<u32> = Set.new()
+    priv rows: Vec<Shown> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv has_keys: bool = false
+    priv width: f32 = 0.0
+    priv told: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv enum QueryStage { Fresh, Stale }
+
+@derive(Copy, Eq, Show)
+priv enum Shown {
+    Note(u64)
+    Line { note: u64, line: u64 }
+    More(u64)
+}
+
+pub struct QueryMsg {
+    pub room: u32
+    pub act: QueryAct
+}
+
+pub enum QueryAct {
+    Press(u64)
+    Fold(u64)
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    ShowAll
+    Code
+}
+
+@derive(Eq, Show)
+pub enum QueryWish {
+    Open(focus.view.Opening)
+    LookFor(str)
+    ShowCode
+}
+
+priv const MOST_NOTES: u64 = 20
+priv const MOST_LINES: u64 = 5
+
+priv const MOST_ROOM: f32 = 440.0
+priv const QUERY_HEAD: f32 = 36.0
+priv const EDGE_LINE: f32 = 1.0
+
+pub fn Queries.new() -> Queries { Queries {} }
+
+pub fn Queries.follow(mut q: Queries, note: str, mut page: focus.page.Page, density: focus.kit.Density, m: focus.i18n.Messages) -> focus.page.Outcome {
+    let rooms: Vec<focus.page.Room> = [room.clone() for room in page.rooms() if room.name == QUERY]
+    if rooms.is_empty() && q.held.is_empty() { return .Same }
+    if q.note != note { q.vault_changed() }
+    q.note = note.clone()
+    q.density = density
+    q.held.retain { one => rooms.any { room => room.number == one.room } }
+    let outcome: focus.page.Outcome = .Same
+    for room in rooms {
+        let i = held_query(q, room.number) ?? {
+            q.held.push(HeldQuery { room: room.number, text: room.text.clone(), query: focus.search.parse_query(room.text.trim()) })
+            q.held.len() - 1
+        }
+        if q.held[i].text != room.text { read_query(mut q.held[i], room.text) }
+        q.held[i].width = std.f32.max(room.width - EDGE_LINE * 2.0, 1.0)
+        let height = std.f32.min(wanted_room(q.held[i], density, m), MOST_ROOM)
+        q.held[i].list.resize(height - QUERY_HEAD, density.row())
+        if std.f32.abs(height - q.held[i].told) < 0.5 { continue }
+        q.held[i].told = height
+        page.tell_room(room.number, height + EDGE_LINE * 2.0)
+        outcome = .Changed
+    }
+    outcome
+}
+
+priv fn read_query(mut h: HeldQuery, text: str) {
+    let query = focus.search.parse_query(text.trim())
+    let is_same = query.source == h.query.source
+    h.text = text.clone()
+    if is_same { return }
+    h.query = query
+    h.stage = .Stale
+    h.is_known = false
+}
+
+pub fn Queries.ask(mut q: Queries, page: focus.page.Page, exact: focus.text.Exact) -> Option<(focus.search.Query, focus.search.Options)> {
+    if q.held.is_empty() || q.awaited is .Some(_) { return .None }
+    if q.exact != exact {
+        q.exact = exact
+        q.vault_changed()
+    }
+    for room in page.rooms() {
+        if room.nearness == .Far { continue }
+        let .Some(i) = held_query(q, room.number) else { continue }
+        if q.held[i].stage == .Fresh || !can_be_asked(q.held[i].query) { continue }
+        q.held[i].stage = .Fresh
+        q.awaited = .Some((room.number, 0))
+        return .Some((q.held[i].query.clone(), focus.search.Options { exact, max_matches_per_file: MOST_LINES }))
+    }
+    .None
+}
+
+pub fn Queries.wait_for(mut q: Queries, number: u64) { if q.awaited is .Some((room, _)) { q.awaited = .Some((room, number)) } }
+
+pub fn Queries.awaits(q: Queries) -> bool { q.awaited is .Some(_) }
+
+pub fn Queries.ask_again(mut q: Queries) {
+    let .Some((room, _)) = std.mem.take(mut q.awaited) else { return }
+    if held_query(q, room) is .Some(i) { q.held[i].stage = .Stale }
+}
+
+pub fn Queries.has(q: Queries, room: u32) -> bool { held_query(q, room) is .Some(_) }
+
+pub fn Queries.vault_changed(mut q: Queries) { for one in mut q.held { one.stage = .Stale } }
+
+pub fn Queries.answer(mut q: Queries, number: u64, results: focus.search.Results, s: focus.core.Snapshot) {
+    let .Some((room, awaited)) = q.awaited else { return }
+    if awaited != number { return }
+    q.awaited = .None
+    let .Some(i) = held_query(q, room) else { return }
+    if !q.held[i].is_known && q.held[i].stage == .Stale { return }
+    let totals = Totals { notes: results.total_files, matches: results.total_matches }
+    let found: Vec<Note> = []
+    for hit in results.hits {
+        if s.path(hit.note) == .Some(q.note) {
+            totals.notes -= 1
+            totals.matches = totals.matches.saturating_sub(hit.match_count)
+        } else { found.push(note_of(hit, s)) }
+    }
+    let on = on_of(q.held[i])
+    if q.held[i].is_known { keep_places(q.held[i].found, mut found) }
+    found.truncate(MOST_NOTES)
+    q.held[i].found = found
+    q.held[i].totals = totals
+    q.held[i].is_known = true
+    list_shown(mut q.held[i], on)
+}
+
+priv fn on_of(h: HeldQuery) -> Option<(u32, Option<u64>)> {
+    match h.rows[on_row(h)?] {
+        .Note(note) => .Some((h.found[note].id.raw, .None))
+        .Line { note, line } => .Some((h.found[note].id.raw, .Some(h.found[note].lines[line].line)))
+        .More(_) => .None
+    }
+}
+
+priv fn on_row(h: HeldQuery) -> Option<u64> {
+    let at = h.list.cursor()?
+    if at < h.rows.len() { .Some(at) } else { .None }
+}
+
+priv fn list_shown(mut h: HeldQuery, on: Option<(u32, Option<u64>)>) {
+    let was = h.list.cursor()
+    let rows: Vec<Shown> = []
+    let cursor: Option<u64> = .None
+    for note in 0..h.found.len() {
+        let id = h.found[note].id.raw
+        if on is .Some((one, _)) && one == id { cursor = .Some(rows.len()) }
+        rows.push(.Note(note))
+        if h.folded.contains(id) { continue }
+        for line in 0..h.found[note].lines.len() {
+            if on == .Some((id, .Some(h.found[note].lines[line].line))) { cursor = .Some(rows.len()) }
+            rows.push(.Line { note, line })
+        }
+    }
+    if h.totals.notes > h.found.len() { rows.push(.More(h.totals.notes - h.found.len())) }
+    if cursor is .None && was is .Some(at) && !rows.is_empty() { cursor = .Some(std.num.min(at, rows.len() - 1)) }
+    h.rows = rows
+    h.list.fill(h.rows.len(), cursor)
+}
+
+priv fn words_for_none(h: HeldQuery, m: focus.i18n.Messages) -> Option<(str, focus.kit.Tone)> {
+    if h.query.is_empty() { return .Some((m.text(.SearchEmptyHint).to_owned(), .Neutral)) }
+    if fault_of(h.query) is .Some(problem) { return .Some((problem_words(m, problem), .Warn)) }
+    if !h.is_known { return .Some((m.text(.SearchSearching).to_owned(), .Neutral)) }
+    if h.rows.is_empty() { .Some((m.text(.SearchNoResults).to_owned(), .Neutral)) } else { .None }
+}
+
+priv fn fault_of(query: focus.search.Query) -> Option<focus.search.Problem> {
+    for one in query.diagnostics { if !(one.problem is .UnknownOperator { .. }) { return .Some(one.problem.clone()) } }
+    .None
+}
+
+priv fn can_be_asked(query: focus.search.Query) -> bool { !query.is_empty() && fault_of(query) is .None }
+
+priv fn wanted_room(h: HeldQuery, density: focus.kit.Density, m: focus.i18n.Messages) -> f32 {
+    if words_for_none(h, m) is .Some((words, _)) { return QUERY_HEAD + none_room(words, h.width) }
+    QUERY_HEAD + density.row() * h.rows.len().to_f32()
+}
+
+priv fn none_room(words: str, width: f32) -> f32 { focus.view.list.lines_in(words, width - focus.kit.S3 * 2.0, 4).to_f32() * focus.kit.Type.UiSm.line() + focus.kit.S2 * 2.0 }
+
+pub fn Queries.update(mut q: Queries, mut page: focus.page.Page, move said: QueryMsg) -> Vec<QueryWish> {
+    let QueryMsg { room, act } = move said
+    let .Some(i) = held_query(q, room) else { return [] }
+    match move act {
+        .Press(at) => {
+            q.held[i].list.put(at)
+            open_shown(q.held[i], .Here)
+        }
+        .Fold(note) => {
+            if note < q.held[i].found.len() { turn_fold(mut q.held[i], note) }
+            []
+        }
+        .Input(event) => take_event(mut q.held[i], event)
+        .Slide(pull) => {
+            q.held[i].list.slide(pull)
+            []
+        }
+        .ShowAll => [.LookFor(q.held[i].query.source.clone())]
+        .Code => {
+            page.open_room(room)
+            [.ShowCode]
+        }
+    }
+}
+
+pub fn Queries.place(_q: Queries, room: u32, page: focus.page.Page, at: ui.Id) -> Option<ui.Id> { .Some(page.room_place(at, room)?.child(QUERY).child("block").child("found").child("list").child("rows")) }
+
+priv fn held_query(q: Queries, room: u32) -> Option<u64> { q.held.find_index { one => one.room == room } }
+
+priv fn turn_fold(mut h: HeldQuery, note: u64) {
+    let id = h.found[note].id.raw
+    if !h.folded.remove(id) { let _ = h.folded.insert(id) }
+    list_shown(mut h, .Some((id, .None)))
+}
+
+priv fn open_shown(h: HeldQuery, place: focus.view.Place) -> Vec<QueryWish> {
+    let .Some(at) = on_row(h) else { return [] }
+    match h.rows[at] {
+        .Note(note) => [.Open(focus.view.Opening { note: h.found[note].id, place })]
+        .Line { note, line } => [.Open(focus.view.Opening { note: h.found[note].id, line: .Some(h.found[note].lines[line].line), place })]
+        .More(_) => [.LookFor(h.query.source.clone())]
+    }
+}
+
+priv fn wants_event(h: HeldQuery, event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Wheel { dy, .. } => {
+            let track = h.list.track()
+            h.has_keys && (if dy < 0.0 { track.top > 0.0 } else { track.top + track.view < track.total })
+        }
+        .Blur | .Text { .. } => true
+        .Key { key: .Left | .Right | .Space | .Enter, .. } => event.mods == ui.Mods {} || focus.view.list.opens_a_tab(event)
+        .Down { button: .Right, .. } => false
+        _ => focus.view.list.List.wants(event) || focus.view.list.opens_a_tab(event)
+    }
+}
+
+priv fn take_event(mut h: HeldQuery, event: ui.InputEvent) -> Vec<QueryWish> {
+    match event.kind {
+        .Focus => {
+            h.has_keys = true
+            h.list.take(event)
+        }
+        .Blur => h.has_keys = false
+        .Text { text } => {
+            let names = [match row { .Note(note) => h.found[note].title.clone(), .Line { note, line } => h.found[note].lines[line].text.clone(), .More(_) => "" } for row in h.rows]
+            h.list.reach(text, event.time_ns, names)
+        }
+        .Down { .. } => if h.list.row_under(event) is .Some(at) {
+            h.list.put(at)
+            return open_shown(h, .NewTab)
+        }
+        .Key { key: .Enter, .. } => return open_shown(h, if focus.view.list.opens_a_tab(event) { .NewTab } else { .Here })
+        .Key { key: .Left, .. } => go_out(mut h)
+        .Key { key: .Right, .. } => go_in(mut h)
+        .Key { key: .Space, .. } => if note_here(h) is .Some(note) { turn_fold(mut h, note) }
+        _ => h.list.take(event)
+    }
+    []
+}
+
+priv fn note_here(h: HeldQuery) -> Option<u64> { match h.rows[on_row(h)?] { .Note(note) | .Line { note, .. } => .Some(note), .More(_) => .None } }
+
+priv fn go_out(mut h: HeldQuery) {
+    let .Some(note) = note_here(h) else { return }
+    let on = Shown.Note(note)
+    if on_row(h) is .Some(at) && h.rows[at] == on {
+        if !h.folded.contains(h.found[note].id.raw) { turn_fold(mut h, note) }
+    } else if h.rows.find_index({ row => row == on }) is .Some(up) { h.list.put(up) }
+}
+
+priv fn go_in(mut h: HeldQuery) {
+    let .Some(note) = note_here(h) else { return }
+    if h.folded.contains(h.found[note].id.raw) { return turn_fold(mut h, note) }
+    if on_row(h) is .Some(at) && h.rows[at] is .Note(_) && !h.found[note].lines.is_empty() { h.list.put(at + 1) }
+}

@@ -1,0 +1,129 @@
+namespace focus.view.suggest
+
+priv fn acts() -> Vec<Act> { [Act { id: "summarize", label: "Summarize", about: "In a few lines", on: .Block }, Act { id: "title-tags", label: "Title and tags", about: "", on: .Note }] }
+
+priv fn engagement() -> EngagementHere {
+    .Open { hosts: [HostHere { path: "Work/ACME/Hosts/10.0.0.5.md", address: "10.0.0.5", name: "web01" }], variables: [("TARGET", "10.0.0.5"), ("PASS", "••••")] }
+}
+
+priv fn listed(typing: str, lent: Lent, m: focus.i18n.Messages) -> Vec<str> {
+    let s = Suggestions.new()
+    let _ = typed(mut s, typing, m)
+    s.give_lent(lent, m)
+    [offer.text.clone() for offer in s.offers]
+}
+
+priv fn done_first(text: str, m: focus.i18n.Messages) -> Option<Chosen> {
+    let s = Suggestions.new()
+    let _ = typed(mut s, text, m)
+    s.give_lent(Lent { assistant: .Ready(acts()), engagement: engagement() }, m)
+    s.choose(.None, text)
+}
+
+priv fn worked_on(text: str, m: focus.i18n.Messages) -> Option<(str, str)> {
+    let .Some(.Errand { span, what: .Act { id, on } }) = done_first(text, m) else { return .None }
+    let rest = "${text[..span.start]}${text[span.end..]}"
+    .Some((id, if on is .Some(place) { rest[place.start..place.end].clone() } else { "" }))
+}
+
+test "the list asks what the window can do once, and keeps nothing of what is off" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            assert s.follow("/", .Some(ground("/", .Words)), .Typed, m) == .Lent
+            let before = s.offers.len()
+            s.give_lent(Lent {}, m)
+            assert s.offers.len() == before && s.follow("/j", .Some(ground("/j", .Words)), .Typed, m) == .Nothing
+            assert listed("/summ", Lent { assistant: .Ready(acts()) }, m)[0] == "Summarize" && !listed("/summ", Lent {}, m).contains("Summarize")
+        }?
+    }
+}
+
+test "an entry that cannot be used yet says why, and leads to what it needs" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            assert !listed("/", Lent {}, m).contains("Journal entry") && listed("/journal", Lent {}, m)[0] == "Journal entry"
+            assert listed("/", Lent { engagement: .Closed }, m).contains("Journal entry")
+            for (lent, typing, wanted) in [
+                (Lent {}, "/journal", (Errand.Engagements, "Available in Ops mode")), (Lent { engagement: .Closed }, "/journal", (.Engagements, "Open an engagement first"))
+                (Lent { assistant: .Unready }, "/ask the", (.Ask, "Available once AI is set up"))
+            ] {
+                let s = Suggestions.new()
+                let _ = typed(mut s, typing, m)
+                s.give_lent(lent, m)
+                assert s.offers[0].standing == .Unready && s.offers[0].aside == wanted.1
+                assert s.choose(.None, typing) is .Some(.Errand { what, .. }) && what == wanted.0
+                assert s.recent.is_empty()
+            }
+        }?
+    }
+}
+
+test "what is begun in the engagement takes its words out of the text" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            for (typing, begin) in [("/journal", focus.view.Begin.Journal), ("/finding", .Finding), ("/credential", .Credential), ("/cvss", .Score), ("/evidence", .Evidence), ("/vault command", .Command)] {
+                assert done_first("a $typing", m) == .Some(.Errand { span: focus.md.Span { start: 2, end: 2 + typing.len() }, what: .Begin(begin) })
+            }
+        }?
+    }
+}
+
+test "files are chosen where the caret is" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            assert done_first("see /attach", m) == .Some(.Errand { span: focus.md.Span { start: 4, end: 11 }, what: .Files })
+            assert done_first("/file", m) is .Some(.Errand { what: .Files, .. })
+            assert done_first("/prop", m) == .Some(.Errand { span: focus.md.Span { start: 0, end: 5 }, what: .Property })
+        }?
+    }
+}
+
+test "a host is linked by its address, and a variable is written by its name" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            assert done_first("/10.0.0", m) == .Some(.Link { span: focus.md.Span { start: 0, end: 7 }, to: .File("Work/ACME/Hosts/10.0.0.5.md"), words: "10.0.0.5", shows: .Link })
+            assert written("ping /target", done_first("ping /target", m)) == "ping $$TARGET|"
+            let lent = Lent { engagement: engagement() }
+            assert listed("/host", lent, m).contains("10.0.0.5") && listed("/variable", lent, m).contains("$$PASS") && !listed("/", lent, m).contains("$$PASS")
+        }?
+    }
+}
+
+test "an action works on the block of the caret, the one before an empty line, or the note" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            for (text, block) in [("One\ntwo /summ", "One\ntwo"), ("# A\n\nOne\ntwo\n\n/summ", "One\ntwo"), ("---\na: b\n---\n/summ", ""), ("/summ", "")] {
+                assert worked_on(text, m) is .Some((id, on)) && id == "summarize" && on == block
+            }
+            assert done_first("One\n\n/title and", m) is .Some(.Errand { what: .Act { on: .None, .. }, .. })
+        }?
+    }
+}
+
+test "what was used last comes first, once" {
+    provide { std.sys.Host } {
+        with_texts { m =>
+            let s = Suggestions.new()
+            for typing in ["/table", "/bold", "/table"] {
+                let _ = typed(mut s, typing, m)
+                let _ = s.choose(.None, typing)
+                s.leave()
+            }
+            let _ = typed(mut s, "/", m)
+            let names = [offer.text.clone() for offer in s.offers]
+            assert names[..2] == ["Table", "Bold"] && s.offers[0].group == .Some(.SlashRecent) && names.filter({ name => name == "Table" }).len() == 1
+        }?
+    }
+}
+
+test "a block is found in any text" {
+    verify.property(verify.TrialOptions { trials: 300 }) { t =>
+        let text = ""
+        let pieces = ["# a", "\n", "\n\n", "text", "é", "```\n", "- b", "> c", "---\n", " "]
+        for _ in 0..t.pick(16) { text.push(pieces[t.pick(pieces.len())]) }
+        let at = t.pick(text.len() + 1)
+        while !text.is_char_boundary(at) { at -= 1 }
+        if block_at(text, at) is .Some(span) { span.start < span.end && span.end <= text.len() && !text[span.start..span.end].trim_view().is_empty() } else { true }
+    }
+}

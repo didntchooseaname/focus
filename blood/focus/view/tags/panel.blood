@@ -1,0 +1,288 @@
+namespace focus.view.tags
+
+pub struct Panel {
+    priv filter: ui.TextField = ui.TextField {}
+    priv order: Order = .Name
+    priv tags: Vec<Tag> = []
+    priv unfolded: Set<str> = Set.new()
+    priv rows: Vec<u64> = []
+    priv list: focus.view.list.List = focus.view.list.List.new()
+    priv height: f32 = 0.0
+    priv density: focus.kit.Density = .Comfortable
+    priv state: State = .Stale
+    priv naming: Option<Naming> = .None
+    priv asked: Option<Renaming> = .None
+    priv next: Option<str> = .None
+    priv menu: Option<focus.kit.Menu> = .None
+}
+
+@derive(Copy, Eq)
+priv enum State { Fresh, Stale }
+
+priv struct Naming {
+    priv tag: str
+    priv field: ui.TextField
+    priv touched: Touched = Touched {}
+}
+
+@derive(Eq, Show)
+priv struct Renaming {
+    priv from: str
+    priv to: str
+}
+
+pub enum Msg {
+    Press(u64)
+    Fold(u64)
+    Input(ui.InputEvent)
+    Slide(focus.kit.Pull)
+    Filter(ui.FieldChange)
+    EndFilter
+    Down
+    Sort
+    Name(ui.FieldChange)
+    EndName(Answer)
+    Through(i64)
+    Notes(ui.InputEvent)
+    SlideNotes(focus.kit.Pull)
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    CloseMenu
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Yes, No }
+
+@derive(Eq, Show)
+pub enum Wish {
+    Search(str)
+    Preview { from: str, to: str }
+    Act(focus.desk.Act)
+    Copy(str)
+    Say(Notice)
+    Attend(Spot)
+}
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub tone: focus.kit.Tone
+    pub words: str
+    pub undo: Option<focus.desk.Act> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Spot { Filter, Rows, Name(u64) }
+
+pub fn Spot.id(spot: Spot, panel: ui.Id) -> ui.Id {
+    let rows = panel.child("tags").child("rows")
+    match spot {
+        .Filter => panel.child("head").child("filter").child("box").child("field")
+        .Rows => rows
+        .Name(row) => rows.index(row).child("field")
+    }
+}
+
+priv const HEAD: f32 = 44.0
+priv const HINT: f32 = 70.0
+
+pub fn Panel.new() -> Panel { Panel {} }
+
+pub fn Panel.unfolded(p: Panel) -> Vec<str> { p.unfolded.items() }
+
+pub fn Panel.unfold(mut p: Panel, tags: [str]) { for tag in tags { if p.unfolded.insert(key_of(tag)) { p.state = .Stale } } }
+
+pub fn Panel.is_stale(p: Panel) -> bool { p.state == .Stale }
+
+pub fn Panel.vault_changed(mut p: Panel) { p.state = .Stale }
+
+pub fn Panel.resize(mut p: Panel, height: f32, density: focus.kit.Density) {
+    p.height = height
+    p.density = density
+    lay(mut p)
+}
+
+priv fn lay(mut p: Panel) {
+    let row = p.list.cursor()
+    let notes = touched_room(p)
+    p.list.resize(p.height - HEAD - (if p.naming is .Some(_) { HINT + notes } else { 0.0 }), p.density.row())
+    if std.mem.take(mut p.naming) is .Some(naming) {
+        naming.touched.list.resize(notes, NOTE)
+        p.naming = .Some(naming)
+    }
+    if p.naming is .Some(_) && row is .Some(at) { p.list.put(at) }
+}
+
+pub fn Panel.list_tags(mut p: Panel, s: focus.core.Snapshot) { fill(mut p, s.tags()) }
+
+priv fn fill(mut p: Panel, found: Vec<focus.core.TagCount>) {
+    let next = std.mem.take(mut p.next) ?? ""
+    let on: Option<str> = if (found.any { tag => key_of(tag.tag) == key_of(next) }) { .Some(next) } else { tag_here(p) }
+    let tags = tree_of(found, p.order)
+    show_rows(mut p, tags, on)
+    p.tags = move tags
+    p.state = .Fresh
+}
+
+priv fn show_rows(mut p: Panel, tags: Vec<Tag>, on: Option<str>) {
+    p.rows = shown_in(tags, p.unfolded, p.filter.value)
+    let key = if on is .Some(tag) { key_of(tag) } else { "" }
+    let cursor = p.rows.find_index { at => tags[at].key == key }
+    p.list.fill(p.rows.len(), cursor)
+    if cursor is .Some(row) && p.filter.value != "" { p.list.put(row) }
+}
+
+priv fn tag_here(p: Panel) -> Option<str> {
+    let row = p.list.cursor()?
+    if row < p.rows.len() && p.rows[row] < p.tags.len() { .Some(p.tags[p.rows[row]].name.clone()) } else { .None }
+}
+
+priv fn place(p: Panel, at: Option<u64>) -> Option<u64> {
+    let row = at?
+    if row < p.rows.len() { .Some(p.rows[row]) } else { .None }
+}
+
+pub fn Panel.update(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    let wishes = answer(mut p, move msg, m)
+    lay(mut p)
+    wishes
+}
+
+priv fn answer(mut p: Panel, move msg: Msg, m: focus.i18n.Messages) -> Vec<Wish> {
+    if p.naming is .Some(_) && !(msg is .Name(_) | .EndName(_) | .Slide(_) | .Through(_) | .Notes(_) | .SlideNotes(_) || (msg is .Input(event) && event.kind is .Wheel { .. } | .Focus)) { p.naming = .None }
+    match move msg {
+        .Press(row) => {
+            p.list.put(row)
+            return search_here(p)
+        }
+        .Fold(row) => {
+            p.list.put(row)
+            fold(mut p, .Turn)
+            return [.Attend(.Rows)]
+        }
+        .Input(event) => return take_input(mut p, event)
+        .Slide(pull) => p.list.slide(pull)
+        .Filter(change) => {
+            let before = p.filter.value.clone()
+            let _ = p.filter.apply_change(change)
+            if p.filter.value != before { show_again(mut p) }
+        }
+        .EndFilter => {
+            p.filter.set("")
+            show_again(mut p)
+            return [.Attend(.Rows)]
+        }
+        .Down => {
+            p.list.put(p.list.cursor() ?? 0)
+            return [.Attend(.Rows)]
+        }
+        .Sort => {
+            p.order = if p.order == .Name { .Notes } else { .Name }
+            p.state = .Stale
+        }
+        .Name(change) => if std.mem.take(mut p.naming) is .Some(naming) {
+            let _ = naming.field.apply_change(change)
+            p.naming = .Some(naming)
+        }
+        .EndName(answer) => return end_naming(mut p, answer)
+        .Through(by) => step_through(mut p, by)
+        .Notes(event) => {
+            go_through(mut p, event)
+            if !(event.kind is .Wheel { .. }) && p.list.cursor() is .Some(row) { return [.Attend(.Name(row))] }
+        }
+        .SlideNotes(pull) => slide_through(mut p, pull)
+        .Steer(to) => if p.menu is .Some(menu) {
+            let moved = menu
+            moved.move_by(menu_items(m), to)
+            p.menu = .Some(moved)
+        }
+        .Pick(line) => return pick(mut p, line)
+        .CloseMenu => {
+            p.menu = .None
+            return [.Attend(.Rows)]
+        }
+    }
+    []
+}
+
+priv fn pick(mut p: Panel, line: u64) -> Vec<Wish> {
+    p.menu = .None
+    if line == 0 { return search_here(p) }
+    if line == 1 { return start_naming(mut p) }
+    if line == 2 && tag_here(p) is .Some(tag) { return [.Copy("#$tag"), .Attend(.Rows)] }
+    [.Attend(.Rows)]
+}
+
+priv fn show_again(mut p: Panel) {
+    let tags = std.mem.take(mut p.tags)
+    let on: Option<str> = if p.list.cursor() is .Some(row) && row < p.rows.len() { .Some(tags[p.rows[row]].name.clone()) } else { .None }
+    show_rows(mut p, tags, on)
+    p.tags = move tags
+}
+
+priv fn search_here(p: Panel) -> Vec<Wish> { if tag_here(p) is .Some(tag) { [.Search(tag.clone())] } else { [] } }
+
+@derive(Copy, Eq)
+priv enum Way { Open, Shut, Turn }
+
+priv fn fold(mut p: Panel, way: Way) {
+    let .Some(at) = place(p, p.list.cursor()) else { return }
+    let key = p.tags[at].key.clone()
+    if p.tags[at].under == 0 { return }
+    let is_open = p.unfolded.contains(key)
+    if way == .Open || (way == .Turn && !is_open) { let _ = p.unfolded.insert(key) } else { let _ = p.unfolded.remove(key) }
+    show_again(mut p)
+}
+
+priv fn is_open_menu_key(event: ui.InputEvent) -> bool { event.kind is .Key { key: .F { n: 10 }, .. } && event.mods == ui.Mods { shift: true } }
+
+priv fn is_ours(event: ui.InputEvent) -> bool {
+    if focus.view.list.List.wants(event) || is_open_menu_key(event) { return true }
+    match event.kind {
+        .Text { .. } => true
+        .Key { key: .Left | .Right | .Enter | .Space | .F { n: 2 }, .. } => event.mods == ui.Mods {}
+        .Key { key: .Char { ch: 'f' | 'c' }, .. } => event.mods == ui.Mods { cmd: true }
+        _ => false
+    }
+}
+
+priv fn take_input(mut p: Panel, event: ui.InputEvent) -> Vec<Wish> {
+    if is_open_menu_key(event) {
+        if p.list.cursor() is .Some(_) { p.menu = .Some(focus.kit.Menu { from: p.list.place(event.rect) }) }
+        return []
+    }
+    match event.kind {
+        .Text { text } => {
+            if text.trim().is_empty() { return [] }
+            p.filter.set("${p.filter.value}$text")
+            p.filter.select(p.filter.value.len(), p.filter.value.len())
+            show_again(mut p)
+            return [.Attend(.Filter)]
+        }
+        .Key { key: .Char { ch: 'f' }, .. } => return [.Attend(.Filter)]
+        .Key { key: .Char { ch: 'c' }, .. } => return if tag_here(p) is .Some(tag) { [.Copy("#$tag")] } else { [] }
+        .Key { key: .Enter, .. } => return search_here(p)
+        .Key { key: .Space, .. } => fold(mut p, .Turn)
+        .Key { key: .F { .. }, .. } => return start_naming(mut p)
+        .Key { key: .Right, .. } => go_in(mut p)
+        .Key { key: .Left, .. } => go_out(mut p)
+        .Down { button: .Right, .. } => {
+            p.list.take(event)
+            if p.list.cursor() is .Some(_) { p.menu = .Some(focus.kit.Menu { from: focus.kit.point_of(event) }) }
+        }
+        _ => p.list.take(event)
+    }
+    []
+}
+
+priv fn go_in(mut p: Panel) {
+    let .Some(row) = p.list.cursor() else { return }
+    let .Some(at) = place(p, .Some(row)) else { return }
+    if p.tags[at].under == 0 { return }
+    if place(p, .Some(row + 1)) is .Some(next) && p.tags[next].above == .Some(at) { p.list.put(row + 1) } else { fold(mut p, .Open) }
+}
+
+priv fn go_out(mut p: Panel) {
+    let .Some(at) = place(p, p.list.cursor()) else { return }
+    if p.filter.value == "" && p.tags[at].under > 0 && p.unfolded.contains(p.tags[at].key) { return fold(mut p, .Shut) }
+    if p.tags[at].above is .Some(up) && (p.rows.find_index { one => one == up }) is .Some(row) { p.list.put(row) }
+}

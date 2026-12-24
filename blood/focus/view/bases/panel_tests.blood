@@ -1,0 +1,686 @@
+namespace focus.view.bases
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv opened: Vec<str> = []
+    priv acts: Vec<focus.desk.Act> = []
+    priv rewritten: Vec<str> = []
+    priv said: Vec<str> = []
+    priv copied: Vec<str> = []
+    priv question: Option<focus.tabling.Question> = .None
+    priv attend: Option<Spot> = .None
+    priv heard: Vec<Msg> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct Silence {}
+
+priv const WORK: str = "# what is on my desk\nfilters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: All\n    order:\n      - file.name\n      - status\n      - cost\n      - paid\n  - type: table\n    name: By status\n    groupBy:\n      property: status\n    order: [file.name, cost]\n    summaries:\n      cost: Sum\n  - type: cards\n    name: Cards\n    order: [file.name, status]\n"
+
+priv const FILES: [(str, str); 6] = [
+    ("Work.base", WORK), ("One.md", "---\nstatus: done\ncost: 12\npaid: true\n---\nBody of one\n"), ("Two.md", "---\nstatus: open\ncost: 3.5\n---\n")
+    ("Three.md", "---\nstatus: open\ncost: 40\npaid: false\nsee: \"[[One]]\"\n---\n"), ("Four.md", "no properties\n"), ("lost.txt", "")
+]
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn made_in(temp: std.test.TempDir) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { focus.core.VaultError, std.sys.IoError } {
+    let root = temp.join("vault")?
+    std.sys.Fs.make_dir_all(root)?
+    for (name, text) in FILES { std.sys.Fs.write("$root/$name", std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn read(vault: focus.core.Vault, name: str) -> str needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } { std.sys.Fs.read_text("${vault.root()}/$name")? }
+
+priv fn desk(code: str, mut vault: focus.core.Vault, view_: str) -> Desk
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { Silence, std.os.Errno, std.sys.IoError, focus.i18n.UnknownLanguage }
+{
+    let m = focus.i18n.Messages.load(.None)?.messages
+    m.set_language(code)?
+    let d = Desk { p: Panel.new(7, .File("Work.base"), .Some(view_.clone())), m }
+    d.p.resize(ui.Size { w: 900.0, h: 400.0 }, .Comfortable, d.m)
+    settle(mut d, mut vault)?
+    d
+}
+
+priv fn settle(mut d: Desk, mut vault: focus.core.Vault) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { Silence, std.os.Errno } {
+    for act in move std.mem.take(mut d.acts) {
+        let done: Result<focus.core.Saved, focus.core.VaultError> = match act {
+            .SetProperty(change) => try vault.set_property(change)
+            .WriteBase { path, change } => try vault.write_base(path, change)
+            _ => fail Silence {}
+        }
+        d.grant(d.p.acted(act, match move done { .Ok(saved) => .Ok(.Saved(saved)), .Err(why) => .Err(why) }, d.m))
+    }
+    if d.p.is_stale() { d.grant(d.p.ask()) }
+    let .Some(question) = std.mem.take(mut d.question) else { return }
+    let t = focus.tabling.Tabling.new()?
+    defer t.release()
+    scope {
+        let task = fork { t.serve() }
+        defer {
+            t.close()
+            task.join_ok()
+        }
+        t.open(focus.index.Index.open(vault.reader(), .None), vault.root())
+        d.p.wait_for(t.ask(question))
+        for _ in 0..2000 {
+            for told in move t.news() { if move told is .Table(answer) { d.p.take(answer, d.m) } }
+            if d.p.awaited is .None { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    if d.p.awaited is .Some(_) { fail Silence {} }
+}
+
+priv fn Desk.grant(mut d: Desk, move wishes: Vec<Wish>) {
+    for wish in move wishes {
+        match move wish {
+            .Make(question) => d.question = .Some(question)
+            .Open(opening) => d.opened.push("${opening.note.raw} ${opening.place}")
+            .OpenFile { path, place } => d.opened.push("$path $place")
+            .Browse(address) => d.opened.push(address)
+            .Act(act) => d.acts.push(act)
+            .Rewrite { text, .. } => d.rewritten.push(text)
+            .ShowCode => d.said.push("code")
+            .Copy(text) => d.copied.push(text)
+            .Say(words) => d.said.push(words)
+            .Attend(spot) => d.attend = .Some(spot)
+        }
+    }
+}
+
+priv fn Desk.hear(mut d: Desk, move msg: Msg) { d.grant(d.p.update(move msg, d.m)) }
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 74.0, w: 900.0, h: 300.0 }, mods, time_ns: 0 }
+}
+
+priv fn Desk.press(mut d: Desk, keys: [ui.KeyIn]) { for key in keys { d.hear(.Input(pressed(key, PLAIN), .Ltr)) } }
+
+priv fn Desk.press_with(mut d: Desk, mods: ui.Mods, key: ui.KeyIn) { d.hear(.Input(pressed(key, mods), .Ltr)) }
+
+priv fn Desk.type_in(mut d: Desk, text: str) { d.hear(.Input(ui.InputEvent { kind: .Text { text: text.clone() }, ..pressed(.Enter, PLAIN) }, .Ltr)) }
+
+priv fn in_place(field: ui.TextField, text: str) -> ui.FieldChange { ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: field.value.len() }, text: text.clone() } }
+
+priv fn Desk.write(mut d: Desk, text: str) { if d.p.edit is .Some(edit) { d.hear(.Write(in_place(edit.field, text))) } }
+
+priv fn Desk.look_for(mut d: Desk, text: str) { d.hear(.Filter(in_place(d.p.filter, text))) }
+
+priv fn seen(d: Desk) -> Vec<str> {
+    let .Some(table) = d.p.table else { return [d.p.trouble.clone()] }
+    [match d.p.lines[at] {
+        .Group(group) => mark("${shown(d.m, table.groups[group].key, table.now)}: ${table.groups[group].rows.len()}", d.p.list.cursor() == .Some(at))
+        .Row(row) => std.text.join([mark(cell_text(d.m, table.columns[i], table.rows[row].cells[i], table.now), d.p.list.cursor() == .Some(at) && d.p.column == i) for i in 0..table.columns.len()], " | ")
+        .Cards { group, from, to } => std.text.join([mark(focus.core.stem(table.rows[table.groups[group].rows[i]].file.path).to_owned(), d.p.list.cursor() == .Some(at) && d.p.column == i - from) for i in from..to], " + ")
+    } for at in 0..d.p.lines.len()]
+}
+
+priv fn mark(words: str, is_here: bool) -> str { if is_here { "[$words]" } else { words.clone() } }
+
+priv fn names(d: Desk) -> str { if d.p.table is .Some(table) { std.text.join([focus.core.stem(row.file.path).to_owned() for row in table.rows], " ") } else { "" } }
+
+test "the keyboard goes from cell to cell, and a name opens its note here or in a new tab" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        d.press([.Down, .Down, .Down])
+        assert std.text.join(seen(d), "\n") == "Four |  |  | \nOne | done | 12 | yes\n[Three] | open | 40 | no\nTwo | open | 3.5 | "
+        d.press([.Enter])
+        d.press_with(CTRL, .Enter)
+        d.press([.Right, .Right, .Up])
+        assert seen(d)[1] == "One | done | [12] | yes"
+        d.press_with(CTRL, .Char { ch: 'c' })
+        assert d.copied == ["12"] && d.opened.len() == 2
+        assert d.opened[0].ends_with("Place.Here") && d.opened[1].ends_with("Place.NewTab")
+        d.press_with(CTRL, .End)
+        d.press([.End, .Right])
+        assert seen(d)[3] == "Two | open | 3.5 | []"
+    }
+}
+
+test "a value that is written goes in the note, and the undo has the note as it was" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let before = read(vault, "One.md")?
+        d.hear(.Press { line: 1, column: 2 })
+        assert d.p.edit is .None && d.attend == .Some(.Rows)
+        d.hear(.Press { line: 1, column: 2 })
+        assert d.attend == .Some(.Cell { line: 1, column: 2, stays: false }) && if d.p.edit is .Some(edit) { edit.field.value == "12" } else { false }
+        d.write("12x")
+        assert if d.p.edit is .Some(edit) { edit.field.value == "12" } else { false }
+        d.write("15")
+        d.hear(.Keep(.Below))
+        assert seen(d)[1] == "One | done | 15 | yes" && seen(d)[2] == "Three | open | [40] | no" && d.p.edit is .None
+        settle(mut d, mut vault)?
+        assert read(vault, "One.md")? == before.replace("cost: 12", "cost: 15") && seen(d)[1] == "One | done | 15 | yes"
+        d.press_with(CTRL, .Char { ch: 'z' })
+        settle(mut d, mut vault)?
+        assert read(vault, "One.md")? == before && seen(d)[1] == "One | done | 12 | yes"
+        d.press_with(ui.Mods { cmd: true, shift: true }, .Char { ch: 'Z' })
+        settle(mut d, mut vault)?
+        assert read(vault, "One.md")?.contains("cost: 15") && d.said.is_empty()
+    }
+}
+
+test "Space checks a box, Delete empties a cell, and what is typed begins to write" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        d.hear(.Press { line: 2, column: 3 })
+        d.press([.Space])
+        settle(mut d, mut vault)?
+        assert read(vault, "Three.md")?.contains("paid: true") && seen(d)[2] == "Three | open | 40 | [yes]"
+        d.press([.Left, .Left])
+        d.type_in("w")
+        assert if d.p.edit is .Some(edit) { edit.field.value == "w" } else { false }
+        d.write("waits, still")
+        d.hear(.Keep(.Beside))
+        assert seen(d)[2] == "Three | waits, still | [40] | yes"
+        d.press([.Delete])
+        settle(mut d, mut vault)?
+        let text = read(vault, "Three.md")?
+        assert text.contains("cost:\n") && seen(d)[2] == "Three | waits, still | [] | yes"
+        d.press([.Home, .Delete])
+        assert d.acts.is_empty() && d.said.len() == 1
+    }
+}
+
+test "a note that changed since it was read is left alone, and the reader is told" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let theirs = "---\nstatus: gone\ncost: 12\npaid: true\n---\n"
+        std.sys.Fs.write("${vault.root()}/One.md", std.bytes.of_str(theirs))?
+        d.hear(.Press { line: 1, column: 1 })
+        d.hear(.Press { line: 1, column: 1 })
+        d.write("mine")
+        d.hear(.Keep(.Below))
+        settle(mut d, mut vault)?
+        assert read(vault, "One.md")? == theirs && d.said.len() == 1 && d.p.done.is_empty()
+    }
+}
+
+test "a press on a head sorts, and the base gets the lines of the order alone" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        d.hear(.Press { line: 1, column: 0 })
+        d.hear(.Head(2))
+        settle(mut d, mut vault)?
+        assert names(d) == "Four Two One Three" && row_here(d.p) == .Some(2)
+        let text = read(vault, "Work.base")?
+        assert text.starts_with("# what is on my desk\n") && text.contains("sort:") && text.len() > WORK.len()
+        assert text.contains("      property: status\n    order: [file.name, cost]\n")
+        d.hear(.Head(2))
+        settle(mut d, mut vault)?
+        assert names(d).starts_with("Three One Two")
+        d.hear(.Head(2))
+        settle(mut d, mut vault)?
+        assert names(d) == "Four One Three Two"
+        for _ in 0..3 {
+            d.press_with(CTRL, .Char { ch: 'z' })
+            settle(mut d, mut vault)?
+        }
+        assert read(vault, "Work.base")? == WORK && d.said.is_empty()
+    }
+}
+
+test "an edge that is dragged writes the width once, and the heads have keys of their own" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let before = d.p.across.widths[1]
+        d.hear(.Edge { column: 1, hold: .Take(100.0) })
+        for x in 101..141 { d.hear(.Edge { column: 1, hold: .Pull(x.to_f32()) }) }
+        assert d.p.across.widths[1] == before + 40.0 && d.acts.is_empty()
+        d.hear(.Edge { column: 1, hold: .Let })
+        assert d.acts.len() == 1
+        settle(mut d, mut vault)?
+        assert d.p.across.widths[1] == before + 40.0 && read(vault, "Work.base")?.contains("columnSize:")
+        d.press_with(CTRL, .Home)
+        d.press([.Home, .Right, .Up])
+        assert d.p.stage == .Head
+        d.press_with(ui.Mods { opt: true }, .Right)
+        settle(mut d, mut vault)?
+        assert d.p.across.widths[1] == before + 40.0 + NUDGE
+        d.press([.Enter])
+        settle(mut d, mut vault)?
+        assert order_of(d.p, 1) == .Some(.Ascending)
+        d.press([.Down])
+        assert d.p.stage == .Rows
+        d.hear(.Edge { column: 1, hold: .Fit })
+        settle(mut d, mut vault)?
+        assert d.p.across.widths[1] == d.p.needs[1].width && !read(vault, "Work.base")?.contains("columnSize:")
+    }
+}
+
+test "the edge that is dragged stays under the pointer, and the columns after it take what is left" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let (name, room) = (d.p.across.widths[0], d.p.across.room)
+        assert d.p.across.total() == room
+        d.hear(.Edge { column: 0, hold: .Take(name) })
+        d.hear(.Edge { column: 0, hold: .Pull(name - 60.0) })
+        assert d.p.across.widths[0] == name - 60.0 && d.p.across.total() == room
+        d.hear(.Edge { column: 0, hold: .Let })
+        settle(mut d, mut vault)?
+        let status = d.p.across.widths[1]
+        assert d.p.across.widths[0] == name - 60.0 && d.p.across.total() == room
+        d.hear(.Edge { column: 1, hold: .Take(0.0) })
+        d.hear(.Edge { column: 1, hold: .Pull(-50.0) })
+        d.hear(.Edge { column: 1, hold: .Let })
+        settle(mut d, mut vault)?
+        assert d.p.across.widths[0] == name - 60.0 && d.p.across.widths[1] == status - 50.0
+        d.hear(.Edge { column: 1, hold: .Fit })
+        settle(mut d, mut vault)?
+        assert d.p.across.widths[0] == name - 60.0 && d.p.across.widths[1] == d.p.needs[1].width
+        d.p.resize(ui.Size { w: 700.0, h: 400.0 }, .Comfortable, d.m)
+        assert d.p.across.total() == d.p.across.room
+    }
+}
+
+test "the menus choose the columns, move one and group the rows" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let from = ui.Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }
+        d.hear(.Columns(from))
+        let lines = lines_of(d.p, d.m, .Columns)
+        let see = lines.find_index { it => it.1 is .Turn(id) && id == "note.see" } ?? fail Silence {}
+        d.hear(.Pick(see))
+        assert d.p.menu is .Some(_)
+        settle(mut d, mut vault)?
+        assert d.p.labels == ["Name", "status", "cost", "paid", "see"] && seen(d)[2].ends_with("| One")
+        d.hear(.Follow { line: 2, column: 4, piece: 0 })
+        assert d.opened.len() == 1
+        d.hear(.HeadMenu { column: 4, from })
+        let first = (lines_of(d.p, d.m, .Column(4))).find_index { it => it.1 is .Move { to: .Some(3), .. } } ?? fail Silence {}
+        d.hear(.Pick(first))
+        settle(mut d, mut vault)?
+        assert d.p.labels == ["Name", "status", "cost", "see", "paid"]
+        d.hear(.HeadMenu { column: 1, from })
+        let group = (lines_of(d.p, d.m, .Column(1))).find_index { it => it.1 is .Group(_) } ?? fail Silence {}
+        d.hear(.Pick(group))
+        settle(mut d, mut vault)?
+        assert d.p.lines.len() == 7 && read(vault, "Work.base")?.contains("groupBy:")
+    }
+}
+
+test "groups fold, with their sums in their titles" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "By status")?
+        d.press_with(CTRL, .Home)
+        let all = seen(d)
+        assert all.len() == 7
+        let at = all.find_index { it => it.contains("open: 2") } ?? fail Silence {}
+        d.hear(.Fold(at))
+        assert seen(d).len() == 5 && seen(d)[at] == "[open: 2]"
+        d.press([.Right])
+        assert seen(d).len() == 7
+        d.press([.Down, .Right])
+        assert d.p.column == 1 && seen(d)[at + 1] == "Three | [40]"
+        let table = d.p.table.clone() ?? fail Silence {}
+        let sums = [summed(d.m, table.summaries[0], group.summaries[0], table.now) for group in table.groups]
+        assert sums.contains(("Sum", "43.5")) && sums.contains(("Sum", "12"))
+    }
+}
+
+test "a filter keeps the rows that have its words, and Escape shows them all again" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        d.look_for("open")
+        settle(mut d, mut vault)?
+        assert names(d) == "Three Two"
+        d.look_for("open 40")
+        settle(mut d, mut vault)?
+        assert names(d) == "Three"
+        d.hear(.Down)
+        d.press([.Escape])
+        settle(mut d, mut vault)?
+        assert names(d) == "Four One Three Two" && seen(d)[2] == "[Three] | open | 40 | no" && read(vault, "Work.base")? == WORK
+    }
+}
+
+test "cards stand beside one another, and the arrows go through them" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "Cards")?
+        d.press_with(CTRL, .Home)
+        assert seen(d) == ["[Four] + One + Three", "Two"]
+        d.press([.Right, .Right, .Right])
+        assert seen(d)[0] == "Four + One + [Three]"
+        d.press([.Down])
+        assert seen(d)[1] == "[Two]"
+        d.hear(.Press { line: 0, column: 1 })
+        assert d.opened.len() == 1
+        d.p.resize(ui.Size { w: 300.0, h: 400.0 }, .Comfortable, d.m)
+        assert seen(d) == ["Four", "[One]", "Three", "Two"]
+    }
+}
+
+test "why there is no table is said in its place, and a view of another name is not made up" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "Nowhere")?
+        assert d.p.trouble.contains("Nowhere") && d.p.table is .None
+        d.hear(.View(0))
+        settle(mut d, mut vault)?
+        assert d.p.trouble == "" && names(d) == "Four One Three Two"
+        std.sys.Fs.write("${vault.root()}/Work.base", std.bytes.of_str("views:\n  - type: table\n    filters: 'status.nothing()'\n"))?
+        d.p.vault_changed()
+        settle(mut d, mut vault)?
+        assert d.p.trouble.contains("nothing") && d.p.table is .None
+    }
+}
+
+test "a block of a note is written by the note, and only when a view changed" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let text = "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    order: [file.name, cost]\n"
+        d.p = Panel.new(8, .Block { note: "Four.md", text: text.clone() }, .None)
+        d.p.resize(ui.Size { w: 600.0, h: 300.0 }, .Comfortable, d.m)
+        settle(mut d, mut vault)?
+        assert d.rewritten.is_empty() && d.p.wanted_height(d.m) > BAR + HEAD
+        d.hear(.Head(1))
+        assert d.rewritten.len() == 1 && d.rewritten[0].starts_with(text) && d.acts.is_empty()
+        d.grant(d.p.rewritten(.None))
+        d.p.block_changed(d.rewritten[0])
+        settle(mut d, mut vault)?
+        assert names(d).starts_with("Four Two One")
+    }
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    let t = d.mode.tokens()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, dir: if d.m.direction() == .Rtl { .Rtl } else { .Ltr }, style: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.zero() }) }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(d.p.size.w), h: .Fixed(d.p.size.h) }) { mut v => panel(mut v, t, d.m, "table", d.p) }
+        over(mut v, t, d.m, d.p)
+    }
+}
+
+priv fn place() -> ui.Id { ui.key("root").child("page").child("table") }
+
+priv struct Window { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv fn staged(d: Desk) -> Window {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    w.prefer(.Instant)
+    let stage = Window { w, shell: ui.Window.headless(if d.mode == .Light { .Light } else { .Dark }) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Window.is_unseen(g: Window, node: u32) -> bool { if g.w.slab.shown.style[node.to_u64()].color is .Some(ink) { ink.a == 0.0 } else { false } }
+
+priv fn Window.draw(mut g: Window, d: Desk) {
+    g.w.invalidate()
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Window.text_of(g: Window, node: u64) -> str {
+    let d = g.w.slab.v.decl
+    std.text.from_utf8_lossy(d.bytes[d.text_at[node].to_u64()..(d.text_at[node] + d.text_len[node]).to_u64()])
+}
+
+priv fn Window.send(mut g: Window, mut d: Desk, input: ui.Input) {
+    g.give(mut d, input)
+    for msg in move std.mem.take(mut d.heard) { d.hear(msg) }
+    g.draw(d)
+    if std.mem.take(mut d.attend) is .Some(spot) { g.give(mut d, .Focus { id: spot.id(place()) }) }
+}
+
+priv fn Window.give(mut g: Window, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        d.heard.push(msg)
+        cmds
+    }
+    g.draw(d)
+}
+
+test "in a window the pointer drags an edge, sorts by a head and writes in a cell" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let stage = staged(d)
+        let edge = d.p.across.widths[0] - EDGE * 0.5
+        let width = d.p.across.widths[0]
+        let y = BAR + HEAD * 0.5
+        for event in [ui.Input.Move { x: edge, y }, .Down { x: edge, y }, .Move { x: edge + 30.0, y }, .Up { x: edge + 30.0, y }] { stage.send(mut d, event) }
+        assert d.p.across.widths[0] == width + 30.0 && d.acts.len() == 1
+        settle(mut d, mut vault)?
+        for event in [ui.Input.Move { x: 40.0, y }, .Down { x: 40.0, y }, .Up { x: 40.0, y }] { stage.send(mut d, event) }
+        assert order_of(d.p, 0) == .Some(.Ascending)
+        settle(mut d, mut vault)?
+        stage.draw(d)
+        let (x, below) = (d.p.across.widths[0] + 20.0, BAR + HEAD + 1.0 + d.p.density.row() * 1.5)
+        for _ in 0..2 { for event in [ui.Input.Move { x, y: below }, .Down { x, y: below }, .Up { x, y: below }] { stage.send(mut d, event) } }
+        assert stage.w.eph.focus == Spot.Cell { line: 1, column: 1, stays: false }.id(place())
+        stage.send(mut d, .Commit { text: "new" })
+        stage.send(mut d, .Key { key: .Tab })
+        assert seen(d)[1] == "One | new | [12] | yes" && stage.w.eph.focus == Spot.Rows.id(place())
+        stage.send(mut d, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+        assert d.p.column == 2
+    }
+}
+
+test "a number of a cell has the decimal mark of the language, and nothing between its thousands" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for (code, half) in [("en", "1234.5"), ("fr", "1234,5")] {
+            let d = desk(code, mut vault, "All")?
+            let .Some(table) = d.p.table else { return assert false }
+            let column = [one.clone() for one in table.columns if one.property is .Note(_)][0].clone()
+            assert cell_text(d.m, column, .Ok(.Number(1234.5)), table.now) == half
+            assert cell_text(d.m, column, .Ok(.Number(2026.0)), table.now) == "2026"
+        }
+    }
+}
+
+test "a name of a column starts where its cells do, or ends there for numbers" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "ar"] {
+            let d = desk(code, mut vault, "All")?
+            let stage = staged(d)
+            for (column, is_number) in [(1u64, false), (2, true)] {
+                let head = stage.w.rect_of(place().child("heads").child("rest").child("cells").index(column).child("press").child("label")) ?? fail Silence {}
+                let words = stage.w.rect_of(Spot.Rows.id(place()).index(1).child("rest").child("cells").index(column).child("words")) ?? fail Silence {}
+                let from_left = (code == "en") != is_number
+                let off = if from_left { head.x - words.x } else { head.x + head.w - words.x - words.w }
+                assert if off.abs() < 0.6 { "" } else { "$code $column: ${head.x} ${head.w}, ${words.x} ${words.w}" } == ""
+            }
+        }
+    }
+}
+
+test "a sum shows whole under a narrow column, in every language" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            let d = desk(code, mut vault, "All")?
+            d.p = Panel.new(8, .Block { note: "Four.md", text: "filters: 'status'\nviews:\n  - type: table\n    order: [file.name, cost]\n    summaries: {cost: Average, file.name: Unique}\n" }, .None)
+            d.p.resize(ui.Size { w: 420.0, h: 300.0 }, .Comfortable, d.m)
+            settle(mut d, mut vault)?
+            let stage = staged(d)
+            let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+            assert ["$code '${stage.text_of(finding.node.to_u64())}' ${finding.detail}" for finding in found if !stage.is_unseen(finding.node)] == []
+            let foot = place().child("foot")
+            let sum = stage.w.rect_of(foot.child("rest").child("cells").index(1).child("sum").child("words")) ?? fail Silence {}
+            assert if sum.y > 258.0 && sum.y + sum.h <= 300.0 { "" } else { "$code: ${sum.y} ${sum.h}" } == ""
+        }
+    }
+}
+
+test "the words of a link stand on the line of those beside them" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let stage = staged(d)
+        let cells = Spot.Rows.id(place()).index(1)
+        let link = stage.w.rect_of(cells.child("rest").child("cells").index(0).index(0).child("words")) ?? fail Silence {}
+        let words = stage.w.rect_of(cells.child("rest").child("cells").index(1).child("words")) ?? fail Silence {}
+        let off = link.y + link.h * 0.5 - words.y - words.h * 0.5
+        assert if off.abs() < 0.1 { "" } else { "$off" } == ""
+    }
+}
+
+test "the keyboard can be given to each spot, and what is typed there arrives" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        d.p = Panel.new(8, .Block { note: "Four.md", text: "filters: 'status'\nviews:\n  - type: table\n    order: [status, cost, file.name, file.path, file.mtime]\n" }, .None)
+        d.p.resize(ui.Size { w: 420.0, h: 300.0 }, .Comfortable, d.m)
+        settle(mut d, mut vault)?
+        assert d.p.across.pinned() == 1
+        let stage = staged(d)
+        stage.send(mut d, .Focus { id: Spot.Filter.id(place()) })
+        stage.send(mut d, .Commit { text: "o" })
+        assert d.p.filter.value == "o" && stage.w.eph.focus == Spot.Filter.id(place())
+        stage.send(mut d, .Focus { id: Spot.Rows.id(place()) })
+        stage.send(mut d, .Key { key: .Down })
+        assert d.p.list.cursor() == .Some(1) && d.p.filter.value == "o"
+        for (column, words) in [(0u64, "later"), (1, "7")] {
+            d.hear(.Press { line: 1, column })
+            if d.p.edit is .None { d.hear(.Press { line: 1, column }) }
+            let .Some(spot) = std.mem.take(mut d.attend) else { fail Silence {} }
+            assert spot == .Cell { line: 1, column, stays: column == 0 }
+            stage.draw(d)
+            stage.send(mut d, .Focus { id: spot.id(place()) })
+            stage.send(mut d, .Commit { text: words.clone() })
+            assert if d.p.edit is .Some(edit) { edit.field.value.contains(words) } else { false }
+            stage.send(mut d, .Key { key: .Escape })
+            assert d.p.edit is .None && stage.w.eph.focus == Spot.Rows.id(place())
+        }
+    }
+}
+
+test "of thousands of rows only those in sight are drawn" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        let d = desk("en", mut vault, "All")?
+        let table = std.mem.take(mut d.p.table) ?? fail Silence {}
+        let one = table.rows[1].clone()
+        while table.rows.len() < 5000 { table.rows.push(one.clone()) }
+        table.groups[0].rows = [at for at in 0..table.rows.len()]
+        d.p.table = .Some(table)
+        lay(mut d.p, d.m)
+        let stage = staged(d)
+        assert d.p.lines.len() == 5000 && stage.w.slab.v.decl.kind.len() < 700
+    }
+}
+
+priv const WRITTEN: str = "wide words in a cell that is narrow"
+
+test "it is laid out in every language, in a narrow panel too, and can be read in both themes" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("bases")?
+        defer temp.close_quiet()
+        let vault = made_in(temp)?
+        defer vault.release()
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            for (view_, width) in [("All", 320.0f32), ("By status", 900.0), ("Cards", 700.0), ("Nowhere", 320.0)] {
+                let d = desk(code, mut vault, view_)?
+                d.p.resize(ui.Size { w: width, h: 400.0 }, .Comfortable, d.m)
+                d.mode = if width > 400.0 { .Dark } else { .Light }
+                let stage = staged(d)
+                for step in 0..4 {
+                    match step {
+                        0 => d.press([.Down, .Down, .Right])
+                        1 => {
+                            d.press([.Enter])
+                            if d.p.edit is .Some(_) { d.write(WRITTEN) }
+                            d.hear(.Keep(.Below))
+                        }
+                        2 => {
+                            d.hear(.Drop)
+                            d.hear(.HeadMenu { column: 1, from: ui.Rect { x: 40.0, y: 60.0, w: 60.0, h: HEAD } })
+                        }
+                        _ => {
+                            d.hear(.CloseMenu)
+                            d.p.stored = .InPart
+                        }
+                    }
+                    stage.draw(d)
+                    let found = ui.lint_layout(stage.w, ui.LayoutLintConfig {})
+                    ui.lint_contrast(stage.w, ui.ContrastConfig { theme: if d.mode == .Light { .Light } else { .Dark } }, mut found)
+                    let faults = [finding.clone() for finding in found if !(stage.is_unseen(finding.node) || finding.detail.starts_with("single-line") && stage.text_of(finding.node.to_u64()) == WRITTEN)]
+                    assert ["$code $view_ $step ${finding.rule.slug()} '${stage.text_of(finding.node.to_u64())}' ${finding.detail} ${finding.rect.x} ${finding.rect.y} ${finding.rect.w} ${finding.rect.h}" for finding in faults] == []
+                }
+            }
+        }
+    }
+}

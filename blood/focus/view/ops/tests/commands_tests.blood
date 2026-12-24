@@ -1,0 +1,106 @@
+namespace focus.view.ops
+
+priv fn command(text: str, tool: str, variables: Vec<str>) -> focus.operating.Command {
+    focus.operating.Command {
+        path: "Notes/${tool}.md", title: tool.clone()
+        snippet: focus.ops.Snippet {
+            command: text.clone(), language: "sh", tool: tool.clone(), heading: .Some("Usage"), comment: .Some("How to run it"), line: 7
+            variables: [focus.ops.VarName.of(name) for name in variables]
+        }
+    }
+}
+
+priv fn commands() -> Vec<focus.operating.Command> {
+    [
+        command("nmap -sV $$TARGET -p $$LPORT", "nmap", ["TARGET", "LPORT"])
+        command("smbclient -L //$$TARGET", "smbclient", ["TARGET"])
+        command("netexec smb $$TARGET -p '$$PASS'\necho done", "netexec", ["TARGET", "PASS"])
+    ]
+}
+
+priv fn find_all(mut p: Panel, found: Vec<focus.operating.Command>, m: focus.i18n.Messages) {
+    p.wait_for(.Commands, 900)
+    let _ = p.hear(.CommandsFound { number: 900, found: found.clone() }, m)
+}
+
+test "the commands are looked for when their screen shows, and again when a value changes" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let _ = p.hear(.CommandsRead(3), m)
+        assert ask_commands(mut p) is .None && p.commands.shelf == .Reading
+        p.set_screen(.Some(.Commands))
+        assert ask_commands(mut p) is .Some(wish) && told(wish) == "find [] true"
+        assert ask_commands(mut p) is .None
+        p.wait_for(.Commands, 1)
+        p.wait_for(.Commands, 2)
+        let _ = p.hear(.CommandsFound { number: 1, found: commands() }, m)
+        assert p.commands.found.is_empty()
+        let _ = p.hear(.CommandsFound { number: 2, found: commands() }, m)
+        assert p.commands.found.len() == 3 && p.commands.shelf == .Read && p.commands.beside == .Nothing
+        let _ = p.hear(.Open(board_with(engagement(), contents())), m)
+        assert ask_commands(mut p) is .Some(_)
+        p.follow(focus.settings.Ops { substitute: false })
+        assert ask_commands(mut p) is .Some(wish) && told(wish) == "find [] false" && p.commands.written[1].whole == commands()[1].snippet.command
+        assert tell(p.update(.Commands(.Query(typed("smb"))), m)) == ["find [smb] false"] && p.update(.Commands(.Query(typed(""))), m).is_empty()
+        find_all(mut p, commands(), m)
+        assert p.commands.list.cursor() == .Some(0)
+        let _ = p.update(.Commands(.Press(2)), m)
+        find_all(mut p, [commands()[2].clone()], m)
+        assert p.commands.list.cursor() == .Some(0) && p.commands.beside == .Command
+        find_all(mut p, [], m)
+        assert p.commands.beside == .Nothing && p.update(.Commands(.CopyHere), m).is_empty()
+        let _ = p.hear(.NoCommands("Lost"), m)
+        assert p.commands.shelf == .Lost("Lost")
+        let _ = p.hear(.CommandsRead(1), m)
+        assert p.commands.shelf == .Reading
+    } }
+}
+
+test "the code of a note takes the values of the engagement, unless the settings refuse it" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let source = "$$TARGET\n\n```sh\nnmap $$TARGET -p $$LPORT\n```\n"
+        let values = p.values_in(source)
+        assert values.len() == 2 && values[0].shown == "10.0.0.5" && values[0].copied == "10.0.0.5" && values[0].look == .Known && values[1].look == .Missing
+        assert source[values[0].at.start..values[0].at.end] == "$$TARGET"
+        for settings in [focus.settings.Ops { code_variables: false }, focus.settings.Ops { substitute: false }] {
+            p.follow(settings)
+            assert p.values_in(source).is_empty()
+        }
+        assert Panel.new(focus.settings.Ops {}).values_in(source).is_empty()
+    } }
+}
+
+test "a command shows its values and hides the secret that it copies" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        let m = english()?
+        let p = opened_panel(engagement(), m)
+        let _ = p.hear(.CommandsRead(3), m)
+        find_all(mut p, commands(), m)
+        let missing = "$$LPORT"
+        assert p.commands.written[0].first == [
+            Piece { words: "nmap -sV " }, Piece { words: "10.0.0.5", variable: .Some(.Filled) }, Piece { words: " -p " }, Piece { words: missing, variable: .Some(.Missing) }
+        ]
+        assert p.commands.with_secret == 1 && p.commands.written[2].whole == "netexec smb 10.0.0.5 -p '${focus.ops.MASK}'\necho done"
+        assert !p.commands.written[2].first.any({ piece => piece.words.contains("echo") })
+        assert tell(p.update(.Commands(.Copy { row: 2, form: .Filled }), m)) == ["copy CopyKind.Secret netexec smb 10.0.0.5 -p 'hunter2hunter2'\necho done"]
+        assert tell(p.update(.Commands(.Copy { row: 1, form: .Filled }), m)) == ["copy CopyKind.Plain smbclient -L //10.0.0.5"]
+        assert tell(p.update(.Commands(.Copy { row: 2, form: .Written }), m)) == ["copy CopyKind.Plain ${commands()[2].snippet.command}"]
+        assert tell(p.update(.Commands(.Journal(2)), m)) == ["journal ${commands()[2].snippet.command} @10.0.0.5"]
+        p.wait_for(.Journaled, 1)
+        assert tell(p.hear(.Answered { number: 1, answer: .Done }, m)) == ["say ${m.text(.OpsCommandsJournaled)}"]
+        assert tell(p.update(.Commands(.OpenNote(0)), m)) == ["open Notes/nmap.md:7"]
+        assert worth(p, focus.ops.VarName.of("PASS")) == .Some(focus.ops.MASK.clone()) && worth(p, focus.ops.VarName.of("LPORT")) is .None
+        let _ = p.update(.Commands(.Reveal), m)
+        assert p.commands.written[2].whole.contains("hunter2hunter2") && worth(p, focus.ops.VarName.of("PASS")) == .Some("hunter2hunter2")
+        let other = engagement()
+        other.folder = "/vault/Engagements/Lab"
+        let _ = p.hear(.Open(board_with(other, contents())), m)
+        assert !p.commands.written[2].whole.contains("hunter2hunter2")
+        for row in [3u64, 99] { assert p.update(.Commands(.Copy { row, form: .Filled }), m).is_empty() && p.update(.Commands(.OpenNote(row)), m).is_empty() }
+        let _ = p.hear(.NoneOpen(.None), m)
+        assert p.commands.written[1].whole == commands()[1].snippet.command && p.update(.Commands(.Journal(1)), m).is_empty()
+    } }
+}

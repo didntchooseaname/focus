@@ -1,0 +1,248 @@
+namespace focus.view.assistant
+
+priv struct Desk {
+    priv p: Panel
+    priv m: focus.i18n.Messages
+    priv mode: focus.kit.Mode = .Light
+    priv wished: Vec<str> = []
+}
+
+priv struct Stage { priv w: ui.Scene<Msg>, priv shell: ui.Window }
+
+priv const ROOM: ui.Size = ui.Size { w: 360.0, h: 700.0 }
+
+priv fn where_is(spot: Spot) -> ui.Id { spot.id(ui.key("root").child("assistant")) }
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        panel(mut v, d.mode.tokens(), d.m, "assistant", d.p)
+        over(mut v, d.mode.tokens(), d.m, d.p)
+    }
+}
+
+priv fn Stage.draw(mut g: Stage, d: Desk) {
+    let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw)
+    for _ in 0..4 { if g.w.wants_frame_now() { let _ = g.w.step_with(d, mut g.shell, ui.OutlineText {}, desk_draw) } }
+}
+
+priv fn Stage.send(mut g: Stage, mut d: Desk, input: ui.Input) {
+    g.w.input_with(mut d, input, desk_draw) { mut d, move msg, move cmds =>
+        let wishes = provide { std.sys.Clock.Fixed } {
+            let now = d.p.update(msg, d.m)
+            now.append_move(take_in(mut d.p, d.m) { mut _page => })
+            now
+        }
+        for wish in move wishes {
+            d.wished.push(name_of(wish))
+            if wish is .Attend(spot) { cmds.focus(where_is(spot)) }
+        }
+        cmds
+    }
+    g.draw(d)
+}
+
+priv fn name_of(wish: Wish) -> str {
+    match wish {
+        .Ask(q) => "ask ${question_in(q.messages[q.messages.len() - 1].content)}"
+        .Attend(spot) => "to $spot"
+        .Decide { question, decision } => "decide $question ${if decision == .Allow { "yes" } else { "no" }}"
+        .Open(id) => "open $id"
+        .Remove(id) => "remove $id"
+        .Stop => "stop"
+        .List => "list"
+        .Read(path) => "read $path"
+        .ListModels(_) => "models"
+        .Choose(e) => "choose ${e.model ?? ""}"
+        .ChooseEffort(effort) => "effort ${effort.id()}"
+        _ => "other"
+    }
+}
+
+priv fn staged(d: Desk) -> Stage {
+    let w = ui.Scene.open<Msg>(2048, ROOM.w, ROOM.h)
+    w.prefer(.Instant)
+    let stage = Stage { w, shell: ui.Window.headless(.Light) }
+    stage.draw(d)
+    stage
+}
+
+priv fn Stage.press(mut g: Stage, mut d: Desk, keys: [ui.KeyIn]) { for key in keys { g.send(mut d, .Key { key }) } }
+
+priv fn call_named(id: str) -> focus.ai.ToolCall { focus.ai.ToolCall { id: id.clone(), name: "read_note", arguments: "{\"path\":\"a.md\"}" } }
+
+priv fn full(m: focus.i18n.Messages) -> Panel needs { std.sys.Clock } {
+    let p = ready(m)
+    let _ = say_words(mut p, "Everything", 1, m)
+    hear_all(mut p, turn(1, [.Hidden(1), .Thinks("Let me see."), .Says("I read it."), .Calls(call_named("1")), .Called { id: "1", outcome: .Ok("text") }, .ToolsLeftOut]), m)
+    hear_all(mut p, turn(1, [.Calls(call_named("2")), .Asks { question: 4, about: .Write(focus.tools.Proposal { tool: "update_note", path: "a.md", before: .Some("a\nold\n"), after: "a\nnew\n" }) }]), m)
+    p
+}
+
+test "everything that the panel can show is drawn, in each language" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        for language in ["en", "fr", "ar", "zh-CN"] {
+            m.set_language(language)?
+            let d = Desk { p: Panel.new(Manner { ai: settings() }), m: focus.i18n.Messages.load(.None)?.messages, mode: if language == "fr" { .Dark } else { .Light } }
+            d.m.set_language(language)?
+            d.p.resize(ROOM)
+            let _ = staged(d)
+            d.p.update(.Guide(.Start), m)
+            let _ = staged(d)
+            for provider in [focus.ai.Provider.OpenAi, .Ollama] {
+                d.p.update(.Guide(.Pick(provider)), m)
+                let _ = staged(d)
+            }
+            d.p.update(.Guide(.Test), m)
+            hear_all(mut d.p, [.Models { provider: .Ollama, models: .Ok(["one", "two"]) }], m)
+            let _ = staged(d)
+            d.p = ready(m)
+            let _ = staged(d)
+            d.p = full(m)
+            d.p.update(.In { x: 0, what: .Thought(0) }, m)
+            d.p.update(.In { x: 0, what: .Call(0) }, m)
+            for menu in [MenuName.Models, .Efforts, .Actions] {
+                d.p.update(.Hang { menu, from: ui.Rect { x: 10.0, y: 600.0, w: 20.0, h: 20.0 } }, m)
+                let _ = staged(d)
+            }
+            hear_all(mut d.p, turn(1, [.Ends(.Failed(.Network { message: "no route" }))]), m)
+            let _ = staged(d)
+            d.p.update(.ShowPast, m)
+            hear_all(mut d.p, [.Kept([focus.ai.Conversation.Summary { id: "c", title: "", updated: u64.MAX }])], m)
+            let _ = staged(d)
+        }
+    } }
+}
+
+test "the guide is gone through with the keyboard alone, there and back" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let d = Desk { p: Panel.new(Manner { ai: settings() }), m: english()? }
+        d.p.resize(ROOM)
+        let g = staged(d)
+        g.send(mut d, .Focus { id: where_is(.GuideStart) })
+        g.press(mut d, [.Enter])
+        assert g.w.eph.focus == where_is(.GuideProvider)
+        g.press(mut d, [.Enter])
+        assert g.w.eph.focus == where_is(.GuideKey) && d.p.guide is .Some(guide) && guide.step == .Access(HOSTED[0])
+        d.p.update(.Guide(.Pick(.Ollama)), d.m)
+        d.p.update(.Guide(.Test), d.m)
+        hear_all(mut d.p, [.Models { provider: .Ollama, models: .Ok(["one", "two"]) }], d.m)
+        g.w.invalidate()
+        g.draw(d)
+        g.send(mut d, .Focus { id: where_is(.GuideModel(0)) })
+        for (key, spot) in [(ui.KeyIn.Down, Spot.GuideModel(1)), (.Up, .GuideModel(0))] {
+            g.press(mut d, [key])
+            assert g.w.eph.focus == where_is(spot)
+        }
+        let steps = [(GuideMsg.Back, Spot.GuideAddress), (.Back, .GuideProvider), (.Leave, .GuideStart)]
+        for (step, spot) in move steps {
+            assert d.p.update(.Guide(move step), d.m)[0] is .Attend(there) && there == spot
+            g.w.invalidate()
+            g.draw(d)
+            assert g.w.rect_of(where_is(spot)) is .Some(_)
+        }
+    } }
+}
+
+test "Enter sends, Escape stops, and Tab leaves the box" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: ready(m), m: english()? }
+        write_question(mut d.p.composer, "Why?")
+        let g = staged(d)
+        g.send(mut d, .Focus { id: where_is(.Composer) })
+        assert g.w.eph.focus == where_is(.Composer)
+        g.press(mut d, [.Tab])
+        assert g.w.eph.focus == where_is(.Bar)
+        g.send(mut d, .Focus { id: where_is(.Composer) })
+        g.press(mut d, [.Enter])
+        assert d.wished == ["to Spot.Bar", "ask Why?"]
+        g.press(mut d, [.Escape])
+        assert d.wished[2] == "stop" && !is_running(d.p.thread)
+        g.press(mut d, [.Up])
+        assert question_text(d.p.composer) == "Why?"
+    } }
+}
+
+test "the hint is on the line where the question starts" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: ready(m), m: english()? }
+        let g = staged(d)
+        let box = ui.key("root").child("assistant").child("foot").child("box")
+        let hint = g.w.rect_of(box.child("start").child("hint")) ?? ui.Rect.zero()
+        let page = g.w.rect_of(where_is(.Composer)) ?? ui.Rect.zero()
+        assert hint.h == QUESTION_LINE && hint.y == page.y + focus.kit.S2 && hint.x == page.x + focus.kit.S3
+        write_question(mut d.p.composer, "Why?")
+        g.w.invalidate()
+        g.draw(d)
+        assert g.w.rect_of(box.child("start").child("hint")) is .None
+    } }
+}
+
+test "a change is answered from the keyboard" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: full(m), m: english()? }
+        let g = staged(d)
+        g.send(mut d, .Focus { id: where_is(.Composer) })
+        g.send(mut d, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+        assert g.w.eph.focus != where_is(.Composer) && d.wished.len() == 1 && d.wished[0].starts_with("to Spot.Decision")
+        g.press(mut d, [.Enter])
+        assert d.wished[1] == "decide 4 yes"
+    } }
+}
+
+test "a kept conversation is opened with the arrows and Enter, and removed with Delete" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: ready(m), m: english()? }
+        d.p.update(.ShowPast, m)
+        hear_all(mut d.p, [.Kept([focus.ai.Conversation.Summary { id: "a", title: "A", updated: 2 }, focus.ai.Conversation.Summary { id: "b", title: "B", updated: 1 }])], m)
+        let g = staged(d)
+        g.send(mut d, .Focus { id: where_is(.Past) })
+        assert g.w.eph.focus == where_is(.Past)
+        g.press(mut d, [.Tab])
+        let list = g.w.rect_of(where_is(.Past)) ?? ui.Rect.zero()
+        let next = g.w.rect_of(g.w.eph.focus) ?? ui.Rect.zero()
+        assert list.h > 0.0 && (next.y < list.y || next.y >= list.y + list.h)
+        g.send(mut d, .Focus { id: where_is(.Past) })
+        g.press(mut d, [.Down, .Enter, .Delete, .Escape])
+        assert d.wished == ["open b", "remove b", "to Spot.Composer"] && d.p.past is .None
+    } }
+}
+
+test "the notes that an @ names are chosen in the box" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: ready(m), m: english()? }
+        write_question(mut d.p.composer, "Compare with @ker")
+        assert follow_mention(mut d.p.composer) == .Some("ker")
+        d.p.name("k", [Candidate { path: "k.md", title: "k" }])
+        assert !offers_notes(d.p.composer)
+        d.p.name("ker", [Candidate { path: "a/Kernel.md", title: "Kernel" }, Candidate { path: "Kerberos.md", title: "Kerberos" }])
+        let g = staged(d)
+        g.send(mut d, .Focus { id: where_is(.Composer) })
+        g.press(mut d, [.Down, .Enter])
+        assert d.wished == ["read Kerberos.md", "to Spot.Composer"] && question_text(d.p.composer) == "Compare with "
+        d.p.give(NearNote { path: "Kerberos.md", title: "Kerberos", text: "text" })
+        assert d.p.context.chips.len() == 3
+        write_question(mut d.p.composer, "me @ke")
+        assert follow_mention(mut d.p.composer) == .Some("ke")
+        d.p.update(.Mention(.Dismiss), m)
+        assert follow_mention(mut d.p.composer) is .None
+    } }
+}
+
+test "a model is chosen in its menu" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed } {
+        let m = english()?
+        let d = Desk { p: ready(m), m: english()? }
+        let asked = d.p.update(.Hang { menu: .Models, from: ui.Rect { x: 10.0, y: 600.0, w: 20.0, h: 20.0 } }, m)
+        assert asked.len() == 1 && asked[0] is .ListModels(_)
+        hear_all(mut d.p, [.Models { provider: .Ollama, models: .Ok(["large", "small"]) }], m)
+        let g = staged(d)
+        g.press(mut d, [.Down, .Down, .Enter])
+        assert d.wished == ["choose small", "to Spot.Composer"] && d.p.menu is .None
+    } }
+}

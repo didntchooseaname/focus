@@ -1,0 +1,166 @@
+namespace focus.view.graph
+
+@derive(Copy, Eq, Show)
+priv enum Side { Left, Right, Up, Down }
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Go(Side)
+    Pan(Side)
+    Open(focus.view.Place)
+    Menu
+    Zoom(Zoom)
+    First
+    Leave
+    Pause
+}
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const CTRL: ui.Mods = ui.Mods { ctrl: true }
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+
+priv fn key_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Act> {
+    let side: Option<Side> = match key {
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        _ => .None
+    }
+    if side is .Some(to) { return if mods == PLAIN { .Some(.Go(to)) } else if mods == SHIFT { .Some(.Pan(to)) } else { .None } }
+    match (key, mods == PLAIN) {
+        (.Enter, true) => .Some(.Open(.Here))
+        (.Enter, false) => if mods == CTRL { .Some(.Open(.NewTab)) } else { .None }
+        (.F { n: 10 }, false) => if mods == SHIFT { .Some(.Menu) } else { .None }
+        (.Home, true) => .Some(.First)
+        (.Escape, true) => .Some(.Leave)
+        (.Space, true) => .Some(.Pause)
+        (.PageUp, true) => .Some(.Zoom(.In))
+        (.PageDown, true) => .Some(.Zoom(.Out))
+        _ => .None
+    }
+}
+
+priv fn zoom_of(text: str) -> Option<Zoom> {
+    match text {
+        "+" | "=" => .Some(.In)
+        "-" => .Some(.Out)
+        "0" => .Some(.Whole)
+        _ => .None
+    }
+}
+
+priv const PAN: f32 = 80.0
+
+priv fn press_key(mut p: Panel, act: Act, area: ui.Rect) -> Vec<Wish> needs { std.sys.Clock } {
+    match act {
+        .Go(side) => go(mut p, side)
+        .Pan(side) => {
+            let (x, y) = way_of(side)
+            take_camera(mut p, dragged(p.goal, 0.0 - x * PAN, 0.0 - y * PAN))
+        }
+        .First => choose(mut p, start_of(p))
+        .Zoom(zoom) => zoom_by(mut p, zoom)
+        .Open(place) => return if p.chosen is .Some(node) { open_node(p, node, place) } else { [] }
+        .Menu => if p.chosen is .Some(node) {
+            let at = in_window(p.camera, p.size, p.spots[node.to_u64()])
+            p.open = .Menu { menu: focus.kit.Menu { from: ui.Rect { x: area.x + at.x, y: area.y + at.y, w: 0.0, h: 0.0 } }, node }
+        }
+        .Leave => return leave(mut p)
+        .Pause => return if p.film is .Shown(_) { play(mut p, .Turn) } else { [] }
+    }
+    []
+}
+
+priv fn leave(mut p: Panel) -> Vec<Wish> {
+    if p.open is .Controls { p.open = .Nothing } else if !(p.film is .No) { p.film = .No } else if p.chosen is .Some(_) { p.chosen = .None } else if p.find.query != "" { return end_find(mut p) }
+    []
+}
+
+priv fn way_of(side: Side) -> (f32, f32) {
+    match side {
+        .Left => (-1.0, 0.0)
+        .Right => (1.0, 0.0)
+        .Up => (0.0, -1.0)
+        .Down => (0.0, 1.0)
+    }
+}
+
+priv fn start_of(p: Panel) -> Option<u32> {
+    let .Some(drawing) = p.drawing else { return .None }
+    if p.note is .Some(note) && drawing.graph.node_of(note) is .Some(node) { return .Some(node) }
+    drawing.order.get_cloned(0)
+}
+
+priv fn choose(mut p: Panel, node: Option<u32>) {
+    p.chosen = node
+    if node is .Some(at) { keep_in_view(mut p, at) }
+}
+
+priv fn go(mut p: Panel, side: Side) {
+    let .Some(from) = p.chosen else {
+        choose(mut p, start_of(p))
+        return
+    }
+    let .Some(drawing) = p.drawing else { return }
+    let linked = drawing.graph.neighbours(from)
+    let ahead = nearest_on(p, from, side, linked)
+    let to = if ahead is .Some(_) { ahead } else { nearest_on(p, from, side, drawing.order) }
+    if to is .Some(_) { choose(mut p, to) }
+}
+
+priv fn nearest_on(p: Panel, from: u32, side: Side, among: [u32]) -> Option<u32> {
+    let (x, y) = way_of(side)
+    let start = p.aims[from.to_u64()]
+    let best: Option<u32> = .None
+    let nearest = std.f32.INFINITY
+    for node in among {
+        if node == from || !is_born(p.film, node.to_u64()) { continue }
+        let way = p.aims[node.to_u64()].minus(start)
+        let (ahead, aside) = (way.x * x + way.y * y, std.f32.abs(way.x * y) + std.f32.abs(way.y * x))
+        if ahead <= 0.0 || aside > ahead * 1.2 { continue }
+        let far = ahead + aside * 1.5
+        if far >= nearest { continue }
+        nearest = far
+        best = .Some(node)
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+priv enum Deed { Open, OpenInTab, Search, Create, Reveal, CopyLink }
+
+priv fn deeds_of(kind: focus.graph.NodeKind) -> Vec<Deed> {
+    match kind {
+        .Note(_) | .Canvas(_) => [.Open, .OpenInTab, .Reveal, .CopyLink]
+        .Tag(_) => [.Search]
+        .Missing(_) => [.Create]
+        .File(_) => [.Open]
+    }
+}
+
+priv fn deeds_open(p: Panel) -> Vec<Deed> {
+    if p.open is .Menu { node, .. } && p.drawing is .Some(drawing) { deeds_of(drawing.graph.nodes[node.to_u64()].kind) } else { [] }
+}
+
+priv fn steer(mut p: Panel, move by: focus.kit.MenuMove) {
+    let items: Vec<focus.kit.MenuItem> = [.Row(focus.kit.MenuRow { label: "" }) for _ in deeds_open(p)]
+    if move std.mem.replace(mut p.open, .Nothing) is .Menu { menu, node } {
+        menu.move_by(items, by)
+        p.open = .Menu { menu, node }
+    }
+}
+
+priv fn pick(mut p: Panel, at: u64) -> Vec<Wish> {
+    let deeds = deeds_open(p)
+    let node = if p.open is .Menu { node, .. } { node } else { return [] }
+    p.open = .Nothing
+    let .Some(deed) = deeds.get_cloned(at) else { return [] }
+    let note: Option<focus.core.NoteId> = if p.drawing is .Some(drawing) { drawing.graph.nodes[node.to_u64()].kind.note() } else { .None }
+    match (deed, note) {
+        (.Reveal, .Some(id)) => [.Reveal(id)]
+        (.CopyLink, .Some(id)) => [.CopyLink(id), .Attend(.Graph)]
+        (.OpenInTab, _) => open_node(p, node, .NewTab)
+        _ => open_node(p, node, .Here)
+    }
+}

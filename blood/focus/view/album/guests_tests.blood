@@ -1,0 +1,135 @@
+namespace focus.view.album
+
+priv const DEFAULT_WORDS: str = "a\n\n![[Other]]\n\n![[Other#Part]]\n\n![[Other#Nowhere]]\n\nb"
+
+priv fn vault_with(root: str, files: [(str, str)]) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    for (path, text) in files { write_in(root, path, text)? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn write_in(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = std.path.join(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(place) ?? root)?
+    std.sys.Fs.write(place, std.bytes.of_str(text))?
+}
+
+priv fn tend_all(mut a: Album, mut page: focus.page.Page, place: Place, vault: focus.core.Vault, m: focus.i18n.Messages) -> u64 needs { std.sys.Fs, ui.WindowHost } {
+    let r = vault.reader()
+    defer r.release()
+    let count: u64 = 0
+    for _ in 0..12 {
+        let tended = a.tend(1, mut page, place, r, m)
+        for note in tended.texts {
+            count += 1
+            let _ = a.take_text(note, try r.text(note))
+        }
+        if tended.page == .Nothing && tended.texts.is_empty() { break }
+        let _ = page.settle(NO_WINDOW)
+    }
+    count
+}
+
+priv fn seen_in(mut page: focus.page.Page) -> str needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    for passage in 0..page.heard_sizes().len() {
+        let one = page.heard(passage, NO_WINDOW) ?? continue
+        for piece in one.pieces { if piece.words.text != "" { out.push(piece.words.text.replace("\u{a0}", " ").replace("\n", " ")) } }
+    }
+    std.text.join(out, " | ")
+}
+
+test "a note that is embedded shows, whole or in part, and as it is after a change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_with(root, [("Here.md", DEFAULT_WORDS), ("Other.md", "first words\n\n# Part\n\nother words")])?)
+        defer vault.release()
+        let (a, page, place) = (Album.new(SEAT), page_of(DEFAULT_WORDS), place_in(root, "Here.md", .OnPress))
+        assert tend_all(mut a, mut page, place, vault, m) == 1
+        let seen = seen_in(mut page)
+        assert seen.split("first words").len() == 2 && seen.split("other words").len() == 3
+        assert seen.contains("No heading or block")
+        assert tend_all(mut a, mut page, place, vault, m) == 0 && a.texts.is_empty()
+        write_in(root, "Other.md", "the text of after")?
+        let _ = vault.scan()
+        assert tend_all(mut a, mut page, place, vault, m) == 1
+        assert seen_in(mut page).contains("the text of after") && !seen_in(mut page).contains("first words")
+        std.sys.Fs.remove(std.path.join(root, "Other.md"))?
+        let _ = vault.scan()
+        assert tend_all(mut a, mut page, place, vault, m) == 0
+        assert seen_in(mut page).contains("not found in the vault")
+    }
+}
+
+test "what cannot show says why, and nothing out of the vault is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let long = "x".repeat(focus.page.HEAVIEST_GUEST + 1)
+        let (m, vault) = (messages()?, vault_with(root, [("Here.md", ""), ("Long.md", long), ("file.zip", "x"), ("board.canvas", "{}")])?)
+        defer vault.release()
+        for (target, words) in [
+            ("Nowhere", "not found in the vault"), ("Long", "too long to show here"), ("file.zip", "does not show this file"), ("board.canvas", "Canvas files are not supported")
+            ("../../etc/passwd", "not found in the vault"), ("https://a.test/b", "not found in the vault"), ("Here", "already shown above"), ("#a", "already shown above")
+        ] {
+            let (a, page) = (Album.new(SEAT), page_of("a\n\n![[$target]]\n\nb"))
+            let count = tend_all(mut a, mut page, place_in(root, "Here.md", .OnPress), vault, m)
+            assert (if seen_in(mut page).contains(words) && count < 2 { target } else { "$target: ${seen_in(mut page)}" }) == target
+        }
+    }
+}
+
+test "a note inside another names the others and its pictures from where it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_with(root, [
+            ("Here.md", ""), ("one/Page.md", "page of one\n\n![[Sub]]\n\n![](p.png)"), ("one/Sub.md", "sub of one"), ("two/Sub.md", "sub of two"), ("one/p.png", "x"), ("two/p.png", "x")
+        ])?)
+        defer vault.release()
+        let (a, page) = (Album.new(SEAT), page_of("a\n\n![[one/Page]]\n\nb"))
+        let _ = tend_all(mut a, mut page, place_in(root, "Here.md", .OnPress), vault, m)
+        assert seen_in(mut page).contains("sub of one") && !seen_in(mut page).contains("sub of two")
+        assert [name_of(entry.source) for entry in a.entries] == ["one/p.png"]
+    }
+}
+
+test "a page that rests while it waits asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_with(root, [("Here.md", ""), ("Other.md", "first words")])?)
+        defer vault.release()
+        let r = vault.reader()
+        defer r.release()
+        let (a, page, place) = (Album.new(SEAT), page_of("![[Other]]"), place_in(root, "Here.md", .OnPress))
+        let first = a.tend(1, mut page, place, r, m).texts
+        assert first.len() == 1 && a.tend(1, mut page, place, r, m).texts.is_empty()
+        a.rest(1, mut page, NO_WINDOW)
+        assert a.take_text(first[0], .Ok("late")) == .Nothing && a.texts.is_empty()
+        assert tend_all(mut a, mut page, place, vault, m) == 1
+        assert seen_in(mut page).contains("first words")
+    }
+}
+
+priv fn many(name: str) -> str { "![[$name]]\n\n".repeat(1000) }
+
+test "notes that show many others a thousand times stay small" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.test.TempDir.with_prefix("album")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let (m, vault) = (messages()?, vault_with(root, [("Here.md", ""), ("A.md", many("B")), ("B.md", many("C")), ("C.md", many("D")), ("D.md", "deep")])?)
+        defer vault.release()
+        let (a, page) = (Album.new(SEAT), page_of("![[A]]"))
+        assert tend_all(mut a, mut page, place_in(root, "Here.md", .OnPress), vault, m) == 4
+        let seen = seen_in(mut page)
+        assert seen.contains("Too many notes are embedded here") && seen.len() < 100_000
+    }
+}
