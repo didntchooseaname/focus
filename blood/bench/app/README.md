@@ -38,7 +38,7 @@ The name of the C compiler has to end in `-clang` (`BLOOD_CC`), or Blood drops b
 Ryzen 7 PRO 4750U, 14 threads, nothing else at work: the load was 1 or 2, and 5 at the start. Medians of three rounds,
 in turns; in brackets the least and the most.
 
-- Blood: commit 4c415779, with 0.0.22, the program that `tools/build.sh` makes and that is delivered.
+- Blood: 0.0.22, the program that `tools/build.sh` makes, some hours before 0.7.0.
 - Rust: the version that is installed, of 23 December, on gpui, compiled from a profile with the whole program optimised
   at once.
 
@@ -77,9 +77,14 @@ in turns; in brackets the least and the most.
 | a letter to its picture | 7.0 ms (6.4 to 7.2) | 12.0 ms (11.5 to 13.0) |
 | drawing for a letter | 18 M | 200 M |
 | **Searching** two words that every note has: whole answer | **0.5 s** | 0.1 s, a part |
-| **Size** of the program, without the names for the reports of errors | 25.0 MB | 68.4 MB |
+| **Size** of the program, without the names for the reports of errors | 27.3 MB | 68.4 MB |
 
 Bold is where Blood loses.
+
+The program of 0.7.0, measured the same evening in two rounds against the same Rust version, gives the same: the first
+picture after 0.87 s (0.80 to 0.93) against 1.41 s, and after 0.24 s against 0.44 s at a later opening, a letter to its
+picture in 4.5 ms against 12.0 ms, and in 4.7 ms against 14.3 ms in the note of 10,000 lines. The work is the same within
+7 %, but for the opening of the palette, 82 M against 71 M. The sizes are those of 0.7.0.
 
 - A notch of the wheel glides here over more than twice as many pictures (438 against 165 for the same wheel), which is
   why it does more work, and not a loss of speed.
@@ -90,9 +95,9 @@ Bold is where Blood loses.
   work within 2 %.
 - The first of the three first openings of the Rust version took 4.8 s, and the others 1.3 s.
 - Memory has that of the renderer in software, in both. A real graphics card was not measured.
-- The program of `tools/build.sh` keeps names for the reports of errors: 30.8 MB. Beside it stand `focus-mcp` and, for
+- The program of `tools/build.sh` keeps names for the reports of errors: 33.6 MB. Beside it stand `focus-mcp` and, for
   Blood, the library that draws (9.3 MB) with the fonts and icons (9.5 MB), which are in the program in the Rust version.
 
-**What a profile would bring**, measured on commit fc20a48 the same day: 6 % less work for the first opening, 13 to 14 %
+**What a profile would bring**, measured the same day: 6 % less work for the first opening, 13 to 14 %
 for a letter in a short note and 9 % for a scrolled picture, for two builds of 8.5 minutes in place of one of 4. The
 program that is delivered has none.
