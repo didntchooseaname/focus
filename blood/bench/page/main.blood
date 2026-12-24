@@ -1,0 +1,139 @@
+namespace bench.page
+
+@derive(Copy, Eq)
+priv enum Gesture { Still, Key, Enter, Scroll, Back, Hover, Carry }
+
+priv fn gesture_of(name: str) -> Gesture {
+    match name {
+        "key" => .Key
+        "enter" => .Enter
+        "scroll" => .Scroll
+        "back" => .Back
+        "hover" => .Hover
+        "carry" => .Carry
+        _ => .Still
+    }
+}
+
+priv fn note(lines: u64) -> str {
+    let out: Vec<str> = ["---", "title: Bench note", "tags:", "  - bench", "---", ""]
+    let i: u64 = 0
+    while out.len() < lines {
+        i += 1
+        match i % 6 {
+            1 => out.push("## Section $i")
+            2 => out.push("Paragraph $i: the quick brown fox jumps over the lazy dog while [[Link $i]] points elsewhere and `code $i` stays inline.")
+            3 => {
+                out.push("- item $i **bold** and *italic*")
+                out.push("- item ${i + 1} with a [link](https://example.test/$i)")
+            }
+            4 => for line in ["| Name | Value |", "|---|---|", "| row $i | ${i * 7} |"] { out.push(line.clone()) }
+            5 => for line in ["```bash", "echo line $i", "```"] { out.push(line.clone()) }
+            _ => {
+                out.push("- [ ] task $i")
+                out.push("- [x] task ${i + 1}")
+            }
+        }
+        out.push("")
+    }
+    out.truncate(lines)
+    let text = ""
+    for line in out { text.push("$line\n") }
+    text
+}
+
+priv struct Bench {
+    priv page: focus.page.Page
+    priv y: f32 = 400.0
+    priv moves: u64 = 0
+}
+
+priv enum Msg { Page(ui.InputEvent) }
+
+priv fn draw(b: Bench, mut v: ui.View<Msg>) {
+    let t = focus.kit.Mode.Dark.tokens()
+    v.col("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        focus.page.page(mut v, t, "page", b.page, { move event => .Page(move event) })
+    }
+}
+
+priv fn event(move kind: ui.InputKind) -> ui.InputEvent { event_at(move kind, 400.0, 400.0) }
+
+priv fn event_at(move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 900.0 }, mods: ui.Mods {}, time_ns: 0 }
+}
+
+priv fn handles_at() -> f32 { std.f32.floor((1000.0 - std.f32.min(936.0, focus.page.Typesetting {}.measure)) / 2.0) - 16.0 }
+
+priv fn take_block(mut b: Bench, handle: u64) needs { ui.WindowHost } {
+    for i in 0..60 {
+        let y = 380.0 + i.to_f32() * 3.0
+        let version = b.page.version()
+        b.page.take(event_at(.Down { button: .Left, clicks: 1 }, handles_at(), y))
+        b.page.take(event_at(.Move, handles_at(), y + 80.0))
+        b.page.take(event_at(.Up { button: .Left }, handles_at(), y + 80.0))
+        let _ = b.page.settle(handle)
+        if b.page.version() == version { continue }
+        b.page.take(ui.InputEvent { mods: ui.Mods { cmd: true }, ..event(.Key { key: .Char { ch: 'z' }, repeat: false }) })
+        b.y = y
+        b.page.take(event_at(.Down { button: .Left, clicks: 1 }, handles_at(), y))
+        return
+    }
+}
+
+priv fn do_gesture(mut b: Bench, gesture: Gesture) {
+    match gesture {
+        .Still => {}
+        .Key => b.page.take(event(.Text { text: "a" }))
+        .Enter => b.page.take(event(.Key { key: .Enter, repeat: false }))
+        .Scroll => b.page.scroll(40.0)
+        .Back => b.page.scroll(-40.0)
+        .Hover | .Carry => {
+            b.moves += 1
+            b.page.take(event_at(.Move, handles_at(), b.y + if b.moves % 2 == 0 { 60.0 } else { 160.0 }))
+        }
+    }
+}
+
+priv fn number(args: Vec<str>, i: u64, or: u64) -> u64 { if args.get_view(i) is .Some(word) { std.num.parse_u64(word) ?? or } else { or } }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let gesture = gesture_of(args.get_cloned(0) ?? "still")
+    let times = number(args, 1, 100)
+    let assets = std.sys.Env.var("FOCUS_ASSETS") ?? "../assets"
+    let text = note(number(args, 2, 200))
+    let middle = text.len() / 2 + (text[text.len() / 2..].find("quick") ?? 0)
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1000.0, 900.0, "focus-capture", .Dark, .Standard {})
+        defer sh.close()
+        if !sh.is_open() { return 2 }
+        for face in focus.kit.FACES { if !sh.font(face.slot(), std.path.join(assets, face.file()), 0) { return 3 } }
+        let w = ui.Scene.open<Msg>(2048, 1000.0, 900.0)
+        w.prefer(.Instant)
+        let opened = std.sys.Clock.now()
+        let b = Bench { page: focus.page.Page.new(move text, .Kept, focus.page.Typesetting {}, .Write) }
+        b.page.resize(ui.Size { w: 1000.0, h: 900.0 })
+        b.page.take(event(.Focus))
+        if gesture is .Key | .Enter { b.page.select(focus.page.Selection.at(middle)) }
+        if gesture == .Back { b.page.scroll(40.0 * times.to_f32()) }
+        let _ = b.page.settle(sh.host_handle())
+        if gesture == .Carry { take_block(mut b, sh.host_handle()) }
+        let ready = std.sys.Clock.now()
+        let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+        let worked: u64 = 0
+        for _ in 0..times {
+            let _ = sh.poll_window(0, mut events, mut w, ui.OutlineText {})
+            let from = std.sys.Clock.now()
+            do_gesture(mut b, gesture)
+            let _ = b.page.settle(sh.host_handle())
+            worked += std.sys.Clock.now() - from
+            w.invalidate()
+            let kind = w.step_host_with(b, mut sh, draw)
+            let _ = sh.present(mut w, kind, true)
+        }
+        if gesture == .Carry && !b.page.is_carrying() { return 4 }
+        std.sys.Stdio.eprintln("open ${(ready - opened) / 1000} us, each gesture ${worked / std.num.max(times, 1) / 1000} us before its frame")
+    }
+    0
+}

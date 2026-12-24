@@ -1,0 +1,87 @@
+namespace focus.bench.semantic
+
+priv const WIDTH: u64 = 768
+priv const PASSAGES: u64 = 6
+
+@overflow(wrap)
+priv fn vector(mut seed: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(WIDTH)
+    for _ in 0..WIDTH {
+        seed ^= seed << 13
+        seed ^= seed >> 17
+        seed ^= seed << 5
+        out.push((seed % 2001).to_f32() / 1000.0 - 1.0)
+    }
+    out
+}
+
+priv fn part(line: u32, mut seed: u32) -> focus.semantic.Part {
+    focus.semantic.Part { lines: focus.semantic.Lines { first: line, last: line + 1 }, words_hash: line, vector: .Some(vector(mut seed)) }
+}
+
+priv fn make(count: u64, file: str, mut seed: u32) -> (u64, u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno }
+{
+    let ix = focus.semantic.Index.new("m")?
+    defer { (move ix).close()? }
+    let keeping: u64 = 0
+    for note in 0..count {
+        let reading = focus.semantic.Reading {
+            path: "folder/note $note.md"
+            stamp: focus.semantic.Stamp { size: 1, modified_ns: 0 }
+            text_hash: 1
+            parts: [part(i.to_u32(), mut seed) for i in 0..PASSAGES]
+        }
+        let timer = std.time.Timer.start()
+        let _ = ix.put(move reading)
+        keeping += timer.elapsed_ns()
+    }
+    let timer = std.time.Timer.start()
+    ix.save("/v", file)?
+    (keeping / 1_000_000, timer.elapsed_ns() / 1_000_000)
+}
+
+priv fn time_index(count: u64, times: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno }
+{
+    let temp = std.test.TempDir.with_prefix("semantic")?
+    defer temp.close_quiet()
+    let file = temp.join("meaning.bin")?
+    let seed: u32 = 2463534242
+    let (keep, save) = make(count, file, mut seed)?
+    let opening = std.time.Timer.start()
+    let .Some(ix) = focus.semantic.Index.open("/v", "m", file)? else { return }
+    defer { (move ix).close()? }
+    let open = opening.elapsed_ns() / 1000
+    let questions: Vec<Vec<f32>> = [vector(mut seed) for _ in 0..times]
+    let sum: f64 = 0.0
+    let timer = std.time.Timer.start()
+    for question in questions {
+        for found in ix.find(question, 20) { sum += found.score.to_f64() }
+    }
+    std.sys.Stdio.eprintln("$count notes: keep $keep ms, save $save ms, open $open us, find ${timer.elapsed_ns() / times / 1000} us each, scores $sum")
+}
+
+priv fn number_at(args: [str], at: u64, usual: u64) -> u64 { if at < args.len() { std.num.parse_u64(args[at]) ?? usual } else { usual } }
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { focus.core.VaultError, std.os.Errno, std.sys.IoError } {
+    let args = std.os.args()
+    let environment = focus.http.curl_environment()
+    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.http.Http.Curl(environment), focus.keyring.Keyring.Memory, MadeUp } { run(args)? }
+}
+
+priv fn run(args: [str])
+    needs { Tally, focus.http.Http, focus.keyring.Keyring, focus.meaning.Vectors, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { focus.core.VaultError, std.os.Errno, std.sys.IoError }
+{
+    match if args.is_empty() { "" } else { args[0] } {
+        "index" => time_index(number_at(args, 1, 5000), number_at(args, 2, 100))?
+        "vectors" => time_vectors(number_at(args, 1, 60_000))
+        "make" if args.len() > 1 => write_notes(args[1], number_at(args, 2, 10_000))?
+        "vault" if args.len() > 2 => time_vault(work_of(args, .On))?
+        "off" if args.len() > 2 => time_vault(work_of(args, .Off))?
+        _ => std.sys.Stdio.eprintln("semantic index | make DIR | vault DIR CACHE | off DIR CACHE | vectors")
+    }
+}
+
+priv fn work_of(args: [str], task: Task) -> Work { Work { root: args[1].clone(), cache: args[2].clone(), letters: number_at(args, 3, 0), questions: number_at(args, 4, 0), task } }

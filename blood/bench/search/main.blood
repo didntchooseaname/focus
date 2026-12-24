@@ -1,0 +1,74 @@
+namespace focus.bench.search
+
+priv const QUERIES: [str; 12] = ["kerberos", "élévation", "golden ticket", "le", "privilege escalation", "\"golden ticket\"", "/kerb.ros/", "tag:ad", "heading:ticket", "ticket -golden", "zzzzqq", "pro"]
+priv const ROUNDS: u64 = 9
+
+priv layer NotesOnDisk(paths: Vec<str>, parsed: Vec<focus.core.ParsedMeta>): focus.search.Notes needs { std.sys.Fs } {
+    fn text(note: focus.core.NoteId) -> Option<str> {
+        let text: Option<str> = try std.sys.Fs.read_text(paths[note.raw.to_u64()])
+        text
+    }
+    fn parsed(note: focus.core.NoteId) -> Option<focus.core.ParsedMeta> { .Some(parsed[note.raw.to_u64()].clone()) }
+    fn tagged(tag: str) -> Vec<focus.core.NoteId> {
+        [focus.core.NoteId { raw: i.to_u32() } for i in 0..parsed.len() if parsed[i].tags.any { own => own == tag || own.starts_with("$tag/") }]
+    }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { focus.search.Postings.Error, std.os.Errno } {
+    let root = std.os.args().get_cloned(0) ?? "."
+    let opening = std.time.Timer.start()
+    let paths: Vec<str> = []
+    let docs: Vec<focus.search.Postings.Doc> = []
+    let cards: Vec<focus.search.Catalog.Card> = []
+    let parsed: Vec<focus.core.ParsedMeta> = []
+    let tree = walk.Walk.new(walk.Options.new([root.clone()]))
+    while tree.next() is .Some(entry) {
+        if !entry.name.ends_with(".md") { continue }
+        let read: Option<str> = try std.sys.Fs.read_text(entry.path)
+        let text = read ?? ""
+        let note = paths.len().to_u32()
+        let meta = focus.core.parse(text)
+        cards.push(focus.search.Catalog.Card {
+            note: focus.core.NoteId { raw: note }
+            path: entry.rel.clone()
+            title: meta.title.clone() ?? focus.core.stem(entry.rel).to_owned()
+            size: text.len()
+            modified: std.time.Timestamp { ns: 0 }
+        })
+        parsed.push(move meta)
+        docs.push(focus.search.Postings.Doc { note, stamp: focus.search.Postings.Stamp { path_hash: 0, size: text.len(), modified_ns: 0 }, text: move text })
+        paths.push(entry.path.clone())
+    }
+    provide { std.tasks.PoolTasks } {
+        let postings = focus.search.Postings.new()
+        defer (move postings).close()?
+        std.sys.Stdio.eprintln("open ${opening.elapsed_ms()} ms, ${paths.len()} notes")
+        let indexing = std.time.Timer.start()
+        postings.add(docs)?
+        docs.clear()
+        std.sys.Stdio.eprintln("index ${indexing.elapsed_ms()} ms, ${postings.memory_bytes() / 1024} KiB")
+        let catalog = focus.search.Catalog.new(move cards)
+        provide { NotesOnDisk(paths, parsed) } {
+            for query in QUERIES { time_query(postings, catalog, query)? }
+        }
+    }
+}
+
+priv fn time_query(postings: focus.search.Postings, catalog: focus.search.Catalog, text: str) needs { focus.search.Notes, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { focus.search.Postings.Error } {
+    let never = std.tasks.CancelSource.new()
+    defer (move never).close()
+    let query = focus.search.parse_query(text)
+    let options = focus.search.Options { budget: std.time.seconds(3600) }
+    let times: Vec<u64> = []
+    let notes: u64 = 0
+    let matches: u64 = 0
+    for _ in 0..ROUNDS {
+        let timer = std.time.Timer.start()
+        let results = focus.search.search(postings, catalog, query.root, options, never.token())?
+        times.push(timer.elapsed_ns())
+        notes = results.total_files
+        matches = results.total_matches
+    }
+    times.sort_unstable()
+    std.sys.Stdio.eprintln("$text: best ${times[0] / 1000} us, median ${times[ROUNDS / 2] / 1000} us, $notes notes, $matches matches")
+}

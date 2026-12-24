@@ -1,0 +1,138 @@
+namespace tools.clipboard
+
+priv const MOST: u64 = 64 * 1024 * 1024
+
+priv enum Msg {
+    Order
+    Answered
+    Tick
+    Over { x: f32, y: f32 }
+    Left
+    Dropped { paths: Vec<str>, x: f32, y: f32 }
+}
+
+priv struct Probe {
+    priv from: str
+    priv out: str
+    priv window: u64 = 0
+    priv bell: Option<i32> = .None
+    priv asked: Option<std.time.Timer> = .None
+    priv rounds: u64 = 0
+    priv entered: Option<(f32, f32)> = .None
+    priv has_moved: bool = false
+}
+
+priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(what) }
+
+priv fn hear(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .FilesOver => .Send(.Over { x: e.x, y: e.y })
+        .FilesLeft => .Send(.Left)
+        .Files { paths } => .Send(.Dropped { paths: paths.clone(), x: e.x, y: e.y })
+        _ => .Pass
+    }
+}
+
+priv fn draw(_: ui.app.Main, _: Probe, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => v.text("name", "drop here", ui.StyleId.none()) }
+    v.on_input { move event => hear(move event) }
+}
+
+priv fn tell(mut p: Probe, answer: ui.ClipboardAnswer) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let said = match answer {
+        .Picture { png } => {
+            if (try std.sys.Fs.write_atomic(p.out, png[..])) is .Err { say("the picture cannot be written") }
+            "picture ${png.len()}"
+        }
+        .Files { paths } => "files ${std.text.join(paths, "|")}"
+        .Page { html } => "page $html"
+        .Other { types } => "other ${std.text.join(types, "|")}"
+        .Silent => "silent"
+        .TooLarge => "too large"
+    }
+    let waited = if std.mem.take(mut p.asked) is .Some(asked) { asked.elapsed_ms() } else { 0 }
+    let late = if waited > 900 { ", late" } else { "" }
+    let awake = if waited > 900 && p.rounds > 20 { ", awake" } else { "" }
+    say("$said$late$awake")
+}
+
+priv fn ask(mut p: Probe, want: ui.ClipboardWant) needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    p.asked = .Some(std.time.Timer.start())
+    p.rounds = 0
+    p.bell = ui.engine.host_clipboard_ask(p.window, want)
+    if p.bell is .None { say("no clipboard") }
+}
+
+priv fn copy(p: Probe) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let .Ok(png) = try std.sys.Fs.read_regular_bounded(p.from, MOST) else { return false }
+    ui.engine.host_clipboard_write_png(p.window, png.view_of())
+}
+
+priv fn obey(mut p: Probe, order: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    match order {
+        "picture" => ask(mut p, .Picture)
+        "files" => ask(mut p, .Files)
+        "page" => ask(mut p, .Page)
+        "any" => ask(mut p, .Any)
+        "text" => say("text ${ui.engine.host_clipboard_read(p.window) ?? "none"}")
+        "copy" => say(if copy(p) { "copied" } else { "not copied" })
+        "copy page" => {
+            let is_copied = ui.engine.host_clipboard_write_page(p.window, "some words", "<b>some words</b>")
+            say(if is_copied { "copied" } else { "not copied" })
+        }
+        "forget" => say(if ui.engine.host_clipboard_forget(p.window) { "forgotten" } else { "left as it is" })
+        "quit" => cmds.quit()
+        _ => if (try order.strip_prefix("forward ")) is .Ok(token) {
+            say(if ui.engine.host_activate(p.window, token) { "asked to come forward" } else { "not asked" })
+        } else if (try order.strip_prefix("copy secret ")) is .Ok(secret) {
+            say(if ui.engine.host_clipboard_write_secret(p.window, secret) { "copied" } else { "not copied" })
+        } else if (try order.strip_prefix("copy files ")) is .Ok(paths) {
+            say(if ui.engine.host_clipboard_write_files(p.window, paths.split("|")[..]) { "copied" } else { "not copied" })
+        }
+    }
+}
+
+priv fn update(mut p: Probe, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    match msg {
+        .Order => obey(mut p, read_order(), mut cmds)
+        .Answered => if ui.engine.host_clipboard_answer(p.window) is .Some(answer) { tell(mut p, answer) }
+        .Tick => p.rounds += 1
+        .Over { x, y } => match p.entered {
+            .None => { p.entered = .Some((x, y)); say("over") }
+            .Some(first) => if !p.has_moved && first != (x, y) { p.has_moved = true; say("moved") }
+        }
+        .Left => { leave(mut p); say("left") }
+        .Dropped { paths, x, y } => { leave(mut p); say("dropped ${std.text.join(paths, "|")} at $x $y") }
+    }
+}
+
+priv fn read_order() -> str needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    if (try std.sys.Stdio.read_in(mut line)) is .Err { return "quit" }
+    std.text.from_utf8_lossy(line.view_of()).trim().clone()
+}
+
+priv fn leave(mut p: Probe) {
+    p.entered = .None
+    p.has_moved = false
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let p = Probe { from: args[0].clone(), out: args[1].clone() }
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut p, { p, mut sh =>
+            sh.window(ui.app.MAIN, "clipboard-probe", 400.0, 300.0)
+            if p.window != 0 { sh.fd(0, .Order) }
+            if p.bell is .Some(bell) { sh.fd(bell, .Answered) }
+            if p.asked is .Some { sh.every("round", std.time.millis(20), .Tick) }
+        }, draw, update) {
+            if p.window == 0 && r.window_handle(ui.app.MAIN) != 0 { say("ready") }
+            p.window = r.window_handle(ui.app.MAIN)
+        }
+    }
+    0
+}

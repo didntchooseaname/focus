@@ -1,0 +1,109 @@
+namespace focus.bench.semantic
+
+@derive(Copy, Eq)
+priv enum Task { Off, On }
+
+priv struct Work {
+    priv root: str
+    priv cache: str
+    priv letters: u64
+    priv questions: u64
+    priv task: Task
+}
+
+priv struct Heard {
+    priv is_ready: bool = false
+    priv changes: u64 = 0
+    priv found: Option<Vec<focus.semantic.Near>> = .None
+    priv trouble: Option<str> = .None
+}
+
+priv const LOOK: std.time.Duration = std.time.millis(5)
+
+priv fn hear(mut h: Heard, m: focus.meaning.Meaning) needs { std.os.Libc } {
+    for news in move m.news() {
+        match move news {
+            .State(state) => match state {
+                .Ready => h.is_ready = true
+                .Failed(why) => h.trouble = .Some("$why")
+                _ => h.is_ready = false
+            }
+            .Changed => h.changes += 1
+            .Found { found, .. } => h.found = .Some(found)
+            .NotFound { failure, .. } => h.trouble = .Some("$failure")
+            .NotKept => h.trouble = .Some("the index was not kept")
+            .Account(_) | .Withdrawn { .. } => ()
+        }
+    }
+}
+
+priv fn wait(mut h: Heard, m: focus.meaning.Meaning, enough: Heard -> bool) needs { std.os.Libc, std.tasks.Tasks } {
+    loop {
+        hear(mut h, m)
+        if h.trouble is .Some(_) || enough(h) { return }
+        let _ = (try std.tasks.sleep(LOOK)).ok()
+    }
+}
+
+priv fn time_vault(work: Work)
+    needs { Tally, focus.http.Http, focus.keyring.Keyring, focus.meaning.Vectors, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { focus.core.VaultError, std.os.Errno, std.sys.IoError }
+{
+    let vault = focus.core.Vault.open(work.root, focus.core.VaultOptions { cache: .Some(work.cache.clone()) })?
+    defer vault.release()
+    vault.restore()
+    let _ = vault.scan()
+    let m = focus.meaning.Meaning.new()?
+    defer m.release()
+    let reader = vault.reader()
+    defer reader.release()
+    let h = Heard {}
+    scope {
+        let task = fork { m.serve() }
+        defer {
+            m.close()
+            task.join_ok()
+        }
+        if work.task == .On {
+            m.set_up(.On { address: "http://127.0.0.1:1/v1", model: "made-up" })
+            m.open(vault.reader(), vault.root().to_owned(), .Some(work.cache.clone()))
+        }
+        let timer = std.time.Timer.start()
+        if work.task == .On { wait(mut h, m) { now => now.is_ready } }
+        let indexing = timer.elapsed_ns() / 1_000_000
+        let made = Tally.texts()
+        let letters = std.time.Timer.start()
+        for at in 0..work.letters { type_letter(mut h, m, mut vault, work, at)? }
+        let typing = letters.elapsed_ns() / 1_000_000
+        let again = Tally.texts()
+        let questions = std.time.Timer.start()
+        let (score, places) = (0.0f64, 0u64)
+        for at in 0..work.questions {
+            h.found = .None
+            let _ = m.ask("what the ${WORDS[at % WORDS.len()]} was about, question $at", 20)
+            wait(mut h, m) { now => now.found is .Some(_) }
+            for near in std.mem.take(mut h.found) ?? [] {
+                let place = reader.read { s => "${s.path(near.note) ?? ""}:${near.line}" }
+                score += near.score.to_f64()
+                places += std.hash.fnv1a32(std.bytes.of_str(place)).to_u64()
+            }
+        }
+        let asking = questions.elapsed_ns() / 1_000_000
+        std.sys.Stdio.eprintln("index $indexing ms, ${made.0} texts (${made.1}); ${work.letters} letters $typing ms, ${again.0 - made.0} texts; ${work.questions} questions $asking ms, scores $score, places $places ${h.trouble ?? ""}")
+    }
+}
+
+priv fn type_letter(mut h: Heard, m: focus.meaning.Meaning, mut vault: focus.core.Vault, work: Work, at: u64)
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let path = path_of(at)
+    let file = std.path.join(work.root, path)
+    let text = std.sys.Fs.read(file)?
+    let before = h.changes
+    text.push('a')
+    std.sys.Fs.write(file, text)?
+    let _ = vault.refresh([path])
+    if work.task == .Off { return }
+    m.catch_up()
+    wait(mut h, m) { now => now.changes > before }
+}
