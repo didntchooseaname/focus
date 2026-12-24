@@ -1,0 +1,96 @@
+namespace focus.ops
+
+priv fn full_engagement() -> Engagement needs { std.sys.Fs, std.sys.Clock, Past } fails { std.sys.IoError, NoteProblem, AlreadyThere, Empty, CvssProblem, ChangedOnDisk } {
+    let folder = create_engagement("v", NewEngagement { name: "Mission", kind: .InternalPentest, client: "Example Corp", scope: ["198.51.100.0/24"] })?.folder
+    let _ = add_host(folder, Host { ip: "192.0.2.5", hostname: .Some("web"), os: .Some("Linux"), services: [Service { port: 22, name: "ssh", product: "OpenSSH | x" }] })?
+    let _ = create_finding(folder, "Minor finding", .Low) { _ => () }?
+    let cvss = Cvss.parse("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+    let major = create_finding(folder, "Major finding", .Info) { mut f =>
+        f.rate(cvss)
+        f.cwe = ["CWE-79", "9999999", "odd"]
+        f.assets = ["192.0.2.5", "web"]
+    }?
+    let body = read_body(major.path)?
+    write_body(major.path, body, body.replace("## Description\n", "## Description\n\nIt takes Secret-123.\n\n### Detail ##\n\n```\n# no heading\n```\n"))?
+    add_credential(folder, Credential { user: "alice", kind: "password", secret: "Secret-123", domain: "example.test", valid_on: "192.0.2.5" })?
+    let _ = write_in_journal(folder, "tried Secret-123 | then password=Other-Secret-12345", .Some("web"))?
+    change_engagement(folder) { mut e =>
+        e.out_of_scope = ["198.51.100.250"]
+        e.vars.insert("PASS", "Typed-By-Hand-9")
+    }?
+}
+
+test "a report has its parts in order and the worst finding first" {
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Live } {
+        let engagement = full_engagement()?
+        let report = report_of(engagement, ReportOptions { author: "Example Person", journal: true, credentials: true })?
+        let text = report.markdown()
+        let at: u64 = 0
+        for part in [
+            "# Report: Mission\n\n- Type: Internal penetration test\n- Client: Example Corp\n- Author: Example Person\n- Status: Planning\n- Report date: 1970-01-01\n"
+            "\n## Executive summary\n\n2 findings are recorded.\n\n| Severity | Count |\n|---|---|\n| Critical | 1 |\n| High | 0 |\n"
+            "| F-002 | Major finding | Critical | Draft |\n| F-001 | Minor finding | Low | Draft |\n"
+            "\n## Scope\n\n### Included\n\n- 198.51.100.0/24\n\n### Excluded\n\n- 198.51.100.250\n", "\n## Methodology\n\n| Phase | Done | Total |\n|---|---|---|\n"
+            "\n## Findings\n\n### F-002 Major finding\n\n| Field | Value |\n|---|---|\n| Severity | Critical |\n| Status | Draft |\n| CVSS | CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8) |\n| Affected assets | 192.0.2.5, web |\n"
+            "| CWE | CWE-79 Improper Neutralization of Input During Web Page Generation, CWE-9999999, odd |\n"
+            "\n#### Description\n\nIt takes [masked].\n\n##### Detail\n\n```\n# no heading\n```\n\n#### Evidence\n", "\n### F-001 Minor finding\n"
+            "\n## Hosts and services\n\n", "| 192.0.2.5 | web | Linux | New | 1 |\n", "\n### web (192.0.2.5)\n\n", "| 22 | tcp | open | ssh | OpenSSH \\| x | - |\n"
+            "\n## Appendices\n\n### Credentials\n\n", "| alice | password | [masked] | example.test | - | 192.0.2.5 |\n", "\n### Journal\n\n", " | web | tried [masked] \\| then password=[masked] |\n"
+        ] {
+            let found = text.find_sub_in(at, text.len(), part)
+            if found is .None { assert part == text }
+            at = found ?? 0
+        }
+        assert !text.contains("# Major finding\n")
+        let shown = report_of(engagement, ReportOptions { secrets: .Shown })?.markdown()
+        assert shown.contains("It takes Secret-123.") && !shown.contains("Appendices") && !shown.contains("Author")
+    }
+}
+
+test "the pictures and the links of a finding lead to the same files from the report" {
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Live } {
+        let engagement = create_engagement("Ops", NewEngagement { name: "ACME", kind: .Lab })?
+        for path in ["Evidence/open door.png", "Findings/near.png", "Hosts/web.md"] { std.sys.write_text(std.path.join(engagement.folder, path), "x")? }
+        let body = "![](../Evidence/open%20door.png) ![](near.png) [web](../Hosts/web.md#Ports) [by name](Plan.md) [here](#Door) <https://example.org>"
+        std.sys.write_text(std.path.join(findings_folder(engagement.folder), "F-001-Door.md"), "---\nid: F-001\ntitle: Door\nseverity: low\nstatus: draft\n---\n$body\n")?
+        let text = report_of(engagement, ReportOptions {})?.markdown()
+        assert text.contains("![](Evidence/open%20door.png) ![](Findings/near.png) [web](Hosts/web.md#Ports) [by name](Plan.md) [here](#Door) <https://example.org>")
+    }
+}
+
+test "an engagement with nothing in it has a report" {
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Live } {
+        let empty = create_engagement("v", NewEngagement { name: "Empty", kind: .Lab })?
+        let text = report_of(empty, ReportOptions { journal: true, credentials: true })?.markdown()
+        for said in ["No findings are recorded.", "Not provided.", "No hosts.", "No credentials are recorded.", "The journal is empty."] { assert text.contains(said) }
+    }
+}
+
+test "no secret of the notes stays in a report" {
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Live } {
+        let engagement = full_engagement()?
+        std.sys.Fs.write_atomic("v/Mission/Hosts/lost.md", "# Lost\n\n## Proofs\n\n| Name | Value |\n|---|---|\n| root.txt | f0e1\\|d2c3 |\n")?
+        let host = add_host("v/Mission", Host { ip: "192.0.2.6", hostname: .Some("Secret-123"), services: [Service { port: 80, version: "Typed-By-Hand-9" }] })?
+        let _ = record_proof(engagement, host, Proof { name: "x", value: "abc" }, .None)?
+        let _ = create_finding("v/Mission", "Title f0e1|d2c3", .Low) { _ => () }?
+        let report = report_of(engagement, ReportOptions { journal: true, credentials: true })?
+        assert report.unreadable == [Unreadable { path: "v/Mission/Hosts/lost.md", problem: .MissingKey("ip") }]
+        let text = report.markdown()
+        for secret in ["Secret-123", "Typed-By-Hand-9", "Other-Secret-12345", "f0e1", "d2c3", "| abc |"] { assert !text.contains(secret) }
+        std.sys.Fs.write_atomic("v/Mission/Loot/Credentials.md", [0xFF, 0xFE])?
+        let blind: Option<Report> = try report_of(engagement, ReportOptions {})
+        assert blind is .None
+    }
+}
+
+test "a report that shows secrets is for its owner only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Past.Forgotten } {
+        let place = std.r#test.TempDir.with_prefix("ops")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path()
+        let _ = save_report(folder, "hidden", ReportOptions {})?
+        assert rights(folder, "Report.md")? == 0o644
+        let path = save_report(folder, "shown", ReportOptions { secrets: .Shown })?
+        assert rights(folder, "Report.md")? == 0o600 && std.sys.Fs.read_text(path)? == "shown"
+    }
+}

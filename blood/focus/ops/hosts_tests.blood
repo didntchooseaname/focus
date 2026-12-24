@@ -1,0 +1,51 @@
+namespace focus.ops
+
+priv fn web(port: u16, version: str) -> Service { Service { port, name: "http", product: "nginx", version: version.clone() } }
+
+test "a host has its note and is not made twice" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        let host = Host { ip: "10.0.0.5", hostname: .Some("web/01"), services: [web(80, "1.24")], tags: ["dmz"], points: .Some(20) }
+        let path = add_host("e", host)?
+        assert path == "e/Hosts/web-01.md"
+        assert std.sys.Fs.read_text(path)? == "---\nip: 10.0.0.5\nhostname: web/01\nstatus: new\ntags:\n  - dmz\npoints: 20\n---\n# web/01 (10.0.0.5)\n\n## Notes\n\n## Services\n\n| Port | Proto | State | Service | Product | Version | Notes |\n|---|---|---|---|---|---|---|\n| 80 | tcp | open | http | nginx | 1.24 |  |\n"
+        assert Host.load(path)? == Host { path: path.clone(), ..host.clone() } && Host.load(path)?.note_name() == "web-01"
+        let again: Option<str> = try add_host("e", host)
+        let unnamed: Option<str> = try add_host("e", Host { ip: " " })
+        assert again is .None && unnamed is .None
+        assert add_host("e", Host { ip: "10.0.0.6", hostname: .Some("web/01") })? == "e/Hosts/web-01 (10.0.0.6).md"
+        std.sys.Fs.rename("e/Hosts/web-01 (10.0.0.6).md", "e/Hosts/web-01 (10.0.0.7).md")?
+        assert add_host("e", Host { ip: "10.0.0.7", hostname: .Some("web/01") })? == "e/Hosts/web-01 3.md"
+    }
+}
+
+test "the hosts come by their address" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        for ip in ["10.0.0.10", "fe80::1", "10.0.0.9", "db.example.com", "9.0.0.1"] { let _ = add_host("e", Host { ip: ip.clone() })? }
+        std.sys.Fs.write_atomic("e/Hosts/Notes.md", "# no host\n")?
+        let all = hosts_of("e")
+        assert [h.ip.clone() for h in all.found] == ["9.0.0.1", "10.0.0.9", "10.0.0.10", "fe80::1", "db.example.com"]
+        assert all.unreadable == [Unreadable { path: "e/Hosts/Notes.md", problem: .MissingKey("ip") }]
+    }
+}
+
+test "a scan adds to what is known and takes nothing away" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        let path = add_host("e", Host { ip: "10.0.0.5", status: .User, services: [web(80, "1.24"), Service { port: 22, notes: "key|only" }] })?
+        let scanned = Host { ip: "10.0.0.5", hostname: .Some("web01"), services: [Service { port: 80 }, Service { port: 22, name: "ssh" }, Service { port: 53, proto: "udp" }] }
+        let done = import_hosts("e", [scanned.clone(), Host { ip: "10.0.0.6" }])?
+        assert done == Imported { created: ["10.0.0.6"], updated: ["10.0.0.5"], services: 2, unreadable: [] }
+        let host = Host.load(path)?
+        assert host.status == .User && host.hostname == .Some("web01")
+        assert host.services == [Service { port: 22, name: "ssh", notes: "key|only" }, web(80, "1.24"), Service { port: 53, proto: "udp" }]
+        assert import_hosts("e", [scanned])? == Imported { created: [], updated: [], services: 0, unreadable: [] }
+    }
+}
+
+test "a scan makes no second note for a host whose note is wrong" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        std.sys.Fs.make_dir_all("e/Hosts")?
+        std.sys.Fs.write_atomic("e/Hosts/a.md", "---\nip: 10.0.0.5\nstatus: half\n---\n")?
+        let done = import_hosts("e", [Host { ip: "10.0.0.5" }])?
+        assert done.created.is_empty() && done.unreadable.len() == 1 && std.sys.Fs.list("e/Hosts")?.len() == 1
+    }
+}

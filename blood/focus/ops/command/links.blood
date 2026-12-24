@@ -1,0 +1,80 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+priv struct CredentialKey { priv user: str, priv domain: str, priv kind: str }
+
+priv fn Credential.key(c: Credential) -> CredentialKey { CredentialKey { user: c.user.clone(), domain: c.domain.clone(), kind: c.kind.clone() } }
+
+priv fn CredentialKey.to_str(key: CredentialKey) -> str { std.json.encode([key.user.clone(), key.domain.clone(), key.kind.clone()].to_vec()) }
+
+priv fn CredentialKey.parse(text: str) -> Option<CredentialKey> {
+    let parts = (try std.json.decode<Vec<str>>(text)).ok()?
+    if parts.len() != 3 { return .None }
+    .Some(CredentialKey { user: parts[0].clone(), domain: parts[1].clone(), kind: parts[2].clone() })
+}
+
+priv fn Credential.has_hash(c: Credential) -> bool { std.text.eq_ignore_ascii_case(c.kind, "ntlm") || std.text.eq_ignore_ascii_case(c.kind, "hash") }
+
+priv fn Credential.value_for(credential: Credential, v: Variable) -> Option<str> {
+    let value = match v {
+        .User => credential.user.clone()
+        .Domain => credential.domain.clone()
+        .Password => if std.text.eq_ignore_ascii_case(credential.kind, "password") { credential.secret.clone() } else { "" }
+        .Hash => if credential.has_hash() { credential.secret.clone() } else { "" }
+        .Target | .DomainController | .DomainControllerName | .DomainSid | .Attacker | .Interface | .ListeningPort => ""
+        .Url | .Wordlist | .Hostname => ""
+    }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+@derive(Eq, Show)
+pub struct Choice { pub credential: Credential, pub label: str }
+
+pub fn choices_for(v: Variable, credentials: Vec<Credential>) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for credential in credentials {
+        let .Some(value) = credential.value_for(v) else { continue }
+        let label = match v {
+            .Domain => value.clone()
+            .User => credential.owner()
+            _ => "${credential.owner()} (${credential.kind})"
+        }
+        let there = out.any { c => c.label == label && (!v.is_secret() || c.credential.secret == credential.secret) }
+        if !there { out.push(Choice { credential: credential.clone(), label }) }
+    }
+    out
+}
+
+pub fn Engagement.link(mut e: Engagement, v: Variable, credential: Credential) -> bool {
+    let .Some(value) = credential.value_for(v) else { return false }
+    store_in(mut e.vars, v.text(), value)
+    e.var_links.insert(v.text(), credential.key().to_str())
+    true
+}
+
+pub fn Engagement.unlink(mut e: Engagement, v: Variable) { e.var_links = Map.filter(move e.var_links) { key, _ => key != v.text() } }
+
+pub fn Engagement.use_credential(mut e: Engagement, credential: Credential) -> Vec<Variable> {
+    let out: Vec<Variable> = []
+    for v in [Variable.User, Variable.Domain, Variable.Password, Variable.Hash] { if e.link(v, credential) { out.push(v) } }
+    out
+}
+
+pub fn Engagement.follow(mut e: Engagement, credentials: Vec<Credential>) {
+    for (name, text) in e.var_links.clone().entries() {
+        let v = Named.from_text<Variable>(name) ?? { continue }
+        let found: Option<Credential> = if CredentialKey.parse(text) is .Some(key) { find_credential(credentials, key, v) } else { .None }
+        if found is .Some(c) && e.link(v, c) { continue }
+        e.unlink(v)
+    }
+}
+
+priv fn find_credential(credentials: Vec<Credential>, key: CredentialKey, v: Variable) -> Option<Credential> {
+    let near: Option<Credential> = .None
+    for i in 0..credentials.len() {
+        let c = credentials[credentials.len() - 1 - i]
+        if c.key() == key { return .Some(c.clone()) }
+        if near is .None && !v.is_secret() && c.user == key.user && c.domain == key.domain { near = .Some(c.clone()) }
+    }
+    near
+}

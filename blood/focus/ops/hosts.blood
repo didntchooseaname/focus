@@ -1,0 +1,184 @@
+namespace focus.ops
+
+@derive(Copy, Eq, Ord, Show, Named, FrontValue)
+pub enum Host.Status { New, Enum, Foothold, User, Owned }
+
+@derive(Eq, Show, FrontRecord)
+pub struct Host {
+    @focus.ops.FrontRecord(skip: true) pub path: str = ""
+    @focus.ops.FrontRecord(skip: true) pub services: Vec<Service> = []
+    pub ip: str
+    pub hostname: Option<str> = .None
+    pub os: Option<str> = .None
+    pub status: Host.Status = .New
+    pub tags: Vec<str> = []
+    pub flags: Vec<str> = []
+    pub points: Option<u32> = .None
+}
+
+@derive(Eq, Show, TableRow)
+pub struct Service {
+    @focus.ops.TableRow(title: "Port") pub port: u16
+    @focus.ops.TableRow(title: "Proto") pub proto: str = "tcp"
+    @focus.ops.TableRow(title: "State") pub state: str = "open"
+    @focus.ops.TableRow(title: "Service") pub name: str = ""
+    @focus.ops.TableRow(title: "Product") pub product: str = ""
+    @focus.ops.TableRow(title: "Version") pub version: str = ""
+    @focus.ops.TableRow(title: "Notes") pub notes: str = ""
+}
+
+priv fn Service.is_same(a: Service, b: Service) -> bool { a.port == b.port && std.text.eq_ignore_ascii_case(a.proto, b.proto) }
+
+@derive(Eq, Show)
+pub struct AlreadyThere { pub path: str }
+
+priv const SERVICES: str = "Services"
+
+priv fn hosts_folder(folder: str) -> str { std.path.join(folder, "Hosts") }
+
+pub fn Host.note_name(h: Host) -> str { name_of_note(h.path) }
+
+priv fn name_of_note(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if name.ends_with(".md") { name[..name.len() - 3].clone() } else { name }
+}
+
+pub fn Host.load(path: str) -> Host needs { std.sys.Fs } fails { NoteProblem } { host_in(Front.parse(read_note(path)?), path)? }
+
+priv fn host_in(front: Front, path: str) -> Host fails { NoteProblem } {
+    let host = Host { path: path.clone(), ip: "", services: section_rows(front.body, SERVICES) }
+    host.read_front(front)?
+    if host.ip.is_empty() { fail .MissingKey("ip") }
+    host
+}
+
+pub fn hosts_of(folder: str) -> Notes<Host> needs { std.sys.Fs } {
+    let notes = read_notes(hosts_folder(folder)) { path => try Host.load(path) }
+    std.slice.sort_by(mut notes.found) { a, b => address_order(a.ip, b.ip).then(std.bytes.cmp(a.hostname ?? "", b.hostname ?? "")) }
+    notes
+}
+
+priv fn address_order(a: str, b: str) -> Ordering {
+    let (first, second) = (address_key(a), address_key(b))
+    std.bytes.cmp(first.view_of(), second.view_of())
+}
+
+priv fn address_key(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match (try std.sys.IpAddr.parse(text)).ok() {
+        .Some(.V4(ip)) => {
+            out.push(4)
+            for octet in ip.octets() { out.push(octet) }
+        }
+        .Some(.V6(ip)) => {
+            out.push(6)
+            for octet in ip.octets() { out.push(octet) }
+        }
+        .None => {
+            out.push(9)
+            for i in 0..text.len() { out.push(text.byte(i)) }
+        }
+    }
+    out
+}
+
+pub fn add_host(folder: str, host: Host, notes: str = "") -> str needs { Past, std.sys.Fs } fails { std.sys.IoError, AlreadyThere, Empty } {
+    let ip = host.ip.trim()
+    if ip.is_empty() { fail Empty {} }
+    let there = hosts_of(folder)
+    for known in there.found { if known.ip == ip { fail AlreadyThere { path: known.path.clone() } } }
+    let title = if host.hostname is .Some(name) { "$name ($ip)" } else { ip.clone() }
+    let said = "\n${notes.trim()}\n".replace("\n#", "\n\\#")
+    let typed = if said == "\n\n" { "" } else { said }
+    let front = Front.parse("# ${one_line(title)}\n\n## Notes\n$typed\n## $SERVICES\n\n${table_head(TableRow.titles<Service>(), "\n")}")
+    host.write_front(mut front)
+    front.body = with_section_rows(front.body, SERVICES, host.services) { a, b => a.is_same(b) }
+    let by_name = file_name(host.hostname ?? "")
+    let path = free_note(hosts_folder(folder), if by_name.is_empty() { file_name(ip) } else { by_name }, file_name(ip))?
+    write_note(path, front.to_str(), .AsBefore)?
+    path
+}
+
+priv fn free_note(folder: str, name: str, other: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tried = name.clone()
+    let count: u64 = 1
+    loop {
+        let path = std.path.join(folder, "$tried.md")
+        if !std.sys.Fs.exists(path)? { return path }
+        count += 1
+        tried = if count == 2 && other != name { "$name ($other)" } else { "$name $count" }
+    }
+}
+
+pub fn change_host(path: str, edit: (mut Host) -> ()) -> Host needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem } {
+    let front = Front.parse(read_note(path)?)
+    let before = host_in(front, path)?
+    let host = before.clone()
+    edit(mut host)
+    if host == before { return host }
+    host.write_changes(before, mut front)
+    if host.services != before.services { front.body = with_section_rows(front.body, SERVICES, host.services) { a, b => a.is_same(b) } }
+    write_note(path, front.to_str(), .AsBefore)?
+    host
+}
+
+@derive(Eq, Show)
+pub struct Imported {
+    pub created: Vec<str>
+    pub updated: Vec<str>
+    pub services: u64
+    pub unreadable: Vec<Unreadable>
+}
+
+pub fn import_hosts(folder: str, scanned: Vec<Host>) -> Imported needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem, AlreadyThere, Empty } {
+    let notes = hosts_of(folder)
+    let done = Imported { created: [], updated: [], services: 0, unreadable: notes.unreadable }
+    let known: Map<str, str> = Map.new()
+    for host in notes.found { known.insert(host.ip.clone(), host.path.clone()) }
+    let closed = [address_in(u.path) for u in done.unreadable]
+    for host in scanned {
+        let ip = host.ip.trim()
+        if closed.contains(ip) { continue }
+        if known.get_cloned_str(ip) is .Some(path) {
+            let before = Host.load(path)?
+            let after = change_host(path) { mut h => h.merge(host) }?
+            if before == after { continue }
+            done.services += changed_services(before.services, after.services)
+            done.updated.push(name_of_note(path))
+        } else {
+            let path = add_host(folder, host)?
+            done.services += host.services.len()
+            done.created.push(name_of_note(path))
+            known.insert(ip, path)
+        }
+    }
+    done
+}
+
+priv fn address_in(path: str) -> str needs { std.sys.Fs } {
+    let text = (try read_note(path)).ok() ?? ""
+    if Front.parse(text).value("ip") is .Text(ip) { ip.clone() } else { "" }
+}
+
+priv fn Host.merge(mut host: Host, scanned: Host) {
+    if host.hostname is .None { host.hostname = scanned.hostname.clone() }
+    if host.os is .None { host.os = scanned.os.clone() }
+    for service in scanned.services {
+        let place = host.services.find_index { s => s.is_same(service) }
+        if place is .Some(at) { host.services[at].merge(service) } else { host.services.push(service.clone()) }
+    }
+    std.slice.sort_by(mut host.services) { a, b => std.bytes.cmp(a.proto, b.proto).then(a.port.cmp(b.port)) }
+}
+
+priv fn Service.merge(mut known: Service, scanned: Service) {
+    known.state = scanned.state.clone()
+    if !scanned.name.is_empty() { known.name = scanned.name.clone() }
+    if !scanned.product.is_empty() { known.product = scanned.product.clone() }
+    if !scanned.version.is_empty() { known.version = scanned.version.clone() }
+}
+
+priv fn changed_services(before: Vec<Service>, after: Vec<Service>) -> u64 {
+    let count: u64 = 0
+    for service in after { if !before.contains(service) { count += 1 } }
+    count
+}

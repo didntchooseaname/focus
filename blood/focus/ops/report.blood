@@ -1,0 +1,263 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+pub struct ReportOptions {
+    pub author: str = ""
+    pub journal: bool = false
+    pub credentials: bool = false
+    pub secrets: Secrets = .Hidden
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub blocks: Vec<Report.Block>
+    pub unreadable: Vec<Unreadable>
+}
+
+@derive(Eq, Show)
+pub enum Report.Block {
+    Part { level: u8, title: str }
+    Heading { level: u8, title: str }
+    Paragraph(str)
+    List(Vec<str>)
+    Table { titles: Vec<str>, rows: Vec<Vec<str>> }
+    Text(str)
+}
+
+pub const MASKED: str = "[masked]"
+
+pub struct Mask { priv secrets: Vec<str>, priv redactor: focus.redact.Redactor }
+
+pub fn Mask.of(engagement: Engagement) -> Mask needs { std.sys.Fs, std.sys.Random } fails { NoteProblem, regex.Refused, std.os.Errno } {
+    Mask { secrets: secrets_in(engagement.folder, engagement.vars)?, redactor: focus.redact.Redactor.new()? }
+}
+
+pub fn secrets_of(folder: str) -> Vec<str> needs { std.sys.Fs } fails { NoteProblem } {
+    let readme = read_note_if_there(std.path.join(folder, README))? ?? ""
+    secrets_in(folder, if Front.parse(readme).value("vars") is .Pairs(vars) { vars } else { Map.new() })?
+}
+
+pub fn secrets_of_all(engagements: str) -> Vec<str> needs { std.sys.Fs } fails { NoteProblem } {
+    let entries = std.sys.Fs.list(engagements) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => []
+        why => fail NoteProblem.Io(why)
+    }
+    let all: Vec<str> = []
+    for entry in entries { if entry.kind == .Dir { all.append_move(secrets_of(std.path.join(engagements, entry.name))?) } }
+    all
+}
+
+priv fn secrets_in(folder: str, vars: Map<str, str>) -> Vec<str> needs { std.sys.Fs } fails { NoteProblem } {
+    let secrets = [c.secret.clone() for c in credentials_of(folder)?]
+    let hosts = hosts_folder(folder)
+    for name in note_names(hosts) catch { why => fail NoteProblem.Io(why) } {
+        for proof in section_rows<Proof>(Front.parse(read_note(std.path.join(hosts, name))?).body, PROOFS) { secrets.push(proof.value.clone()) }
+    }
+    for (name, value) in vars.entries() { if VarName.of(name).is_secret() { secrets.push(value.clone()) } }
+    for i in 0..secrets.len() { if secrets[i].contains("|") { secrets.push(secrets[i].replace("|", "\\|")) } }
+    secrets
+}
+
+pub fn Mask.hide(m: Mask, text: str) -> str {
+    m.redactor.mask(text, focus.redact.Redactor.Options { ip_addresses: false, hostnames: false }, m.secrets, MASKED)
+}
+
+pub fn report_of(engagement: Engagement, options: ReportOptions) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { NoteProblem, regex.Refused, std.os.Errno } {
+    let findings = findings_of(engagement.folder)
+    let hosts = hosts_of(engagement.folder)
+    let report = Report { blocks: [], unreadable: findings.unreadable.clone() }
+    report.unreadable.append_move(hosts.unreadable.clone())
+    report.push_head(engagement, options.author)
+    report.push_summary(findings.found)
+    report.push_scope(engagement)
+    report.push_methodology(engagement.folder)?
+    report.push_findings(findings.found)?
+    report.push_hosts(hosts.found, options.secrets)?
+    report.push_appendices(engagement.folder, options)?
+    if options.secrets == .Hidden { report.hide(Mask.of(engagement)?) }
+    report
+}
+
+pub fn save_report(folder: str, text: str, options: ReportOptions) -> str needs { Past, std.sys.Fs } fails { std.sys.IoError } {
+    let path = report_path(folder)
+    Past.keep(path)?
+    replace_file(path, text, if options.secrets == .Shown { .Owner } else { .AsBefore })?
+    path
+}
+
+pub fn report_path(folder: str) -> str { std.path.join(folder, "Report.md") }
+
+priv fn Report.part(mut r: Report, level: u8, title: str) { r.blocks.push(.Part { level, title: title.clone() }) }
+
+priv fn Report.say(mut r: Report, text: str) { r.blocks.push(.Paragraph(text.clone())) }
+
+priv fn Report.list(mut r: Report, items: Vec<str>, none: str) { r.blocks.push(if items.is_empty() { .Paragraph(none.clone()) } else { .List(items.clone()) }) }
+
+priv fn Report.table(mut r: Report, titles: Vec<str>, rows: Vec<Vec<str>>) { r.blocks.push(.Table { titles: titles.clone(), rows: rows.clone() }) }
+
+priv fn Engagement.Kind.words(k: Engagement.Kind) -> str {
+    match k {
+        .ExternalPentest => "External penetration test"
+        .InternalPentest => "Internal penetration test"
+        .WebPentest => "Web penetration test"
+        .RedTeam => "Red team"
+        .Lab => "Lab"
+        .Exam => "Exam"
+    }
+}
+
+priv fn as_words(name: str) -> str { "${std.text.ascii_upper_str(name[..1].clone())}${name[1..].clone().replace_ascii_byte('-', ' ')}" }
+
+priv fn Report.push_head(mut r: Report, e: Engagement, author: str) needs { std.sys.Clock } {
+    r.blocks.push(.Heading { level: 1, title: "Report: ${e.name()}" })
+    let facts = ["Type: ${e.kind.words()}"].to_vec()
+    for (name, value) in [("Client", e.client.clone()), ("Author", some_text(author.trim())), ("Start", e.started.clone()), ("Deadline", e.deadline.clone())] {
+        if value is .Some(text) { facts.push("$name: $text") }
+    }
+    facts.push("Status: ${as_words(e.status.text())}")
+    facts.push("Report date: ${std.time.format_civil(local(std.sys.Clock.wall()), "%F")}")
+    r.blocks.push(.List(facts))
+}
+
+priv fn Report.push_summary(mut r: Report, findings: Vec<Finding>) {
+    r.part(2, "Executive summary")
+    if findings.is_empty() {
+        r.say("No findings are recorded.")
+        return
+    }
+    r.say(if findings.len() == 1 { "One finding is recorded." } else { "${findings.len()} findings are recorded." })
+    r.table(["Severity", "Count"], [[as_words(s.text()), "${findings.count { f => f.severity == s }}"] for s in SEVERITIES])
+    r.table(["ID", "Title", "Severity", "Status"], [[f.id.clone(), f.title.clone(), as_words(f.severity.text()), as_words(f.status.text())] for f in findings])
+}
+
+priv fn Report.push_scope(mut r: Report, e: Engagement) {
+    r.part(2, "Scope")
+    r.part(3, "Included")
+    r.list(e.scope, "Not provided.")
+    r.part(3, "Excluded")
+    r.list(e.out_of_scope, "No exclusions are provided.")
+}
+
+priv fn Report.push_methodology(mut r: Report, folder: str) needs { std.sys.Fs } fails { NoteProblem } {
+    r.part(2, "Methodology")
+    let phases: Vec<Vec<str>> = [[if p.title.is_empty() { "General" } else { p.title.clone() }, "${p.done}", "${p.total}"] for p in checklist_of(folder)? if p.total > 0]
+    if phases.is_empty() { r.say("No checklist is recorded.") } else { r.table(["Phase", "Done", "Total"], phases) }
+}
+
+priv fn Report.push_findings(mut r: Report, findings: Vec<Finding>) needs { std.sys.Fs } fails { NoteProblem } {
+    r.part(2, "Findings")
+    if findings.is_empty() { r.say("No findings.") }
+    for f in findings {
+        r.blocks.push(.Heading { level: 3, title: "${f.id} ${f.title}" })
+        r.table(["Field", "Value"], f.facts())
+        let text = under_heading(from_report(read_body(f.path)?, std.path.parent(f.path) ?? ""))
+        if !text.is_empty() { r.blocks.push(.Text(text)) }
+    }
+}
+
+priv fn Finding.facts(f: Finding) -> Vec<Vec<str>> {
+    let out = [["Severity", as_words(f.severity.text())].to_vec(), ["Status", as_words(f.status.text())]].to_vec()
+    if f.vector is .Some(vector) { out.push(["CVSS", if f.score is .Some(score) { "$vector (${score.text()})" } else { vector.clone() }]) }
+    if !f.assets.is_empty() { out.push(["Affected assets", std.text.join(f.assets, ", ")]) }
+    let weaknesses = [if Cwe.parse(text) is .Some(cwe) { "${cwe.text()} ${cwe.name() ?? ""}".trim() } else { text.clone() } for text in f.cwe]
+    if !weaknesses.is_empty() { out.push(["CWE", std.text.join(weaknesses, ", ")]) }
+    if !f.attack.is_empty() { out.push(["MITRE ATT&CK", std.text.join(f.attack, ", ")]) }
+    out
+}
+
+priv fn from_report(body: str, folder: str) -> str needs { std.sys.Fs } {
+    focus.md.retargeted(body) { target =>
+        let path: view str = target[..target.find_byte_in(0, target.len(), '#')]
+        let read = ""
+        std.enc.push_percent_decode_lossy(mut read, path)
+        if path.is_empty() || std.path.is_abs(path) || !(std.sys.Fs.exists(std.path.join(folder, read)) ?? false) { return .None }
+        .Some(if target.starts_with("../") { target[3..].clone() } else { "${std.path.file_name(folder) ?? ""}/$target" })
+    }
+}
+
+priv fn under_heading(body: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let titled = false
+    for s in sections_in(body) {
+        out.push(body[at..s.heading])
+        at = s.from
+        if s.level == 1 && !titled {
+            titled = true
+            continue
+        }
+        let words = body[s.heading..body.find_byte_in(s.heading, body.len(), '\n')].clone().trim_matches("#").trim()
+        out.push("${"#".repeat(std.num.min(s.level + 2, 6).to_u64())} $words\n")
+    }
+    out.push(body[at..])
+    out.trim()
+}
+
+priv fn Report.push_hosts(mut r: Report, hosts: Vec<Host>, secrets: Secrets) needs { std.sys.Fs } fails { NoteProblem } {
+    r.part(2, "Hosts and services")
+    if hosts.is_empty() {
+        r.say("No hosts.")
+        return
+    }
+    let rows: Vec<Vec<str>> = [[h.ip.clone(), h.hostname.clone() ?? "", h.os.clone() ?? "", as_words(h.status.text()), "${h.services.len()}"] for h in hosts]
+    r.table(["Address", "Name", "OS", "Status", "Open services"], rows)
+    for h in hosts {
+        let proofs = proofs_of(h.path)?
+        if h.services.is_empty() && proofs.is_empty() { continue }
+        r.blocks.push(.Heading { level: 3, title: if h.hostname is .Some(name) { "$name (${h.ip})" } else { h.ip.clone() } })
+        if !h.services.is_empty() {
+            let services: Vec<Vec<str>> = [["${s.port}", s.proto.clone(), s.state.clone(), s.name.clone(), s.product.clone(), s.version.clone()] for s in h.services]
+            r.table(["Port", "Proto", "State", "Service", "Product", "Version"], services)
+        }
+        if !proofs.is_empty() { r.table(["Proof", "Value", "Taken"], [[p.name.clone(), told_secret(p.value, secrets), p.taken.clone()] for p in proofs]) }
+    }
+}
+
+priv fn told_secret(value: str, secrets: Secrets) -> str { if secrets == .Hidden && !value.is_empty() { MASKED } else { value.clone() } }
+
+priv fn Report.push_appendices(mut r: Report, folder: str, options: ReportOptions) needs { std.sys.Fs } fails { NoteProblem } {
+    if options.credentials || options.journal { r.part(2, "Appendices") }
+    if options.credentials {
+        r.part(3, "Credentials")
+        let rows: Vec<Vec<str>> = [
+            [c.user.clone(), c.kind.clone(), told_secret(c.secret, options.secrets), c.domain.clone(), c.source.clone(), c.valid_on.clone()] for c in credentials_of(folder)?
+        ]
+        if rows.is_empty() { r.say("No credentials are recorded.") } else { r.table(["User", "Type", "Secret", "Domain", "Source", "Valid on"], rows) }
+    }
+    if options.journal {
+        r.part(3, "Journal")
+        let rows: Vec<Vec<str>> = [[e.taken.clone(), e.target.clone() ?? "", e.text.clone()] for e in journal_of(folder)?]
+        if rows.is_empty() { r.say("The journal is empty.") } else { r.table(["Time", "Target", "Entry"], rows) }
+    }
+}
+
+priv fn Report.hide(mut r: Report, mask: Mask) {
+    r.blocks = [
+        match block {
+            .Part { level, title } => .Part { level, title: title.clone() }
+            .Heading { level, title } => .Heading { level, title: mask.hide(title) }
+            .Paragraph(text) => .Paragraph(mask.hide(text))
+            .List(items) => .List([mask.hide(item) for item in items])
+            .Table { titles, rows } => .Table { titles: titles.clone(), rows: [[mask.hide(cell) for cell in row] for row in rows] }
+            .Text(text) => .Text(mask.hide(text))
+        } for block in r.blocks
+    ]
+}
+
+pub fn Report.markdown(r: Report) -> str {
+    let parts: Vec<str> = []
+    for block in r.blocks {
+        parts.push(match block {
+            .Part { level, title } | .Heading { level, title } => "${"#".repeat(level.to_u64())} ${one_line(title)}"
+            .Paragraph(text) | .Text(text) => text.clone()
+            .List(items) => std.text.join(["- ${one_line(item)}" for item in items], "\n")
+            .Table { titles, rows } => {
+                let lines = table_head(titles, "\n")
+                for row in rows { lines.push("${line_of([if is_blank(cell) { "-" } else { one_line(cell) } for cell in row])}\n") }
+                lines.trim_end()
+            }
+        })
+    }
+    "${std.text.join(parts, "\n\n")}\n"
+}

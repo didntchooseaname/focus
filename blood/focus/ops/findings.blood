@@ -1,0 +1,124 @@
+namespace focus.ops
+
+@derive(Copy, Eq, Ord, Show, Named, FrontValue)
+pub enum Severity { Info, Low, Medium, High, Critical }
+
+@derive(Copy, Eq, Show, Named, FrontValue)
+pub enum Finding.Status { Draft, Confirmed, Reported, Fixed, Accepted }
+
+@derive(Eq, Show, FrontRecord)
+pub struct Finding {
+    @focus.ops.FrontRecord(skip: true) pub path: str
+    pub id: str
+    pub title: str
+    pub severity: Severity = .Info
+    @focus.ops.FrontRecord(key: "cvss") pub vector: Option<str> = .None
+    @focus.ops.FrontRecord(key: "cvss_score") pub score: Option<Score> = .None
+    pub status: Finding.Status = .Draft
+    pub assets: Vec<str> = []
+    pub cwe: Vec<str> = []
+    pub attack: Vec<str> = []
+}
+
+pub fn Finding.weaknesses(f: Finding) -> Vec<Cwe> { [c for text in f.cwe if Cwe.parse(text) is .Some(c)] }
+
+pub fn Finding.rate(mut f: Finding, cvss: Cvss) {
+    let score = cvss.score()
+    f.vector = .Some(cvss.text())
+    f.score = .Some(score)
+    f.severity = score.severity()
+}
+
+priv fn findings_folder(folder: str) -> str { std.path.join(folder, "Findings") }
+
+pub fn Finding.load(path: str) -> Finding needs { std.sys.Fs } fails { NoteProblem } { finding_in(Front.parse(read_note(path)?), path)? }
+
+priv fn finding_in(front: Front, path: str) -> Finding fails { NoteProblem } {
+    let name = name_of_note(path)
+    let (id, title) = if finding_number(name) is .Some(number) {
+        let rest = name.find_byte_from(2) { b => b < '0' || b > '9' } ?? name.len()
+        (name[..rest].clone(), if rest < name.len() { name[rest + 1..].trim() } else { "" })
+    } else { ("", name.clone()) }
+    let finding = Finding { path: path.clone(), id, title: if title.is_empty() { name } else { title } }
+    finding.read_front(front)?
+    if finding.id.is_empty() { fail .MissingKey("id") }
+    finding
+}
+
+priv fn finding_number(text: str) -> Option<u32> {
+    if !text.starts_with("F-") { return .None }
+    let end = text.find_byte_from(2) { b => b < '0' || b > '9' } ?? text.len()
+    (try std.num.parse_u32(text[2..end])).ok()
+}
+
+pub fn findings_of(folder: str) -> Notes<Finding> needs { std.sys.Fs } {
+    let notes = read_notes(findings_folder(folder)) { path => try Finding.load(path) }
+    std.slice.sort_by(mut notes.found) { a, b =>
+        b.severity.cmp(a.severity).then((finding_number(a.id) ?? 0).cmp(finding_number(b.id) ?? 0)).then(std.bytes.cmp(a.id, b.id))
+    }
+    notes
+}
+
+pub fn create_finding(folder: str, title: str, severity: Severity, fill: (mut Finding) -> ()) -> Finding
+    needs { Past, std.sys.Fs } fails { std.sys.IoError, AlreadyThere, Empty } {
+    make_finding(folder, last_finding_number(folder)? + 1, title, severity, fill) { mut _ => () }?
+}
+
+priv fn make_finding(folder: str, number: u64, title: str, severity: Severity, fill: (mut Finding) -> (), write: (mut Front) -> ()) -> Finding
+    needs { Past, std.sys.Fs } fails { std.sys.IoError, AlreadyThere, Empty } {
+    let named = one_line(title)
+    if named.is_empty() { fail Empty {} }
+    let id = "F-"
+    std.text.push_u64_pad_start(mut id, number, 3, std.text.Char('0'))
+    let path = std.path.join(findings_folder(folder), "$id-${shortened(file_name(named), 80)}.md")
+    if std.sys.Fs.exists(path)? { fail AlreadyThere { path } }
+    let finding = Finding { path: path.clone(), id, title: named, severity }
+    fill(mut finding)
+    let front = Front.parse(FINDING.replace("{title}", finding.title))
+    front.set("id", .Text(finding.id.clone()))
+    front.set("title", .Text(finding.title.clone()))
+    front.set("severity", finding.severity.to_value())
+    front.set("status", finding.status.to_value())
+    front.set("assets", .List([]))
+    front.set("attack", .List([]))
+    finding.write_front(mut front)
+    write(mut front)
+    write_note(path, front.to_str(), .AsBefore)?
+    finding
+}
+
+priv fn last_finding_number(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last: u64 = 0
+    for entry in entries_of(findings_folder(folder))? {
+        last = std.num.max(last, (finding_number(entry.name) ?? 0).to_u64())
+        let text = (try read_note(std.path.join(findings_folder(folder), entry.name))).ok() ?? ""
+        if Front.parse(text).value("id") is .Text(id) { last = std.num.max(last, (finding_number(id) ?? 0).to_u64()) }
+    }
+    last
+}
+
+pub fn change_finding(path: str, edit: (mut Finding) -> ()) -> Finding needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem } {
+    let front = Front.parse(read_note(path)?)
+    let before = finding_in(front, path)?
+    let finding = before.clone()
+    edit(mut finding)
+    if finding == before { return finding }
+    finding.write_changes(before, mut front)
+    write_note(path, front.to_str(), .AsBefore)?
+    finding
+}
+
+@derive(Eq, Show)
+pub struct ChangedOnDisk { pub path: str }
+
+pub fn read_body(path: str) -> str needs { std.sys.Fs } fails { NoteProblem } { plain_line_ends(Front.parse(read_note(path)?).body) }
+
+priv fn plain_line_ends(text: str) -> str { text.replace("\r\n", "\n") }
+
+pub fn write_body(path: str, before: str, body: str) needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem, ChangedOnDisk } {
+    let front = Front.parse(read_note(path)?)
+    if plain_line_ends(front.body) != before { fail ChangedOnDisk { path: path.clone() } }
+    let plain = plain_line_ends(body)
+    front.body = if front.line_end == "\r\n" { plain.replace("\n", "\r\n") } else { plain }
+    write_note(path, front.to_str(), .AsBefore)?
+}

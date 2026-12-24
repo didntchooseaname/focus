@@ -1,0 +1,172 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+pub struct Placeholder { pub at: focus.md.Span, pub name: VarName }
+
+priv const SHELL_VARIABLES: Vec<str> = [
+    "PATH", "HOME", "SHELL", "PWD", "OLDPWD", "UID", "EUID", "PPID", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "EDITOR", "VISUAL", "PAGER"
+    "LOGNAME", "DISPLAY", "TMPDIR", "IFS", "PS1", "PS2", "BASH", "BASH_VERSION", "RANDOM", "SECONDS", "LINENO", "OSTYPE", "HOSTTYPE"
+    "MACHTYPE", "SHLVL", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE", "REPLY", "OPTARG", "OPTIND", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"
+    "SSH_AUTH_SOCK", "COLUMNS", "LINES", "MAIL", "TZ"
+]
+
+priv fn placeholders_in(text: str) -> Vec<Placeholder> { places_in(text, Context { values: Map.new() }) }
+
+priv fn places_in(text: str, context: Context) -> Vec<Placeholder> {
+    let assigned = if text.find_byte_in(0, text.len(), '$') < text.len() { assigned_in(text) } else { [] }
+    let out: Vec<Placeholder> = []
+    let at = next_mark(text, 0)
+    while at < text.len() {
+        let step: u64 = 1
+        if token_at(text, at) is .Some(token) {
+            let written = text[token.from..token.to].clone()
+            let name = VarName.of(written)
+            let known = name is .Standard(_) || context.values.contains(name)
+            if known && !(token.reader == .Shell && (SHELL_VARIABLES.contains(shell_name(written)) || assigned.contains(shell_name(written)))) {
+                step = token.end - at
+                out.push(Placeholder { at: focus.md.Span { start: at, end: token.end }, name: move name })
+            }
+        }
+        at = next_mark(text, at + step)
+    }
+    out
+}
+
+priv fn shell_name(written: str) -> str { std.text.ascii_upper_str(written) }
+
+priv fn next_mark(text: str, from: u64) -> u64 { text.find_byte_from(from) { b => b == '$' || b == '<' || b == '{' || b == '[' } ?? text.len() }
+
+@derive(Copy, Eq)
+priv enum Reader { Focus, Shell }
+
+@derive(Copy)
+priv struct Token { priv from: u64, priv to: u64, priv end: u64, priv reader: Reader }
+
+priv fn token_at(text: str, at: u64) -> Option<Token> {
+    let next = byte_at(text, at + 1)
+    let (from, close, reader): (u64, str, Reader) = match text.byte(at) {
+        '$' => if next == '{' { (at + 2, "}", .Shell) } else { (at + 1, "", .Shell) }
+        '<' => (at + 1, ">", .Focus)
+        '[' => (at + 1, "]", .Focus)
+        _ => if next == '{' { (at + 2, "}}", .Focus) } else { return .None }
+    }
+    let to = name_end(text, from, reader)
+    let end = to + close.len()
+    if to == from || end > text.len() || !same_at(text, to, close) { return .None }
+    let link = at > 0 && text.byte(at - 1) == '[' || byte_at(text, end) == ']' || byte_at(text, end) == '('
+    if close == "]" && link { return .None }
+    .Some(Token { from, to, end, reader })
+}
+
+priv fn byte_at(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+
+priv fn same_at(text: str, at: u64, piece: str) -> bool {
+    for i in 0..piece.len() { if byte_at(text, at + i) != piece.byte(i) { return false } }
+    true
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn name_end(text: str, from: u64, reader: Reader) -> u64 {
+    text.find_byte_from(from) { b => !is_name_byte(b) && (reader == .Shell || b != '-') } ?? text.len()
+}
+
+priv fn assigned_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let before: Word = .Other
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '#' && (at == 0 || is_gap(text.byte(at - 1))) {
+            at = text.find_byte_in(at, text.len(), '\n')
+        } else if is_gap(b) {
+            if !is_blank_byte(b) { before = .Other }
+            at += 1
+        } else {
+            let end = text.find_byte_from(at) { c => is_gap(c) } ?? text.len()
+            before = word_after(before, text, at, end, mut out)
+            at = end
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum Word {
+    Other
+    For
+    Read
+}
+
+priv fn word_after(before: Word, text: str, at: u64, end: u64, mut out: Vec<str>) -> Word {
+    let word = text[at..end].clone()
+    let name = name_end(text, at, .Shell)
+    let starts_name = name > at && (text.byte(at) < '0' || text.byte(at) > '9')
+    if starts_name && name < end && text.byte(name) == '=' { out.push(shell_name(text[at..name].clone())) }
+    let whole = starts_name && name == end
+    match before {
+        .Other => if word == "for" { .For } else if word == "read" { .Read } else { .Other }
+        .For => {
+            let after = text[end..].trim_start_view()
+            if whole && (after.starts_with("in ") || after.starts_with("in\n")) { out.push(shell_name(word)) }
+            .Other
+        }
+        .Read => {
+            if whole { out.push(shell_name(word)) }
+            .Read
+        }
+    }
+}
+
+priv fn is_gap(b: u8) -> bool { b <= ' ' || b == ';' || b == '&' || b == '|' || b == '(' || b == ')' }
+
+@derive(Eq, Show)
+pub struct Substituted {
+    pub text: str
+    pub places: Vec<Substituted.Place>
+}
+
+@derive(Eq, Show)
+pub struct Substituted.Place {
+    pub at: focus.md.Span
+    pub name: VarName
+    pub written: str
+    pub state: Substituted.State
+}
+
+@derive(Copy, Eq, Show)
+pub enum Substituted.State {
+    Filled
+    Hidden
+    Missing
+}
+
+@derive(Copy, Eq, Show)
+pub enum Secrets { Shown, Hidden }
+
+pub const MASK: str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+
+priv fn state_of(name: VarName, value: str, secrets: Secrets) -> Substituted.State {
+    if value.is_empty() { .Missing } else if secrets is .Hidden && name.is_secret() { .Hidden } else { .Filled }
+}
+
+pub fn substitute(text: str, context: Context, secrets: Secrets) -> Substituted {
+    let out = Substituted { text: "", places: [] }
+    let at: u64 = 0
+    for place in places_in(text, context) {
+        out.text.push(text[at..place.at.start])
+        at = place.at.end
+        let written = text[place.at.start..place.at.end].clone()
+        let value = context.value(place.name) ?? ""
+        let state = state_of(place.name, value, secrets)
+        let start = out.text.len()
+        match state {
+            .Filled => out.text.push(value)
+            .Hidden => out.text.push(MASK)
+            .Missing => out.text.push(written)
+        }
+        out.places.push(Substituted.Place { at: focus.md.Span { start, end: out.text.len() }, name: place.name.clone(), written, state })
+    }
+    out.text.push(text[at..])
+    out
+}

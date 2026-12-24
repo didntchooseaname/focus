@@ -1,0 +1,131 @@
+namespace focus.sysreptor
+
+priv struct Source {
+    priv title: str
+    priv engagement: focus.ops.Engagement
+    priv findings: Vec<Written>
+    priv machines: Vec<Machine>
+    priv credentials: Vec<focus.ops.Credential>
+}
+
+priv struct Written { priv finding: focus.ops.Finding, priv body: str }
+
+priv struct Machine { priv host: focus.ops.Host, priv proofs: Vec<focus.ops.Proof> }
+
+priv struct Veil { priv mask: Option<focus.ops.Mask>, priv hidden: u64 }
+
+priv fn Veil.tell(mut v: Veil, text: str) -> str {
+    let .Some(mask) = v.mask else { return text.clone() }
+    let out = mask.hide(text)
+    let (before, after) = (count_of(text, focus.ops.MASKED), count_of(out, focus.ops.MASKED))
+    if after > before { v.hidden += after - before }
+    out
+}
+
+priv fn count_of(text: str, words: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), words) is .Some(found) {
+        count += 1
+        at = found + words.len()
+    }
+    count
+}
+
+priv fn Veil.tell_all(mut v: Veil, texts: Vec<str>) -> Vec<str> { [v.tell(text) for text in texts] }
+
+priv fn Veil.tell_some(mut v: Veil, text: Option<str>) -> Option<str> { if text is .Some(said) { .Some(v.tell(said)) } else { .None } }
+
+priv fn Veil.tell_secret(mut v: Veil, value: str) -> str {
+    if v.mask is .None || value.is_empty() { return value.clone() }
+    v.hidden += 1
+    focus.ops.MASKED
+}
+
+priv fn read_source(engagement: focus.ops.Engagement, options: ExportOptions, mut summary: Summary) -> Source
+    needs { std.sys.Fs, std.sys.Random } fails { focus.ops.NoteProblem, regex.Refused, std.os.Errno } {
+    let veil = Veil { mask: if options.secrets is .Hidden { .Some(focus.ops.Mask.of(engagement)?) } else { .None }, hidden: 0 }
+    let folder = engagement.folder
+    let source = Source { title: veil.tell(engagement.name()), engagement: told_engagement(engagement, mut veil), findings: [], machines: [], credentials: [] }
+    let findings = focus.ops.findings_of(folder)
+    for f in findings.found { source.findings.push(told_finding(f, focus.ops.read_body(f.path)?, mut veil)) }
+    let hosts = focus.ops.hosts_of(folder)
+    let notes: u64 = 0
+    for h in hosts.found {
+        source.machines.push(told_machine(h, focus.ops.proofs_of(h.path)?, mut veil))
+        if has_words(focus.ops.read_body(h.path)?) { notes += 1 }
+    }
+    let credentials = focus.ops.credentials_of(folder)?
+    if options.credentials { for c in credentials { source.credentials.push(told_credential(c, mut veil)) } }
+    for lost in findings.unreadable { summary.left_out.push(.Unreadable(lost.path.clone())) }
+    for lost in hosts.unreadable { summary.left_out.push(.Unreadable(lost.path.clone())) }
+    let tasks: u64 = 0
+    for phase in focus.ops.progress_in((try focus.ops.read_body(std.path.join(folder, "Checklist.md"))).ok() ?? "") { tasks += phase.total.to_u64() }
+    tell_loss(mut summary, .Journal(focus.ops.journal_of(folder)?.len()))
+    tell_loss(mut summary, .Tasks(tasks))
+    tell_loss(mut summary, .Milestones(engagement.exam_done.len()))
+    tell_loss(mut summary, .Variables(engagement.vars.len()))
+    tell_loss(mut summary, .HostNotes(notes))
+    if !options.credentials { tell_loss(mut summary, .Credentials(credentials.len())) }
+    summary.masked = veil.hidden
+    source
+}
+
+priv fn has_words(body: str) -> bool { body.lines().any { line => !(line.trim().is_empty() || line.trim().starts_with("#") || line.trim().starts_with("|")) } }
+
+priv fn told_engagement(e: focus.ops.Engagement, mut veil: Veil) -> focus.ops.Engagement {
+    focus.ops.Engagement {
+        folder: e.folder.clone()
+        kind: e.kind
+        status: e.status
+        client: veil.tell_some(e.client)
+        started: e.started.clone()
+        deadline: e.deadline.clone()
+        scope: veil.tell_all(e.scope)
+        out_of_scope: veil.tell_all(e.out_of_scope)
+    }
+}
+
+priv fn told_finding(f: focus.ops.Finding, body: str, mut veil: Veil) -> Written {
+    let finding = focus.ops.Finding {
+        path: f.path.clone()
+        id: veil.tell(f.id)
+        title: veil.tell(f.title)
+        severity: f.severity
+        status: f.status
+        vector: veil.tell_some(f.vector)
+        assets: veil.tell_all(f.assets)
+        cwe: veil.tell_all(f.cwe)
+        attack: veil.tell_all(f.attack)
+    }
+    Written { finding, body: veil.tell(body) }
+}
+
+priv fn told_machine(h: focus.ops.Host, proofs: Vec<focus.ops.Proof>, mut veil: Veil) -> Machine {
+    let services = [
+        focus.ops.Service {
+            port: s.port
+            proto: veil.tell(s.proto)
+            state: veil.tell(s.state)
+            name: veil.tell(s.name)
+            product: veil.tell(s.product)
+            version: veil.tell(s.version)
+        } for s in h.services
+    ]
+    let host = focus.ops.Host { path: h.path.clone(), services, ip: veil.tell(h.ip), hostname: veil.tell_some(h.hostname), os: veil.tell_some(h.os), status: h.status }
+    let shown = [
+        focus.ops.Proof { name: veil.tell(p.name), value: veil.tell_secret(p.value), taken: veil.tell(p.taken), capture: veil.tell(p.capture) } for p in proofs
+    ]
+    Machine { host, proofs: shown }
+}
+
+priv fn told_credential(c: focus.ops.Credential, mut veil: Veil) -> focus.ops.Credential {
+    focus.ops.Credential {
+        user: veil.tell(c.user)
+        kind: veil.tell(c.kind)
+        secret: veil.tell_secret(c.secret)
+        domain: veil.tell(c.domain)
+        source: veil.tell(c.source)
+        valid_on: veil.tell(c.valid_on)
+    }
+}

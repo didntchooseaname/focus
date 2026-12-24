@@ -1,0 +1,72 @@
+namespace focus.ops
+
+test "an engagement is made with its notes and read back" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        std.sys.Fs.make_dir_all("Ops")?
+        let new = NewEngagement { name: " ACME: web/2026. ", kind: .WebPentest, client: "ACME", scope: ["*.example.com", "10.0.0.0/24"] }
+        let e = create_engagement("Ops", new)?
+        assert e.name() == "ACME- web-2026" && e.kind == .WebPentest && e.status == .Planning && e.scope == new.scope && e.client == .Some("ACME")
+        let readme = std.sys.Fs.read_text("Ops/ACME- web-2026/README.md")?
+        assert readme.starts_with("---\ntype: web-pentest\nstatus: planning\nclient: ACME\nscope:\n  - \"*.example.com\"\n  - 10.0.0.0/24\nout_of_scope: []\nvars: {}\n---\n# ACME- web-2026\n\n## Objectives\n")
+        for folder in ["Hosts", "Findings", "Loot", "Evidence"] { assert std.sys.Fs.exists(std.path.join(e.folder, folder))? }
+        assert journal_of(e.folder)?.is_empty() && credentials_of(e.folder)?.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(e.folder, "Checklist.md"))? == MISSION_CHECKLIST
+        let again: Option<Engagement> = try create_engagement("Ops", new)
+        let unnamed: Option<Engagement> = try create_engagement("Ops", NewEngagement { name: " . ", kind: .Lab })
+        assert again is .None && unnamed is .None
+    }
+}
+
+test "an exam starts with its rules and its steps" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        std.sys.Fs.make_dir_all("Ops")?
+        let e = create_engagement("Ops", NewEngagement { name: "Try", kind: .Exam, exam: .Some(.Oscp) })?
+        assert e.exam_id() == .Some(.Oscp) && std.sys.Fs.read_text("Ops/Try/Checklist.md")? == EXAM_CHECKLIST
+        assert std.sys.Fs.read_text("Ops/Try/README.md")?.contains("exam: oscp\n---\n# Try\n\n## Exam rules\n")
+    }
+}
+
+test "a change writes what changed and nothing else" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        std.sys.Fs.make_dir_all("e")?
+        let text = "---\r\n# mine\r\ntype: lab\r\nstatus: in-progress\r\nclient: 'ACME: subsidiary'  # them\r\nvars: {TARGET: 10.0.0.5}\r\nextra: [1, 2]\r\n---\r\n# Lab\r\n"
+        std.sys.Fs.write_atomic("e/README.md", text)?
+        assert change_engagement("e") { mut e => e.scope = [] }?.client == .Some("ACME: subsidiary")
+        assert std.sys.Fs.read_text("e/README.md")? == text
+        change_engagement("e") { mut e => store_in(mut e.vars, "rhost", "10.0.0.6") }?
+        assert std.sys.Fs.read_text("e/README.md")? == text.replace("10.0.0.5", "10.0.0.6")
+    }
+}
+
+test "the engagements that cannot be read are told" {
+    provide { std.sys.MemFs } {
+        for (name, readme) in [("a", "---\ntype: lab\n---\n"), ("b", "---\ntype: party\n---\n"), ("c", "# plain\n"), (".d", "---\ntype: lab\n---\n")] {
+            std.sys.Fs.make_dir_all("Ops/$name")?
+            std.sys.Fs.write_atomic("Ops/$name/README.md", readme)?
+        }
+        std.sys.Fs.make_dir_all("Ops/e")?
+        let all = engagements_in("Ops")
+        assert [e.name() for e in all.found] == ["a"]
+        assert all.unreadable == [
+            Unreadable { path: "Ops/b/README.md", problem: .UnknownValue { key: "type", value: "party" } }
+            Unreadable { path: "Ops/c/README.md", problem: .MissingKey("type") }
+        ]
+        assert engagements_in("Nowhere") == Notes { found: [], unreadable: [] }
+    }
+}
+
+test "a folder that cannot be listed is told, and gives no number to a finding" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        let e = create_engagement("Ops", NewEngagement { name: "ACME", kind: .Lab })?
+        let folder = findings_folder(e.folder)
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.write_text(folder, "a file")?
+        assert [one.path.clone() for one in findings_of(e.folder).unreadable] == [folder.clone()]
+        let made: Option<Finding> = try create_finding(e.folder, "Open door", .High) { mut _ => () }
+        assert made is .None
+        assert [one.path.clone() for one in engagements_in(folder).unreadable] == [folder]
+        std.sys.Fs.remove_tree(hosts_folder(e.folder))?
+        std.sys.write_text(hosts_folder(e.folder), "a file")?
+        assert (try secrets_of(e.folder)) is .Err(.Io(_))
+    }
+}

@@ -1,0 +1,197 @@
+namespace focus.ops
+
+priv fn is_open_state(state: str) -> bool { state == "open" || state == "open|filtered" }
+
+priv struct SeenHost {
+    priv up: bool = false
+    priv ipv4: str = ""
+    priv ipv6: str = ""
+    priv asked: str = ""
+    priv found: str = ""
+    priv services: Vec<Service> = []
+    priv os: str = ""
+    priv accuracy: u32 = 0
+    priv service_os: str = ""
+}
+
+priv fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn first_text(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn SeenHost.host(h: SeenHost) -> Option<Host> {
+    let ip = first_text(h.ipv4, h.ipv6)
+    if !h.up || ip.is_empty() { return .None }
+    .Some(Host { ip, hostname: some_text(first_text(h.asked, h.found)), os: some_text(first_text(h.os, h.service_os)), services: h.services.clone() })
+}
+
+priv fn nmap_hosts(mut m: Markup) -> Vec<Host> fails { ScanProblem } {
+    let out: Vec<Host> = []
+    while m.child()? is .Some(element) {
+        if element.name != "host" {
+            m.skip()?
+            continue
+        }
+        if nmap_host(mut m)?.host() is .Some(host) { out.push(host) }
+    }
+    out
+}
+
+priv fn nmap_host(mut m: Markup) -> SeenHost fails { ScanProblem } {
+    let h = SeenHost {}
+    while m.child()? is .Some(element) {
+        match element.name {
+            "hostnames" => {
+                while m.child()? is .Some(name) {
+                    if name.get("type") == "user" && h.asked.is_empty() { h.asked = name.get("name") }
+                    if h.found.is_empty() { h.found = name.get("name") }
+                    m.skip()?
+                }
+            }
+            "ports" => while m.child()? is .Some(port) { if port.name == "port" { nmap_port(mut m, port, mut h)? } else { m.skip()? } }
+            "os" => {
+                while m.child()? is .Some(guess) {
+                    let accuracy = (try std.num.parse_u32(guess.get("accuracy"))).ok() ?? 0
+                    if guess.name == "osmatch" && (h.os.is_empty() || accuracy > h.accuracy) {
+                        h.os = guess.get("name")
+                        h.accuracy = accuracy
+                    }
+                    m.skip()?
+                }
+            }
+            _ => {
+                if element.name == "status" { h.up = element.get("state") == "up" }
+                if element.name == "address" && element.get("addrtype") == "ipv4" { h.ipv4 = element.get("addr") }
+                if element.name == "address" && element.get("addrtype") == "ipv6" { h.ipv6 = element.get("addr") }
+                m.skip()?
+            }
+        }
+    }
+    h
+}
+
+priv fn nmap_port(mut m: Markup, port: Element, mut h: SeenHost) fails { ScanProblem } {
+    let state = ""
+    let service = Element { name: "", attributes: [] }
+    while m.child()? is .Some(element) {
+        if element.name == "state" { state = element.get("state") }
+        if element.name == "service" { service = element.clone() }
+        m.skip()?
+    }
+    let number = (try std.num.parse_u16(port.get("portid"))).ok() ?? { return }
+    if h.service_os.is_empty() { h.service_os = service.get("ostype") }
+    if !is_open_state(state) { return }
+    let name = service.get("name")
+    let (version, extra) = (service.get("version"), service.get("extrainfo"))
+    h.services.push(Service {
+        port: number, proto: first_text(port.get("protocol"), "tcp"), state: state.clone(), product: service.get("product")
+        name: if service.get("tunnel") == "ssl" && !name.is_empty() { "ssl/$name" } else { name.clone() }
+        version: if extra.is_empty() { version } else { "$version ($extra)".trim() }
+    })
+}
+
+priv fn nmap_text(text: str) -> Vec<Host> fails { ScanProblem } {
+    let lines = [l.text(text).to_owned() for l in lines_from(text, csv.bom_len(text))]
+    if lines.any({ l => l.starts_with("Host: ") && (l.contains("\tPorts: ") || l.contains("\tStatus: ")) }) { return grepable_hosts(lines) }
+    if lines.any({ l => l.starts_with(REPORT) }) { return shown_hosts(lines) }
+    fail .Unknown
+}
+
+priv fn product_and_version(text: str) -> (str, str) {
+    let words = text.split_whitespace()
+    let at = words.find_index { w => w.byte(0) >= '0' && w.byte(0) <= '9' } ?? words.len()
+    (std.text.join(words[..at].to_vec(), " "), std.text.join(words[at..].to_vec(), " "))
+}
+
+priv fn grepable_hosts(lines: Vec<str>) -> Vec<Host> {
+    let seen: Vec<SeenHost> = []
+    for line in lines {
+        if !line.starts_with("Host: ") { continue }
+        let fields = line[6..].clone().split("\t")
+        let words = fields[0].split_whitespace()
+        if words.is_empty() { continue }
+        let place = seen.find_index { h => h.ipv4 == words[0] }
+        let at = place ?? seen.len()
+        if place is .None { seen.push(SeenHost { ipv4: words[0].clone(), found: if words.len() > 1 { words[1].trim_matches("()") } else { "" }, up: true }) }
+        for field in fields[1..] { seen[at].read_field(field) }
+    }
+    [host for h in seen if h.host() is .Some(host)]
+}
+
+priv fn SeenHost.read_field(mut h: SeenHost, field: str) {
+    if field.starts_with("Status: ") && std.text.eq_ignore_ascii_case(field[8..].trim(), "down") { h.up = false }
+    if field.starts_with("OS: ") { h.os = field[4..].trim() }
+    if !field.starts_with("Ports: ") { return }
+    for entry in field[7..].clone().split(", ") {
+        let parts = entry.trim().split("/")
+        if parts.len() < 5 || !is_open_state(parts[1]) { continue }
+        let port = (try std.num.parse_u16(parts[0])).ok() ?? { continue }
+        let (product, version) = product_and_version(if parts.len() > 6 { parts[6] } else { "" })
+        h.services.push(Service { port, proto: parts[2].clone(), state: parts[1].clone(), name: parts[4].replace_ascii_byte('|', '/'), product, version })
+    }
+}
+
+priv const REPORT: str = "Nmap scan report for "
+
+@derive(Copy)
+priv struct PortColumns { priv state: u64, priv service: u64, priv after_service: u64, priv version: Option<u64> }
+
+priv fn columns_in(head: str) -> Option<PortColumns> {
+    if !head.starts_with("PORT") { return .None }
+    let service = place_in(head, "SERVICE")?
+    let version = place_in(head, "VERSION")
+    .Some(PortColumns { state: place_in(head, "STATE")?, service, version, after_service: place_in(head, "REASON") ?? version ?? std.u64.MAX })
+}
+
+priv fn place_in(text: str, word: str) -> Option<u64> { (try text.find(word)).ok() }
+
+priv fn shown_hosts(lines: Vec<str>) -> Vec<Host> {
+    let seen: Vec<SeenHost> = []
+    let columns: Option<PortColumns> = .None
+    for line in lines {
+        if line.starts_with(REPORT) {
+            seen.push(named_host(line[REPORT.len()..].trim()))
+            columns = .None
+            continue
+        }
+        if seen.is_empty() { continue }
+        let at = seen.len() - 1
+        if columns_in(line) is .Some(found) { columns = .Some(found) } else { seen[at].read_line(line, columns) }
+    }
+    [host for h in seen if h.host() is .Some(host)]
+}
+
+priv fn named_host(text: str) -> SeenHost {
+    let open = (try text.rfind(" (")).ok() ?? { return SeenHost { ipv4: text.clone() } }
+    if !text.ends_with(")") { return SeenHost { ipv4: text.clone() } }
+    SeenHost { ipv4: text[open + 2..text.len() - 1].clone(), found: text[..open].clone() }
+}
+
+priv fn after_start(line: str, start: str) -> Option<str> { if line.starts_with(start) { .Some(line[start.len()..].trim()) } else { .None } }
+
+priv fn SeenHost.read_line(mut h: SeenHost, line: str, columns: Option<PortColumns>) {
+    if line.starts_with("Host is up") { h.up = true }
+    if after_start(line, "OS details: ") is .Some(os) { h.os = os }
+    if after_start(line, "Aggressive OS guesses: ") is .Some(guesses) && h.os.is_empty() { h.os = guesses.split(" (")[0].clone() }
+    if after_start(line, "Service Info: ") is .Some(info) {
+        for piece in info.split("; ") { if after_start(piece, "OS: ") is .Some(os) { h.service_os = os } }
+    }
+    let c = columns ?? { return }
+    let digits = line.find_byte_from(0) { b => b < '0' || b > '9' } ?? return
+    let port = (try std.num.parse_u16(line[..digits])).ok() ?? { return }
+    if line.byte(digits) != '/' { return }
+    let proto = line[digits + 1..].clone().split(" ")[0].clone()
+    let state = characters(line, c.state, c.service)
+    if !is_open_state(state) { return }
+    let (product, version) = product_and_version(characters(line, c.version ?? std.u64.MAX, std.u64.MAX))
+    h.services.push(Service { port, proto, state, name: characters(line, c.service, c.after_service), product, version })
+}
+
+priv fn characters(line: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in line.chars() {
+        if at >= from && at < to { out.push_char(c) }
+        at += 1
+    }
+    out.trim()
+}

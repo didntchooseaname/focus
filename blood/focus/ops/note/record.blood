@@ -1,0 +1,114 @@
+namespace focus.ops
+
+pub struct RecordAttrs {
+    pub key: str = ""
+    pub skip: bool = false
+}
+
+@deriver(derive_front_record, attrs: RecordAttrs)
+pub trait FrontRecord {
+    fn read_front(mut x: Self, front: Front) fails { NoteProblem }
+    fn write_front(x: Self, mut front: Front)
+    fn write_changes(x: Self, before: Self, mut front: Front)
+}
+
+@deriver(derive_front_value)
+pub trait FrontValue {
+    fn from_value(value: Front.Value) -> Option<Self>
+    fn to_value(x: Self) -> Front.Value
+}
+
+impl FrontValue for str {
+    fn from_value(value: Front.Value) -> Option<str> { if value is .Text(text) { .Some(text.clone()) } else { .None } }
+    fn to_value(x: str) -> Front.Value { .Text(x.clone()) }
+}
+
+impl FrontValue for Option<str> {
+    fn from_value(value: Front.Value) -> Option<Option<str>> { .Some(if value is .Text(text) { .Some(text.clone()) } else { .None }) }
+    fn to_value(x: Option<str>) -> Front.Value { if x is .Some(text) { .Text(text.clone()) } else { .Nothing } }
+}
+
+impl FrontValue for Option<u32> {
+    fn from_value(value: Front.Value) -> Option<Option<u32>> {
+        .Some(if value is .Text(text) { (try std.num.parse_u32(text)).ok() } else { .None })
+    }
+    fn to_value(x: Option<u32>) -> Front.Value { if x is .Some(number) { .Number("$number") } else { .Nothing } }
+}
+
+impl FrontValue for Vec<str> {
+    fn from_value(value: Front.Value) -> Option<Vec<str>> {
+        .Some(match value {
+            .List(items) => items.clone()
+            .Text(text) | .Number(text) => [text.clone()]
+            .Nothing | .Pairs(_) => []
+        })
+    }
+    fn to_value(x: Vec<str>) -> Front.Value { .List(x.clone()) }
+}
+
+impl FrontValue for Map<str, str> {
+    fn from_value(value: Front.Value) -> Option<Map<str, str>> { .Some(if value is .Pairs(pairs) { pairs.clone() } else { Map.new() }) }
+    fn to_value(x: Map<str, str>) -> Front.Value { .Pairs(x.clone()) }
+}
+
+pub fn named_from_value<T: Named>(value: Front.Value) -> Option<T> { if value is .Text(text) { Named.from_text<T>(text) } else { .None } }
+pub fn named_to_value<T: Named>(x: T) -> Front.Value { .Text(x.text()) }
+
+pub fn read_field<T: FrontValue>(front: Front, key: str, mut field: T) fails { NoteProblem } {
+    let value = front.value(key)
+    if value is .Nothing { return }
+    let .Some(read) = FrontValue.from_value<T>(value) else {
+        fail .UnknownValue { key: key.clone(), value: if value is .Text(text) { text.clone() } else { "" } }
+    }
+    field = move read
+}
+
+pub fn write_change<T: FrontValue>(mut front: Front, key: str, before: T, field: T) {
+    if field.to_value() != before.to_value() { write_field(mut front, key, field) }
+}
+
+pub fn write_field<T: FrontValue>(mut front: Front, key: str, field: T) {
+    let value = field.to_value()
+    if FrontValue.from_value<T>(front.value(key)) is .Some(held) && held.to_value() == value { return }
+    front.set(key, value)
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_front_record(s: std.meta.Schema) -> std.meta.DerivePlan {
+    record_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn record_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "FrontRecord expects a struct that is not linear" }
+    }
+    let b = std.meta.builder(s)
+    let (first, second, third) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let reads: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let changes: Vec<std.meta.Expr> = []
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "skip")? { continue }
+        let key = std.meta.attr_str(f.attrs, "key", f.name)?
+        let name = f.name.clone()
+        reads.push(quote { focus.ops.read_field<$(f.ty)>($second, $key, mut $first.$(name))? })
+        writes.push(quote { focus.ops.write_field<$(f.ty)>(mut $second, $key, $first.$(name)) })
+        changes.push(quote { focus.ops.write_change<$(f.ty)>(mut $third, $key, $second.$(name), $first.$(name)) })
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "read_front", overflow: .Default, body: std.meta.block_stmts(mut b, reads) }
+        std.meta.ImplFn { name: "write_front", overflow: .Default, body: std.meta.block_stmts(mut b, writes) }
+        std.meta.ImplFn { name: "write_changes", overflow: .Default, body: std.meta.block_stmts(mut b, changes) }
+    ])
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_front_value(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let x = std.meta.param(mut b, 0)
+    let target = std.meta.named_ty(mut b, s.target)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "from_value", overflow: .Default, body: quote { focus.ops.named_from_value<$(target)>($x) } }
+        std.meta.ImplFn { name: "to_value", overflow: .Default, body: quote { focus.ops.named_to_value<$(target)>($x) } }
+    ])
+}

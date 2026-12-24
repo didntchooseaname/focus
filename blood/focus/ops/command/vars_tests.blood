@@ -1,0 +1,122 @@
+namespace focus.ops
+
+priv fn context(pairs: [(str, str)]) -> Context {
+    let e = Engagement { folder: "e", kind: .Lab }
+    for (name, value) in pairs { e.vars.insert(name.clone(), value.clone()) }
+    context_of(e, .None, [], .None)
+}
+
+priv fn names(text: str) -> str { std.text.join([p.name.key() for p in placeholders_in(text)], " ") }
+
+test "each form and each name of a variable is read" {
+    for (text, found) in [
+        ("ssh $$USER@$$IP", "USER RHOST")
+        ("ssh $${user}@$${target_ip}", "USER RHOST")
+        ("ssh <USERNAME>@<RHOSTS> -p <port>", "USER RHOST LPORT")
+        ("curl {{url}} -u {{user}}:{{password}}", "URL USER PASS")
+        ("nc [LHOST] [lport]", "LHOST LPORT")
+        ("ping <dc-ip> <Kali> <NTHASH> <iface> <dom> <host> <victim> <attacker> <wordlist>", "DC LHOST HASH INTERFACE DOMAIN HOSTNAME RHOST LHOST WORDLIST")
+        ("$$NT_HASH $$DOMAIN_SID $$DC_HOST", "HASH DOMAIN_SID DC_HOST")
+    ] { assert names(text) == found }
+}
+
+test "the variables of the shell and the links of a note stay" {
+    for text in [
+        "cd $$HOME && ls $$PATH", "echo $$1 $$2 $$? $$$$ $$! $$@ $$# $$_ $$-", "echo $$PWD $${PWD} $$SHELL $$RANDOM $$IFS $${HOME}/bin $$UID"
+        "echo $${IP:-10.0.0.1} $${USER:?}", "export PATH=$$PATH:/opt/bin", "echo $$IP_ADDRESS $$USERS $$TARGETS", "[[IP]]", "[URL](https://example.test)"
+        "a < b > c <> <1> <html> [x] [a-z] {{}} {{ ip }}", "$$", "$${", "<IP", "{{IP}", "[", "[IP"
+    ] { assert names(text) == "" }
+    assert names("login <PWD>") == "PASS"
+}
+
+test "a name that the command gives a value to is its own" {
+    for text in [
+        "USER=root\necho $$USER", "export IP=10.0.0.5; ping $$IP", "for user in a b c; do id $$user; done", "while read -r pass; do echo $$pass; done < list.txt"
+        "read -p 'Who: ' user pass; echo $$user $$pass", "(IP=1; echo $$IP)"
+    ] { assert names(text) == "" }
+    assert names("USER=root\necho <USER> $$IP") == "USER RHOST"
+    assert names("tool --user=bob $$USER") == "USER"
+    assert names("# read the user\nid $$USER") == "USER"
+    assert names("read x; id $$USER") == "USER"
+    assert names("export IP=10.0.0.5; ping $$TARGET") == "RHOST"
+}
+
+test "a variable of the engagement is known under its own name" {
+    let done = substitute("echo $$my_var {{my-var}} <MY_VAR> $$other", context([("my-var", "value")]), .Shown)
+    assert done.text == "echo value value value $$other" && done.places.len() == 3
+}
+
+test "a command takes the values and keeps what has none" {
+    let values = context([("RHOST", "192.0.2.5"), ("USER", ""), ("domain", "test.fr")])
+    let done = substitute("ssh $$USER@$$IP -p <PORT> é $${Domain}", values, .Shown)
+    assert done.text == "ssh $$USER@192.0.2.5 -p <PORT> é test.fr"
+    assert [done.text[p.at.start..p.at.end].clone() for p in done.places] == ["$$USER", "192.0.2.5", "<PORT>", "test.fr"]
+    assert [p.state for p in done.places] == [.Missing, .Filled, .Missing, .Filled] && done.places[3].written == "$${Domain}"
+}
+
+test "the screen shows no secret and the copy has it" {
+    let values = context([("USER", "alice"), ("PASSWORD", "Winter2026!"), ("NTLM", "aad3")])
+    let shown = substitute("nxc -u $$USER -p '$$PASS' -H $$HASH", values, .Hidden)
+    assert shown.text == "nxc -u alice -p '$MASK' -H $MASK" && shown.places[1].state == .Hidden
+    assert substitute("nxc -u $$USER -p '$$PASS' -H $$HASH", values, .Shown).text == "nxc -u alice -p 'Winter2026!' -H aad3"
+}
+
+test "what surrounds the variables never changes" {
+    let values = context([("IP", "V"), ("PASS", "V")])
+    verify.property(verify.TrialOptions { trials: 1000 }) { t =>
+        let text = ""
+        let pieces = ["$$IP", "$${IP}", "<IP>", "{{IP}}", "[IP]", "$$PASS", "$$", "{", "}", "[", "]", "(", "<", ">", "IP", "=", " ", "\n", "é", "for ", "read ", "in ", "#", ";", "-"]
+        for _ in 0..t.pick(12) { text.push(pieces[t.pick(pieces.len())]) }
+        let done = substitute(text, values, .Shown)
+        let back = ""
+        let at: u64 = 0
+        for place in done.places {
+            back.push(done.text[at..place.at.start])
+            back.push(place.written)
+            at = place.at.end
+        }
+        back.push(done.text[at..])
+        back == text
+    }
+}
+
+test "the engagement goes before the host, the defaults and the address of the machine" {
+    let e = Engagement { folder: "e", kind: .Lab }
+    for (name, value) in [("target", "192.0.2.1"), ("RHOST", "192.0.2.2"), ("password", "secret"), ("custom-name", "v")] { e.vars.insert(name.clone(), value.clone()) }
+    let host = Host { ip: "192.0.2.77", hostname: .Some("srv") }
+    let defaults = [("domain", "corp.local"), ("password", "ignored")].to_vec()
+    let all = context_of(e, .Some(host.clone()), defaults, .Some("198.51.100.1"))
+    for (name, value) in [("RHOST", "192.0.2.2"), ("PASS", "secret"), ("CUSTOM_NAME", "v"), ("HOST", "srv"), ("DOM", "corp.local"), ("KALI", "198.51.100.1")] {
+        assert all.value(VarName.of(name)) == .Some(value.clone())
+    }
+    e.focus_on(Host { path: "e/Hosts/srv.md", ..host.clone() })
+    assert e.focus == .Some("srv") && context_of(e, .Some(host), [], .None).value(.Standard(.Target)) == .Some("192.0.2.77")
+    assert context_of(e, .None, [], .None).value(.Standard(.Attacker)) is .None
+}
+
+test "a value is stored under the key that the note has" {
+    let vars: Map<str, str> = Map.new()
+    for (name, value) in [("TARGET", "10.0.0.5"), ("DC", "a"), ("DC_IP", "b")] { vars.insert(name.clone(), value.clone()) }
+    store_in(mut vars, "RHOST", "10.0.0.6")
+    store_in(mut vars, "DC_IP", "c")
+    store_in(mut vars, "PASS", "new")
+    assert vars.keys() == ["TARGET", "DC", "PASS"] && vars.values() == ["10.0.0.6", "c", "new"]
+    store_in(mut vars, "pass", "")
+    assert stored_in(vars, VarName.of("PASSWORD")) is .None && stored_in(vars, VarName.of("dc-ip")) == .Some("c")
+}
+
+test "the program shows the names that Exegol gives" {
+    assert [v.shown() for v in Named.all<Variable>()] == [
+        "TARGET", "DOMAIN", "USER", "PASSWORD", "NT_HASH", "DC_IP", "DC_HOST", "DOMAIN_SID", "ATTACKER_IP", "INTERFACE", "LPORT", "URL", "WORDLIST", "HOSTNAME"
+    ]
+    for v in Named.all<Variable>() { for name in v.aliases() { assert VarName.of(name) == .Standard(v) } }
+}
+
+test "the variables of a context are given in order" {
+    let c = context([("PORT", "443"), ("my-var", "1"), ("HOST", "web")])
+    let names = c.names()
+    let keys = [name.key() for name in names]
+    let sorted = keys.clone()
+    std.slice.sort_by(mut sorted) { a, b => a.cmp(b) }
+    assert names.len() == 3 && keys == sorted
+}

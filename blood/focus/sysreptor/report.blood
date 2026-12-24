@@ -1,0 +1,110 @@
+namespace focus.sysreptor
+
+@derive(Eq, Show, std.Json)
+priv struct ReportData {
+    priv title: str
+    @std.Json(omit_empty: true) priv customer: Option<str> = .None
+    @std.Json(omit_empty: true) priv scope: str = ""
+    @std.Json(omit_empty: true) priv start_date: Option<str> = .None
+    @std.Json(omit_empty: true) priv end_date: Option<str> = .None
+    @std.Json(omit_empty: true) priv hosts: str = ""
+    @std.Json(omit_empty: true) priv credentials: str = ""
+    priv report_date: str
+    @std.Json(omit_empty: true) priv author: str = ""
+    priv engagement_type: str
+    priv engagement_status: str
+}
+
+priv fn report_data(source: Source, author: str, mut images: Images, mut summary: Summary) -> ReportData needs { std.sys.Fs, std.sys.Clock } {
+    let e = source.engagement
+    ReportData {
+        title: source.title.clone()
+        customer: e.client.clone()
+        scope: scope_markdown(e)
+        start_date: date_in(e.started)
+        end_date: date_in(e.deadline)
+        hosts: hosts_markdown(source.machines, e.folder, mut images, mut summary)
+        credentials: credentials_markdown(source.credentials)
+        report_date: today()
+        author: author.trim()
+        engagement_type: kind_words(e.kind)
+        engagement_status: as_words(e.status.text())
+    }
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_civil((try std.time.local(now)).ok() ?? std.time.utc(now), "%F")
+}
+
+priv fn date_in(time: Option<str>) -> Option<str> {
+    let written = time?.trim()
+    if written.len() < 10 || !written.is_char_boundary(10) { return .None }
+    let day = written[..10].clone()
+    if (try std.time.parse_date(day)).ok() is .Some(_) { .Some(day) } else { .None }
+}
+
+priv fn kind_words(kind: focus.ops.Engagement.Kind) -> str {
+    match kind {
+        .ExternalPentest => "External penetration test"
+        .InternalPentest => "Internal penetration test"
+        .WebPentest => "Web penetration test"
+        .RedTeam => "Red team"
+        .Lab => "Lab"
+        .Exam => "Exam"
+    }
+}
+
+priv fn as_words(name: str) -> str { "${std.text.ascii_upper_str(name[..1].clone())}${name[1..].clone().replace_ascii_byte('-', ' ')}" }
+
+priv fn markdown_of(blocks: Vec<focus.ops.Report.Block>) -> str {
+    if blocks.is_empty() { "" } else { focus.ops.Report { blocks: blocks.clone(), unreadable: [] }.markdown() }
+}
+
+priv fn scope_markdown(e: focus.ops.Engagement) -> str {
+    let blocks: Vec<focus.ops.Report.Block> = []
+    for (name, items) in [("In scope", e.scope.clone()), ("Out of scope", e.out_of_scope.clone())] {
+        if items.is_empty() { continue }
+        blocks.push(.Paragraph("**$name**"))
+        blocks.push(.List(items.clone()))
+    }
+    markdown_of(blocks)
+}
+
+priv fn hosts_markdown(machines: Vec<Machine>, folder: str, mut images: Images, mut summary: Summary) -> str needs { std.sys.Fs } {
+    if machines.is_empty() { return "" }
+    let hosts = [[m.host.ip.clone(), m.host.hostname.clone() ?? "", m.host.os.clone() ?? "", m.host.status.text(), "${m.host.services.len()}"].to_vec() for m in machines]
+    let blocks: Vec<focus.ops.Report.Block> = [.Table { titles: ["Address", "Name", "OS", "Status", "Services"], rows: hosts }]
+    for m in machines {
+        if m.host.services.is_empty() { continue }
+        let rows = [["${s.port}", s.proto.clone(), s.state.clone(), s.name.clone(), s.product.clone(), s.version.clone()].to_vec() for s in m.host.services]
+        blocks.push(.Paragraph("**${machine_name(m)}**"))
+        blocks.push(.Table { titles: ["Port", "Proto", "State", "Service", "Product", "Version"], rows })
+    }
+    for m in machines {
+        if m.proofs.is_empty() { continue }
+        let rows = [[p.name.clone(), p.value.clone(), p.taken.clone(), capture_markdown(p, machine_name(m), folder, mut images, mut summary)].to_vec() for p in m.proofs]
+        blocks.push(.Paragraph("**Proofs of ${machine_name(m)}**"))
+        blocks.push(.Table { titles: ["Name", "Value", "Taken", "Capture"], rows })
+    }
+    markdown_of(blocks)
+}
+
+priv fn machine_name(m: Machine) -> str { if m.host.hostname is .Some(name) { "$name (${m.host.ip})" } else { m.host.ip.clone() } }
+
+priv fn capture_markdown(proof: focus.ops.Proof, host: str, folder: str, mut images: Images, mut summary: Summary) -> str needs { std.sys.Fs } {
+    let target = proof.capture.clone()
+    if target.is_empty() { return "" }
+    match take_image(mut images, target, folder, .Path) {
+        .Attached(name) => return image_markdown(proof.name, name)
+        .Refused(why) => tell_loss(mut summary, .RefusedImage { note: host.clone(), target, why: move why })
+        .Missing | .Remote | .Note => tell_loss(mut summary, .MissingImage { note: host.clone(), target })
+    }
+    ""
+}
+
+priv fn credentials_markdown(credentials: Vec<focus.ops.Credential>) -> str {
+    if credentials.is_empty() { return "" }
+    let rows = [[c.user.clone(), c.kind.clone(), c.secret.clone(), c.domain.clone(), c.source.clone(), c.valid_on.clone()].to_vec() for c in credentials]
+    markdown_of([.Table { titles: ["User", "Type", "Secret", "Domain", "Source", "Valid on"], rows }])
+}

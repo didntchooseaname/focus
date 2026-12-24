@@ -1,0 +1,97 @@
+namespace focus.ops
+
+priv const NOTE: str = "---\ntype: lab\n# comment\nstatus: in-progress # since monday\nclient: \"ACME: subsidiary\"\nscope:\n  - 10.0.0.0/24\n  # the domain too\n  - corp.local\ntags: [a, \"b c\"]\nvars:\n  LHOST: 10.10.14.2\n  DOMAIN: corp.local\ncustom_key: {x: 1}\nlist_unknown:\n- one\n- two\n---\n# Title\n\nFree body.\n"
+
+priv fn list(front: Front, key: str) -> Vec<str> {
+    match front.value(key) {
+        .List(items) => items
+        .Text(one) | .Number(one) => [one]
+        .Nothing | .Pairs(_) => []
+    }
+}
+
+test "texts, lists and maps are read" {
+    let front = Front.parse(NOTE)
+    assert front.value("type") == .Text("lab") && front.value("status") == .Text("in-progress")
+    assert front.value("client") == .Text("ACME: subsidiary")
+    assert list(front, "scope") == ["10.0.0.0/24", "corp.local"]
+    assert list(front, "tags") == ["a", "b c"]
+    assert list(front, "list_unknown") == ["one", "two"]
+    assert front.value("vars") is .Pairs(vars) && vars.get_view_str("LHOST") is .Some(address) && address == "10.10.14.2"
+    assert front.value("missing") is .Nothing && !front.has("missing")
+    assert front.body == "# Title\n\nFree body.\n"
+}
+
+test "any text is written back byte for byte when nothing changes" {
+    assert Front.parse(NOTE).to_str() == NOTE
+    let pieces = ["---", "...", "\n", "\r\n", "a: b", "- x", "  - y", "# c", " ", "k:", "[", "\"", "é", "\u{FEFF}", ":", "\\"]
+    verify.property(verify.TrialOptions { trials: 400 }) { t =>
+        let text = if t.bool() { "---\n" } else { "" }
+        for _ in 0..t.pick(24) { text.push(pieces[t.pick(pieces.len())]) }
+        Front.parse(text).to_str() == text
+    }
+}
+
+test "a change leaves the other lines, the comments and the style of a list alone" {
+    let front = Front.parse(NOTE)
+    front.set("status", .Text("reporting"))
+    front.set("scope", .List(["10.0.0.0/24", "10.0.1.0/24"]))
+    front.set("tags", .List(["a", "x, y"]))
+    front.set("deadline", .Text("2026-12-01"))
+    front.set("client", .Nothing)
+    let out = front.to_str()
+    assert out.contains("type: lab\n# comment\nstatus: reporting # since monday\nscope:\n  - 10.0.0.0/24\n  - 10.0.1.0/24\n  # the domain too\n")
+    assert out.contains("tags: [a, \"x, y\"]\n") && out.contains("custom_key: {x: 1}\nlist_unknown:\n- one\n- two\ndeadline: 2026-12-01\n---\n# Title\n\nFree body.\n")
+}
+
+test "a list and a map keep the way they are typed" {
+    let front = Front.parse("---\na:\n- one # first\n- two\nm:\n    X: 1 # x\n    \"Y\": 2\n---\n")
+    front.set("a", .List(["one", "three"]))
+    let pairs: Map<str, str> = Map.new()
+    for (name, value) in [("X", "1"), ("Y", "5"), ("Z: z", "")] { pairs.insert(name.clone(), value.clone()) }
+    front.set("m", .Pairs(pairs))
+    assert front.to_str() == "---\na:\n- one # first\n- three\nm:\n    X: 1 # x\n    Y: \"5\"\n    \"Z: z\": \"\"\n---\n"
+}
+
+priv fn comes_back(key: str, text: str) -> bool {
+    let front = Front.parse("---\nl: [a]\n---\nbody")
+    let values: Map<str, str> = Map.new()
+    values.insert(key.clone(), text.clone())
+    let pairs = Front.Value.Pairs(values)
+    let items = Front.Value.List(if text.is_empty() { ["z"] } else { [text.clone(), "z"] })
+    front.set("t", .Text(text.clone()))
+    front.set("l", items)
+    front.set("n", items)
+    front.set("m", pairs)
+    let again = Front.parse(front.to_str())
+    again.value("t") == .Text(text.clone()) && again.value("l") == items && again.value("n") == items && again.value("m") == pairs
+}
+
+test "whatever is written is read back" {
+    for text in ["", "10", "true", "a: b", "# x", " space", "quote \" and \\", "line\nbreak\r", "10.10.11.5", "ok", "it's", "'", "[a]", "{", "a #b", "0x1F", "\u{0}\u{7F}\u{85}\u{2028}", "*.example.com"] {
+        assert comes_back("key", text) && comes_back(text, "value")
+    }
+    verify.property(verify.TrialOptions { trials: 300 }) { t => comes_back(t.utf8(6), t.utf8(12)) }
+}
+
+test "values are read as someone types them" {
+    let front = Front.parse("---\nscope:\n  - *.example.com # all\n  -\n  - \"a\\tb\\u00e9\"\nclient: ACME: subsidiary\nvars:\n  PASS: !Summer2026\n  HASH: it's #1\n  \"A:B\": 'x''y'\n  URL:http://x\nflow: [a,\n  \"b, c\", [d, e]]\nopen: [ACME] corp\nnone: ~\nempty:\n---\n")
+    assert list(front, "scope") == ["*.example.com", "a\tbé"]
+    assert front.value("client") == .Text("ACME: subsidiary") && front.value("open") == .Text("[ACME] corp")
+    assert list(front, "flow") == ["a", "b, c", "[d, e]"]
+    assert front.value("none") is .Nothing && front.value("empty") is .Nothing
+    let .Pairs(vars) = front.value("vars") else { assert false }
+    assert vars.entries() == [("PASS", "!Summer2026"), ("HASH", "it's"), ("A:B", "x'y"), ("URL", "http://x")]
+}
+
+test "a note with Windows line ends or without properties" {
+    let windows = Front.parse("---\r\ntype: lab\r\n---\r\nbody\r\n")
+    assert windows.value("type") == .Text("lab")
+    windows.set("a", .List(["b"]))
+    assert windows.to_str() == "---\r\ntype: lab\r\na:\r\n  - b\r\n---\r\nbody\r\n"
+    let plain = Front.parse("# Title\n---\nno\n")
+    assert plain.to_str() == "# Title\n---\nno\n"
+    let fresh = Front.parse("text\n")
+    fresh.set("a", .Text("b"))
+    assert fresh.to_str() == "---\na: b\n---\ntext\n"
+}

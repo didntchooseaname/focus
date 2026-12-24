@@ -1,0 +1,93 @@
+namespace focus.sysreptor
+
+test "comments leave the text and links to notes become words" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("e")?
+        let text = "keep %% hidden %% this\n%% multi\nline %%\n```\n%% in code %% [[x]]\n```\nsee [[Host A|the host]], [[Note]] and `%% code %%`\n"
+        let (out, summary, _) = converted(text, "e")?
+        assert out == "keep  this\n```\n%% in code %% [[x]]\n```\nsee the host, Note and `%% code %%`\n"
+        assert summary.adjusted == [.Comments { note: "F-001", count: 2 }]
+        assert converted("a\n\n    b %% hidden %%\n", "e")?.0 == "a\n\n    b \n"
+        assert converted("50%% of them", "e")?.0 == "50%% of them"
+        assert converted("[[Note#Part]] and [[note|a *b* [c]]", "e")?.0 == "Note > Part and a b \\[c"
+    }
+}
+
+test "the images of the engagement are attached and the others are told" {
+    provide { std.sys.MemFs } {
+        for folder in ["e/Findings", "e/Evidence/deep/er", "e/.trash"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic("e/Evidence/shell one.png", png())?
+        std.sys.Fs.write_atomic("e/Evidence/deep/er/shell_one.png", png())?
+        std.sys.Fs.write_atomic("e/Evidence/fake.png", "not a png")?
+        std.sys.Fs.write_atomic("e/Evidence/vector.svg", "<svg/>")?
+        std.sys.Fs.write_atomic("e/.trash/hidden.png", png())?
+        let text = r#"![[Shell One.png|300]]
+
+![caption](../Evidence/shell%20one.png)
+
+![[shell_one.png|a [b] c]]
+
+![[gone.png]]
+
+![](../Evidence/fake.png) ![x](../Evidence/vector.svg)
+
+- ![r](https://example.test/a.png)
+- ![[Other note]]
+
+![[hidden.png]] ![y](/etc/x.png) ![z](file:///etc/x.png)
+"#
+        let (out, summary, images) = converted(text, "e")?
+        assert out == "![Shell One](/images/name/shell_one.png)\n\n![caption](/images/name/shell_one.png)\n\n![a b c](/images/name/shell_one-2.png)\n\n\n\n \n\n- ![r](https://example.test/a.png)\n- \n\n  \n"
+        assert [image.name.clone() for image in images.attached] == ["shell_one.png", "shell_one-2.png"]
+        assert summary.left_out == [
+            .MissingImage { note: "F-001", target: "gone.png" }
+            .RefusedImage { note: "F-001", target: "../Evidence/fake.png", why: .Content }
+            .RefusedImage { note: "F-001", target: "../Evidence/vector.svg", why: .Kind("svg") }
+            .EmbeddedNote { note: "F-001", target: "Other note" }
+            .MissingImage { note: "F-001", target: "hidden.png" }
+            .RefusedImage { note: "F-001", target: "/etc/x.png", why: .AbsolutePath }
+            .RefusedImage { note: "F-001", target: "file:///etc/x.png", why: .Scheme }
+        ]
+        assert summary.adjusted == [.RemoteImages { note: "F-001", count: 1 }]
+    }
+}
+
+test "an image out of the engagement is refused, even behind a symbolic link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let place = std.r#test.TempDir.with_prefix("focus-sysreptor")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let root = std.path.join(place.path(), "engagement")
+        for folder in ["Findings", "Evidence"] { std.sys.Fs.make_dir_all(std.path.join(root, folder))? }
+        std.sys.Fs.write_atomic(std.path.join(place.path(), "outside.png"), png())?
+        std.sys.Fs.symlink("../../outside.png", std.path.join(root, "Evidence/link.png"))?
+        let (out, summary, images) = converted("![](../Evidence/link.png)\n\n![](../../outside.png)\n\n![[link.png]]\n", root)?
+        assert out.trim() == ""
+        assert [image.name.clone() for image in images.attached] == []
+        assert summary.left_out == [.RefusedImage { note: "F-001", target: target.clone(), why: .Outside } for target in ["../Evidence/link.png", "../../outside.png", "link.png"]]
+    }
+}
+
+test "an exported text shows no file but those of the project, whatever the note is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("e/Findings")?
+        std.sys.Fs.write_atomic("e/a.png", png())?
+        let pieces = [
+            "![[a.png]]", "![[a.png|x]]", "![x](../a.png)", "![x](b.png)", "![[note]]", "[[note|x]]", "[[", "]]", "![", "](", ")", "[", "]", "%%", "%", "`", "```\n", "\n", "\n\n", "- ", "> ", "| ", "|\n", "#", " "
+            "word", "\u{e9}", "    ", "<img src=\"a.png\">", "<details>", "</details>", "$$", "\\"
+        ]
+        let random = std.rand.seeded(7)
+        for _ in 0..600 {
+            let text = ""
+            for _ in 0..random.next() % 16 { text.push(pieces[random.next() % pieces.len()]) }
+            let (out, _, _) = converted(text, "e")?
+            for piece in pieces_of(out) {
+                let is_told = match piece.kind {
+                    .Image { target, .. } => target.starts_with("/images/name/")
+                    .Embed(_) => false
+                    .Words(_) | .Comment => true
+                }
+                if !is_told { assert text == out }
+            }
+        }
+    }
+}

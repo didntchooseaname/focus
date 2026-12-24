@@ -1,0 +1,236 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+pub struct Snippet {
+    pub command: str
+    pub language: str
+    pub tool: str
+    pub heading: Option<str>
+    pub comment: Option<str>
+    pub line: u32
+    pub variables: Vec<VarName>
+}
+
+@derive(Copy, Eq)
+priv enum Shell { Posix, PowerShell, Cmd, Unnamed }
+
+priv fn shell_of(language: str) -> Option<Shell> {
+    match language {
+        "" => .Some(.Unnamed)
+        "bash" | "sh" | "zsh" | "shell" | "fish" | "console" | "terminal" => .Some(.Posix)
+        "powershell" | "pwsh" | "ps1" | "ps" => .Some(.PowerShell)
+        "cmd" | "bat" | "batch" => .Some(.Cmd)
+        _ => .None
+    }
+}
+
+pub struct SnippetReader {
+    priv prompt: regex.Matcher
+    priv output: regex.Matcher
+    priv here_document: regex.Matcher
+}
+
+priv const PROMPTS: Vec<str> = [
+    r"(?:\([^)]*\)\s*)?[\w.-]+@[\w.-]+(?::[^\s$#]*)?\s*[$#]\s+", r"\[[^\]\n]+\][$#]\s+", r"PS\s+[^>\n]*>\s*", r"PS>\s*", r"[A-Za-z]:\\[^>\n]*>\s*", r"└─[$#]\s*", r"[$%]\s+"
+]
+
+priv const OUTPUTS: Vec<str> = [
+    r"\*", r"\+0x", r"(?:-{3,}|={3,})", r"\[0{4,}[0-9a-fA-F]*\]", r"\d+/(?:tcp|udp)\s", r"\d+\s+\d+\s"
+    r"[A-Za-z][\w /.\-]*?\s{2,}:\s", r"[A-Za-z][\w /.\-]*?\s:\s*$", r"[\w/.\-]+\s+:\s+\S", r"[A-Z][a-z]+(?: [A-Za-z]+)*\s:\s", r"[A-Za-z][\w ]*:\s{2,}\S"
+    r"[A-Z][A-Za-z]*(?: [A-Za-z]+)*\s{2,}\S", r"[A-Za-z0-9_]+:$", r"[A-Z][A-Z0-9]*:\s+\S", r"[A-Z][A-Z0-9]*:[0-9a-fA-F]{16,}", r"[A-Z]{3,}\s+[0-9a-fA-F]{8,}\b"
+    r"(?:[0-9a-fA-F]{2}[ :]){7,}", r"\S+\s+[0-9a-fA-F]{32,}\s*$", r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-", "\"[^\"]+\"\\s*:", r"[{}\[\]),;]+$", r"\.{3}$", r"[A-Z][a-z]+(?: \S+){2,}:$"
+]
+
+priv fn starting_with(patterns: Vec<str>) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile("^\\s*(?:${std.text.join(patterns, "|")})", regex.CompileOptions { budget: .Runtime })? }
+
+pub fn SnippetReader.new() -> SnippetReader fails { regex.Refused } {
+    SnippetReader { prompt: starting_with(PROMPTS)?, output: starting_with(OUTPUTS)?, here_document: regex.Matcher.compile("<<-?\\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", regex.CompileOptions { budget: .Runtime })? }
+}
+
+priv struct CodeBlock { priv shell: Shell, priv language: str, priv heading: Option<str>, priv line: u32, priv lines: Vec<str> }
+
+pub fn SnippetReader.snippets_in(r: SnippetReader, markdown: str) -> Vec<Snippet> {
+    let out: Vec<Snippet> = []
+    let heading: Option<str> = .None
+    let note = focus.md.parse(markdown, .Kept)
+    for i in 0..note.len() {
+        let part = note.part(markdown, i)
+        for block in blocks_in(part) {
+            if block.kind is .Heading { words, .. } { heading = some_text(part.heading_name(words)) }
+            let .Code { language, code, inside } = block.kind else { continue }
+            let word = first_word(part.words(language))
+            let shell = shell_of(word) ?? { continue }
+            let text = part.words(code).to_owned()
+            let line = line_number(markdown, part.span(inside).start)
+            r.read_block(CodeBlock { shell, language: word, heading: heading.clone(), line, lines: [l.text(text).to_owned() for l in lines_from(text, 0)] }, mut out)
+        }
+    }
+    out
+}
+
+priv fn SnippetReader.unprompted(r: SnippetReader, line: str) -> (str, bool) {
+    if regex.find(r.prompt, line) is .Some(span) { (line[span.hi..].clone(), true) } else { (line.clone(), false) }
+}
+
+priv fn SnippetReader.read_block(r: SnippetReader, block: CodeBlock, mut out: Vec<Snippet>) {
+    let first = block.lines.find { l => !is_blank(l) && !is_comment(l, block.shell) } ?? { return }
+    if block.shell == .Unnamed && !r.is_command(first) { return }
+    let transcript = block.lines.any { l => r.unprompted(l).1 }
+    let comments: Vec<str> = []
+    let i: u64 = 0
+    while i < block.lines.len() {
+        let line = block.lines[i]
+        let number = block.line + i.to_u32()
+        i += 1
+        if is_comment(line, block.shell) {
+            comments.push(comment_text(line))
+            continue
+        }
+        let (text, prompted) = r.unprompted(line)
+        if text.starts_with("┌") || text.starts_with("╭") { continue }
+        if is_blank(line) || !prompted && (transcript || r.is_output(text, block.shell) || block.shell == .Unnamed && !r.is_command(text)) {
+            comments = []
+            continue
+        }
+        let command = r.whole_command(block, text, mut i)
+        if command.is_empty() { continue }
+        let variables: Vec<VarName> = []
+        for p in placeholders_in(command) { if !variables.contains(p.name) { variables.push(p.name.clone()) } }
+        out.push(Snippet {
+            tool: tool_of(command), command, language: block.language.clone(), heading: block.heading.clone(), line: number, variables
+            comment: some_text(std.text.join(comments, " "))
+        })
+        comments = []
+    }
+}
+
+priv fn SnippetReader.is_output(r: SnippetReader, line: str, shell: Shell) -> bool {
+    let text = line.trim()
+    if text.starts_with("[") && !text.starts_with("[ ") && !(shell == .PowerShell && text.contains("]::")) { return true }
+    regex.is_match(r.output, text)
+}
+
+priv fn SnippetReader.whole_command(r: SnippetReader, block: CodeBlock, first: str, mut next: u64) -> str {
+    let command = first.trim_end()
+    while unfinished(command, block.shell) is .Some(start) {
+        if next == block.lines.len() { return start.trim() }
+        command = "$start ${r.unprompted(block.lines[next]).0.trim()}".trim()
+        next += 1
+    }
+    if r.whole_block(block, command, next) is .Some((whole, after)) {
+        next = after
+        return whole.trim()
+    }
+    let found = r.here_document.captures(command) ?? { return command.trim() }
+    let .Some(word) = found.get(1) else { return command.trim() }
+    let end = command[word.lo..word.hi].clone()
+    while next < block.lines.len() {
+        let line = block.lines[next]
+        next += 1
+        command = "$command\n$line"
+        if line.trim() == end { break }
+    }
+    command.trim()
+}
+
+priv fn SnippetReader.whole_block(r: SnippetReader, block: CodeBlock, first: str, from: u64) -> Option<(str, u64)> {
+    let open = left_open(first, block.shell)
+    if open <= 0 { return .None }
+    let text = first.clone()
+    for i in from..std.num.min(block.lines.len(), from + MOST_LINES) {
+        let line = r.unprompted(block.lines[i]).0.trim_end()
+        text.push("\n")
+        text.push(line)
+        open += left_open(line, block.shell)
+        if open <= 0 { return .Some((text, i + 1)) }
+    }
+    .None
+}
+
+priv fn unfinished(line: str, shell: Shell) -> Option<str> {
+    let text = line.trim_end()
+    let mark = match shell { .PowerShell => "`", .Cmd => "^", .Posix | .Unnamed => "\\" }
+    if text.ends_with(mark) { return .Some(text[..text.len() - 1].trim_end()) }
+    if text.ends_with("|") || text.ends_with("&&") { .Some(text) } else { .None }
+}
+
+priv fn is_comment(line: str, shell: Shell) -> bool {
+    let text = line.trim_start()
+    text.starts_with("#") || shell == .Cmd && (text.starts_with("::") || same_at(std.text.ascii_upper_str(text), 0, "REM "))
+}
+
+priv fn comment_text(line: str) -> str {
+    let text = line.trim()
+    if same_at(std.text.ascii_upper_str(text), 0, "REM ") { return text[4..].trim() }
+    text[text.find_byte_from(0) { b => b != '#' && b != ':' } ?? text.len()..].trim()
+}
+
+priv const NOT_COMMANDS: Vec<str> = [
+    "import", "from", "def", "class", "function", "var", "let", "const", "package", "public", "private", "use", "fn", "select", "insert", "update"
+    "delete", "create", "return", "if", "while", "begin", "end", "total", "usage"
+]
+
+priv fn SnippetReader.is_command(r: SnippetReader, line: str) -> bool {
+    let (rest, prompted) = r.unprompted(line)
+    if prompted { return true }
+    let text = rest.trim()
+    let words = text.split_whitespace()
+    if words.is_empty() || text.ends_with(".") || text.ends_with(":") { return false }
+    let word = words[0]
+    let known = word.starts_with("/usr") || word.starts_with("/bin") || word.starts_with("/opt")
+    if !known && has_any(text[..text.decode_char(0).len].clone(), "{[<-*|#@/") { return false }
+    if word.ends_with(":") || word.contains("://") && !word.starts_with("http") { return false }
+    let tool = tool_of(text)
+    if tool.is_empty() || NOT_COMMANDS.contains(std.text.lower(tool)) { return false }
+    if word.starts_with("./") || word.starts_with(".\\") || word.starts_with("~") || word.contains("=") { return true }
+    let first = tool.byte(0)
+    (first >= 'a' && first <= 'z' || first >= '0' && first <= '9') && all_bytes(tool, { b => is_label_byte(b) || b == '.' || b == '+' })
+}
+
+priv const WRAPPERS: Vec<str> = ["sudo", "doas", "time", "nohup", "exec", "command", "env", "nice", "stdbuf", "builtin"]
+
+priv const VALUED_OPTIONS: Vec<str> = ["-u", "-g", "-h", "-p", "-C", "-r", "-t", "-U", "-D", "-R"]
+
+priv fn tool_of(command: str) -> str {
+    let words = past_compound(command).split_whitespace()
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].trim_matches("\"'&({")
+        i += 1
+        if sets_variable(word) { continue }
+        if !WRAPPERS.contains(word) { return word[last_slash(word)..].clone() }
+        if word != "sudo" && word != "doas" { continue }
+        while i < words.len() && words[i].starts_with("-") { i += if VALUED_OPTIONS.contains(words[i]) { 2 } else { 1 } }
+    }
+    ""
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { out = i + 1 } }
+    out
+}
+
+priv fn sets_variable(word: str) -> bool {
+    let end = word.find_byte_in(0, word.len(), '=')
+    end > 0 && end < word.len() && !std.text.is_ascii_digit(word.byte(0)) && all_bytes(word[..end].clone(), is_name_byte)
+}
+
+pub fn Snippet.score(s: Snippet, words: Vec<str>) -> Option<u32> {
+    let tool = std.text.lower(s.tool)
+    let command = std.text.lower(s.command)
+    let comment = std.text.lower(s.comment ?? "")
+    let heading = std.text.lower(s.heading ?? "")
+    let total: u32 = 0
+    for written in words {
+        let word = std.text.lower(written.trim())
+        if word.is_empty() { continue }
+        let points: u32 = if tool == word { 50 } else if tool.starts_with(word) { 30 } else if tool.contains(word) { 15 } else { 0 }
+        if command.contains(word) { points += if starts_a_word(command, word) { 15 } else { 10 } }
+        if comment.contains(word) { points += 8 }
+        if heading.contains(word) { points += 5 }
+        if points == 0 { return .None }
+        total += points
+    }
+    .Some(total)
+}

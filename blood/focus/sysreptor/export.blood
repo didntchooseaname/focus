@@ -1,0 +1,116 @@
+namespace focus.sysreptor
+
+@derive(Eq, Show)
+pub struct ExportOptions {
+    pub author: str = ""
+    pub credentials: bool = false
+    pub secrets: focus.ops.Secrets = .Hidden
+}
+
+pub struct ProjectArchive {
+    pub file_name: str
+    pub bytes: Vec<u8>
+    pub summary: Summary
+}
+
+@derive(std.Json)
+priv struct Project {
+    priv format: str = "projects/v2"
+    priv id: str
+    priv name: str
+    priv language: str = LANGUAGE
+    priv tags: Vec<str>
+    priv override_finding_order: bool = true
+    priv report_data: ReportData
+    priv members: Vec<str> = []
+    priv project_type: ProjectType
+    priv sections: Vec<Section>
+    priv findings: Vec<ProjectFinding>
+    priv images: Vec<ImageName>
+    priv files: Vec<str> = []
+    priv comments: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+priv enum Review { InProgress, Finished }
+
+@derive(std.Json)
+priv struct Section { priv id: str, priv status: Review = .InProgress }
+
+@derive(std.Json)
+priv struct ProjectFinding { priv id: str, priv status: Review, priv order: u64, priv data: FindingData }
+
+@derive(std.Json)
+priv struct ImageName { priv name: str }
+
+@derive(Eq, Show)
+pub struct NotPacked { pub why: str }
+
+pub fn export_project(engagement: focus.ops.Engagement, options: ExportOptions) -> ProjectArchive
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, focus.ops.NoteProblem, regex.Refused, std.os.Errno, NotPacked } {
+    let summary = Summary {}
+    let source = read_source(engagement, options, mut summary)?
+    let images = images_of(engagement.folder)?
+    let findings: Vec<ProjectFinding> = []
+    for written in source.findings {
+        findings.push(ProjectFinding {
+            id: id_of(["focus-sysreptor-finding", engagement.name(), written.finding.id.clone()])
+            status: review_of(written.finding.status)
+            order: findings.len() + 1
+            data: data_of(written, mut images, mut summary)
+        })
+    }
+    let report = report_data(source, options.author, mut images, mut summary)
+    summary.findings = findings.len()
+    summary.images = images.attached.len()
+    for m in source.machines { summary.proofs += m.proofs.len() }
+    let project = Project {
+        id: id_of(["focus-sysreptor-project", engagement.name()])
+        name: source.title.clone()
+        tags: ["focus"]
+        report_data: report
+        project_type: project_type()
+        sections: [Section { id: group.id.clone() } for group in REPORT_FIELDS]
+        findings
+        images: [ImageName { name: image.name.clone() } for image in images.attached]
+    }
+    ProjectArchive { file_name: "${plain_name(source.title, "engagement")}-sysreptor.tar.gz", bytes: packed(project, images.attached) catch { why => fail NotPacked { why: "$why" } }, summary }
+}
+
+priv fn data_of(w: Written, mut images: Images, mut summary: Summary) -> FindingData needs { std.sys.Fs } {
+    let from = Place { note: w.finding.id.clone(), folder: std.path.parent(w.finding.path) ?? "." }
+    finding_data(w.finding, portable(w.body, from, mut images, mut summary), mut summary)
+}
+
+priv fn review_of(status: focus.ops.Finding.Status) -> Review { if status is .Draft { .InProgress } else { .Finished } }
+
+priv fn plain_name(text: str, otherwise: str) -> str {
+    let name = ""
+    for c in std.text.ascii_lower_str(text).chars() {
+        if name.len() >= LONGEST_NAME { break }
+        if c < 0x80 && std.text.is_ascii_alnum(c.to_u8()) { name.push_byte(c.to_u8()) } else if !name.is_empty() && !name.ends_with("-") { name.push("-") }
+    }
+    let plain = name.trim_matches("-")
+    if plain.is_empty() { otherwise.clone() } else { plain }
+}
+
+priv const LONGEST_NAME: u64 = 60
+
+priv fn packed(project: Project, images: Vec<Image>) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let writer = tar.Writer.for_format(.Gnu, tar.Options.standard())
+    let text = std.json.encode(project)
+    writer.write_entry(tar.Header.file("${project.id}.json", text.len()), text, mut out)?
+    for image in images { writer.write_entry(tar.Header.file("${project.id}-images/${image.name}", image.bytes.len()), image.bytes, mut out)? }
+    writer.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+priv const EXPORTS: str = "SysReptor"
+
+pub fn ProjectArchive.save(a: ProjectArchive, folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(std.path.join(folder, EXPORTS), a.file_name)
+    focus.private.write_file(path, a.bytes)?
+    path
+}

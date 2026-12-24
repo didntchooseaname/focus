@@ -1,0 +1,237 @@
+namespace focus.ops
+
+pub struct TableAttrs {
+    pub title: str = ""
+}
+
+@deriver(derive_table_row, attrs: TableAttrs)
+pub trait TableRow {
+    fn titles() -> Vec<str>
+    fn from_cells(cells: Vec<str>) -> Option<Self>
+    fn cells(x: Self) -> Vec<str>
+}
+
+pub trait TableCell {
+    fn from_cell(text: str) -> Option<Self>
+    fn cell(x: Self) -> str
+}
+
+impl TableCell for str {
+    fn from_cell(text: str) -> Option<str> { .Some(text.clone()) }
+    fn cell(x: str) -> str { one_line(x) }
+}
+
+impl TableCell for u16 {
+    fn from_cell(text: str) -> Option<u16> { (try std.num.parse_u16(text)).ok() }
+    fn cell(x: u16) -> str { "$x" }
+}
+
+pub fn cell_at<T: TableCell>(cells: Vec<str>, at: u64) -> Option<T> { TableCell.from_cell<T>(if at < cells.len() { cells[at] } else { "" }) }
+pub fn cell_of<T: TableCell>(x: T) -> str { x.cell() }
+
+@budget(max_steps: 1000000)
+pub fn derive_table_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    table_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "TableRow expects a struct that is not linear" }
+    }
+    let b = std.meta.builder(s)
+    let x = std.meta.param(mut b, 0)
+    let titles: Vec<std.meta.Expr> = []
+    let reads: Vec<std.meta.FieldInit> = []
+    let writes: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let title = std.meta.attr_str(f.attrs, "title", "")?
+        if title.is_empty() { fail std.meta.Refused { field: f.name.clone(), reason: "the column needs a `title`" } }
+        let name = f.name.clone()
+        titles.push(quote { $title })
+        reads.push(std.meta.FieldInit { name: f.name.clone(), value: quote { focus.ops.cell_at<$(f.ty)>($x, $i)? } })
+        writes.push(quote { focus.ops.cell_of<$(f.ty)>($x.$(name)) })
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "titles", overflow: .Default, body: quote { [..$titles] } }
+        std.meta.ImplFn { name: "from_cells", overflow: .Default, body: quote { Option.Some { value: $(s.target) { ..$reads } } } }
+        std.meta.ImplFn { name: "cells", overflow: .Default, body: quote { [..$writes] } }
+    ])
+}
+
+priv fn cells_of(line: str) -> Vec<str> {
+    let trimmed = line.trim()
+    let out: Vec<str> = []
+    let cell = ""
+    let at: u64 = if trimmed.starts_with("|") { 1 } else { 0 }
+    while at < trimmed.len() {
+        let mark = trimmed.find_byte_in(at, trimmed.len(), '|')
+        if mark > at && mark < trimmed.len() && trimmed.byte(mark - 1) == '\\' {
+            cell.push(trimmed[at..mark - 1])
+            cell.push("|")
+        } else {
+            cell.push(trimmed[at..mark])
+            out.push(cell.trim())
+            cell = ""
+        }
+        at = mark + 1
+    }
+    if !cell.is_empty() { out.push(cell.trim()) }
+    out
+}
+
+priv fn line_of(cells: Vec<str>) -> str {
+    let out = "|"
+    for cell in cells { out.push(" ${cell.replace("|", "\\|")} |") }
+    out
+}
+
+priv fn table_head(titles: Vec<str>, end: str) -> str {
+    let rule = "|"
+    for _ in 0..titles.len() { rule.push("---|") }
+    "${line_of(titles)}$end$rule$end"
+}
+
+@derive(Copy)
+priv struct TableLine<T> { priv line: Line, priv kind: TableLine.Kind<T> }
+
+@derive(Copy)
+priv enum TableLine.Kind<T> {
+    Head
+    Row(T)
+    Other
+}
+
+priv fn is_table_line(line: str) -> bool { line.trim_start().starts_with("|") }
+
+priv fn is_rule(cells: Vec<str>) -> bool {
+    !cells.is_empty() && cells.all { c => !c.is_empty() && c.trim_matches("-: ").is_empty() }
+}
+
+priv fn are_titles(cells: Vec<str>, titles: Vec<str>) -> bool {
+    if cells.len() != titles.len() { return false }
+    for i in 0..cells.len() { if !std.text.eq_ignore_ascii_case(cells[i], titles[i]) { return false } }
+    true
+}
+
+priv fn table_lines<T: TableRow>(text: str, from: u64, to: u64) -> Vec<TableLine<T>> {
+    let code = code_blocks_in(text)
+    let lines = [l for l in lines_from(text[..to], from) if is_table_line(l.text(text)) && !code.any { c => c.has(l.from) }]
+    let titles = TableRow.titles<T>()
+    let out: Vec<TableLine<T>> = []
+    for i in 0..lines.len() {
+        let cells = cells_of(lines[i].text(text).to_owned())
+        let ruled = i + 1 < lines.len() && lines[i + 1].from == lines[i].next && is_rule(cells_of(lines[i + 1].text(text).to_owned()))
+        let head = ruled || is_rule(cells) || are_titles(cells, titles)
+        let blank = cells.all { c => c.is_empty() }
+        let kind: TableLine.Kind<T> = if head { .Head } else if blank { .Other } else {
+            match TableRow.from_cells<T>(cells) { .Some(row) => .Row(row), .None => .Other }
+        }
+        out.push(TableLine { line: lines[i], kind: move kind })
+    }
+    out
+}
+
+priv fn code_blocks_in(text: str) -> Vec<focus.md.Span> {
+    let out: Vec<focus.md.Span> = []
+    let note = focus.md.parse(text, .Kept)
+    for i in 0..note.len() {
+        let part = note.part(text, i)
+        for block in part.roots() { if block.kind is .Code { .. } { out.push(part.span(block.place)) } }
+    }
+    out
+}
+
+priv fn rows_in<T: TableRow + Clone>(text: str, from: u64, to: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for line in table_lines<T>(text, from, to) { if line.kind is .Row(row) { out.push(row.clone()) } }
+    out
+}
+
+priv fn section_rows<T: TableRow + Clone>(text: str, title: str) -> Vec<T> {
+    if find_section(text, title) is .Some(s) { rows_in(text, s.from, s.end) } else { [] }
+}
+
+priv fn with_section_rows<T: TableRow + Eq + Clone>(text: str, title: str, rows: Vec<T>, same: (T, T) -> bool) -> str {
+    let end = line_end(text)
+    let section = find_section(text, title) ?? {
+        let before = text.trim_end()
+        let gap = if before.is_empty() { "" } else { "$end$end" }
+        return "$before$gap## $title$end$end${table_head(TableRow.titles<T>(), end)}${new_lines(rows, end)}"
+    }
+    let old = table_lines<T>(text, section.from, section.end)
+    let table = lines_with(text, rows, old, same, end)
+    if old.is_empty() {
+        let after = text[section.from..].trim_start_view()
+        let gap = if after.is_empty() { "" } else { end.clone() }
+        let head = text[..section.from].trim_end()
+        return "$head$end$end$table$gap$after"
+    }
+    let out = text[..old[0].line.from].clone()
+    out.push(table)
+    let at = old[0].line.next
+    for line in old {
+        if line.line.from > at { out.push(text[at..line.line.from]) }
+        at = line.line.next
+    }
+    if at < text.len() || text.ends_with("\n") { out.push(text[at..]) }
+    out
+}
+
+priv fn new_lines<T: TableRow>(rows: Vec<T>, end: str) -> str {
+    let out = ""
+    for row in rows { out.push("${line_of(row.cells())}$end") }
+    out
+}
+
+priv fn lines_with<T: TableRow + Eq + Clone>(text: str, rows: Vec<T>, old: Vec<TableLine<T>>, same: (T, T) -> bool, end: str) -> str {
+    let head = ""
+    let others = ""
+    let typed: Vec<(T, str)> = []
+    let titled: u64 = 0
+    for before in old {
+        let line = before.line.text(text).to_owned()
+        match before.kind {
+            .Head => {
+                if titled < 2 && typed.is_empty() { head.push("$line$end") }
+                titled += 1
+            }
+            .Row(row) => typed.push((row.clone(), line))
+            .Other => others.push("$line$end")
+        }
+    }
+    let out = if head.is_empty() { table_head(TableRow.titles<T>(), end) } else { head }
+    for row in rows {
+        let cells = row.cells()
+        let line = line_of(cells)
+        let as_typed = typed.find_index { t => t.0 == row }
+        let place = if as_typed is .Some(_) { as_typed } else { typed.find_index { t => same(t.0, row) } }
+        if place is .Some(at) {
+            line = if typed[at].0 == row { typed[at].1.clone() } else { with_more_cells(cells, typed[at].1) }
+        }
+        out.push("$line$end")
+    }
+    out.push(others)
+    out
+}
+
+priv fn with_more_cells(cells: Vec<str>, line: str) -> str {
+    let all = cells.clone()
+    let old = cells_of(line)
+    for i in all.len()..old.len() { all.push(old[i].clone()) }
+    line_of(all)
+}
+
+priv fn with_row<T: TableRow>(text: str, row: T) -> str {
+    let end = line_end(text)
+    let line = line_of(row.cells())
+    let lines = table_lines<T>(text, 0, text.len())
+    if lines.is_empty() {
+        let before = text.trim_end()
+        let gap = if before.is_empty() { "" } else { "$end$end" }
+        return "$before$gap${table_head(TableRow.titles<T>(), end)}$line$end"
+    }
+    let at = lines[lines.len() - 1].line.next
+    let gap = if text[..at].ends_with("\n") { "" } else { end.clone() }
+    "${text[..at]}$gap$line$end${text[at..]}"
+}

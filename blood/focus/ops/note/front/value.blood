@@ -1,0 +1,149 @@
+namespace focus.ops
+
+priv fn value_in(entry: str) -> Front.Value {
+    let lines = lines_from(entry, 0)
+    if lines.is_empty() { return .Nothing }
+    let first = lines[0].text(entry)
+    let rest = first[(key_end(first) ?? first.len() - 1) + 1..].trim_view()
+    if rest.starts_with("[") || rest.starts_with("{") {
+        if flow_in(entry[(key_end(first) ?? 0) + 1..]) is .Some(value) { return value }
+    }
+    let inline = without_comment(rest)
+    if inline == "~" || inline == "null" { return .Nothing }
+    if !inline.is_empty() { return .Text(unquoted(inline)) }
+    let below: Vec<str> = [l.text(entry).trim() for l in lines[1..] if !is_blank_or_comment(l.text(entry))]
+    if below.is_empty() { return .Nothing }
+    if is_item(below[0]) { .List(items_in(below)) } else { .Pairs(pairs_in(below)) }
+}
+
+priv fn is_blank_or_comment(line: str) -> bool {
+    let text = line.trim_view()
+    text.is_empty() || text.starts_with("#")
+}
+
+priv fn items_in(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        if !is_item(line) { continue }
+        let item = unquoted(without_comment(line[1..].trim_view()))
+        if !item.is_empty() { out.push(item) }
+    }
+    out
+}
+
+priv fn pairs_in(lines: Vec<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in lines {
+        let colon = line.find_byte_in(quoted_end(line) ?? 0, line.len(), ':')
+        if colon == line.len() { continue }
+        out.insert(unquoted(line[..colon]), unquoted(without_comment(line[colon + 1..].trim_view())))
+    }
+    out
+}
+
+priv fn flow_in(text: str) -> Option<Front.Value> {
+    let start = text.skip_bytes(0) { b => std.text.is_ascii_space(b) }
+    let (parts, end) = flow_parts(text, start + 1)?
+    if !is_blank(without_comment(text[end + 1..].trim_view())) { return .None }
+    if text.byte(end) != (if text.byte(start) == '[' { ']' } else { '}' }) { return .None }
+    if text.byte(start) == '{' { return .Some(.Pairs(pairs_in(parts))) }
+    .Some(.List([unquoted(p) for p in parts if !p.is_empty()]))
+}
+
+priv fn flow_parts(text: str, from: u64) -> Option<(Vec<str>, u64)> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let start = from
+    let at = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if (b == '"' || b == '\'') && is_blank(text[start..at]) {
+            at += quoted_end(text[at..]) ?? 1
+            continue
+        }
+        if (b == ']' || b == '}') && depth == 0 {
+            parts.push(text[start..at].trim())
+            return .Some((move parts, at))
+        }
+        if b == '[' || b == '{' { depth += 1 }
+        if b == ']' || b == '}' { depth -= 1 }
+        if b == ',' && depth == 0 {
+            parts.push(text[start..at].trim())
+            start = at + 1
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn without_comment(text: str) -> view str from { text } {
+    if text.starts_with("#") { return text[..0] }
+    let at = quoted_end(text) ?? 0
+    loop {
+        let sharp = text.find_byte_in(at, text.len(), '#')
+        if sharp == text.len() || sharp > 0 && is_blank_byte(text.byte(sharp - 1)) {
+            return text[..text.rskip_bytes(sharp) { b => std.text.is_ascii_space(b) }]
+        }
+        at = sharp + 1
+    }
+}
+
+priv fn quoted_end(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let quote = text.byte(0)
+    if quote != '"' && quote != '\'' { return .None }
+    let at: u64 = 1
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\\' && quote == '"' {
+            at += 2
+        } else if b != quote {
+            at += 1
+        } else if quote == '\'' && at + 1 < text.len() && text.byte(at + 1) == quote {
+            at += 2
+        } else {
+            return .Some(at + 1)
+        }
+    }
+    .None
+}
+
+priv fn unquoted(text: str) -> str {
+    let trimmed = text.trim()
+    if quoted_end(trimmed) != .Some(trimmed.len()) { return trimmed }
+    let inner = trimmed[1..trimmed.len() - 1].clone()
+    if trimmed.starts_with("'") { inner.replace("''", "'") } else { unescaped(inner) }
+}
+
+priv fn unescaped(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let slash = text.find_byte_in(at, text.len(), '\\')
+        out.push(text[at..slash])
+        if slash + 1 >= text.len() {
+            out.push(text[slash..])
+            break
+        }
+        let escaped = text.decode_char(slash + 1)
+        at = slash + 1 + escaped.len
+        match escaped.c {
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            'x' => at += push_code(mut out, text[at..], 2)
+            'u' => at += push_code(mut out, text[at..], 4)
+            c => out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn push_code(mut out: str, text: str, digits: u64) -> u64 {
+    let hexadecimal = text.skip_bytes(0) { b => std.text.is_ascii_hexdigit(b) }
+    if hexadecimal < digits { return 0 }
+    let code = (try std.num.parse_u64_radix(text[..digits], 16)).ok() ?? 0xD800
+    if code >= 0xD800 && code < 0xE000 { return 0 }
+    out.push_scalar(code.to_u32())
+    digits
+}

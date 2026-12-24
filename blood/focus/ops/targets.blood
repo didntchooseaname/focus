@@ -1,0 +1,214 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+pub struct Target {
+    pub address: str
+    pub hostname: Option<str> = .None
+    pub os: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub notes: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { NoAddress, NotAnAddress, NotAName, ExtraText, TooLong, Repeated, TooMany }
+
+@derive(Eq, Show)
+pub struct RefusedLine { pub line: u64, pub text: str, pub why: Refusal }
+
+@derive(Eq, Show)
+pub struct TargetList { pub new: Vec<Target> = [], pub known: Vec<Target> = [], pub refused: Vec<RefusedLine> = [] }
+
+pub const MAX_LIST_BYTES: u64 = 5_000_000
+priv const MAX_TARGETS: u64 = 5000
+priv const MAX_NAME: u64 = 253
+priv const MAX_TEXT: u64 = 1000
+priv const MAX_TAG_NAME: u64 = 60
+priv const MAX_TAGS: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum TargetsProblem {
+    TooLarge
+    Malformed { line: u64 }
+}
+
+pub fn Target.checked(t: Target) -> Target fails { Refusal } {
+    let hostname = filled(t.hostname)
+    let out = Target { address: t.address.trim(), hostname: hostname.clone(), os: filled(t.os), tags: t.tags.clone(), notes: filled(t.notes) }
+    if out.address.is_empty() { fail .NoAddress }
+    if out.address.len() > MAX_NAME || (out.os ?? "").len() > MAX_TEXT || (out.notes ?? "").len() > MAX_TEXT { fail .TooLong }
+    if !is_address(out.address) { fail .NotAnAddress }
+    if hostname is .Some(name) {
+        if !is_host_name(name) { fail .NotAName }
+        if std.text.eq_ignore_ascii_case(name, out.address) { out.hostname = .None }
+    }
+    out
+}
+
+priv fn filled(text: Option<str>) -> Option<str> {
+    let trimmed = text?.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn is_address(text: str) -> bool {
+    let slash = text.find_byte_in(0, text.len(), '/')
+    let address = (try std.sys.IpAddr.parse(text[..slash])).ok()
+    if slash == text.len() { return address is .Some(_) || is_host_name(text) }
+    let bits = (try std.num.parse_u8(text[slash + 1..])).ok() ?? { return false }
+    match address { .Some(.V4(_)) => bits <= 32, .Some(.V6(_)) => bits <= 128, .None => false }
+}
+
+priv fn is_host_name(text: str) -> bool {
+    text.len() <= MAX_NAME && text.split(".").all({ label =>
+        !label.is_empty() && label.len() <= 63 && !label.starts_with("-") && !label.ends_with("-") && all_bytes(label, is_label_byte)
+    })
+}
+
+priv fn tags_of(text: str) -> Vec<str> {
+    let tags: Vec<str> = []
+    for piece in text.replace_ascii_byte(';', ',').split(",") {
+        let tag = first_characters(piece.trim().trim_matches("#"), MAX_TAG_NAME)
+        if !tag.is_empty() && tags.len() < MAX_TAGS && !tags.any({ t => std.text.eq_ignore_ascii_case(t, tag) }) { tags.push(tag) }
+    }
+    tags
+}
+
+priv struct Candidate { priv line: u64, priv text: str, priv target: Target, priv key: Vec<u8>, priv first: bool }
+
+priv struct TargetLines { priv good: Vec<Candidate> = [], priv refused: Vec<RefusedLine> = [] }
+
+priv fn TargetLines.add(mut l: TargetLines, line: u64, text: str, target: Result<Target, Refusal>) {
+    let shown = first_characters(text.trim(), 120)
+    match target {
+        .Ok(good) => l.good.push(Candidate { line, text: shown, key: host_key(good.address), target: good.clone(), first: true })
+        .Err(why) => l.refused.push(RefusedLine { line, text: shown, why })
+    }
+}
+
+priv fn host_key(text: str) -> Vec<u8> { address_key(std.text.ascii_lower_str(text)) }
+
+pub fn targets_in(text: str, hosts: Vec<Host>) -> TargetList fails { TargetsProblem } {
+    if text.len() > MAX_LIST_BYTES { fail .TooLarge }
+    let from = csv.bom_len(text)
+    let lines = TargetLines {}
+    let table = table_in(text, from)
+    if table is .Some(t) { read_table(text, t, mut lines)? } else { read_list(text, from, mut lines) }
+    sorted_out(move lines, hosts)
+}
+
+priv fn read_list(text: str, from: u64, mut out: TargetLines) {
+    let lines = lines_from(text, from)
+    for i in 0..lines.len() {
+        let whole = lines[i].text(text)
+        let said = whole[..whole.find_byte_in(0, whole.len(), '#')].clone().replace_ascii_byte(',', ' ').replace_ascii_byte(';', ' ')
+        let words = said.split_whitespace()
+        if words.is_empty() { continue }
+        let name: Option<str> = if words.len() > 1 { .Some(words[1].clone()) } else { .None }
+        let target = try Target { address: words[0].clone(), hostname: name }.checked()
+        out.add(i + 1, whole.to_owned(), if words.len() > 2 && target is .Ok(_) { .Err(.ExtraText) } else { target })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TargetColumn { Address, Hostname, Os, Tags, Notes, Unknown }
+
+priv fn column_named(title: str) -> TargetColumn {
+    match std.text.ascii_lower_str(title.trim()) {
+        "ip" | "address" | "ip_address" | "ip address" | "host" => .Address
+        "hostname" | "name" | "host name" | "fqdn" => .Hostname
+        "os" | "system" | "operating system" => .Os
+        "tags" | "tag" => .Tags
+        "notes" | "note" | "comment" | "comments" => .Notes
+        _ => .Unknown
+    }
+}
+
+priv struct TargetTable { priv columns: Vec<TargetColumn>, priv options: csv.Options, priv from: u64, priv line: u64 }
+
+priv fn table_in(text: str, from: u64) -> Option<TargetTable> {
+    let lines = lines_from(text, from)
+    let at = lines.find_index { l => !is_blank(l.text(text)) && !l.text(text).trim_start_view().starts_with("#") }?
+    let head = lines[at].text(text).to_owned()
+    let options = csv.Options { delimiter: delimiter_of(head) }
+    let record = csv.OwnedRecord.new()
+    let row = try csv.parse_record(head, 0, options, 1, mut record)
+    if row is .Err(_) { return .None }
+    let columns = [column_named(std.text.from_utf8_lossy(record.field(i))) for i in 0..record.len()]
+    if columns.contains(.Unknown) || !columns.contains(.Address) && !columns.contains(.Hostname) { return .None }
+    .Some(TargetTable { columns, options, from: lines[at].next, line: at + 2 })
+}
+
+priv fn delimiter_of(head: str) -> u8 {
+    let best: u8 = ','
+    let others: [u8; 2] = [';', '\t']
+    for b in others { if std.bytes.count_byte(head, b) > std.bytes.count_byte(head, best) { best = b } }
+    best
+}
+
+priv fn read_table(text: str, table: TargetTable, mut out: TargetLines) fails { TargetsProblem } {
+    let cursor = csv.Cursor.new(table.from, table.line)
+    let record = csv.OwnedRecord.new()
+    loop {
+        let line = cursor.line
+        let row = try cursor.next_record(text, table.options, mut record)
+        match row {
+            .Ok(.None) => return
+            .Err(_) => fail .Malformed { line }
+            .Ok(.Some(_)) => {
+                let shown = std.text.from_utf8_lossy(record.raw())
+                if is_blank(shown) || shown.trim_start_view().starts_with("#") { continue }
+                out.add(line, one_line(shown), try target_in(record, table.columns))
+            }
+        }
+    }
+}
+
+priv fn target_in(record: csv.OwnedRecord, columns: Vec<TargetColumn>) -> Target fails { Refusal } {
+    let fields: Map<TargetColumn, str> = Map.new()
+    for i in 0..columns.len() {
+        let field = std.text.from_utf8_lossy(record.field(i)).trim()
+        if !field.is_empty() && !fields.contains(columns[i]) { fields.insert(columns[i], field) }
+    }
+    let hostname = fields.get_cloned(.Hostname)
+    Target {
+        address: fields.get_cloned(.Address) ?? hostname.clone() ?? "", hostname, os: fields.get_cloned(.Os)
+        tags: tags_of(fields.get_cloned(.Tags) ?? ""), notes: fields.get_cloned(.Notes)
+    }.checked()?
+}
+
+priv fn sorted_out(move lines: TargetLines, hosts: Vec<Host>) -> TargetList {
+    let good = move lines.good
+    let out = TargetList { refused: move lines.refused }
+    mark_repeated(mut good)
+    let known: Vec<Vec<u8>> = []
+    for host in hosts {
+        known.push(host_key(host.ip))
+        if host.hostname is .Some(name) { known.push(host_key(name)) }
+    }
+    std.slice.sort_by(mut known) { a, b => std.bytes.cmp(a, b) }
+    for c in good {
+        let count = out.new.len() + out.known.len()
+        if !c.first || count == MAX_TARGETS {
+            out.refused.push(RefusedLine { line: c.line, text: c.text.clone(), why: if c.first { .TooMany } else { .Repeated } })
+            continue
+        }
+        let at = std.slice.partition_point(known) { k => std.bytes.cmp(k, c.key) is .Less }
+        if at < known.len() && known[at] == c.key { out.known.push(c.target.clone()) } else { out.new.push(c.target.clone()) }
+    }
+    std.slice.sort_by(mut out.refused) { a, b => a.line.cmp(b.line) }
+    out
+}
+
+priv fn mark_repeated(mut good: Vec<Candidate>) {
+    let order = [i for i in 0..good.len()]
+    std.slice.sort_by(mut order) { a, b => std.bytes.cmp(good[a].key, good[b].key).then(a.cmp(b)) }
+    for n in 1..order.len() { if good[order[n]].key == good[order[n - 1]].key { good[order[n]].first = false } }
+}
+
+pub fn add_targets(folder: str, targets: Vec<Target>) -> Vec<str> needs { Past, std.sys.Fs } fails { std.sys.IoError, AlreadyThere, Empty } {
+    let names: Vec<str> = []
+    for t in targets {
+        let host = Host { ip: t.address.clone(), hostname: t.hostname.clone(), os: t.os.clone(), tags: t.tags.clone() }
+        names.push(name_of_note(add_host(folder, host, t.notes ?? "")?))
+    }
+    names
+}

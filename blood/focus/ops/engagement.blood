@@ -1,0 +1,134 @@
+namespace focus.ops
+
+@derive(Copy, Eq, Show, Named, FrontValue)
+pub enum Engagement.Kind { ExternalPentest, InternalPentest, WebPentest, RedTeam, Lab, Exam }
+
+@derive(Copy, Eq, Show, Named, FrontValue)
+pub enum Engagement.Status { Planning, InProgress, Reporting, Done }
+
+@derive(Eq, Show, FrontRecord)
+pub struct Engagement {
+    @focus.ops.FrontRecord(skip: true) pub folder: str
+    @focus.ops.FrontRecord(key: "type") pub kind: Engagement.Kind
+    pub status: Engagement.Status = .Planning
+    pub client: Option<str> = .None
+    pub started: Option<str> = .None
+    pub deadline: Option<str> = .None
+    pub scope: Vec<str> = []
+    pub out_of_scope: Vec<str> = []
+    pub vars: Map<str, str> = Map.new()
+    pub var_links: Map<str, str> = Map.new()
+    pub pauses: Vec<str> = []
+    pub stopped: Option<str> = .None
+    pub exam: Option<str> = .None
+    pub exam_done: Vec<str> = []
+    pub focus: Option<str> = .None
+}
+
+pub fn Engagement.name(e: Engagement) -> str { std.path.file_name(e.folder) ?? "" }
+
+priv const README: str = "README.md"
+
+pub fn Engagement.load(folder: str) -> Engagement needs { std.sys.Fs } fails { NoteProblem } {
+    let engagement = engagement_in(Front.parse(read_note(std.path.join(folder, README))?), folder)?
+    if (try credentials_of(folder)).ok() is .Some(credentials) { engagement.follow(credentials) }
+    engagement
+}
+
+priv fn engagement_in(front: Front, folder: str) -> Engagement fails { NoteProblem } {
+    if !front.has("type") { fail .MissingKey("type") }
+    let engagement = Engagement { folder: std.path.normalize(folder), kind: .Lab }
+    engagement.read_front(front)?
+    engagement
+}
+
+pub fn change_engagement(folder: str, edit: (mut Engagement) -> ()) -> Engagement needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem } {
+    let path = std.path.join(folder, README)
+    let text = read_note(path)?
+    let front = Front.parse(text)
+    let before = Engagement.load(folder)?
+    let engagement = before.clone()
+    edit(mut engagement)
+    engagement.write_changes(before, mut front)
+    let written = front.to_str()
+    if written != text { write_note(path, written, .AsBefore)? }
+    engagement
+}
+
+pub fn engagements_in(parent: str) -> Notes<Engagement> needs { std.sys.Fs } {
+    let dated: Vec<(std.time.Timestamp, Engagement)> = []
+    let unreadable: Vec<Unreadable> = []
+    let entries = entries_of(parent) catch {
+        why => return Notes { found: [], unreadable: [Unreadable { path: parent.clone(), problem: .Io(why) }] }
+    }
+    for entry in entries {
+        let folder = std.path.join(parent, entry.name)
+        let readme = std.path.join(folder, README)
+        if entry.name.starts_with(".") || !((try std.sys.Fs.exists(readme)).ok() ?? false) { continue }
+        let read = try Engagement.load(folder)
+        match read {
+            .Ok(engagement) => dated.push((worked_on(folder), engagement))
+            .Err(problem) => unreadable.push(Unreadable { path: readme, problem })
+        }
+    }
+    std.slice.sort_by(mut dated) { a, b => b.0.ns.cmp(a.0.ns).then(std.bytes.cmp(a.1.name(), b.1.name())) }
+    Notes { found: [e.1.clone() for e in dated], unreadable }
+}
+
+priv fn worked_on(folder: str) -> std.time.Timestamp needs { std.sys.Fs } {
+    let last = std.time.Timestamp { ns: 0 }
+    for name in [README, JOURNAL] {
+        let stat = (try std.sys.Fs.stat(std.path.join(folder, name))).ok()
+        if stat is .Some(s) && s.modified.ns > last.ns { last = s.modified }
+    }
+    last
+}
+
+pub struct NewEngagement {
+    pub name: str
+    pub kind: Engagement.Kind
+    pub client: str = ""
+    pub scope: Vec<str> = []
+    pub exam: Option<ExamId> = .None
+    pub checklist: Option<Checklist> = .None
+}
+
+pub fn create_engagement(parent: str, new: NewEngagement) -> Engagement
+    needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem, AlreadyThere, Empty } {
+    let name = file_name(new.name)
+    if name.is_empty() { fail Empty {} }
+    let folder = std.path.join(parent, name)
+    if std.sys.Fs.exists(folder)? { fail AlreadyThere { path: folder } }
+    for inside in ["Hosts", "Findings", "Loot", "Evidence"] { std.sys.Fs.make_dir_all(std.path.join(folder, inside))? }
+    write_note(std.path.join(folder, JOURNAL), NEW_JOURNAL, .AsBefore)?
+    let checklist = new.checklist ?? if new.kind is .Exam { Checklist.Exam } else { Checklist.Mission }
+    write_note(std.path.join(folder, CHECKLIST), checklist.markdown(), .AsBefore)?
+    write_note(credentials_path(folder), no_credentials(), .Owner)?
+    write_note(std.path.join(folder, README), new_readme(name, new), .AsBefore)?
+    Engagement.load(folder)?
+}
+
+priv const CHECKLIST: str = "Checklist.md"
+
+priv fn new_readme(name: str, new: NewEngagement) -> str {
+    let template = match new.kind {
+        .Lab => LAB_README
+        .Exam => EXAM_README
+        .ExternalPentest | .InternalPentest | .WebPentest | .RedTeam => PENTEST_README
+    }
+    let front = Front.parse(template.replace("{name}", name))
+    let client = one_line(new.client)
+    front.set("type", new.kind.to_value())
+    front.set("status", Engagement.Status.Planning.to_value())
+    if !client.is_empty() { front.set("client", .Text(client)) }
+    front.set("scope", .List(new.scope.clone()))
+    front.set("out_of_scope", .List([]))
+    front.set("vars", .Pairs(Map.new()))
+    if new.exam is .Some(exam) { front.set("exam", .Text(exam.text())) }
+    front.to_str()
+}
+
+pub fn Engagement.focus_on(mut e: Engagement, host: Host) {
+    e.focus = .Some(host.note_name())
+    store_in(mut e.vars, Variable.Target.text(), "")
+}

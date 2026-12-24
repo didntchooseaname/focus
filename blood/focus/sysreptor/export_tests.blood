@@ -1,0 +1,192 @@
+namespace focus.sysreptor
+
+test "an archive has the project that the import reads, then its images" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let archive = export_project(orchard("v")?, ExportOptions {})?
+        assert archive.file_name == "orchard-audit-sysreptor.tar.gz"
+        let project = project_of(archive)?
+        assert project.id == "5dd21760-c3ab-57c5-94bb-1dfa526d2fba"
+        assert project.project_type.id == "3e0a111f-7d6d-5d90-a696-d1cab58869c9"
+        let inside = unpacked(archive.bytes)?
+        assert inside.names == ["${project.id}.json", "${project.id}-images/dump.png", "${project.id}-images/proof.png"]
+        assert inside.texts[1] == png()
+        assert project.format == "projects/v2"
+        assert project.project_type.format == "projecttypes/v2"
+        assert project.name == "Orchard audit"
+        assert [image.name.clone() for image in project.images] == ["dump.png", "proof.png"]
+        assert [section.id.clone() for section in project.sections] == ["customer", "scope", "hosts", "appendix", "other"]
+        assert project.override_finding_order
+        assert project.members.is_empty()
+    }
+}
+
+test "a finding has its text in the fields of the design" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let project = project_of(export_project(orchard("v")?, ExportOptions {})?)?
+        assert [f.order for f in project.findings] == [1, 2]
+        assert project.findings[0].id == "84b98941-0371-509b-bea6-0244ddfe9fa6"
+        assert project.findings[0].status is .Finished
+        assert project.findings[0].data == FindingData {
+            title: "SQL injection in search"
+            cvss: VECTOR
+            severity: "critical"
+            cwe: .Some("CWE-89")
+            affected_components: ["web.example.test", "198.51.100.5"]
+            description: "The `q` parameter reaches the query. See Host web .\n\nPassword found: [masked]\n\n### Retest\n\nNot yet."
+            evidence: "![dump](/images/name/dump.png)"
+            impact: "Full read access to the database."
+            recommendation: "Use prepared statements."
+            references: ["https://owasp.org/www-community/attacks/SQL_Injection", "Vendor bulletin 12"]
+            attack: ["T1190"]
+            finding_status: "confirmed"
+        }
+        let weak = project.findings[1]
+        assert weak.status is .InProgress
+        assert weak.data.cvss == "n/a"
+        assert weak.data.cwe is .None
+    }
+}
+
+test "the report has the client, the scope, the dates and the hosts" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let report = project_of(export_project(orchard("v")?, ExportOptions { author: " Example Person " })?)?.report_data
+        assert report == ReportData {
+            title: "Orchard audit"
+            customer: .Some("Example Corp")
+            scope: "**In scope**\n\n- 198.51.100.0/24\n- app.example.test\n\n**Out of scope**\n\n- 198.51.100.250\n"
+            start_date: .Some("2026-11-02")
+            end_date: .Some("2026-11-13")
+            hosts: r#"| Address | Name | OS | Status | Services |
+|---|---|---|---|---|
+| 198.51.100.5 | web.example.test | Linux | foothold | 1 |
+
+**web.example.test (198.51.100.5)**
+
+| Port | Proto | State | Service | Product | Version |
+|---|---|---|---|---|---|
+| 443 | tcp | open | https | nginx | 1.24 |
+
+**Proofs of web.example.test (198.51.100.5)**
+
+| Name | Value | Taken | Capture |
+|---|---|---|---|
+| proof.txt | [masked] | 2026-11-12 10:00:00 | ![proof.txt](/images/name/proof.png) |
+| user.txt | [masked] | 2026-11-12 09:30:00 | - |
+"#
+            report_date: "1970-01-01"
+            author: "Example Person"
+            engagement_type: "Internal penetration test"
+            engagement_status: "Planning"
+        }
+    }
+}
+
+test "the summary tells what is left out and what is changed" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engagement = orchard("v")?
+        std.sys.Fs.write_atomic(std.path.join(engagement.folder, "Hosts/lost.md"), "# Lost\n")?
+        let summary = export_project(engagement, ExportOptions {})?.summary
+        assert summary.findings == 2
+        assert summary.images == 2
+        assert summary.masked == 3
+        assert summary.proofs == 2
+        assert summary.left_out.filter { loss => !(loss is .Tasks(_)) } == [
+            .Unreadable("v/Orchard audit/Hosts/lost.md")
+            .Journal(1)
+            .Variables(1)
+            .Credentials(1)
+            .MissingImage { note: "F-001", target: "../Evidence/gone.png" }
+            .MoreWeakness { finding: "F-001", written: "CWE-564" }
+            .UnusableVector { finding: "F-002", written: "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N" }
+            .UnknownWeakness { finding: "F-002", written: "CWE-99999" }
+            .MissingImage { note: "web.example.test (198.51.100.5)", target: "Evidence/gone.png" }
+        ]
+        assert summary.left_out.any { loss => loss is .Tasks(count) && count > 0 }
+        assert summary.adjusted == [.Comments { note: "F-001", count: 1 }, .Merged { finding: "F-001", section: "Retest" }]
+    }
+}
+
+test "an export that hides the secrets has none, wherever they are in the notes" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engagement = orchard("v")?
+        let folder = engagement.folder
+        let _ = focus.ops.create_finding(folder, "Reuse of $SECRET", .High) { mut f =>
+            f.assets = [SECRET]
+            f.cwe = [SECRET]
+            f.attack = [SECRET]
+            f.vector = .Some(SECRET)
+        }?
+        let service = focus.ops.Service { port: 80, product: SECRET, version: PROOF }
+        let _ = focus.ops.add_host(folder, focus.ops.Host { ip: "198.51.100.9", hostname: .Some(SECRET), os: .Some(PROOF), services: [service] })?
+        let changed = focus.ops.change_engagement(folder) { mut e =>
+            e.client = .Some("Client $SECRET")
+            e.scope = [SECRET, PROOF]
+        }?
+        std.sys.Fs.write_atomic(std.path.join(folder, "Evidence/$SECRET.png"), png())?
+        let host = std.path.join(folder, "Hosts/web.example.test.md")
+        let _ = focus.ops.record_proof(changed, host, focus.ops.Proof { name: "root.txt", value: "y8", capture: "Evidence/$SECRET.png" }, .None)?
+        let archive = export_project(changed, ExportOptions { credentials: true })?
+        let inside = unpacked(archive.bytes)?
+        for i in 0..inside.names.len() {
+            let said = "${inside.names[i]} ${std.text.from_utf8_lossy(inside.texts[i])}"
+            for secret in [SECRET, PROOF, "x7z", "| y8 |"] { assert !said.contains(secret) }
+        }
+        assert !"${archive.summary}".contains(SECRET)
+        assert !archive.file_name.contains("zebra")
+        assert project_of(archive)?.report_data.credentials.contains("| svc-app | password | [masked] | example.test | config | 198.51.100.5 |")
+    }
+}
+
+test "an engagement whose secrets cannot be read is not exported" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engagement = orchard("v")?
+        std.sys.Fs.write_atomic(std.path.join(engagement.folder, "Loot/Credentials.md"), [0xFF, 0xFE])?
+        let blind: Option<ProjectArchive> = try export_project(engagement, ExportOptions {})
+        assert blind is .None
+    }
+}
+
+test "an export with its secrets shown has them, in a file that its owner alone may read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let place = std.r#test.TempDir.with_prefix("focus-sysreptor")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let engagement = orchard(place.path())?
+        let archive = export_project(engagement, ExportOptions { credentials: true, secrets: .Shown })?
+        let text = project_text(archive)?
+        for secret in [SECRET, PROOF, "x7z"] { assert text.contains(secret) }
+        assert archive.summary.masked == 0
+        std.sys.Fs.make_dir_all(std.path.join(engagement.folder, "SysReptor"))?
+        std.sys.Fs.write_atomic(std.path.join(engagement.folder, "SysReptor/orchard-audit-sysreptor.tar.gz"), "old")?
+        let path = archive.save(engagement.folder)?
+        assert path == std.path.join(engagement.folder, "SysReptor/orchard-audit-sysreptor.tar.gz")
+        assert std.sys.Fs.read(path)? == archive.bytes
+        assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+    }
+}
+
+test "the name of an export is one plain word" {
+    assert plain_name("..", "engagement") == "engagement"
+    assert plain_name("  \u{e9}t\u{e9} 2026!", "x") == "t-2026"
+    assert plain_name("long name ".repeat(20), "x").len() <= 60
+}
+
+test "the same engagement gives the same archive" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engagement = orchard("v")?
+        assert export_project(engagement, ExportOptions {})?.bytes == export_project(engagement, ExportOptions {})?.bytes
+    }
+}
+
+test "an engagement with nothing in it is a project" {
+    provide { std.sys.MemFs, focus.ops.Past.Forgotten, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engagement = focus.ops.create_engagement("v", focus.ops.NewEngagement { name: "\u{65E5}\u{672C}", kind: .Lab })?
+        let archive = export_project(engagement, ExportOptions { credentials: true })?
+        assert archive.file_name == "engagement-sysreptor.tar.gz"
+        let project = project_of(archive)?
+        assert project.name == "\u{65E5}\u{672C}"
+        assert project.findings.is_empty()
+        assert project.report_data.customer is .None
+        assert project.report_data.hosts.is_empty()
+        assert project.report_data.scope.is_empty()
+    }
+}

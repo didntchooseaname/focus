@@ -1,0 +1,151 @@
+namespace focus.sysreptor
+
+@derive(Eq, Show, std.Json)
+priv struct FindingData {
+    priv title: str
+    priv cvss: str
+    priv severity: str
+    @std.Json(omit_empty: true) priv cwe: Option<str> = .None
+    priv affected_components: Vec<str>
+    priv description: str
+    priv evidence: str
+    priv impact: str
+    priv recommendation: str
+    priv references: Vec<str>
+    @std.Json(omit_empty: true) priv attack: Vec<str> = []
+    priv finding_status: str
+}
+
+@derive(Eq, Show)
+priv struct Sections {
+    priv description: str = ""
+    priv evidence: str = ""
+    priv impact: str = ""
+    priv remediation: str = ""
+    priv references: str = ""
+    priv others: Vec<(str, str)> = []
+}
+
+priv fn sections_of(text: str) -> Sections {
+    let sections = Sections {}
+    let (title, inside) = ("", "")
+    let at: u64 = 0
+    let titled = false
+    for heading in focus.ops.sections_in(text) {
+        let is_title = heading.level == 1 && !titled
+        if !is_title && heading.level != 2 { continue }
+        inside.push(text[at..heading.heading])
+        at = heading.from
+        if is_title {
+            titled = true
+            continue
+        }
+        sections.add(title, inside.trim())
+        title = heading.title.clone()
+        inside = ""
+    }
+    inside.push(text[at..])
+    sections.add(title, inside.trim())
+    sections
+}
+
+priv fn Sections.add(mut s: Sections, title: str, text: str) {
+    match std.text.ascii_lower_str(title) {
+        "" | "description" => add_paragraphs(mut s.description, text)
+        "evidence" => add_paragraphs(mut s.evidence, text)
+        "impact" => add_paragraphs(mut s.impact, text)
+        "remediation" => add_paragraphs(mut s.remediation, text)
+        "references" => add_paragraphs(mut s.references, text)
+        _ => if !text.is_empty() { s.others.push((title.clone(), text.clone())) }
+    }
+}
+
+priv fn add_paragraphs(mut out: str, text: str) {
+    if !out.is_empty() && !text.is_empty() { out.push("\n\n") }
+    out.push(text)
+}
+
+priv fn references_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let said = line.trim()
+        for bullet in ["- ", "* ", "+ "] { if said.starts_with(bullet) { said = said[2..].clone().trim() } }
+        if said.is_empty() || said is "-" | "*" | "+" { continue }
+        out.push(address_in(said) ?? said)
+    }
+    out
+}
+
+priv fn address_in(text: str) -> Option<str> {
+    let note = focus.md.parse(text, .Kept)
+    for i in 0..note.len() {
+        let part = note.part(text, i)
+        for inline in part.all_inlines() {
+            if inline.kind is .Link { target, .. } {
+                let address = part.words(target).to_owned()
+                if focus.md.url_scheme(address) is .Some("http" | "https") { return .Some(address) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn finding_data(f: focus.ops.Finding, text: str, mut summary: Summary) -> FindingData {
+    let sections = sections_of(text)
+    let data = FindingData {
+        title: f.title.clone()
+        cvss: usable_vector(f, mut summary) ?? NO_CVSS
+        severity: f.severity.text()
+        cwe: main_weakness(f, mut summary)
+        affected_components: f.assets.clone()
+        description: sections.description.clone()
+        evidence: sections.evidence.clone()
+        impact: sections.impact.clone()
+        recommendation: sections.remediation.clone()
+        references: references_in(sections.references)
+        attack: f.attack.clone()
+        finding_status: f.status.text()
+    }
+    for (title, inside) in sections.others { data.merge(title, inside, f.id, mut summary) }
+    data
+}
+
+priv fn FindingData.merge(mut data: FindingData, title: str, text: str, finding: str, mut summary: Summary) {
+    if text.is_empty() { return }
+    add_paragraphs(mut data.description, "### $title\n\n$text")
+    summary.adjusted.push(.Merged { finding: finding.clone(), section: title.clone() })
+}
+
+priv fn usable_vector(f: focus.ops.Finding, mut summary: Summary) -> Option<str> {
+    let written = f.vector.clone()?.trim()
+    if written.is_empty() { return .None }
+    if (try focus.ops.Cvss.parse(written)).ok() is .Some(_) { return .Some(written) }
+    tell_loss(mut summary, .UnusableVector { finding: f.id.clone(), written })
+    .None
+}
+
+priv fn main_weakness(f: focus.ops.Finding, mut summary: Summary) -> Option<str> {
+    let main: Option<str> = .None
+    for text in f.cwe {
+        let written = text.trim()
+        if written.is_empty() { continue }
+        let known: Option<str> = if weakness_in(written) is .Some(cwe) && is_known(cwe) { .Some(cwe.text()) } else { .None }
+        match known {
+            .None => tell_loss(mut summary, .UnknownWeakness { finding: f.id.clone(), written })
+            .Some(name) if main is .Some(_) => tell_loss(mut summary, .MoreWeakness { finding: f.id.clone(), written: name.clone() })
+            .Some(name) => main = .Some(name.clone())
+        }
+    }
+    main
+}
+
+priv fn weakness_in(text: str) -> Option<focus.ops.Cwe> {
+    let from = text.find_byte_from(0) { b => std.text.is_ascii_digit(b) }?
+    let end = text.skip_bytes(from) { b => std.text.is_ascii_digit(b) }
+    if end < text.len() && !(text.byte(end) is ':' | ' ') { return .None }
+    focus.ops.Cwe.parse(text[..end].clone())
+}
+
+priv fn is_known(cwe: focus.ops.Cwe) -> bool { cwe.number <= NEWEST_WEAKNESS && cwe.name() is .Some(_) }
+
+priv const NEWEST_WEAKNESS: u32 = 1434

@@ -1,0 +1,139 @@
+namespace focus.ops
+
+priv fn entry_text(key: str, value: Front.Value, old: str, line_end: str) -> str {
+    let lines = lines_from(old, 0)
+    let first: view str = if lines.is_empty() { "" } else { lines[0].text(old) }
+    let colon = key_end(first)
+    let label = if colon is .Some(at) { first[..at + 1].clone() } else { "${typed(key, .Key)}:" }
+    let inline: view str = if colon is .Some(at) { first[at + 1..] } else { "" }
+    let comment = comment_after(inline)
+    match value {
+        .Nothing => ""
+        .Text(text) => "$label ${typed(text, .Line)}$comment$line_end"
+        .Number(digits) => "$label $digits$comment$line_end"
+        .List(items) => {
+            if items.is_empty() { return "$label []$comment$line_end" }
+            if inline.trim_view().starts_with("[") { return "$label [${std.text.join([typed(i, .Flow) for i in items], ", ")}]$comment$line_end" }
+            "$label$comment$line_end${list_lines(old, lines, items, line_end)}"
+        }
+        .Pairs(pairs) => {
+            if pairs.is_empty() { return "$label {}$comment$line_end" }
+            if inline.trim_view().starts_with("{") {
+                return "$label {${std.text.join(["${typed(name, .Key)}: ${typed(held, .Flow)}" for (name, held) in pairs.entries()], ", ")}}$comment$line_end"
+            }
+            "$label$comment$line_end${pair_lines(old, lines, pairs, line_end)}"
+        }
+    }
+}
+
+priv fn comment_after(inline: str) -> str {
+    let start = inline.skip_bytes(0) { b => is_blank_byte(b) }
+    if start < inline.len() && inline.byte(start) == '#' { return " ${inline[start..]}" }
+    inline[start + without_comment(inline[start..]).len()..].trim_end()
+}
+
+priv struct Below { priv lines: Vec<str> = [], priv last: u64 = 0 }
+
+priv fn Below.keep(mut b: Below, move line: str) {
+    b.lines.push(move line)
+    b.last = b.lines.len()
+}
+
+priv fn Below.add(mut b: Below, move line: str) {
+    b.lines.insert(b.last, move line) ?? ()
+    b.last += 1
+}
+
+priv fn indent_of(text: str, lines: Vec<Line>) -> str {
+    for i in 1..lines.len() {
+        let line = lines[i].text(text)
+        if !is_blank_or_comment(line) { return line[..line.skip_bytes(0) { b => is_blank_byte(b) }].clone() }
+    }
+    "  "
+}
+
+priv fn list_lines(old: str, lines: Vec<Line>, items: Vec<str>, line_end: str) -> str {
+    let below = Below {}
+    let kept: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].text(old).trim_view()
+        let raw = old[lines[i].from..lines[i].next].clone()
+        if !is_item(line) {
+            below.lines.push(raw)
+        } else if kept < items.len() && unquoted(without_comment(line[1..].trim_view())) == items[kept] {
+            below.keep(raw)
+            kept += 1
+        }
+    }
+    let indent = if lines.len() > 1 && is_item(lines[1].text(old).trim_view()) { indent_of(old, lines) } else { "  " }
+    for i in kept..items.len() { below.add("$indent- ${typed(items[i], .Line)}$line_end") }
+    std.text.join(below.lines, "")
+}
+
+priv fn pair_lines(old: str, lines: Vec<Line>, pairs: Map<str, str>, line_end: str) -> str {
+    let below = Below {}
+    let written: Set<str> = Set.new()
+    let indent = indent_of(old, lines)
+    for i in 1..lines.len() {
+        let raw = old[lines[i].from..lines[i].next].clone()
+        let line = lines[i].text(old).trim_view()
+        if is_blank_or_comment(line) {
+            below.lines.push(raw)
+            continue
+        }
+        for (name, value) in pairs_in([line.to_owned()]).entries() {
+            let .Some(now) = pairs.get_cloned_str(name) else { continue }
+            written.insert(name.clone())
+            if now == value { below.keep(raw.clone()) } else { below.keep("$indent${typed(name, .Key)}: ${typed(now, .Line)}$line_end") }
+        }
+    }
+    for (name, value) in pairs.entries() {
+        if !written.contains(name) { below.add("$indent${typed(name, .Key)}: ${typed(value, .Line)}$line_end") }
+    }
+    std.text.join(below.lines, "")
+}
+
+@derive(Copy, Eq)
+priv enum Place { Line, Flow, Key }
+
+priv fn typed(value: str, place: Place) -> str { if is_plain(value, place) { value.clone() } else { quoted(value) } }
+
+priv fn is_plain(value: str, place: Place) -> bool {
+    if value.is_empty() || value.trim_view().len() != value.len() { return false }
+    if has_any(value[..value.floor_char_boundary(1)], "-?:,[]{}#&*!|>'\"%@`") { return false }
+    if value.contains(": ") || value.contains(" #") || value.ends_with(":") { return false }
+    if place is .Key && value.contains(":") || !(place is .Line) && has_any(value, ",[]{}") { return false }
+    for c in value.chars() { if must_escape(c) { return false } }
+    !is_yaml_word(value) && !is_number(value)
+}
+
+priv fn is_yaml_word(value: str) -> bool {
+    for word in ["true", "false", "yes", "no", "on", "off", "null", "~"] {
+        if value.eq_ignore_ascii_case(word) { return true }
+    }
+    false
+}
+
+priv fn is_number(value: str) -> bool {
+    value.starts_with("0x") || value.starts_with("0o") || (try std.num.parse_f64(value)) is .Ok(_)
+}
+
+priv fn must_escape(c: std.text.Char) -> bool {
+    c < 0x20 || c >= 0x7F && c < 0xA0 || c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0xFFFE || c == 0xFFFF
+}
+
+priv fn quoted(value: str) -> str {
+    let out = "\""
+    for c in value.chars() {
+        match c {
+            '\\' => out.push("\\\\")
+            '"' => out.push("\\\"")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            c => if must_escape(c) { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { out.push_char(c) }
+        }
+    }
+    out.push("\"")
+    out
+}

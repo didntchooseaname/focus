@@ -1,0 +1,62 @@
+namespace focus.ops
+
+test "a list has a host on each line" {
+    let known = [Host { ip: "10.0.0.9", hostname: .Some("db") }].to_vec()
+    let list = targets_in("﻿# scope\n10.0.0.5\n10.0.0.6 web01 # the site\n10.0.0.0/24, DB;\nfe80::1\nweb.example.com\nDB\n\n10.0.0.9\n", known)?
+    assert [t.address.clone() for t in list.new] == ["10.0.0.5", "10.0.0.6", "10.0.0.0/24", "fe80::1", "web.example.com"]
+    assert list.new[1].hostname == .Some("web01") && [t.address.clone() for t in list.known] == ["DB", "10.0.0.9"] && list.refused.is_empty()
+}
+
+test "a line that gives no host is told with the reason" {
+    let list = targets_in("10.0.0.5\nnot/an address\n10.0.0.5 a b\n10.0.0.256.x- y\n10.0.0.7 -x\nFE80:0::1\nfe80::1\n10.0.0.0/33\n${"a".repeat(300)}\n10.0.0.5", [])?
+    assert [(r.line, r.why) for r in list.refused] == [
+        (2, .NotAnAddress), (3, .ExtraText), (4, .NotAnAddress), (5, .NotAName), (7, .Repeated), (8, .NotAnAddress), (9, .TooLong), (10, .Repeated)
+    ]
+    assert list.refused[0].text == "not/an address" && list.refused[6].text.char_count() <= 121
+}
+
+test "a table names its columns" {
+    let table = "Name;IP;Notes;Tags\n# old\nweb01;10.0.0.5;\"front; \"\"new\"\"\nsecond line\";#dmz, DMZ;web\n;10.0.0.6;;\nmail.example.com;;;\n;;only notes;\n\nbad name;10.0.0.7;;\n"
+    let list = targets_in(table, [])?
+    assert list.new == [
+        Target { address: "10.0.0.5", hostname: .Some("web01"), tags: ["dmz"], notes: .Some("front; \"new\"\nsecond line") }
+        Target { address: "10.0.0.6" }, Target { address: "mail.example.com" }
+    ]
+    assert [(r.line, r.why) for r in list.refused] == [(7, .NoAddress), (9, .NotAName)]
+}
+
+test "a list that is too large is refused whole and one that is too long keeps its start" {
+    let huge: Option<TargetList> = try targets_in(" ".repeat(MAX_LIST_BYTES + 1), [])
+    assert huge is .None
+    let many = std.text.join(["10.${i / 65536}.${i / 256 % 256}.${i % 256}" for i in 0..MAX_TARGETS + 3], "\n")
+    let list = targets_in(many, [])?
+    assert list.new.len() == MAX_TARGETS && [r.why for r in list.refused] == [.TooMany, .TooMany, .TooMany]
+}
+
+test "a typed host is checked like the others" {
+    assert Target { address: " 10.0.0.5 ", hostname: .Some(""), os: .Some("Linux"), tags: tags_of("a,b;A") }.checked()? == Target { address: "10.0.0.5", os: .Some("Linux"), tags: ["a", "b"] }
+    for (address, name, why) in [("", "web", Refusal.NoAddress), ("a b", "", .NotAnAddress), ("10.0.0.5", "a b", .NotAName)] {
+        let typed = try Target { address: address.clone(), hostname: .Some(name.clone()) }.checked()
+        assert typed is .Err(told) && told == why
+    }
+}
+
+test "the hosts of a list get their notes" {
+    provide { std.sys.MemFs, Past.Forgotten } {
+        let names = add_targets("e", [Target { address: "10.0.0.5", hostname: .Some("web"), notes: .Some("front\n## Services\nnone") }, Target { address: "10.0.0.0/24" }])?
+        assert names == ["web", "10.0.0.0-24"]
+        assert std.sys.Fs.read_text("e/Hosts/web.md")?.contains("## Notes\n\nfront\n\\## Services\nnone\n\n## Services\n\n|")
+    }
+}
+
+test "nothing that is pasted stops the reader" {
+    verify.property(verify.TrialOptions { trials: 300 }) { t =>
+        let text = if t.bool() { "ip,name\n" } else { "" }
+        for _ in 0..t.pick(12) { text.push(["10.0.0.5", ",", "\"", "\n", "#", ";", " ", "web", "\r", "é", "::", "/", "fe80::1"][t.pick(13)]) }
+        let read = try targets_in(text, [])
+        match read {
+            .Ok(list) => list.known.is_empty()
+            .Err(problem) => problem is .Malformed { .. }
+        }
+    }
+}

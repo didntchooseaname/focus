@@ -1,0 +1,321 @@
+namespace focus.ops
+
+@derive(Eq, Show)
+pub struct BurpIssue {
+    pub kind: str = ""
+    pub name: str = ""
+    pub host: str = ""
+    pub ip: str = ""
+    pub path: str = ""
+    pub location: str = ""
+    pub severity: Severity = .Info
+    pub false_positive: bool = false
+    pub confidence: str = ""
+    pub background: str = ""
+    pub remediation: str = ""
+    pub detail: str = ""
+    pub detail_items: Vec<str> = []
+    pub remediation_detail: str = ""
+    pub references: str = ""
+    pub classifications: str = ""
+    pub cwe: Vec<Cwe> = []
+    pub exchanges: Vec<Exchange> = []
+}
+
+@derive(Eq, Show)
+pub struct Exchange { pub request: str = "", pub response: str = "" }
+
+priv const MAX_ISSUES: u64 = 20000
+priv const MAX_FIELD: u64 = 32 * 1024
+priv const MAX_MESSAGE: u64 = 4 * 1024
+priv const MAX_EXCHANGES: u64 = 2
+priv const MAX_ITEMS: u64 = 200
+priv const MAX_LABEL: u64 = 300
+
+priv fn burp_issues(mut m: Markup) -> Vec<BurpIssue> fails { ScanProblem } {
+    let out: Vec<BurpIssue> = []
+    while m.child()? is .Some(element) {
+        if element.name != "issue" {
+            m.skip()?
+            continue
+        }
+        if out.len() == MAX_ISSUES { fail .TooLarge }
+        out.push(burp_issue(mut m)?)
+    }
+    out
+}
+
+priv fn burp_issue(mut m: Markup) -> BurpIssue fails { ScanProblem } {
+    let i = BurpIssue {}
+    while m.child()? is .Some(element) {
+        match element.name {
+            "issueDetailItems" => {
+                while m.child()? is .Some(_) {
+                    let item = markdown_of(m.text_inside()?, MAX_LABEL * 4)
+                    if !item.is_empty() && i.detail_items.len() < MAX_ITEMS { i.detail_items.push(item) }
+                }
+            }
+            "requestresponse" => {
+                let exchange = burp_exchange(mut m)?
+                if exchange != (Exchange {}) && i.exchanges.len() < MAX_EXCHANGES { i.exchanges.push(exchange) }
+            }
+            "host" => {
+                i.ip = label_of(element.get("ip"))
+                i.host = label_of(m.text_inside()?)
+            }
+            _ => i.set_field(element.name, m.text_inside()?)
+        }
+    }
+    i
+}
+
+priv fn BurpIssue.set_field(mut i: BurpIssue, name: str, text: str) {
+    match name {
+        "type" => i.kind = label_of(text)
+        "name" => i.name = label_of(text)
+        "path" => i.path = label_of(text)
+        "location" => i.location = label_of(text)
+        "confidence" => i.confidence = label_of(text)
+        "severity" => {
+            let word = std.text.ascii_lower_str(text.trim())
+            i.false_positive = word == "false positive"
+            i.severity = Named.from_text<Severity>(word) ?? .Info
+        }
+        "issueBackground" => i.background = markdown_of(text, MAX_FIELD)
+        "remediationBackground" => i.remediation = markdown_of(text, MAX_FIELD)
+        "issueDetail" => i.detail = markdown_of(text, MAX_FIELD)
+        "remediationDetail" => i.remediation_detail = markdown_of(text, MAX_FIELD)
+        "references" => i.references = markdown_of(text, MAX_FIELD)
+        "vulnerabilityClassifications" => {
+            i.classifications = markdown_of(text, MAX_FIELD)
+            i.cwe = weaknesses_in(text)
+        }
+        _ => ()
+    }
+}
+
+priv fn label_of(text: str) -> str {
+    let seen = ""
+    for c in text.chars() { if is_control(c) { seen.push(" ") } else { seen.push_char(c) } }
+    first_characters(std.text.join(seen.split_whitespace(), " "), MAX_LABEL)
+}
+
+priv fn weaknesses_in(text: str) -> Vec<Cwe> {
+    let out: Vec<Cwe> = []
+    for piece in std.text.ascii_upper_str(text).split("CWE-")[1..] {
+        let digits = piece.find_byte_from(0) { b => b < '0' || b > '9' } ?? piece.len()
+        if Cwe.parse(piece[..digits]) is .Some(cwe) && !out.contains(cwe) { out.push(cwe) }
+    }
+    out
+}
+
+priv fn burp_exchange(mut m: Markup) -> Exchange fails { ScanProblem } {
+    let out = Exchange {}
+    while m.child()? is .Some(element) {
+        let raw = m.text_inside()?
+        let shown = if element.get("base64") == "true" { decoded_message(raw) } else { shown_message(raw) }
+        if element.name == "request" { out.request = shown.clone() }
+        if element.name == "response" { out.response = shown.clone() }
+    }
+    out
+}
+
+priv fn decoded_message(raw: str) -> str {
+    let compact = [b for b in std.bytes.of_str(raw) if b > ' ']
+    let read = try std.enc.base64_decode_vec(compact, .Standard)
+    match read {
+        .Ok(bytes) => shown_message(bytes)
+        .Err(_) => "[undecodable base64 content]"
+    }
+}
+
+priv fn shown_message(bytes: [u8]) -> str {
+    let long = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n")
+    let short = std.bytes.find(bytes, 0, bytes.len(), "\n\n")
+    let (head, body) = if short < long { (short, short + 2) } else { (long, std.num.min(long + 4, bytes.len())) }
+    let out = visible(bytes[..head])
+    if body < bytes.len() {
+        out.push("\n\n")
+        out.push(if is_binary(bytes[body..]) { "[binary content, ${bytes.len() - body} bytes]" } else { visible(bytes[body..]) })
+    }
+    let text = out.trim_end()
+    if text.len() <= MAX_MESSAGE { return text }
+    let cut = text.floor_char_boundary(MAX_MESSAGE)
+    let line = text[..cut].rfind("\n") ?? 0
+    if line > MAX_MESSAGE / 2 { cut = line }
+    "${text[..cut]}\n[${text.len() - cut} more bytes not shown]"
+}
+
+priv fn visible(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 64 * 1024)])
+    let out = ""
+    for c in text.chars() { if !is_control(c) || c == '\n' || c == '\t' { out.push_char(c) } }
+    out
+}
+
+priv fn is_binary(bytes: [u8]) -> bool {
+    let sample = bytes[..std.num.min(bytes.len(), 4096)]
+    let odd: u64 = 0
+    for b in sample {
+        if b == 0 { return true }
+        if b < ' ' && b != '\t' && b != '\n' && b != '\r' && b != 0x0C { odd += 1 }
+    }
+    odd * 20 > sample.len()
+}
+
+priv fn BurpIssue.place(i: BurpIssue) -> str { first_text(i.location, i.path) }
+
+priv fn burp_key(kind: str, name: str, host: str) -> str { std.text.ascii_lower_str("$kind\n$name\n${without_slashes(host)}") }
+
+priv fn without_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[..end].clone()
+}
+
+@derive(Eq, Show, FrontRecord)
+priv struct BurpNote {
+    @focus.ops.FrontRecord(skip: true) priv path: str
+    @focus.ops.FrontRecord(key: "burp_type") priv kind: Option<str> = .None
+    @focus.ops.FrontRecord(key: "burp_name") priv name: str = ""
+    @focus.ops.FrontRecord(key: "burp_host") priv host: str = ""
+    @focus.ops.FrontRecord(key: "burp_locations") priv places: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct BurpImported {
+    pub created: Vec<str> = []
+    pub extended: Vec<str> = []
+    pub known: u64 = 0
+    pub false_positives: u64 = 0
+}
+
+pub fn import_burp(folder: str, issues: Vec<BurpIssue>) -> BurpImported
+    needs { Past, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NoteProblem, AlreadyThere, Empty, std.os.Errno } {
+    let key = std.crypto.SipKey.random()?
+    let done = BurpImported {}
+    let notes = burp_notes(folder)
+    let known: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    for i in 0..notes.len() { known.insert(burp_key(notes[i].kind ?? "", notes[i].name, notes[i].host), i) }
+    let groups = grouped(issues, key, mut done)
+    let number = last_finding_number(folder)?
+    for group in groups {
+        let first = group[0]
+        let place = known.get_cloned(burp_key(first.kind, first.name, first.host)) ?? {
+            number += 1
+            let finding = make_finding(folder, number, first.title(), worst(group), { mut f => f.take(group) }, { mut front => write_issues(mut front, group) })?
+            done.created.push(name_of_note(finding.path))
+            continue
+        }
+        let fresh = [i.clone() for i in group if !notes[place].places.contains(i.place())]
+        done.known += group.len() - fresh.len()
+        if fresh.is_empty() { continue }
+        add_evidence(notes[place], fresh)?
+        done.extended.push(name_of_note(notes[place].path))
+    }
+    done
+}
+
+priv fn burp_notes(folder: str) -> Vec<BurpNote> needs { std.sys.Fs } {
+    let notes = read_notes(findings_folder(folder)) { path => try burp_note(path) }
+    [n.clone() for n in notes.found if n.kind is .Some(_)]
+}
+
+priv fn burp_note(path: str) -> BurpNote needs { std.sys.Fs } fails { NoteProblem } {
+    let note = BurpNote { path: path.clone() }
+    note.read_front(Front.parse(read_note(path)?))?
+    note
+}
+
+priv fn grouped(issues: Vec<BurpIssue>, key: std.crypto.SipKey, mut done: BurpImported) -> Vec<Vec<BurpIssue>> {
+    let groups: Vec<Vec<BurpIssue>> = []
+    let at: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let places: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for issue in issues {
+        if issue.false_positive {
+            done.false_positives += 1
+            continue
+        }
+        let name = burp_key(issue.kind, issue.name, issue.host)
+        let place = "$name\n${issue.place()}"
+        if places.contains(place) {
+            done.known += 1
+            continue
+        }
+        places.insert(place, ())
+        if at.get_cloned(name) is .Some(group) { groups[group].push(issue.clone()) } else {
+            at.insert(name, groups.len())
+            groups.push([issue.clone()])
+        }
+    }
+    groups
+}
+
+priv fn BurpIssue.title(i: BurpIssue) -> str { if i.name.is_empty() { "Burp issue ${i.kind}" } else { i.name.clone() } }
+
+priv fn worst(group: Vec<BurpIssue>) -> Severity {
+    let out: Severity = .Info
+    for i in group { if i.severity > out { out = i.severity } }
+    out
+}
+
+priv fn Finding.take(mut f: Finding, group: Vec<BurpIssue>) {
+    for asset in [host_of_url(group[0].host), group[0].ip.clone()] { if !asset.is_empty() && !f.assets.contains(asset) { f.assets.push(asset.clone()) } }
+    for i in group { for cwe in i.cwe { if !f.cwe.contains(cwe.text()) { f.cwe.push(cwe.text()) } } }
+}
+
+priv fn host_of_url(url: str) -> str {
+    let rest = if (try url.find("://")).ok() is .Some(at) { url[at + 3..].clone() } else { url.clone() }
+    let end = rest.find_byte_from(0) { b => b == '/' || b == '?' || b == '#' } ?? rest.len()
+    let from = if (try rest[..end].rfind("@")).ok() is .Some(at) { at + 1 } else { 0 }
+    let authority = rest[from..end].clone()
+    if authority.starts_with("[") { authority[1..authority.find_byte_in(0, authority.len(), ']')].clone() } else { authority[..authority.find_byte_in(0, authority.len(), ':')].clone() }
+}
+
+priv fn write_issues(mut front: Front, group: Vec<BurpIssue>) {
+    let first = group[0]
+    BurpNote { path: "", kind: .Some(first.kind.clone()), name: first.name.clone(), host: first.host.clone(), places: [i.place() for i in group] }.write_front(mut front)
+    let title_end = front.body.find_byte_in(0, front.body.len(), '\n')
+    front.body = "# ${escaped(first.title())}${front.body[title_end..]}"
+    front.body = with_text(front.body, "Description", first.background)
+    front.body = with_text(front.body, "Evidence", std.text.join([i.evidence() for i in group], "\n\n"))
+    let remedies = [first.remediation.clone()].to_vec()
+    for i in group { remedies.push(i.remediation_detail.clone()) }
+    front.body = with_text(front.body, "Remediation", joined_once(remedies))
+    front.body = with_text(front.body, "References", joined_once([first.references.clone(), first.classifications.clone()]))
+}
+
+priv fn joined_once(texts: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for text in texts { if !text.is_empty() && !out.contains(text) { out.push(text.clone()) } }
+    std.text.join(out, "\n\n")
+}
+
+priv fn with_text(body: str, title: str, text: str) -> str { if is_blank(text) { body.clone() } else { put_in_section(body, title, text) } }
+
+priv fn BurpIssue.evidence(i: BurpIssue) -> str {
+    let site = without_slashes(i.host)
+    let slash = if i.path.is_empty() || i.path.starts_with("/") { "" } else { "/" }
+    let sure = if i.confidence.is_empty() { "" } else { "\n- Confidence: ${escaped(i.confidence)}" }
+    let parts = ["### ${escaped(i.place())}", "- URL: ${code_span("$site$slash${i.path}")}$sure"].to_vec()
+    if !i.detail.is_empty() { parts.push(i.detail.clone()) }
+    if !i.detail_items.is_empty() { parts.push(std.text.join(["- ${one_line(item)}" for item in i.detail_items], "\n")) }
+    for exchange in i.exchanges {
+        for (title, message) in [("Request", exchange.request.clone()), ("Response", exchange.response.clone())] {
+            if message.is_empty() { continue }
+            parts.push("**$title**")
+            parts.push(code_block("http", message))
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn add_evidence(note: BurpNote, fresh: Vec<BurpIssue>) needs { Past, std.sys.Fs } fails { std.sys.IoError, NoteProblem } {
+    let front = Front.parse(read_note(note.path)?)
+    let text = std.text.join([i.evidence() for i in fresh], "\n\n")
+    front.body = with_text(front.body, "Evidence", if front.line_end == "\r\n" { text.replace("\n", "\r\n") } else { text })
+    let known = note.clone()
+    for i in fresh { known.places.push(i.place()) }
+    known.write_front(mut front)
+    write_note(note.path, front.to_str(), .AsBefore)?
+}

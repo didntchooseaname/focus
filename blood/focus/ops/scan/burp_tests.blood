@@ -1,0 +1,97 @@
+namespace focus.ops
+
+priv fn issues_of_burp() -> Vec<BurpIssue> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ScanProblem } {
+    match read_scan(fixture("burp.xml")?)? { .Issues(issues) => issues.clone(), .Hosts(_) => fail ScanProblem.Unknown }
+}
+
+test "an issue has what Burp says of it" {
+    provide { std.sys.SystemFs } {
+        let issues = issues_of_burp()?
+        assert issues.len() == 10
+        let xss = issues[0]
+        assert xss.kind == "2097920" && xss.name == "Cross-site scripting (reflected)" && xss.host == "https://shop.example.test" && xss.ip == "203.0.113.10"
+        assert xss.path == "/search" && xss.location == "/search [q parameter]" && xss.severity == .High && xss.confidence == "Certain"
+        assert [c.text() for c in xss.cwe] == ["CWE-79", "CWE-80", "CWE-116", "CWE-159"]
+        assert xss.background.starts_with("Reflected cross-site scripting vulnerabilities arise when data is copied") && xss.background.contains("\n\nThe attacker-supplied code")
+        assert xss.detail.starts_with("The value of the **q** request parameter is copied") && xss.detail.contains("**8f3c1\\<script\\>alert(1)\\</script\\>b7a2e**")
+        assert xss.references.contains("- [Cross-site scripting](https://portswigger.net/web-security/cross-site-scripting)")
+        assert issues[5].detail_items == ["support@example.test", "sales@example.test"] && issues[8].false_positive && issues[8].severity == .Info
+        assert issues[3].host == "https://admin.example.test:8443"
+    }
+}
+
+test "the messages are shown as text and cut" {
+    provide { std.sys.SystemFs } {
+        let issues = issues_of_burp()?
+        let search = issues[0].exchanges[0]
+        assert search.request.starts_with("GET /search?q=shoes8f3c1%3cscript%3ealert(1)%3c%2fscript%3eb7a2e HTTP/1.1\nHost: shop.example.test\n") && !search.request.contains("\r")
+        assert search.response.contains("\n\n<!DOCTYPE html>")
+        assert issues[1].exchanges.len() == 2
+        let long = issues[1].exchanges[1].response
+        assert long.len() < MAX_MESSAGE + 64 && long.ends_with("more bytes not shown]")
+        assert issues[4].exchanges[0].request.starts_with("GET / HTTP/1.1\nHost: shop.example.test\n")
+        assert issues[7].exchanges[0].response.ends_with("[binary content, 801 bytes]")
+    }
+    assert decoded_message("@@not base64@@") == "[undecodable base64 content]" && decoded_message("") == "" && shown_message("é\n\nx\n") == "é\n\nx"
+    assert shown_message("é".repeat(5000)).starts_with("é".repeat(2048))
+}
+
+test "the site of an issue gives its host" {
+    for (url, host) in [("https://admin.example.test:8443", "admin.example.test"), ("http://[2001:db8::1]:8080/x", "2001:db8::1"), ("https://user@shop.example.test/", "shop.example.test"), ("shop.example.test", "shop.example.test"), ("https://a.test?x=@b", "a.test"), ("", "")] {
+        assert host_of_url(url) == host
+    }
+}
+
+test "the issues of a type on a site are one finding" {
+    let issues = provide { std.sys.SystemFs } { issues_of_burp()? }
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Random.Live } {
+        let done = import_burp("e", issues)?
+        assert done.created.len() == 7 && done.extended.is_empty() && done.known == 1 && done.false_positives == 1
+        let all = findings_of("e").found
+        assert [(f.title.clone(), f.severity) for f in all] == [
+            ("Cross-site scripting (reflected)", .High), ("SQL injection", .High), ("Cross-site scripting (reflected)", .High)
+            ("Strict transport security not enforced", .Low), ("Cookie without HttpOnly flag set", .Low), ("Email addresses disclosed", .Info), ("Cacheable HTTPS response", .Info)
+        ]
+        assert all[0].id == "F-001" && all[0].assets == ["shop.example.test", "203.0.113.10"] && all[2].assets == ["admin.example.test", "203.0.113.20"]
+        assert burp_note(all[0].path)?.places == ["/search [q parameter]", "/account/profile [name parameter]"]
+        let body = read_body(all[0].path)?
+        let at: u64 = 0
+        for part in [
+            "# Cross-site scripting (reflected)\n", "## Description\n\nReflected cross-site scripting"
+            "## Evidence\n\n### /search \\[q parameter\\]\n\n- URL: `https://shop.example.test/search`\n- Confidence: Certain\n\nThe value of the **q**"
+            "**Request**\n\n```http\nGET /search?q=", "**Response**\n\n```http\nHTTP/1.1 200 OK"
+            "### /account/profile \\[name parameter\\]\n\n- URL: `https://shop.example.test/account/profile`\n- Confidence: Firm"
+            "## Impact\n\n## Remediation\n\nIn most situations", "## References\n\n- [Cross-site scripting](https://portswigger.net", "- [CWE-79: Improper Neutralization"
+        ] {
+            let found = body.find_sub_in(at, body.len(), part)
+            assert found is .Some(_)
+            at = found ?? 0
+        }
+    }
+}
+
+test "the same file again changes nothing and a new place is added" {
+    let issues = provide { std.sys.SystemFs } { issues_of_burp()? }
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Random.Live } {
+        let _ = import_burp("e", issues)?
+        let path = findings_of("e").found[0].path
+        let edited = std.sys.Fs.read_text(path)?.replace("## Impact\n", "## Impact\n\nSession theft.\n").replace("severity: high", "severity: dire")
+        std.sys.Fs.write_atomic(path, edited)?
+        let again = import_burp("e", issues)?
+        assert again == BurpImported { known: 9, false_positives: 1 } && std.sys.Fs.read_text(path)? == edited
+        let later = BurpIssue { location: "/cart [coupon]", path: "/cart", detail: "Found by a later scan.", ..issues[2].clone() }
+        let more = import_burp("e", [issues[0].clone(), later])?
+        assert more.created.is_empty() && more.known == 1 && more.extended == ["F-001-Cross-site scripting (reflected)"]
+        let text = std.sys.Fs.read_text(path)?
+        let (cart, profile, impact) = (text.find("### /cart \\[coupon\\]")?, text.find("### /account/profile")?, text.find("## Impact\n\nSession theft.")?)
+        assert profile < cart && cart < impact && text[cart..impact].contains("Found by a later scan.\n") && burp_note(path)?.places.len() == 3
+    }
+}
+
+test "an issue that says nothing is a finding too" {
+    provide { std.sys.MemFs, Past.Forgotten, std.sys.Random.Live } {
+        let done = import_burp("e", [BurpIssue {}, BurpIssue { name: "Odd [[name]]" }])?
+        assert done.created == ["F-001-Burp issue", "F-002-Odd --name--"]
+        assert read_body("e/Findings/F-002-Odd --name--.md")?.starts_with("# Odd \\[\\[name\\]\\]\n")
+    }
+}

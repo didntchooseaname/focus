@@ -1,0 +1,121 @@
+namespace focus.sysreptor
+
+priv const SECRET: str = "Zebra-Plain-77"
+priv const PROOF: str = "d41d8cd98f00b204e9800998ecf8427e"
+priv const VECTOR: str = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+priv fn png() -> Vec<u8> { b"\x89PNG\r\n\x1a\nbytes of a screenshot".to_vec() }
+
+priv fn orchard(parent: str) -> focus.ops.Engagement
+    needs { std.sys.Fs, std.sys.Clock, focus.ops.Past }
+    fails { std.sys.IoError, focus.ops.NoteProblem, focus.ops.AlreadyThere, focus.ops.Empty, focus.ops.ChangedOnDisk, focus.ops.Elsewhere } {
+    let made = focus.ops.create_engagement(parent, focus.ops.NewEngagement {
+        name: "Orchard audit"
+        kind: .InternalPentest
+        client: "Example Corp"
+        scope: ["198.51.100.0/24", "app.example.test"]
+    })?
+    let folder = made.folder
+    let evidence = std.path.join(folder, "Evidence")
+    std.sys.Fs.write_atomic(std.path.join(evidence, "proof.png"), png())?
+    std.sys.Fs.write_atomic(std.path.join(evidence, "dump.png"), png())?
+    let service = focus.ops.Service { port: 443, name: "https", product: "nginx", version: "1.24" }
+    let host = focus.ops.add_host(folder, focus.ops.Host {
+        ip: "198.51.100.5", hostname: .Some("web.example.test"), os: .Some("Linux"), status: .Foothold, services: [service]
+    })?
+    let _ = focus.ops.record_proof(made, host, focus.ops.Proof { name: "proof.txt", value: PROOF, taken: "2026-11-12 10:00:00", capture: "Evidence/proof.png" }, .None)?
+    let _ = focus.ops.record_proof(made, host, focus.ops.Proof { name: "user.txt", value: "x7z", taken: "2026-11-12 09:30:00", capture: "Evidence/gone.png" }, .None)?
+    add_injection(folder)?
+    let _ = focus.ops.create_finding(folder, "Weak TLS", .Low) { mut f =>
+        f.cwe = ["CWE-99999"]
+        f.vector = .Some("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N")
+    }?
+    let _ = focus.ops.add_credential(folder, focus.ops.Credential { user: "svc-app", kind: "password", secret: SECRET, domain: "example.test", source: "config", valid_on: "198.51.100.5" })?
+    let _ = focus.ops.write_in_journal(folder, "tried the credential", .Some("198.51.100.5"))?
+    focus.ops.change_engagement(folder) { mut e =>
+        e.out_of_scope = ["198.51.100.250"]
+        e.started = .Some("2026-11-02T09:00:00")
+        e.deadline = .Some("2026-11-13")
+        e.vars.insert("PASS", SECRET.clone())
+    }?
+}
+
+priv fn add_injection(folder: str)
+    needs { std.sys.Fs, focus.ops.Past } fails { std.sys.IoError, focus.ops.NoteProblem, focus.ops.AlreadyThere, focus.ops.Empty, focus.ops.ChangedOnDisk } {
+    let made = focus.ops.create_finding(folder, "SQL injection in search", .Critical) { mut f =>
+        f.vector = .Some(VECTOR)
+        f.cwe = ["CWE-89", "CWE-564"]
+        f.assets = ["web.example.test", "198.51.100.5"]
+        f.attack = ["T1190"]
+        f.status = .Confirmed
+    }?
+    let before = focus.ops.read_body(made.path)?
+    focus.ops.write_body(made.path, before, r#"# SQL injection in search
+
+## Description
+
+The `q` parameter reaches the query. See [[Host web]] %% private remark %%.
+
+Password found: Zebra-Plain-77
+
+## Evidence
+
+![[dump.png|400]]
+
+![missing](../Evidence/gone.png)
+
+## Impact
+
+Full read access to the database.
+
+## Remediation
+
+Use prepared statements.
+
+## References
+
+- https://owasp.org/www-community/attacks/SQL_Injection
+- Vendor bulletin 12
+
+## Retest
+
+Not yet.
+"#)?
+}
+
+priv struct Unpacked { priv names: Vec<str>, priv texts: Vec<Vec<u8>> }
+
+priv fn unpacked(archive: Vec<u8>) -> Unpacked fails { std.compress.gzip.Error, tar.Error } {
+    let out = Unpacked { names: [], texts: [] }
+    let reader = tar.Reader.new()
+    reader.push(std.compress.gzip.decompress(archive, 1 << 24)?)
+    reader.finish()
+    loop {
+        match reader.next()? {
+            .Entry(header) => {
+                out.names.push(header.path.clone())
+                out.texts.push([])
+            }
+            .Data { at, len } => {
+                let last = out.texts.len() - 1
+                out.texts[last].push_bytes(reader.buffer()[at..at + len])
+            }
+            .EntryEnd => {}
+            .NeedMore | .End => break
+        }
+    }
+    out
+}
+
+priv fn project_text(archive: ProjectArchive) -> str fails { std.compress.gzip.Error, tar.Error, std.Malformed } { unpacked(archive.bytes)?.texts[0].to_str()? }
+
+priv fn project_of(archive: ProjectArchive) -> Project fails { std.compress.gzip.Error, tar.Error, std.Malformed, std.json.Bad } {
+    std.json.decode<Project>(project_text(archive)?)?
+}
+
+priv fn converted(text: str, folder: str) -> (str, Summary, Images) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let summary = Summary {}
+    let images = images_of(folder)?
+    let out = portable(text, Place { note: "F-001", folder: std.path.join(folder, "Findings") }, mut images, mut summary)
+    (out, summary, images)
+}

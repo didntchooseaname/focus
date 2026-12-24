@@ -1,0 +1,112 @@
+namespace focus.ops
+
+@derive(Copy, Eq, Show)
+pub enum ScanProblem {
+    Unknown
+    Malformed
+    TooDeep
+    TooLarge
+    Entities
+}
+
+priv const MAX_DEPTH: u64 = 64
+
+pub struct Markup {
+    priv scanner: xml.Scanner
+    priv open: Vec<str> = []
+    priv ends: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Element { pub name: str, pub attributes: Vec<(str, str)> }
+
+pub fn Element.get(e: Element, name: str) -> str {
+    for (key, value) in e.attributes { if key == name { return value.clone() } }
+    ""
+}
+
+pub enum MarkupStep {
+    Open(Element)
+    Close
+    Text(str)
+    End
+}
+
+pub fn Markup.of(text: str) -> (Markup, Element) fails { ScanProblem } {
+    let most = text.len() + 1
+    let m = Markup { scanner: xml.Scanner.with_options(xml.Options { max_token_bytes: most, max_attributes: 256, max_buffer_bytes: most, reject_duplicate_attrs: true }) }
+    m.scanner.push(text)
+    m.scanner.finish()
+    match m.next()? { .Open(root) => (move m, root), _ => fail .Malformed }
+}
+
+pub fn Markup.next(mut m: Markup) -> MarkupStep fails { ScanProblem } {
+    if m.ends {
+        m.ends = false
+        let _ = (try m.open.pop()).ok()
+        return .Close
+    }
+    loop {
+        let step = try m.scanner.next()
+        let token = match step {
+            .Ok(.Token { token }) => token
+            .Ok(.Eof) => return if m.open.is_empty() { .End } else { fail .Malformed }
+            .Ok(.NeedMore) => fail .Malformed
+            .Err(error) => if error is .TooLarge { .. } | .TooManyAttributes { .. } { fail .TooLarge } else { fail .Malformed }
+        }
+        let bytes = m.scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if m.open.len() == MAX_DEPTH { fail .TooDeep }
+                let element = Element { name: std.text.from_utf8_lossy(token.qualified(bytes)), attributes: attributes_of(token, bytes) }
+                m.ends = token.kind == .EmptyTag
+                m.open.push(element.name.clone())
+                return .Open(element)
+            }
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.qualified(bytes))
+                let open = (try m.open.pop()).ok() ?? { fail .Malformed }
+                if open != name { fail .Malformed }
+                return .Close
+            }
+            .Text => {
+                let text = xml.decode(token.content(bytes))
+                if !m.open.is_empty() { return .Text(text) }
+                if !is_blank(text) { fail .Malformed }
+            }
+            .Cdata => return .Text(std.text.from_utf8_lossy(token.content(bytes)))
+            .Declaration => if std.text.from_utf8_lossy(token.content(bytes)).contains("ENTITY") { fail .Entities }
+            .Comment | .Pi => ()
+        }
+    }
+}
+
+priv fn attributes_of(token: xml.Token, bytes: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let attributes = token.attrs(bytes)
+    while attributes.next(bytes) is .Some(a) { out.push((std.text.from_utf8_lossy(a.qualified(bytes)), a.value(bytes))) }
+    out
+}
+
+pub fn Markup.child(mut m: Markup) -> Option<Element> fails { ScanProblem } {
+    loop {
+        match m.next()? {
+            .Open(element) => return .Some(element)
+            .Close => return .None
+            .Text(_) => ()
+            .End => fail .Malformed
+        }
+    }
+}
+
+pub fn Markup.text_inside(mut m: Markup) -> str fails { ScanProblem } {
+    let depth = m.open.len()
+    let out = ""
+    while m.open.len() >= depth { if m.next()? is .Text(text) && m.open.len() == depth { out.push(text) } }
+    out
+}
+
+pub fn Markup.skip(mut m: Markup) fails { ScanProblem } {
+    let depth = m.open.len()
+    while m.open.len() >= depth { let _ = m.next()? }
+}

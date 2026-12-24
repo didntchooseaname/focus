@@ -1,0 +1,144 @@
+namespace focus.ops
+
+pub type CweNumber = u32 where self >= 1
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Cwe { pub number: CweNumber }
+
+priv const COMMON: [(u32, str); 35] = [
+    (79, "xss cross-site scripting")
+    (89, "sqli sql injection")
+    (22, "path traversal directory traversal lfi")
+    (78, "os command injection rce")
+    (94, "code injection rce")
+    (77, "command injection")
+    (352, "csrf cross-site request forgery")
+    (918, "ssrf server-side request forgery")
+    (611, "xxe xml external entity")
+    (434, "unrestricted file upload")
+    (502, "deserialization")
+    (798, "hardcoded credentials password")
+    (287, "authentication")
+    (306, "missing authentication")
+    (862, "missing authorization idor")
+    (863, "incorrect authorization idor")
+    (269, "privilege escalation")
+    (200, "information disclosure exposure")
+    (601, "open redirect")
+    (521, "weak password")
+    (787, "out-of-bounds write buffer overflow")
+    (125, "out-of-bounds read")
+    (416, "use after free")
+    (476, "null pointer")
+    (190, "integer overflow")
+    (20, "input validation")
+    (400, "resource consumption denial of service dos")
+    (119, "memory buffer")
+    (327, "weak cryptography")
+    (319, "cleartext transmission")
+    (312, "cleartext storage")
+    (384, "session fixation")
+    (426, "untrusted search path")
+    (732, "incorrect permission assignment")
+    (1021, "clickjacking")
+]
+
+@derive(Copy)
+priv struct CatalogLine { priv number: u32, priv from: u32, priv to: u32 }
+
+priv const LINES: [CatalogLine; 959] = catalog_lines()
+
+priv const LOWER_CATALOG: str = std.text.ascii_lower_str(CATALOG)
+
+@budget(max_steps: 100000000)
+priv fn catalog_lines() -> [CatalogLine; 959] {
+    let out = [CatalogLine { number: 0, from: 0, to: 0 }; 959]
+    let at: u64 = 0
+    for i in 0..959 {
+        let number: u32 = 0
+        while CATALOG.byte(at) != '\t' {
+            number *= 10
+            number += (CATALOG.byte(at) - '0').to_u32()
+            at += 1
+        }
+        let from = at + 1
+        while CATALOG.byte(at) != '\n' { at += 1 }
+        out[i] = CatalogLine { number, from: from.to_u32(), to: at.to_u32() }
+        at += 1
+    }
+    out
+}
+
+priv fn CatalogLine.words(l: CatalogLine, catalog: str) -> view str from { catalog } { catalog[l.from.to_u64()..l.to.to_u64()] }
+
+priv fn catalog_line(number: u32) -> Option<CatalogLine> {
+    let at = std.slice.partition_point(LINES) { l => l.number < number }
+    if at < LINES.len() && LINES[at].number == number { .Some(LINES[at]) } else { .None }
+}
+
+pub fn Cwe.name(c: Cwe) -> Option<str> {
+    let line = catalog_line(c.number)?
+    .Some(line.words(CATALOG).to_owned())
+}
+
+pub fn Cwe.text(c: Cwe) -> str {
+    let number: u32 = c.number
+    "CWE-$number"
+}
+
+pub fn Cwe.is_about(c: Cwe, words: str) -> bool {
+    let number: u32 = c.number
+    let name = if catalog_line(number) is .Some(line) { line.words(LOWER_CATALOG).to_owned() } else { "" }
+    word_points("cwe-$number $name", number, std.text.lower(words).split_whitespace()) > 0
+}
+
+pub fn Cwe.parse(text: str) -> Option<Cwe> {
+    let digits = without_cwe(std.text.ascii_lower_str(text.trim()))
+    if digits.is_empty() || !all_bytes(digits, { b => b >= '0' && b <= '9' }) { return .None }
+    .Some(Cwe { number: CweNumber.check((try std.num.parse_u32(digits)).ok()?)? })
+}
+
+priv fn without_cwe(text: str) -> str {
+    if !text.starts_with("cwe") { return text.clone() }
+    let at = text.find_byte_from(3) { b => b != '-' && b != ':' && b != ' ' && b != '_' } ?? text.len()
+    text[at..].clone()
+}
+
+pub fn search_cwe(query: str, limit: u64) -> Vec<Cwe> {
+    let asked = std.text.lower(query.trim())
+    if asked.is_empty() { return [Cwe { number: CweNumber(number) } for (number, _) in COMMON][..std.num.min(limit, COMMON.len())].to_vec() }
+    let digits = without_cwe(asked)
+    let by_number = !digits.is_empty() && all_bytes(digits, { b => b >= '0' && b <= '9' })
+    let words = asked.split_whitespace()
+    let hits: Vec<(u32, u32)> = []
+    for line in LINES {
+        let points = if by_number { number_points("${line.number}", digits) } else { word_points(line.words(LOWER_CATALOG).to_owned(), line.number, words) }
+        if points > 0 { hits.push((points, line.number)) }
+    }
+    std.slice.sort_by(mut hits) { a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)) }
+    [Cwe { number: CweNumber(number) } for (_, number) in hits[..std.num.min(limit, hits.len())]]
+}
+
+priv fn number_points(number: str, digits: str) -> u32 { if number == digits { 2 } else if number.starts_with(digits) { 1 } else { 0 } }
+
+priv fn word_points(name: str, number: u32, words: Vec<str>) -> u32 {
+    let place = std.slice.find_index(COMMON) { c => c.0 == number }
+    let alias = if place is .Some(at) { COMMON[at].1.clone() } else { "" }
+    let names = alias.split_whitespace()
+    let points: u32 = if place is .Some(_) { 5 } else { 0 }
+    for word in words {
+        points += if names.contains(word) { 60 } else if name.starts_with(word) { 40 } else if starts_a_word(name, word) || alias.contains(word) { 20 } else if name.contains(word) { 10 } else { return 0 }
+    }
+    points
+}
+
+priv fn starts_a_word(text: str, start: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let found = (try text[at..].find(start)).ok() ?? { return false }
+        let place = at + found
+        if place == 0 || !std.text.is_ascii_alnum(text.byte(place - 1)) && text.byte(place - 1) < 0x80 { return true }
+        at = place + 1
+    }
+    false
+}

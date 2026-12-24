@@ -1,0 +1,65 @@
+namespace focus.ops
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("focus/ops/fixtures/$name")? }
+
+priv fn hosts_in_scan(text: str) -> Vec<Host> fails { ScanProblem } {
+    match read_scan(text)? { .Hosts(hosts) => hosts.clone(), .Issues(_) => fail .Unknown }
+}
+
+priv fn told(s: Service) -> str { "${s.port}/${s.proto} ${s.state} ${s.name} | ${s.product} | ${s.version}" }
+
+test "the three formats of nmap tell the same hosts" {
+    provide { std.sys.SystemFs } {
+        for name in ["scan.xml", "scan.gnmap", "scan.nmap"] {
+            let hosts = hosts_in_scan(fixture(name)?)?
+            assert [(h.ip.clone(), h.hostname.clone() ?? "") for h in hosts] == [("192.0.2.5", "srv-web.example.test"), ("192.0.2.6", "")]
+            assert hosts[0].os == (if name == "scan.gnmap" { .None } else { .Some("Linux 5.4 - 5.15") }) && [s.port for s in hosts[0].services] == [22, 80, 443]
+            assert told(hosts[0].services[0]) == "22/tcp open ssh | OpenSSH | 8.9p1 Ubuntu 3ubuntu0.1 (Ubuntu Linux; protocol 2.0)"
+            assert told(hosts[0].services[1]) == "80/tcp open http | nginx | 1.18.0" || name != "scan.xml"
+            assert hosts[0].services[2].name == "ssl/http"
+            assert [told(s) for s in hosts[1].services][0].starts_with("445/tcp open microsoft-ds") && hosts[1].services[1].state == "open|filtered"
+        }
+    }
+}
+
+test "the columns of what nmap shows are read by their titles" {
+    let text = "Nmap scan report for web.x (10.0.0.5)\nHost is up, received echo-reply ttl 64 (0.1s latency).\nPORT     STATE  SERVICE REASON         VERSION\n22/tcp   open   ssh     syn-ack ttl 64 OpenSSH 9.6\n23/tcp   closed telnet  reset ttl 64\n8080/tcp open   http    syn-ack ttl 64\nAggressive OS guesses: Linux 6.1 (97%), Linux 5 (90%)\nService Info: Host: web; OS: Unix; CPE: x\n\nNmap scan report for 10.0.0.6 [host down]\n\nNmap scan report for 10.0.0.7\nHost is up.\nService Info: OS: Windows; CPE: x\n"
+    let hosts = hosts_in_scan(text)?
+    assert [h.ip.clone() for h in hosts] == ["10.0.0.5", "10.0.0.7"] && hosts[0].hostname == .Some("web.x")
+    assert [told(s) for s in hosts[0].services] == ["22/tcp open ssh | OpenSSH | 9.6", "8080/tcp open http |  | "]
+    assert hosts[0].os == .Some("Linux 6.1") && hosts[1].os == .Some("Windows")
+}
+
+test "the best guess and the name that was asked win" {
+    let hosts = hosts_in_scan("<nmaprun><host><status state=\"up\"/><address addr=\"fe80::1\" addrtype=\"ipv6\"/><hostnames><hostname name=\"ptr\" type=\"PTR\"/><hostname name=\"asked\" type=\"user\"/></hostnames><ports><extraports state=\"closed\" count=\"9\"/><port protocol=\"tcp\" portid=\"99999\"><state state=\"open\"/></port><port protocol=\"tcp\" portid=\"8443\"><state state=\"open\"/><service name=\"http\" tunnel=\"ssl\" product=\"A &amp; B\" extrainfo=\"x\"/></port></ports><os><osmatch name=\"one\" accuracy=\"90\"/><osmatch name=\"two\" accuracy=\"97\"/><osmatch name=\"three\" accuracy=\"97\"/></os></host><host><status state=\"down\"/><address addr=\"10.0.0.1\" addrtype=\"ipv4\"/></host></nmaprun>")?
+    assert hosts == [Host { ip: "fe80::1", hostname: .Some("asked"), os: .Some("two"), services: [Service { port: 8443, name: "ssl/http", product: "A & B", version: "(x)" }] }]
+}
+
+priv fn refused(text: str) -> Option<ScanProblem> {
+    let read = try read_scan(text)
+    match read { .Ok(_) => .None, .Err(problem) => .Some(problem) }
+}
+
+test "a file that no tool writes is refused with the reason" {
+    for (text, problem) in [
+        ("", ScanProblem.Unknown), ("hello", .Unknown), ("<html></html>", .Unknown), ("﻿ \n<html/>", .Unknown), ("<", .Malformed)
+        ("<?xml version=\"1.0\"?><nmaprun><host>", .Malformed), ("<nmaprun><host></nmaprun></host>", .Malformed), ("<nmaprun/><nmaprun/>", .Malformed), ("<nmaprun/>x", .Malformed)
+        ("<nmaprun>${"<a>".repeat(100)}", .TooDeep), ("<nmaprun><a x=\"1\" x=\"2\"/></nmaprun>", .Malformed)
+        ("<!DOCTYPE issues [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><issues><issue><name>&xxe;</name></issue></issues>", .Entities)
+        ("<issues>${"<issue/>".repeat(MAX_ISSUES + 1)}</issues>", .TooLarge)
+    ] { assert refused(text) == .Some(problem) }
+    for text in ["<?xml version=\"1.0\"?><nmaprun></nmaprun>", "<issues/>", "<!-- <!ENTITY --><!DOCTYPE issues [<!ELEMENT issues (issue*)>]><issues/>\n<!-- end -->"] { assert refused(text) is .None }
+    assert refused(" ".repeat(MAX_SCAN + 1)) == .Some(.TooLarge)
+}
+
+test "a file that stops anywhere stops nothing else" {
+    provide { std.sys.SystemFs } {
+        for name in ["scan.xml", "burp.xml"] {
+            let text = fixture(name)?
+            verify.property(verify.TrialOptions { trials: 40 }) { t =>
+                let cut = text.char_start_before(t.pick(text.trim_end().len()) + 1)
+                refused(text[..cut].clone()) is .Some(_)
+            }
+        }
+    }
+}

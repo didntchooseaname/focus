@@ -1,0 +1,145 @@
+namespace focus.sysreptor
+
+priv struct Place {
+    priv note: str
+    priv folder: str
+}
+
+priv struct Piece { priv at: focus.md.Span, priv kind: Piece.Kind }
+
+priv enum Piece.Kind {
+    Image { target: str, alt: str }
+    Embed(str)
+    Words(str)
+    Comment
+}
+
+priv struct Finds { priv pieces: Vec<Piece> }
+
+priv fn portable(text: str, from: Place, mut images: Images, mut summary: Summary) -> str needs { std.sys.Fs } {
+    let out = ""
+    let kept: u64 = 0
+    let (remote, comments): (u64, u64) = (0, 0)
+    for piece in pieces_of(text) {
+        if piece.at.start < kept { continue }
+        let written = match piece.kind {
+            .Words(words) => words.clone()
+            .Comment => {
+                comments += 1
+                ""
+            }
+            .Embed(target) => {
+                tell_loss(mut summary, .EmbeddedNote { note: from.note.clone(), target: target.clone() })
+                ""
+            }
+            .Image { target, alt } => {
+                let named: Named = if text.matches_at(piece.at.start, "![[") { .Anywhere } else { .Path }
+                match take_image(mut images, target, from.folder, named) {
+                    .Attached(name) => image_markdown(alt, name)
+                    .Remote => {
+                        remote += 1
+                        continue
+                    }
+                    .Note => {
+                        tell_loss(mut summary, .EmbeddedNote { note: from.note.clone(), target: target.clone() })
+                        ""
+                    }
+                    .Missing => {
+                        tell_loss(mut summary, .MissingImage { note: from.note.clone(), target: target.clone() })
+                        ""
+                    }
+                    .Refused(why) => {
+                        tell_loss(mut summary, .RefusedImage { note: from.note.clone(), target: target.clone(), why: move why })
+                        ""
+                    }
+                }
+            }
+        }
+        out.push(text[kept..piece.at.start])
+        out.push(written)
+        kept = piece.at.end
+    }
+    out.push(text[kept..])
+    if remote > 0 { summary.adjusted.push(.RemoteImages { note: from.note.clone(), count: remote }) }
+    if comments > 0 { summary.adjusted.push(.Comments { note: from.note.clone(), count: comments }) }
+    out
+}
+
+priv fn as_plain(words: str) -> str {
+    let out = ""
+    for c in words.chars() {
+        if c is '[' | '`' | '<' | '*' | '\\' { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn image_markdown(alt: str, name: str) -> str {
+    let words = ""
+    for c in alt.chars() { if !(c is '[' | ']' | '|' | '\n' | '\r') { words.push_char(c) } }
+    "![$words](/images/name/$name)"
+}
+
+priv fn pieces_of(text: str) -> Vec<Piece> {
+    let finds = Finds { pieces: [] }
+    let note = focus.md.parse(text, .Kept)
+    for i in 0..note.len() {
+        let part = note.part(text, i)
+        finds.look_in(part, part.roots())
+        for inline in part.all_inlines() {
+            let at = part.span(inline.place)
+            match inline.kind {
+                .Image(image) => finds.add_image(part, at, image, "")
+                .Link { form: .Embed, target, .. } => finds.add(at, .Embed(part.words(target).to_owned()))
+                .Link { form: .Wiki, inside, .. } => {
+                    let words = ""
+                    part.push_plain(inside, mut words)
+                    finds.add(at, .Words(as_plain(words)))
+                }
+                _ => {}
+            }
+        }
+    }
+    for comment in note.comments(text) { finds.add(whole_lines(text, comment), .Comment) }
+    std.slice.sort_by(mut finds.pieces) { a, b => a.at.start.cmp(b.at.start).then(b.at.end.cmp(a.at.end)) }
+    finds.pieces
+}
+
+priv fn Finds.add(mut finds: Finds, at: focus.md.Span, kind: Piece.Kind) { finds.pieces.push(Piece { at, kind: kind.clone() }) }
+
+priv fn Finds.add_image(mut finds: Finds, part: focus.md.Part, at: focus.md.Span, image: focus.md.Image, caption: str) {
+    let target = part.words(image.target).to_owned()
+    let said = part.words(image.alt).to_owned()
+    let alt = if !caption.is_empty() { caption.clone() } else if said != target { said } else { stem(target) }
+    finds.add(at, .Image { target, alt })
+}
+
+priv fn Finds.look_in(mut finds: Finds, part: focus.md.Part, blocks: [focus.md.Block]) {
+    for block in blocks {
+        let at = part.span(block.place)
+        match block.kind {
+            .Embed { target } => finds.add(at, .Embed(part.words(target).to_owned()))
+            .Image { image, caption } => {
+                let words = ""
+                part.push_plain(caption, mut words)
+                finds.add_image(part, at, image, words)
+            }
+            .List { items: inside, .. } | .Item { inside, .. } | .Quote(inside) | .Callout { inside, .. } | .Table(inside) | .Row(inside)
+            | .Details { inside, .. } | .Tabs { tabs: inside, .. } | .Tab { inside, .. } | .Footnote { inside, .. } => finds.look_in(part, part.blocks(inside))
+            _ => {}
+        }
+    }
+}
+
+priv fn whole_lines(text: str, span: focus.md.Span) -> focus.md.Span {
+    let start = span.start
+    while start > 0 && text.byte(start - 1) is ' ' | '\t' { start -= 1 }
+    let end = text.skip_bytes(span.end) { b => b is ' ' | '\t' }
+    if start > 0 && text.byte(start - 1) != '\n' || end < text.len() && text.byte(end) != '\n' { return span }
+    focus.md.Span { start, end: std.num.min(end + 1, text.len()) }
+}
+
+priv fn stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    name[..name.rfind(".") ?? name.len()].clone()
+}
