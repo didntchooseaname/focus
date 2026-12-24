@@ -1,0 +1,282 @@
+namespace focus.bases
+
+priv const OPERATIONS: str = r#"filters:
+  and:
+    - 'file.ext == "md"'
+    - 'type != "index"'
+    - or:
+        - 'file.inFolder("Red")'
+        - 'file.inFolder("Labs")'
+        - 'file.inFolder("Blue")'
+properties:
+  note.status:
+    displayName: Statut
+  note.type:
+    displayName: Type
+  note.domain:
+    displayName: Domaine
+  note.last_verified:
+    displayName: Vérifiée le
+  file.mtime:
+    displayName: Modifiée le
+views:
+  - type: table
+    name: "À traiter"
+    filters:
+      or:
+        - 'status == "draft"'
+        - 'status == "historical"'
+    order:
+      - file.name
+      - note.status
+      - note.type
+      - note.domain
+      - file.mtime
+  - type: table
+    name: "Prêtes"
+    filters:
+      or:
+        - 'status == "ready"'
+        - 'status == "complete"'
+    order:
+      - file.name
+      - note.status
+      - note.domain
+      - note.last_verified
+  - type: table
+    name: "Références"
+    filters: 'status == "reference"'
+    order:
+      - file.name
+      - note.type
+      - note.domain
+      - file.mtime
+"#
+
+priv const TARGETS: str = r#"filters:
+  and:
+    - 'file.ext == "md"'
+    - 'file.inFolder("Labs/Network")'
+    - 'type != "index"'
+properties:
+  note.hostname:
+    displayName: Hôte
+  note.ip_address:
+    displayName: Adresse IP
+  note.status:
+    displayName: Statut
+  note.user_flag:
+    displayName: User
+  note.root_flag:
+    displayName: Root
+views:
+  - type: table
+    name: "Cibles"
+    order:
+      - file.name
+      - note.hostname
+      - note.ip_address
+      - note.status
+      - note.user_flag
+      - note.root_flag
+"#
+
+priv const ALPHA: str = "---\nstatus: draft\ntype: note\ndomain: ad\n---\n# Alpha\n#attack/ad\n[[Beta]]\n"
+
+priv const FOLDERS: [(str, str); 9] = [
+    ("Red/Alpha.md", ALPHA)
+    ("Red/Beta.md", "---\nstatus: ready\ntype: note\ndomain: web\nlast_verified: 2026-01-02\n---\nBeta\n")
+    ("Red/Gamma.md", "---\nstatus: historical\ntype: index\n---\nGamma\n")
+    ("Labs/Network/Delta.md", "---\nstatus: draft\ntype: note\nhostname: dc01\nip_address: 10.0.0.5\n---\nDelta\n")
+    ("Labs/Network/Epsilon.md", "---\nhostname: web01\n---\nEpsilon\n")
+    ("Blue/Zeta.md", "---\nstatus: reference\n---\nZeta\n")
+    ("Other/Eta.md", "---\nstatus: draft\n---\nEta\n")
+    ("Operations.base", OPERATIONS)
+    ("Targets.base", TARGETS)
+]
+
+priv fn note_table(more: Vec<(str, str)>, path: str, name: Option<str>, shown_in: Option<str>) -> Table fails { BaseError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        for (file, text) in FOLDERS { put(file, text)? }
+        for (file, text) in more { put(file, text)? }
+        let base = Base.load("/v", path)?
+        table_of(base, Request { view_at: base.view_named(name)?, rows: .Notes, shown_in: shown_in.clone(), now: NOON })?
+    }
+}
+
+priv fn operations(view_: str) -> str fails { BaseError } { names(note_table([], "Operations.base", .Some(view_.clone()), .None)?) }
+
+test "the views of a page have their own rows" {
+    assert operations("À traiter")? == "Alpha.md Delta.md"
+    assert operations("Prêtes")? == "Beta.md"
+    assert operations("Références")? == "Zeta.md"
+}
+
+test "the columns are in the order of the view, with the names that the base gives" {
+    let table = note_table([], "Operations.base", .None, .None)?
+    assert ["${it.property.id()}: ${it.label ?? "-"}" for it in table.columns] == ["file.name: -", "note.status: Statut", "note.type: Type", "note.domain: Domaine", "file.mtime: Modifiée le"]
+    let alpha = [spelled_cell(cell) for cell in table.rows[0].cells]
+    assert alpha[0..4] == ["'Alpha.md'", "'draft'", "'note'", "'ad'"]
+    assert table.rows[0].cells[4] is .Ok(.Date(_))
+    assert table.rows[0].file.path == "Red/Alpha.md"
+}
+
+test "a view without a filter has the rows that the base keeps" {
+    let table = note_table([], "Targets.base", .None, .None)?
+    assert names(table) == "Delta.md Epsilon.md"
+    assert column(table, 2) == ["'10.0.0.5'", "null"]
+    assert table.groups.len() == 1
+    assert table.groups[0].summaries.is_empty()
+}
+
+priv const SORTED: str = r#"filters:
+  not:
+    - 'file.inFolder("Other")'
+    - 'status.isEmpty()'
+views:
+  - type: table
+    name: A
+    sort:
+      - property: status
+        direction: DESC
+      - property: file.name
+        direction: ASC
+    limit: 3
+  - type: table
+    name: B
+    filters: 'file.hasTag("attack") || file.hasLink("Beta")'
+"#
+
+test "a view filters by folder, tag and link" {
+    let first = note_table([("Sorted.base", SORTED)], "Sorted.base", .Some("A"), .None)?
+    assert names(first) == "Zeta.md Beta.md Gamma.md"
+    assert first.matched == 5
+    assert names(note_table([("Sorted.base", SORTED)], "Sorted.base", .Some("B"), .None)?) == "Alpha.md"
+}
+
+priv const WORK: str = r#"formulas:
+  label: 'file.basename.lower() + if(status, " (" + status.title() + ")", "")'
+  verified: 'if(last_verified, last_verified + "1M")'
+  host: 'if(hostname, hostname.replace(/\d+$/, ""))'
+  linked: file.links.map(value.asFile().basename)
+  from: file.backlinks.map(value.asFile().basename)
+  in_red: file.inFolder("Red")
+views:
+  - type: table
+    filters: 'formula.label.contains("(") && !status.containsAny("historical", "reference")'
+    order: [file.name, formula.label, formula.verified, formula.host, formula.linked, formula.from, formula.in_red, last_verified, file.tags, file.folder]
+    sort:
+      - property: formula.in_red
+        direction: DESC
+      - property: formula.label
+"#
+
+test "formulas read the text, the links and the tags of a note" {
+    let table = note_table([("Work.base", WORK)], "Work.base", .None, .None)?
+    assert names(table) == "Alpha.md Beta.md Delta.md Eta.md"
+    let cells = [std.text.join([spelled_cell(cell) for cell in row.cells[1..]], ", ") for row in table.rows]
+    assert cells[0] == "'alpha (Draft)', null, null, ['Beta'], [], true, null, [#attack/ad], 'Red'"
+    assert cells[1] == "'beta (Ready)', date 2026-02-02, null, [], ['Alpha'], true, date 2026-01-02, [], 'Red'"
+    assert cells[2] == "'delta (Draft)', null, 'dc', [], [], false, null, [], 'Labs/Network'"
+}
+
+priv const LINKED: str = r#"---
+project: "[[Alpha]]"
+site: https://obsidian.md
+tags: [attack/web]
+Status: draft
+when: 2026-03-04T10:30
+---
+![[shot.png]] and [[Nowhere]]
+"#
+
+priv const BOARD: str = r#"filters: 'file.inFolder("Red")'
+formulas:
+  lead: project.asFile().properties.domain
+  here: file.hasLink(this.file)
+views:
+  - type: kanban
+    order: [file.name, note.status, formula.lead, note.project, note.site, note.tags, file.embeds, file.links, file.backlinks, file.size, note.when, formula.here]
+    groupBy:
+      property: note.status
+    summaries:
+      file.name: Filled
+"#
+
+priv fn board() -> Table fails { BaseError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        for (file, text) in FOLDERS { put(file, text)? }
+        put("Red/shot.png", "not a picture")?
+        put("Red/Linked.md", LINKED)?
+        put("Red/Board.base", BOARD)?
+        table_of(Base.load("/v", "Red/Board.base")?, Request { shown_in: .Some("Red/Beta.md"), now: NOON })?
+    }
+}
+
+test "a cell keeps the kind of its value" {
+    let table = board()?
+    assert names(table) == "Alpha.md Beta.md Board.base Gamma.md Linked.md shot.png"
+    let linked = [spelled_cell(cell) for cell in table.rows[4].cells]
+    assert linked[1..6] == ["'draft'", "'ad'", "[[Alpha]] to Red/Alpha.md", "url https://obsidian.md", "[#attack/web]"]
+    assert linked[6] == "[[[shot.png]] to Red/shot.png]"
+    for link in ["[[Alpha]] to Red/Alpha.md", "[[Nowhere]] to nothing", "[[shot.png]] to Red/shot.png"] { assert linked[7].contains(link) }
+    assert linked[10] == "date 2026-03-04 10:30:00"
+}
+
+test "a file that is no note has a size and backlinks, and no property" {
+    let table = board()?
+    let shot = [spelled_cell(cell) for cell in table.rows[5].cells]
+    assert table.rows[5].file.note == Option.None
+    assert shot[1] == "null"
+    assert shot[8] == "[[[Red/Linked]] to Red/Linked.md]"
+    assert shot[9] == "13"
+}
+
+test "a formula asks about the note that shows the base" {
+    assert column(board()?, 11) == ["true", "false", "false", "false", "false", "false"]
+}
+
+test "the groups of a board count their files" {
+    let table = board()?
+    assert groups(table) == ["null: Board.base shot.png", "'draft': Alpha.md Linked.md", "'historical': Gamma.md", "'ready': Beta.md"]
+    assert [spelled_cell(group.summaries[0]) for group in table.groups] == ["2", "2", "1", "1"]
+}
+
+priv const HOSTED: str = r#"filters: 'file.inFolder("Red")'
+formulas:
+  same: note.status == this.status
+  host: this.file.name
+views:
+  - type: table
+    name: Linking
+    filters: 'file.hasLink(this.file)'
+    order: [file.name, formula.host]
+  - type: table
+    name: Same
+    filters: formula.same
+    order: [file.name, formula.host]
+"#
+
+priv fn hosted(view_: str, shown_in: Option<str>) -> Vec<str> fails { BaseError } {
+    let more: Vec<(str, str)> = [
+        ("Red/Alpha.md", "---\nstatus: draft\n---\n[[Work.base]]\n")
+        ("Red/Gamma.md", "---\nstatus: old\n---\n")
+        ("Red/Host.md", "---\nstatus: ready\n---\n![[Work.base]]\n")
+        ("Work.base", HOSTED)
+    ]
+    let table = note_table(more, "Work.base", .Some(view_.clone()), shown_in)?
+    ["${focus.core.file_name(row.file.path)} ${spelled_cell(row.cells[1])}" for row in table.rows]
+}
+
+test "this is the base on its own page, and the note around it elsewhere" {
+    assert hosted("Linking", .Some("Work.base"))? == ["Alpha.md 'Work.base'", "Host.md 'Work.base'"]
+    assert hosted("Same", .Some("Work.base"))?.is_empty()
+    assert hosted("Same", .Some("Red/Host.md"))? == ["Beta.md 'Host.md'", "Host.md 'Host.md'"]
+    assert hosted("Linking", .Some("Red/Host.md"))?.is_empty()
+}
+
+test "this means nothing when nothing shows the base" {
+    for view_ in ["Linking", "Same"] {
+        assert (try hosted(view_, .None)) is .Err(.Expression { problem, .. }) && problem.message() == "this means nothing where no file shows the base"
+    }
+}

@@ -1,0 +1,255 @@
+namespace focus.bases
+
+priv const MAX_FILTER_DEPTH: u64 = 16
+
+@derive(Eq, Show)
+pub struct Base {
+    pub filter: Option<Filter> = .None
+    pub display_names: Vec<Definition> = []
+    pub formulas: Vec<Definition> = []
+    pub summaries: Vec<Definition> = []
+    pub views: Vec<View> = []
+}
+
+@derive(Eq, Show)
+pub struct Definition {
+    pub name: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub enum Filter {
+    Holds(str)
+    All(Vec<Filter>)
+    Any(Vec<Filter>)
+    NoneOf(Vec<Filter>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Ascending, Descending }
+
+@derive(Eq, Show)
+pub struct SortKey {
+    pub property: str
+    pub direction: Direction
+}
+
+@derive(Eq, Show)
+pub struct View {
+    pub kind: str
+    pub name: Option<str> = .None
+    pub filter: Option<Filter> = .None
+    pub order: Vec<str> = []
+    pub sort: Vec<SortKey> = []
+    pub limit: Option<u64> = .None
+    pub group_by: Option<SortKey> = .None
+    pub group_order: Option<Vec<Value>> = .None
+    pub summaries: Vec<Definition> = []
+    pub widths: Vec<ColumnWidth> = []
+    pub cards: CardLook = CardLook {}
+}
+
+@derive(Eq, Show)
+pub struct ColumnWidth {
+    pub property: str
+    pub points: f64
+}
+
+@derive(Eq, Show)
+pub struct CardLook {
+    pub image: Option<str> = .None
+    pub fit: ImageFit = .Cover
+    pub ratio: Option<f64> = .None
+    pub width: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFit { Cover, Contain }
+
+pub fn Base.parse(text: str) -> Base fails { BaseError } {
+    let entries = match document_in(text)? {
+        .Object(entries) => entries
+        .Null => return Base {}
+        _ => fail shape("the base", "a mapping")
+    }
+    let views = list_field(entries, "", "views")?
+    Base {
+        filter: filter_field(entries, "")?
+        display_names: display_names(entries)?
+        formulas: definitions(entries, "", "formulas")?
+        summaries: definitions(entries, "", "summaries")?
+        views: [view_in(views[i], "views[$i]")? for i in 0..views.len()]
+    }
+}
+
+pub fn Base.load(root: str, path: str) -> Base needs { std.sys.Fs } fails { BaseError } { Base.parse(base_text(root, path)?)? }
+
+pub fn base_text(root: str, path: str) -> str needs { std.sys.Fs } fails { BaseError } {
+    if !focus.core.has_extension(path, "base") || path.starts_with("/") { fail BaseError.NotABase(path.clone()) }
+    let file = on_disk(path, try std.sys.Fs.resolve(std.path.join(root, path)))?
+    let home = on_disk(path, try std.sys.Fs.resolve(root))?
+    if !std.path.is_under_in(std.path.host_flavor(), file, home) { fail BaseError.NotABase(path.clone()) }
+    if on_disk(path, try std.sys.Fs.stat(file))?.len > MAX_BASE_BYTES { fail BaseError.TooLarge }
+    let bytes = on_disk(path, try std.sys.Fs.read(file))?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn on_disk<T>(path: str, move result: Result<T, std.sys.IoError>) -> T fails { BaseError } {
+    match result {
+        .Ok(value) => value
+        .Err(reason) => fail BaseError.Unreadable { path: path.clone(), reason }
+    }
+}
+
+pub fn Base.view_named(b: Base, name: Option<str>) -> u64 fails { BaseError } {
+    let found: Option<u64> = if name is .Some(_) { b.views.find_index { it => it.name == name } } else { .Some(0) }
+    match found {
+        .Some(at) if at < b.views.len() => at
+        _ => fail BaseError.NoView
+    }
+}
+
+priv fn shape(place: str, wants: str) -> BaseError { .Shape { place: place.clone(), wants: wants.clone() } }
+
+priv fn field(entries: Vec<Entry>, name: str) -> Option<view Value> from { entries } {
+    let value = entry_named(entries, name)?
+    if value is .Null { .None } else { .Some(value) }
+}
+
+priv fn place_in(place: str, name: str) -> str { if place.is_empty() { name.clone() } else { "$place.$name" } }
+
+priv fn text_field(entries: Vec<Entry>, place: str, name: str) -> Option<str> fails { BaseError } {
+    match field(entries, name) {
+        .None => .None
+        .Some(.List(_) | .Object(_)) => fail shape(place_in(place, name), "a text")
+        .Some(value) => .Some(value.text(EPOCH))
+    }
+}
+
+priv fn list_field(entries: Vec<Entry>, place: str, name: str) -> Vec<Value> fails { BaseError } {
+    match field(entries, name) {
+        .None => []
+        .Some(.List(items)) => items.clone()
+        .Some(_) => fail shape(place_in(place, name), "a list")
+    }
+}
+
+priv fn definitions(entries: Vec<Entry>, place: str, name: str) -> Vec<Definition> fails { BaseError } {
+    let own = place_in(place, name)
+    match field(entries, name) {
+        .None => []
+        .Some(.Object(members)) => [
+            Definition { name: member.name.clone(), source: text_field(members, own, member.name)? ?? "" } for member in members
+        ]
+        .Some(_) => fail shape(own, "a mapping")
+    }
+}
+
+priv fn display_names(entries: Vec<Entry>) -> Vec<Definition> fails { BaseError } {
+    let names: Vec<Definition> = []
+    match field(entries, "properties") {
+        .None => {}
+        .Some(.Object(properties)) => for property in properties {
+            if property.value is .Object(settings) && field(settings, "displayName") is .Some(.Text(name)) {
+                names.push(Definition { name: property.name.clone(), source: name.clone() })
+            }
+        }
+        .Some(_) => fail shape("properties", "a mapping")
+    }
+    names
+}
+
+priv fn filter_field(entries: Vec<Entry>, place: str) -> Option<Filter> fails { BaseError } {
+    let .Some(value) = field(entries, "filters") else { return .None }
+    .Some(filter_in(value, place_in(place, "filters"), 0)?)
+}
+
+priv fn filter_in(value: Value, place: str, depth: u64) -> Filter fails { BaseError } {
+    let wants = "a formula, or one of and, or and not with a list"
+    if depth > MAX_FILTER_DEPTH { fail shape(place, "at most $MAX_FILTER_DEPTH filters inside one another") }
+    match value {
+        .Text(_) | .Bool(_) | .Number(_) => .Holds(value.text(EPOCH))
+        .Object(entries) if entries.len() == 1 => {
+            let name: view str = entries[0].name
+            let own = "$place.$name"
+            let .List(items) = entries[0].value else { fail shape(own, "a list") }
+            let children = [filter_in(items[i], "${own}[$i]", depth + 1)? for i in 0..items.len()]
+            match name {
+                "and" => .All(children)
+                "or" => .Any(children)
+                "not" => .NoneOf(children)
+                _ => fail shape(place, wants)
+            }
+        }
+        _ => fail shape(place, wants)
+    }
+}
+
+priv fn view_in(value: Value, place: str) -> View fails { BaseError } {
+    let .Object(entries) = value else { fail shape(place, "a mapping") }
+    let order = list_field(entries, place, "order")?
+    let sort = list_field(entries, place, "sort")?
+    View {
+        kind: text_field(entries, place, "type")? ?? fail shape("$place.type", "the kind of the view")
+        name: text_field(entries, place, "name")?
+        filter: filter_field(entries, place)?
+        order: [column_in(order[i], "$place.order[$i]")? for i in 0..order.len()]
+        sort: [sort_key_in(sort[i], "$place.sort[$i]")? for i in 0..sort.len()]
+        limit: limit_in(entries, place)?
+        group_by: if field(entries, "groupBy") is .Some(key) { .Some(sort_key_in(key, "$place.groupBy")?) } else { .None }
+        group_order: if field(entries, "groupOrder") is .Some(_) { .Some(group_order_in(entries, place)?) } else { .None }
+        summaries: definitions(entries, place, "summaries")?
+        widths: widths_in(entries)
+        cards: CardLook {
+            image: if field(entries, "image") is .Some(.Text(name)) { .Some(name.clone()) } else { .None }
+            fit: if field(entries, "imageFit") is .Some(.Text("contain")) { .Contain } else { .Cover }
+            ratio: length_in(field(entries, "imageAspectRatio"))
+            width: length_in(field(entries, "cardSize"))
+        }
+    }
+}
+
+priv fn widths_in(entries: Vec<Entry>) -> Vec<ColumnWidth> {
+    let widths: Vec<ColumnWidth> = []
+    if field(entries, "columnSize") is .Some(.Object(columns)) {
+        for column in columns { if length_in(.Some(column.value)) is .Some(points) { widths.push(ColumnWidth { property: column.name.clone(), points }) } }
+    }
+    widths
+}
+
+priv fn length_in(value: Option<view Value>) -> Option<f64> {
+    if value is .Some(.Number(n)) && std.f64.is_finite(n) && n > 0.0 { .Some(n) } else { .None }
+}
+
+priv fn column_in(value: Value, place: str) -> str fails { BaseError } {
+    if value is .Text(name) { name.clone() } else { fail shape(place, "the name of a property") }
+}
+
+priv fn limit_in(entries: Vec<Entry>, place: str) -> Option<u64> fails { BaseError } {
+    match field(entries, "limit") {
+        .None => .None
+        .Some(value) => {
+            let whole: Option<i64> = if value is .Number(n) { whole_in(n, 0, 1 << 53) } else { .None }
+            .Some((whole ?? fail shape("$place.limit", "a whole number, zero or more")).to_u64())
+        }
+    }
+}
+
+priv fn group_order_in(entries: Vec<Entry>, place: str) -> Vec<Value> fails { BaseError } {
+    let values = list_field(entries, place, "groupOrder")?
+    if (values.any { it => it is .Object(_) }) { fail shape("$place.groupOrder", "a list of plain values") }
+    values
+}
+
+priv fn sort_key_in(value: Value, place: str) -> SortKey fails { BaseError } {
+    let .Object(entries) = value else { fail shape(place, "a mapping with a property") }
+    let direction = std.text.ascii_lower_str(text_field(entries, place, "direction")? ?? "ASC")
+    SortKey {
+        property: text_field(entries, place, "property")? ?? fail shape("$place.property", "the name of a property")
+        direction: match direction {
+            "asc" => .Ascending
+            "desc" => .Descending
+            _ => fail shape("$place.direction", "ASC or DESC")
+        }
+    }
+}

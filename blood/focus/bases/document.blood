@@ -1,0 +1,71 @@
+namespace focus.bases
+
+pub const MAX_BASE_BYTES: u64 = 1 << 20
+priv const MAX_LEVELS: u64 = 48
+priv const MAX_VALUES: u64 = 200_000
+
+priv fn document_in(text: str) -> Value fails { BaseError } {
+    let options = yaml.Options { max_depth: MAX_LEVELS, max_nodes: MAX_VALUES, max_input_bytes: MAX_BASE_BYTES, allow_duplicate_keys: false }
+    let doc = yaml.parse_with(text, options) catch {
+        yaml.Error { kind, line, col, msg, .. } => fail if kind is .InputTooLarge { BaseError.TooLarge } else { BaseError.Yaml { line, column: col, message: msg } }
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    let left = MAX_VALUES
+    value_at(doc, root, 0, mut left)?
+}
+
+priv fn value_at(doc: yaml.Doc, id: yaml.NodeId, level: u64, mut left: u64) -> Value fails { BaseError } {
+    if left == 0 || level > MAX_LEVELS { fail BaseError.TooLarge }
+    left -= 1
+    match doc.kind(id) {
+        .Scalar => scalar_at(doc, id)
+        .Seq => {
+            let items: Vec<Value> = []
+            for i in 0..doc.child_count(id) {
+                if doc.at(id, i) is .Some(item) { items.push(value_at(doc, item, level + 1, mut left)?) }
+            }
+            .List(items)
+        }
+        .Map => .Object(entries_at(doc, id, level, mut left)?)
+        .Alias => {
+            let target = doc.resolve(id) ?? return .Null
+            value_at(doc, target, level + 1, mut left)?
+        }
+        .Doc => .Null
+    }
+}
+
+priv fn scalar_at(doc: yaml.Doc, id: yaml.NodeId) -> Value {
+    if doc.scalar_style(id) is .Plain {
+        if doc.is_null(id) { return .Null }
+        if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+        if doc.as_i64(id) is .Some(n) { return .Number(n.to_f64()) }
+        if doc.as_f64(id) is .Some(n) { return .Number(n) }
+    }
+    .Text(doc.as_str(id) ?? "")
+}
+
+priv fn entries_at(doc: yaml.Doc, id: yaml.NodeId, level: u64, mut left: u64) -> Vec<Entry> fails { BaseError } {
+    let own: Vec<Entry> = []
+    let merged: Vec<Value> = []
+    let key = doc.first_child(id)
+    while key is .Some(name_id) {
+        let value_id = doc.next_child(id, name_id) ?? break
+        let name = value_at(doc, name_id, level + 1, mut left)?
+        let value = value_at(doc, value_id, level + 1, mut left)?
+        if name is .Text("<<") { merged.push(value) } else { own.push(Entry { name: name.text(EPOCH), value }) }
+        key = doc.next_child(id, value_id)
+    }
+    for value in move merged {
+        match value {
+            .Object(entries) => add_missing(mut own, entries)
+            .List(items) => for item in move items { if item is .Object(entries) { add_missing(mut own, entries) } }
+            _ => {}
+        }
+    }
+    own
+}
+
+priv fn add_missing(mut own: Vec<Entry>, move entries: Vec<Entry>) {
+    for entry in move entries { if entry_named(own, entry.name) is .None { own.push(move entry) } }
+}

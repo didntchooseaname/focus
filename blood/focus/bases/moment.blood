@@ -1,0 +1,107 @@
+namespace focus.bases
+
+priv const DAY_MS: i64 = 86_400_000
+priv const FIRST_DAY: i64 = -719_528
+priv const LAST_DAY: i64 = 2_932_896
+
+@derive(Copy, Eq, Show)
+pub enum Precision { Day, Time }
+
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    priv wall: i64
+    priv ahead: i64
+    pub precision: Precision
+}
+
+pub fn Moment.at(instant: i64, precision: Precision) -> Option<Moment> needs { std.sys.Clock } {
+    if instant < (FIRST_DAY - 1) * DAY_MS || instant > (LAST_DAY + 2) * DAY_MS { return .None }
+    let ahead = ahead_at(instant)
+    checked(Moment { wall: instant + ahead, ahead, precision })
+}
+
+pub fn Moment.from_time(time: std.time.Timestamp) -> Moment needs { std.sys.Clock } {
+    let instant = std.i64.div_floor(time.ns, 1_000_000)
+    let ahead = ahead_at(instant)
+    Moment { wall: instant + ahead, ahead, precision: .Time }
+}
+
+priv fn moment_on_wall(wall: i64, precision: Precision) -> Option<Moment> needs { std.sys.Clock } {
+    if wall < FIRST_DAY * DAY_MS || wall >= (LAST_DAY + 1) * DAY_MS { return .None }
+    let before = ahead_at(wall - DAY_MS)
+    let after = ahead_at(wall + DAY_MS)
+    if before == after || ahead_at(wall - before) == before { return .Some(Moment { wall, ahead: before, precision }) }
+    if ahead_at(wall - after) == after { return .Some(Moment { wall, ahead: after, precision }) }
+    match precision {
+        .Day => .Some(Moment { wall, ahead: before, precision })
+        .Time => checked(Moment { wall: wall - before + after, ahead: after, precision })
+    }
+}
+
+priv fn checked(m: Moment) -> Option<Moment> {
+    let day = day_of(m)
+    if day < FIRST_DAY || day > LAST_DAY { .None } else { .Some(m) }
+}
+
+priv fn ahead_at(instant: i64) -> i64 needs { std.sys.Clock } {
+    let asked = std.time.Timestamp { ns: seconds_the_system_knows(std.i64.div_floor(instant, 1000)) * 1_000_000_000 }
+    ((try std.sys.Clock.zone_offset(asked)).ok() ?? 0) * 1000
+}
+
+priv fn seconds_the_system_knows(seconds: i64) -> i64 {
+    if seconds < -9_000_000_000 { return -9_000_000_000 }
+    if seconds < 9_000_000_000 { return seconds }
+    let year = std.time.civil_from_days(std.i64.div_floor(seconds, 86_400)).year
+    seconds - (first_day(year) - first_day(2030)) * 86_400
+}
+
+priv fn first_day(year: i32) -> i64 { std.time.days_from_civil(std.time.Date { year, month: 1, day: 1 }) }
+
+priv fn day_of(m: Moment) -> i64 { std.i64.div_floor(m.wall, DAY_MS) }
+
+priv fn date_of(m: Moment) -> std.time.Date { std.time.civil_from_days(day_of(m)) }
+
+pub fn Moment.civil(m: Moment) -> std.time.DateTime {
+    let of_day = std.time.Timestamp { ns: std.i64.rem_floor(m.wall, DAY_MS) * 1_000_000 }
+    std.time.DateTime { date: date_of(m), time: std.time.utc(of_day).time }
+}
+
+pub fn Moment.instant(m: Moment) -> i64 { m.wall - m.ahead }
+
+pub fn Moment.day(m: Moment) -> Option<Moment> needs { std.sys.Clock } { moment_on_wall(day_of(m) * DAY_MS, .Day) }
+
+pub fn Moment.order(a: Moment, b: Moment) -> Ordering {
+    if a.precision is .Time && b.precision is .Time { a.instant().cmp(b.instant()) } else { day_of(a).cmp(day_of(b)) }
+}
+
+priv fn since(m: Moment, earlier: Moment) -> Period {
+    if m.precision is .Day && earlier.precision is .Day { return Period { days: (day_of(m) - day_of(earlier)).to_f64() } }
+    Period { millis: (m.instant() - earlier.instant()).to_f64() }
+}
+
+priv fn moved(m: Moment, by: Period) -> Option<Moment> needs { std.sys.Clock } {
+    let months = std.f64.trunc(by.months)
+    let all_days = by.days + (by.months - months) * MONTH_DAYS
+    let days = std.f64.trunc(all_days)
+    let millis = std.f64.round(by.millis + (all_days - days) * DAY_MS.to_f64())
+    if !(months.abs() < 1e6 && days.abs() < 1e7 && millis.abs() < 1e15) { return .None }
+    let date = std.time.add_months_checked(date_of(m), months.to_i64())?
+    let day = std.time.days_from_civil(date) + days.to_i64()
+    let precision: Precision = if millis == 0.0 { m.precision } else { .Time }
+    let on_wall = moment_on_wall(day * DAY_MS + std.i64.rem_floor(m.wall, DAY_MS), precision)?
+    if millis == 0.0 { .Some(on_wall) } else { Moment.at(on_wall.instant() + millis.to_i64(), .Time) }
+}
+
+priv fn part_of(m: Moment, name: str) -> Option<f64> {
+    let civil = m.civil()
+    .Some(match name {
+        "year" => civil.date.year.to_f64()
+        "month" => civil.date.month.to_f64()
+        "day" => civil.date.day.to_f64()
+        "hour" => civil.time.hour.to_f64()
+        "minute" => civil.time.minute.to_f64()
+        "second" => civil.time.second.to_f64()
+        "millisecond" => (civil.time.nano / 1_000_000).to_f64()
+        _ => return .None
+    })
+}

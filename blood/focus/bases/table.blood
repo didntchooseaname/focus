@@ -1,0 +1,289 @@
+namespace focus.bases
+
+@derive(Copy, Eq, Show)
+pub enum Rows { Notes, Files }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub view_at: u64 = 0
+    pub rows: Rows = .Files
+    pub shown_in: Option<str> = .None
+    pub now: Moment
+    pub words: str = ""
+    pub types: Map<str, focus.core.PropertyType> = Map.new()
+}
+
+pub struct Row {
+    pub file: File
+    pub cells: Vec<Result<Value, EvalError>>
+    pub written: Vec<Option<focus.core.PropValue>>
+    pub cover: Cover
+}
+
+pub struct Group {
+    pub key: Value
+    pub rows: Vec<u64>
+    pub summaries: Vec<Result<Value, EvalError>>
+}
+
+pub struct Table {
+    pub view_name: Option<str>
+    pub kind: str
+    pub columns: Vec<Column>
+    pub rows: Vec<Row>
+    pub matched: u64
+    pub grouped_by: Option<Property>
+    pub groups: Vec<Group>
+    pub summaries: Vec<Summary>
+    pub names: Vec<str>
+    pub now: Moment
+}
+
+priv struct Matched {
+    priv file: File
+    priv keys: Vec<Value>
+}
+
+priv enum Verdict { Out, In(Matched), Failed(BaseError) }
+
+priv struct Drawn {
+    priv cells: Vec<Result<Value, EvalError>> = []
+    priv written: Vec<Option<focus.core.PropValue>> = []
+    priv group: Result<Value, EvalError> = .Ok(.Null)
+    priv adds: Vec<Result<Value, EvalError>> = []
+    priv cover: Cover = .Nothing
+}
+
+pub fn Base.table(b: Base, snapshot: focus.core.Snapshot, request: Request, stop: std.tasks.CancelSource) -> Option<Table>
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, Births } fails { BaseError }
+{
+    if request.view_at >= b.views.len() { fail BaseError.NoView }
+    let shown: view View = b.views[request.view_at]
+    let plan = plan_of(b, shown, if request.shown_in is .Some(_) { .Shown } else { .Nowhere })?
+    let shown_in = subject_of(snapshot, file_named(snapshot, request.shown_in ?? ""))
+    let this: Option<view Subject> = if request.shown_in is .Some(_) { .Some(shown_in) } else { .None }
+    let no_column: Vec<Value> = []
+    let scope = Scope { snapshot, program: plan.program, request, row: .None, this, column: no_column }
+    let matched = rows_of(plan, scope, files_of(snapshot, request.rows), stop)?
+    let words = words_in(request.words)
+    let count = matched.len()
+    let most = shown.limit ?? count
+    if words.is_empty() { matched.truncate(most) }
+    let drawn = std.tasks.par_map_dynamic(matched, 16, { it => if stop.is_cancelled() { Drawn {} } else { drawn_row(plan, scope, it.file) } })
+    if stop.is_cancelled() { return .None }
+    if !words.is_empty() {
+        let has = std.tasks.par_map([i for i in 0..matched.len()]) { i => says(matched[i].file, drawn[i].cells, words, request.now) }
+        let kept = [i for i in 0..has.len() if has[i]]
+        count = kept.len()
+        kept.truncate(most)
+        matched = [Matched { file: matched[i].file.clone(), keys: [] } for i in kept]
+        drawn = [drawn[i].clone() for i in kept]
+    }
+    for at in 0..plan.columns.len() { plan.columns[at].kind = kind_of(plan.columns[at].property, request.types, drawn, at) }
+    let groups = groups_of(plan, matched, drawn, shown.group_order)?
+    .Some(Table {
+        view_name: shown.name.clone()
+        kind: shown.kind.clone()
+        groups: [summarized(plan, scope, group, drawn) for group in groups]
+        rows: [Row { file: matched[i].file.clone(), cells: drawn[i].cells.clone(), written: drawn[i].written.clone(), cover: drawn[i].cover.clone() } for i in 0..matched.len()]
+        matched: count
+        grouped_by: if plan.group is .Some(key) { .Some(key.property.clone()) } else { .None }
+        columns: move plan.columns
+        summaries: move plan.summaries
+        names: [name.clone() for (name, _) in counted(snapshot, [one.file.note ?? continue for one in matched])]
+        now: request.now
+    })
+}
+
+priv fn words_in(typed: str) -> Vec<str> {
+    let mode = focus.text.FoldMode {}
+    [mode.str(word) for word in typed.split(" ") if !word.is_empty()]
+}
+
+priv fn says(file: File, cells: Vec<Result<Value, EvalError>>, words: Vec<str>, now: Moment) -> bool {
+    let mode = focus.text.FoldMode {}
+    let text = mode.str(focus.core.file_name(file.path))
+    for cell in cells {
+        if cell is .Ok(value) {
+            text.push("\n")
+            text.push(mode.str(value.text(now)))
+        }
+    }
+    words.all { word => text.contains(word) }
+}
+
+priv fn kind_of(property: Property, types: Map<str, focus.core.PropertyType>, drawn: Vec<Drawn>, at: u64) -> Option<focus.core.PropertyType> {
+    let .Note(name) = property else { return .None }
+    let said = focus.core.type_named(types, name)
+    let kinds: Vec<focus.core.PropertyType> = []
+    for row in drawn { if row.written[at] is .Some(value) && !(value is .Null) { kinds.push(focus.core.property_kind(name, value, said, .None).kind) } }
+    let best = focus.core.property_kind(name, .Null, said, .None).kind
+    let most: u64 = 0
+    for kind in std.Variants.values<focus.core.PropertyType>() {
+        let count: u64 = 0
+        for one in kinds { if one == kind { count += 1 } }
+        if count > most {
+            best = kind
+            most = count
+        }
+    }
+    .Some(best)
+}
+
+priv fn files_of(s: focus.core.Snapshot, rows: Rows) -> Vec<File> {
+    let files: Vec<File> = []
+    for id in s.notes() { if file_of(s, .Note(id)) is .Some(file) { files.push(file) } }
+    if rows is .Files { for other in s.files() { files.push(File { path: other.path.clone(), note: .None }) } }
+    files
+}
+
+priv fn rows_of(p: Plan, scope: Scope, files: Vec<File>, stop: std.tasks.CancelSource) -> Vec<Matched>
+    needs { std.sys.Clock, std.tasks.Tasks, Births } fails { BaseError }
+{
+    let verdicts = std.tasks.par_map_dynamic(files, 16, { it => if stop.is_cancelled() { Verdict.Out } else { verdict_on(p, scope, it) } })
+    let matched: Vec<Matched> = []
+    for verdict in move verdicts {
+        match verdict {
+            .In(file) => matched.push(file)
+            .Out => {}
+            .Failed(error) => fail error
+        }
+    }
+    matched.sort_by { a, b => row_order(p, a, b) }
+    matched
+}
+
+priv fn row_order(p: Plan, a: Matched, b: Matched) -> Ordering {
+    for i in 0..p.sorts.len() {
+        let order = a.keys[i].sort_order(b.keys[i])
+        if !(order is .Equal) { return if p.sorts[i].direction is .Descending { order.reverse() } else { order } }
+    }
+    focus.core.natural_order(focus.core.file_name(a.file.path), focus.core.file_name(b.file.path)).then(a.file.path.cmp(b.file.path))
+}
+
+priv fn verdict_on(p: Plan, scope: Scope, file: File) -> Verdict needs { std.sys.Clock, Births } {
+    let subject = subject_of(scope.snapshot, file)
+    let of_row = Scope { row: .Some(subject), ..scope }
+    let work = work_on(p.program)
+    for condition in p.conditions {
+        match (try passes(of_row, mut work, condition)) {
+            .Ok(true) => {}
+            .Ok(false) => return .Out
+            .Err(error) => return .Failed(error.clone())
+        }
+    }
+    let keys: Vec<Value> = []
+    for key in p.sorts {
+        match cell_of(of_row, mut work, key.root) {
+            .Ok(value) => keys.push(value)
+            .Err(error) => return .Failed(.Row { part: .Sort, source: key.property.id(), path: file.path.clone(), error: error.clone() })
+        }
+    }
+    .In(Matched { file: file.clone(), keys })
+}
+
+priv fn passes(s: Scope, mut w: Work, condition: Condition) -> bool needs { std.sys.Clock, Births } fails { BaseError } {
+    match condition {
+        .Holds { root, source } => match cell_of(s, mut w, root) {
+            .Ok(value) => value.is_truthy()
+            .Err(error) => {
+                let path = if s.row is .Some(subject) { subject.file.path.clone() } else { "" }
+                fail BaseError.Row { part: .Filter, source: source.clone(), path, error }
+            }
+        }
+        .All(conditions) => {
+            for it in conditions { if !passes(s, mut w, it)? { return false } }
+            true
+        }
+        .Any(conditions) => passes_any(s, mut w, conditions)?
+        .NoneOf(conditions) => !passes_any(s, mut w, conditions)?
+    }
+}
+
+priv fn passes_any(s: Scope, mut w: Work, conditions: Vec<Condition>) -> bool needs { std.sys.Clock, Births } fails { BaseError } {
+    for it in conditions { if passes(s, mut w, it)? { return true } }
+    false
+}
+
+priv fn drawn_row(p: Plan, scope: Scope, file: File) -> Drawn needs { std.sys.Clock, Births } {
+    let subject = subject_of(scope.snapshot, file)
+    let of_row = Scope { row: .Some(subject), ..scope }
+    let work = work_on(p.program)
+    let cells: Vec<Result<Value, EvalError>> = []
+    for root in p.cells { cells.push(cell_of(of_row, mut work, root)) }
+    let group: Result<Value, EvalError> = if p.group is .Some(key) { cell_of(of_row, mut work, key.root) } else { .Ok(.Null) }
+    let adds: Vec<Result<Value, EvalError>> = []
+    for (values, _) in p.reducers { adds.push(cell_of(of_row, mut work, values)) }
+    let cover: Cover = if p.image is .Some(root) && cell_of(of_row, mut work, root) is .Ok(value) { cover_of(scope.snapshot, file, value) } else { .Nothing }
+    Drawn { cells, written: [written_in(subject.meta, column.property) for column in p.columns], group, adds, cover }
+}
+
+priv fn written_in(meta: focus.core.ParsedMeta, property: Property) -> Option<focus.core.PropValue> {
+    let .Note(name) = property else { return .None }
+    .Some(meta.props[focus.core.prop_named(meta.props, name)?].value.clone())
+}
+
+priv fn counted(s: focus.core.Snapshot, notes: Vec<focus.core.NoteId>) -> Vec<(str, u64)> needs { std.tasks.Tasks } {
+    let named = std.tasks.par_map(notes) { id => [prop.name.clone() for prop in (s.parsed(id) ?? focus.core.ParsedMeta {}).props] }
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for names in named { for name in names { counts.insert(name.clone(), (counts.get_cloned(name) ?? 0) + 1) } }
+    let all = counts.entries_cloned()
+    all.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    all
+}
+
+priv fn groups_of(p: Plan, matched: Vec<Matched>, drawn: Vec<Drawn>, wanted: Option<Vec<Value>>) -> Vec<Group>
+    needs { std.sys.Clock } fails { BaseError }
+{
+    let .Some(key) = p.group else { return [Group { key: .Null, rows: [i for i in 0..drawn.len()], summaries: [] }] }
+    let values: Vec<Value> = []
+    for i in 0..drawn.len() {
+        match drawn[i].group {
+            .Ok(value) => values.push(if value.is_empty() { .Null } else { value.clone() })
+            .Err(error) => fail BaseError.Row { part: .Group, source: key.property.id(), path: matched[i].file.path.clone(), error: error.clone() }
+        }
+    }
+    let places = [i for i in 0..values.len()]
+    places.sort_by { a, b => values[a].sort_order(values[b]) }
+    let groups: Vec<Group> = []
+    for at in places {
+        let last = groups.len()
+        if last > 0 && (groups[last - 1].key.sort_order(values[at]) is .Equal) {
+            groups[last - 1].rows.push(at)
+        } else {
+            groups.push(Group { key: values[at].clone(), rows: [at], summaries: [] })
+        }
+    }
+    if key.direction is .Descending { groups.reverse() }
+    if wanted is .Some(keys) { listed(groups, keys) } else { groups }
+}
+
+priv fn listed(groups: Vec<Group>, keys: Vec<Value>) -> Vec<Group> needs { std.sys.Clock } {
+    let shown: Vec<Group> = []
+    for wanted in keys {
+        if (shown.any { it => it.key.equals(wanted) }) { continue }
+        let at = groups.find_index { it => it.key.equals(wanted) }
+        shown.push(if at is .Some(found) { groups[found].clone() } else { Group { key: wanted.clone(), rows: [], summaries: [] } })
+    }
+    shown
+}
+
+priv fn summarized(p: Plan, scope: Scope, group: Group, drawn: Vec<Drawn>) -> Group needs { std.sys.Clock, Births } {
+    let summaries: Vec<Result<Value, EvalError>> = []
+    for i in 0..p.reducers.len() { summaries.push(try summary_of(p, scope, p.reducers[i].1, [drawn[row].adds[i].clone() for row in group.rows])) }
+    Group { summaries, ..group.clone() }
+}
+
+priv fn summary_of(p: Plan, scope: Scope, reducer: Reducer, adds: Vec<Result<Value, EvalError>>) -> Value
+    needs { std.sys.Clock, Births } fails { EvalError }
+{
+    let values: Vec<Value> = []
+    for value in adds { values.push(value.clone()?) }
+    match reducer {
+        .BuiltIn(built_in) => built_in_value(built_in, values)?
+        .Formula(root) => {
+            let work = work_on(p.program)
+            cell_of(Scope { column: values, ..scope }, mut work, root)?
+        }
+    }
+}

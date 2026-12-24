@@ -1,0 +1,243 @@
+namespace focus.bases
+
+priv const BOOKS: [(str, str); 6] = [
+    ("Dune.md", "price: 10\nage: 4\nstatus: done\nread: true\nbought: 2024-03-01\ngenres: [scifi, classic]")
+    ("Emma.md", "price: 4\nage: 2\nstatus: reading\nread: false\nbought: 2025-01-15\ngenres: [classic]")
+    ("Ubik.md", "price: 7\nage: 7\nstatus: done\nread: true\nbought: 2024-03-01\ngenres: [scifi, classic]")
+    ("Solaris.md", "price: 4\nage: 1\nstatus: reading\nread: false\ngenres: [scifi]")
+    ("Untitled.md", "status: \"\"")
+    ("cover.png", "")
+]
+
+priv fn view_at(source: str, at: u64) -> Table fails { BaseError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        for (name, properties) in BOOKS {
+            let text = if properties.is_empty() { "12345" } else { "---\n$properties\n---\n" }
+            let padding = if properties.is_empty() { 0 } else { 200 - text.len() }
+            put("Books/$name", "$text${".".repeat(padding)}")?
+        }
+        table_of(Base.parse(source)?, Request { view_at: at, shown_in: .Some("Books/Dune.md"), now: NOON })?
+    }
+}
+
+priv fn view_of(source: str) -> Table fails { BaseError } { view_at(source, 0)? }
+
+priv fn failure_at(source: str, at: u64) -> str {
+    match (try view_at(source, at)) {
+        .Ok(_) => "nothing"
+        .Err(error) => error.message()
+    }
+}
+
+priv fn failure(source: str) -> str { failure_at(source, 0) }
+
+priv fn names(t: Table) -> str { std.text.join([focus.core.file_name(row.file.path).to_owned() for row in t.rows], " ") }
+
+priv fn column(t: Table, at: u64) -> Vec<str> { [spelled_cell(row.cells[at]) for row in t.rows] }
+
+priv fn groups(t: Table) -> Vec<str> {
+    ["${spelled(group.key)}: ${std.text.join([focus.core.file_name(t.rows[at].file.path).to_owned() for at in group.rows], " ")}" for group in t.groups]
+}
+
+priv const NOTES: str = "filters: 'file.ext == \"md\"'\n"
+
+test "a base lists every file, and a filter leaves some out" {
+    let all = view_of("views:\n  - type: table\n")?
+    assert names(all) == "cover.png Dune.md Emma.md Solaris.md Ubik.md Untitled.md"
+    assert all.kind == "table"
+    assert all.rows[0].file.note == Option.None
+    assert !(all.rows[1].file.note is .None)
+    assert all.columns == [Column { property: .File(.Name), written: "file.name", label: .None, width: .None, kind: .None }]
+    assert all.columns[0].is_link()
+    assert all.groups.len() == 1
+    assert all.groups[0].rows == [0u64, 1, 2, 3, 4, 5]
+}
+
+test "a view adds its filter to that of the base, and shows as many rows as its limit" {
+    let cheap = view_of("filters:\n  and:\n    - 'file.ext == \"md\"'\n    - 'price < 8'\nviews:\n  - type: cards\n    name: Cheap\n    filters:\n      not:\n        - 'status == \"done\"'\n    limit: 1\n")?
+    assert names(cheap) == "Emma.md"
+    assert cheap.matched == 2
+    assert cheap.kind == "cards"
+    assert cheap.view_name == Option.Some("Cheap")
+}
+
+test "the rows are notes alone when the request says so" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        put_vault()?
+        let base = Base.parse("views:\n  - type: table\n")?
+        assert names(table_of(base, Request { now: NOON })?) == "diagram.png Host.md Index.md Other.md"
+        assert names(table_of(base, Request { rows: .Notes, now: NOON })?) == "Host.md Index.md Other.md"
+    }
+}
+
+priv const PRICES: str = r#"filters: 'file.ext == "md"'
+formulas:
+  formatted_price: 'if(price, price.toFixed(2) + " dollars")'
+  ppu: "(price / age).toFixed(2)"
+  label: 'formula.formatted_price + " for " + file.basename'
+properties:
+  formula.formatted_price:
+    displayName: Price
+views:
+  - type: table
+    filters:
+      or:
+        - 'formula.ppu > 2'
+        - 'price > 9'
+    order: [file.name, formula.ppu, formula.formatted_price, formula.label, note.age]
+    sort:
+      - property: formula.ppu
+        direction: DESC
+"#
+
+test "formulas are columns, filters and keys of the order" {
+    let table = view_of(PRICES)?
+    assert names(table) == "Solaris.md Dune.md"
+    assert column(table, 1) == ["'4.00'", "'2.50'"]
+    assert column(table, 2) == ["'4.00 dollars'", "'10.00 dollars'"]
+    assert column(table, 3) == ["'4.00 dollars for Solaris'", "'10.00 dollars for Dune'"]
+    assert [shown.property.id() for shown in table.columns] == ["file.name", "formula.ppu", "formula.formatted_price", "formula.label", "note.age"]
+    assert [shown.property.name() for shown in table.columns] == ["name", "ppu", "formatted_price", "label", "age"]
+    assert [shown.label.clone() for shown in table.columns] == [Option.None, .None, .Some("Price"), .None, .None]
+}
+
+priv const SHOUTS: str = r#"filters: 'file.ext == "md"'
+formulas:
+  ppu: "(price / age).toFixed(2)"
+  shout: status * 2
+  twice: formula.shout
+views:
+  - type: table
+    order: [file.name, formula.ppu, formula.shout, formula.twice]
+"#
+
+test "a property that is missing leaves a cell empty, and a wrong type is an error in it" {
+    let table = view_of(SHOUTS)?
+    assert column(table, 1)[4] == "null"
+    for cell in column(table, 2) { assert cell == "! * does not apply to string and number" }
+    for cell in column(table, 3) { assert cell == "! * does not apply to string and number" }
+}
+
+priv fn formula_failure(formulas: str, shown: str) -> str {
+    failure("formulas:\n${formulas}views:\n  - type: table\n    order: [formula.$shown]\n")
+}
+
+test "formulas that need one another are an error that names them" {
+    assert formula_failure("  a: formula.b + 1\n  b: formula.c + 1\n  c: formula.a + 1\n", "a") == "formulas need one another: a, b, c, a"
+    assert formula_failure("  self: formula.self + 1\n", "self") == "formulas need one another: self, self"
+    assert formula_failure("  a: formula.b\n  b: '[1].map(formula[\"b\"])'\n", "a") == "formulas need one another: b, b"
+    assert formula_failure("  a: formula.a\n  fine: price * 2\n", "fine") == "nothing"
+    assert formula_failure("  a: formula.nope + 1\n", "a") == "cannot read formula.nope + 1: no formula named nope"
+    assert formula_failure("  a: price.frob()\n", "a") == "cannot read price.frob(): no method named frob"
+}
+
+test "a line of formulas that need one another is bounded" {
+    let chain = std.text.join(["  f$at: formula.f${at + 1} + 1\n" for at in 0..70], "")
+    assert formula_failure("$chain  f70: 1\n", "f0") == "formulas need one another more than 64 deep"
+}
+
+test "formulas that nest one in another past the bound are an error in the cell" {
+    let chain = std.text.join(["  f$at: 'formula.f${at + 1}${" + 1".repeat(90)}'\n" for at in 0..60], "")
+    let table = view_of("formulas:\n$chain  f60: price\nviews:\n  - type: table\n    filters: 'file.name == \"Dune.md\"'\n    order: [formula.f0, formula.f59]\n")?
+    assert [spelled_cell(cell) for cell in table.rows[0].cells] == ["! the formula or its value is nested too deeply", "100"]
+}
+
+test "a failure that decides about a row stops the view" {
+    assert failure("${NOTES}views:\n  - type: table\n    filters: 'status * 2 > 1'\n") == "status * 2 > 1 fails on Books/Dune.md: * does not apply to string and number"
+    let bad = "${NOTES}formulas:\n  bad: status.toFixed(1)\nviews:\n  - type: table\n    sort:\n      - property: formula.bad\n  - type: table\n    groupBy:\n      property: formula.bad\n"
+    assert failure_at(bad, 0) == "formula.bad fails on Books/Dune.md: string has no function toFixed"
+    assert failure_at(bad, 1) == "formula.bad fails on Books/Dune.md: string has no function toFixed"
+    assert failure_at(bad, 5) == "the base has no such view"
+}
+
+test "a condition that already decides keeps the next one from failing" {
+    let table = view_of("${NOTES}views:\n  - type: table\n    filters:\n      and:\n        - 'price > 100'\n        - 'status * 2 > 1'\n")?
+    assert table.rows.is_empty()
+}
+
+priv fn sorted(keys: str) -> str fails { BaseError } { names(view_of("${NOTES}views:\n  - type: table\n    sort:\n$keys")?) }
+
+test "rows are sorted by several keys, with the missing values first" {
+    assert sorted("      - property: price\n        direction: ASC\n")? == "Untitled.md Emma.md Solaris.md Ubik.md Dune.md"
+    assert sorted("      - property: price\n        direction: DESC\n      - property: file.name\n        direction: DESC\n")? == "Dune.md Ubik.md Solaris.md Emma.md Untitled.md"
+    assert sorted("      - property: note.bought\n      - property: age\n        direction: DESC\n")? == "Solaris.md Untitled.md Ubik.md Dune.md Emma.md"
+    assert sorted("      - property: read\n")? == "Untitled.md Emma.md Solaris.md Dune.md Ubik.md"
+}
+
+priv fn grouped(keys: str) -> Vec<str> fails { BaseError } {
+    groups(view_of("${NOTES}views:\n  - type: kanban\n    sort:\n      - property: price\n        direction: DESC\n$keys")?)
+}
+
+test "rows are grouped by the value of a property" {
+    assert grouped("    groupBy:\n      property: note.status\n      direction: ASC\n")? == ["null: Untitled.md", "'done': Dune.md Ubik.md", "'reading': Emma.md Solaris.md"]
+    assert grouped("    groupBy:\n      property: status\n      direction: DESC\n")? == ["'reading': Emma.md Solaris.md", "'done': Dune.md Ubik.md", "null: Untitled.md"]
+    assert grouped("    groupBy:\n      property: price\n    limit: 3\n")? == ["4: Emma.md", "7: Ubik.md", "10: Dune.md"]
+    assert grouped("    groupBy:\n      property: bought\n      direction: DESC\n")? == ["date 2025-01-15: Emma.md", "date 2024-03-01: Dune.md Ubik.md", "null: Solaris.md Untitled.md"]
+    assert grouped("    groupBy:\n      property: genres\n")? == ["null: Untitled.md", "['classic']: Emma.md", "['scifi']: Solaris.md", "['scifi', 'classic']: Dune.md Ubik.md"]
+}
+
+test "rows are grouped by a formula" {
+    let table = view_of("${NOTES}formulas:\n  cheap: 'if(price < 5, \"cheap\", \"dear\")'\nviews:\n  - type: table\n    groupBy:\n      property: formula.cheap\n")?
+    assert groups(table) == ["'cheap': Emma.md Solaris.md", "'dear': Dune.md Ubik.md Untitled.md"]
+    assert table.grouped_by == Option.Some(Property.Formula("cheap"))
+}
+
+test "the order of the groups names those to show" {
+    let by_status = "    groupBy:\n      property: note.status\n    groupOrder: "
+    assert grouped("$by_status[reading, Planned, done]\n")? == ["'reading': Emma.md Solaris.md", "'Planned': ", "'done': Dune.md Ubik.md"]
+    assert grouped("$by_status[done, null, done]\n")? == ["'done': Dune.md Ubik.md", "null: Untitled.md"]
+    assert grouped("$by_status[]\n")?.is_empty()
+    assert grouped("    groupBy:\n      property: price\n    groupOrder: [10, 4]\n")? == ["10: Dune.md", "4: Emma.md Solaris.md"]
+}
+
+priv fn asked(source: str, words: str, types: Map<str, focus.core.PropertyType>) -> Table fails { BaseError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        for (name, properties) in BOOKS { put("Books/$name", if properties.is_empty() { "12345" } else { "---\n$properties\n---\n" })? }
+        table_of(Base.parse(source)?, Request { words: words.clone(), types: types.clone(), now: NOON })?
+    }
+}
+
+test "the words of a reader are looked for in the names and in the cells that show, before the limit" {
+    let source = "${NOTES}views:\n  - type: table\n    order: [file.name, status]\n    limit: 1\n"
+    let done = asked(source, "DONE", Map.new())?
+    assert names(done) == "Dune.md"
+    assert done.matched == 2
+    assert names(asked(source, "done ub", Map.new())?) == "Ubik.md"
+    assert asked(source, "classic", Map.new())?.matched == 0
+}
+
+test "a column says what it holds, how wide it is and what each note has written" {
+    let source = "${NOTES}views:\n  - type: table\n    order: [file.name, note.price, read, genres, bought, formula.twice]\n    columnSize:\n      note.price: 90\n      read: -4\nformulas:\n  twice: price * 2\n"
+    let table = asked(source, "", Map.new())?
+    assert [column.kind for column in table.columns] == [.None, .Some(.Number), .Some(.Checkbox), .Some(.Multitext), .Some(.Date), .None]
+    assert [column.width for column in table.columns] == [.None, .Some(90.0), .None, .None, .None, .None]
+    assert table.columns[1].written == "note.price"
+    assert table.columns[2].written == "read"
+    assert table.rows[0].written[1] == .Some(.Number(10.0))
+    assert table.rows[0].written[5] is .None
+    assert table.rows[4].written[1] is .None
+    assert table.names[0] == "status"
+    assert table.names.contains("genres")
+    let types: Map<str, focus.core.PropertyType> = Map.new()
+    types.insert("bought", .Text)
+    assert asked(source, "", types)?.columns[4].kind == .Some(.Text)
+}
+
+test "a card has the picture that its note names: a file, an address or a color" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Unknown } {
+        let covers = [
+            ("a", "\"[[one.png]]\""), ("b", "assets/one.png"), ("c", "https://example.org/a.png"), ("d", "\"#f80\""), ("e", "\"#0A0b0C\""), ("f", "\"#ff88\"")
+            ("g", "\"[[gone.png]]\""), ("h", "\"[[a]]\""), ("i", "[\"[[one.png]]\", other.png]"), ("j", ""), ("k", "7")
+        ]
+        put("assets/one.png", "a picture")?
+        for (name, cover) in covers { put("$name.md", "---\ncover: $cover\n---\n")? }
+        let table = table_of(Base.parse("${NOTES}views:\n  - type: cards\n    image: note.cover\n    sort:\n      - property: file.name\n        direction: ASC\n")?, Request { now: NOON })?
+        assert [match row.cover {
+            .File { path, .. } => path.clone()
+            .Address(address) => address.clone()
+            .Color { r, g, b } => "$r $g $b"
+            .Nothing => "nothing"
+            .Missing => "missing"
+        } for row in table.rows] == ["assets/one.png", "assets/one.png", "https://example.org/a.png", "255 136 0", "10 11 12", "missing", "missing", "missing", "assets/one.png", "nothing", "nothing"]
+    }
+}

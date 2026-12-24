@@ -1,0 +1,93 @@
+namespace focus.bases
+
+priv fn run_operator(s: Scope, mut w: Work, operator: Operator, left: ExprId, right: ExprId) -> Value
+    needs { std.sys.Clock, Births } fails { EvalError }
+{
+    let a = value_of(s, mut w, left)?
+    match operator {
+        .Or => .Bool(a.is_truthy() || value_of(s, mut w, right)?.is_truthy())
+        .And => .Bool(a.is_truthy() && value_of(s, mut w, right)?.is_truthy())
+        _ => {
+            let b = value_of(s, mut w, right)?
+            if compared(operator, a, b) is .Some(holds) { .Bool(holds) } else { computed(s, operator, a, b)? }
+        }
+    }
+}
+
+priv fn compared(operator: Operator, a: Value, b: Value) -> Option<bool> needs { std.sys.Clock } {
+    match operator {
+        .Equal => .Some(a.equals(b))
+        .NotEqual => .Some(!a.equals(b))
+        .Less => .Some(a.compare(b) is .Some(.Less))
+        .More => .Some(a.compare(b) is .Some(.Greater))
+        .AtMost => .Some(a.compare(b) is .Some(.Less | .Equal))
+        .AtLeast => .Some(a.compare(b) is .Some(.Greater | .Equal))
+        _ => .None
+    }
+}
+
+priv fn computed(s: Scope, operator: Operator, a: Value, b: Value) -> Value needs { std.sys.Clock } fails { EvalError } {
+    if (a is .Null) || (b is .Null) { return .Null }
+    if a is .Number(x) && b is .Number(y) { return .Number(of_numbers(operator, x, y)) }
+    if of_time(operator, a, b)? is .Some(value) { return value }
+    if operator is .Plus {
+        if a is .List(x) && b is .List(y) {
+            let both = x.clone()
+            both.append_move(y.clone())
+            return .List(both)
+        }
+        if (a is .Text(_)) || (b is .Text(_)) { return .Text("${a.text(s.request.now)}${b.text(s.request.now)}") }
+    }
+    fail EvalError.Operator { operator: symbol(operator), left: a.kind(), right: b.kind() }
+}
+
+priv fn of_numbers(operator: Operator, a: f64, b: f64) -> f64 {
+    match operator {
+        .Plus => a + b
+        .Minus => a - b
+        .Times => a * b
+        .Over => a / b
+        _ => rest_of(a, b)
+    }
+}
+
+priv fn rest_of(a: f64, b: f64) -> f64 {
+    if !std.f64.is_finite(a) || std.f64.is_nan(b) || b == 0.0 { return std.f64.NAN }
+    let (left, step) = (std.f64.abs(a), std.f64.abs(b))
+    if left < step { return a }
+    let least = step
+    while step <= left / 2.0 { step *= 2.0 }
+    while step >= least {
+        if left >= step { left -= step }
+        step /= 2.0
+    }
+    if a < 0.0 { 0.0 - left } else { left }
+}
+
+priv fn of_time(operator: Operator, a: Value, b: Value) -> Option<Value> needs { std.sys.Clock } fails { EvalError } {
+    if as_moment(a) is .Some(moment) { return of_moment(operator, moment, b)? }
+    let .Duration(period) = a else { return .None }
+    match b {
+        .Date(moment) | .Distance(moment) if operator is .Plus => .Some(later(moment, period)?)
+        .Duration(other) if operator is .Plus => .Some(.Duration(period.plus(other)))
+        .Duration(other) if operator is .Minus => .Some(.Duration(period.plus(other.scaled(-1.0))))
+        .Number(n) if operator is .Times => .Some(.Duration(period.scaled(n)))
+        .Number(n) if operator is .Over => .Some(.Duration(period.scaled(1.0 / n)))
+        _ => .None
+    }
+}
+
+priv fn of_moment(operator: Operator, moment: Moment, b: Value) -> Option<Value> needs { std.sys.Clock } fails { EvalError } {
+    if !(operator is .Plus | .Minus) { return .None }
+    if operator is .Minus && as_moment(b) is .Some(earlier) { return .Some(.Duration(since(moment, earlier))) }
+    let period = match b {
+        .Duration(period) => period
+        .Text(text) => Period.parse(text) ?? fail EvalError.Unreadable { text: text.clone(), as_kind: .Duration }
+        _ => return .None
+    }
+    .Some(later(moment, if operator is .Minus { period.scaled(-1.0) } else { period })?)
+}
+
+priv fn later(moment: Moment, by: Period) -> Value needs { std.sys.Clock } fails { EvalError } {
+    .Date(moved(moment, by) ?? fail EvalError.DateRange)
+}

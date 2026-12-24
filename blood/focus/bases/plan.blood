@@ -1,0 +1,161 @@
+namespace focus.bases
+
+@derive(Eq, Show)
+pub enum Property {
+    Note(str)
+    File(FileField)
+    Formula(str)
+}
+
+pub fn Property.id(p: Property) -> str {
+    match p {
+        .Note(name) => "note.$name"
+        .File(field) => "file.${field.name()}"
+        .Formula(name) => "formula.$name"
+    }
+}
+
+pub fn Property.name(p: Property) -> str {
+    match p {
+        .Note(name) | .Formula(name) => name.clone()
+        .File(field) => field.name()
+    }
+}
+
+priv fn property_in(written: str) -> Property fails { BaseError } {
+    if written.starts_with("note.") { return .Note(written[5..].clone()) }
+    if written.starts_with("formula.") { return .Formula(written[8..].clone()) }
+    if !written.starts_with("file.") { return .Note(written.clone()) }
+    let field = field_named(written[5..])
+        ?? fail BaseError.Expression { source: written.clone(), problem: .Unsupported { feature: .Property, name: written.clone() } }
+    .File(field)
+}
+
+@derive(Eq, Show)
+pub struct Column {
+    pub property: Property
+    pub written: str
+    pub label: Option<str>
+    pub width: Option<f64> = .None
+    pub kind: Option<focus.core.PropertyType> = .None
+}
+
+pub fn Column.is_link(c: Column) -> bool { c.property is .File(.Name | .Basename) }
+
+@derive(Eq, Show)
+pub struct Summary {
+    pub property: Property
+    pub name: str
+    pub built_in: Option<BuiltIn>
+}
+
+priv enum Condition {
+    Holds { root: ExprId, source: str }
+    All(Vec<Condition>)
+    Any(Vec<Condition>)
+    NoneOf(Vec<Condition>)
+}
+
+priv struct Key {
+    priv property: Property
+    priv root: ExprId
+    priv direction: Direction
+}
+
+@derive(Copy)
+priv enum Reducer { BuiltIn(BuiltIn), Formula(ExprId) }
+
+priv struct Plan {
+    priv program: Program
+    priv conditions: Vec<Condition>
+    priv columns: Vec<Column>
+    priv cells: Vec<ExprId>
+    priv sorts: Vec<Key>
+    priv group: Option<Key>
+    priv summaries: Vec<Summary>
+    priv reducers: Vec<(ExprId, Reducer)>
+    priv image: Option<ExprId>
+}
+
+priv fn plan_of(base: Base, view_: View, host: Host) -> Plan needs { std.sys.Random } fails { BaseError } {
+    let compiler = compiler_of(base, host)?
+    let conditions: Vec<Condition> = []
+    if base.filter is .Some(filter) { conditions.push(condition_of(mut compiler, filter)?) }
+    if view_.filter is .Some(filter) { conditions.push(condition_of(mut compiler, filter)?) }
+    let columns: Vec<Column> = []
+    let cells: Vec<ExprId> = []
+    let order = view_.order.clone()
+    if order.is_empty() { order.push("file.name") }
+    for written in order {
+        let property = property_in(written)?
+        cells.push(property_expr(mut compiler, property)?)
+        columns.push(Column { label: base.label_of(property), width: width_of(view_.widths, property), written: written.clone(), property })
+    }
+    let sorts: Vec<Key> = []
+    for key in view_.sort { sorts.push(key_of(mut compiler, key)?) }
+    let group: Option<Key> = if view_.group_by is .Some(key) { .Some(key_of(mut compiler, key)?) } else { .None }
+    let summaries: Vec<Summary> = []
+    let reducers: Vec<(ExprId, Reducer)> = []
+    for wanted in view_.summaries {
+        let property = property_in(wanted.name)?
+        let values = property_expr(mut compiler, property)?
+        let reducer = reducer_of(mut compiler, property, wanted.source)?
+        let built_in: Option<BuiltIn> = if reducer is .BuiltIn(built_in) { .Some(built_in) } else { .None }
+        reducers.push((values, reducer))
+        summaries.push(Summary { property, name: wanted.source.clone(), built_in })
+    }
+    let image: Option<ExprId> = if view_.cards.image is .Some(name) { .Some(property_expr(mut compiler, property_in(name)?)?) } else { .None }
+    Plan { program: move compiler.program, conditions, columns, cells, sorts, group, summaries, reducers, image }
+}
+
+priv fn width_of(widths: Vec<ColumnWidth>, property: Property) -> Option<f64> {
+    for one in widths { if names_property(one.property, property) { return .Some(one.points) } }
+    .None
+}
+
+priv fn names_property(written: str, property: Property) -> bool { (try property_in(written)).ok() == Option.Some(property.clone()) }
+
+pub fn Base.label_of(b: Base, property: Property) -> Option<str> {
+    for entry in b.display_names {
+        if names_property(entry.name, property) { return .Some(entry.source.clone()) }
+    }
+    .None
+}
+
+priv fn property_expr(mut c: Compiler, property: Property) -> ExprId fails { BaseError } {
+    match property {
+        .Note(name) => add_expr(mut c, .Property(name.clone()))
+        .File(field) => add_expr(mut c, .FileField(field))
+        .Formula(name) => {
+            let id = formula_named(c, name) ?? fail BaseError.Expression { source: property.id(), problem: .NoFormula(name.clone()) }
+            link_formula(mut c, id)?
+            add_expr(mut c, .Formula(id))
+        }
+    }
+}
+
+priv fn key_of(mut c: Compiler, key: SortKey) -> Key fails { BaseError } {
+    let property = property_in(key.property)?
+    Key { root: property_expr(mut c, property)?, property, direction: key.direction }
+}
+
+priv fn condition_of(mut c: Compiler, filter: Filter) -> Condition fails { BaseError } {
+    match filter {
+        .Holds(source) => .Holds { root: compiled(mut c, source, .OfRow)?, source: source.clone() }
+        .All(filters) => .All(conditions_of(mut c, filters)?)
+        .Any(filters) => .Any(conditions_of(mut c, filters)?)
+        .NoneOf(filters) => .NoneOf(conditions_of(mut c, filters)?)
+    }
+}
+
+priv fn conditions_of(mut c: Compiler, filters: Vec<Filter>) -> Vec<Condition> fails { BaseError } {
+    let conditions: Vec<Condition> = []
+    for filter in filters { conditions.push(condition_of(mut c, filter)?) }
+    conditions
+}
+
+priv fn reducer_of(mut c: Compiler, property: Property, name: str) -> Reducer fails { BaseError } {
+    let own = c.base.summaries.find_index { it => it.name == name }
+    if own is .Some(at) { return .Formula(compiled(mut c, c.base.summaries[at].source.clone(), .OfColumn)?) }
+    .BuiltIn(built_in_named(name) ?? fail BaseError.NoSummary { property: property.id(), name: name.clone() })
+}

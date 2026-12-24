@@ -1,0 +1,119 @@
+namespace focus.bases
+
+priv const HOST: str = "Labs/Network/Host.md"
+
+priv const HOST_TEXT: str = r#"---
+status: draft
+score: 7.5
+price: 4
+age: 2
+aliases: [dc]
+blank: ""
+done: true
+isModified: true
+due: 2025-06-20
+tags: [attack/ad]
+a b: 1
+---
+[[Index]] [[Missing]] ![[diagram.png]] #draft
+"#
+
+priv const VAULT: [(str, str); 3] = [
+    ("Index.md", "---\nstatus: ready\nhours: 3\n---\n[[Labs/Network/Host]]\n")
+    ("Notes/Other.md", "[[Index]]\n")
+    ("diagram.png", "0123456789")
+]
+
+priv const EDITED: std.time.Timestamp = std.time.Timestamp { ns: 1_749_893_400_000_000_000 }
+
+priv layer Births.Edited: Births {
+    fn of(path: str) -> Option<std.time.Timestamp> {
+        let _ = path
+        .Some(EDITED)
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { BaseError } {
+    let whole = "/v/$path"
+    on_disk(path, try std.sys.Fs.make_dir_all(std.path.parent(whole) ?? "/v"))?
+    on_disk(path, try std.sys.Fs.write(whole, std.bytes.of_str(text)))?
+}
+
+priv fn put_vault() needs { std.sys.Fs } fails { BaseError } {
+    for (path, text) in VAULT { put(path, text)? }
+    put(HOST, "$HOST_TEXT${".".repeat(2048 - HOST_TEXT.len())}")?
+    on_disk(HOST, try std.sys.Fs.set_times("/v/$HOST", .Omit, .At(EDITED)))?
+}
+
+priv const NOON: Moment = Moment { wall: 1_749_988_800_000, ahead: 0, precision: .Time }
+
+priv fn table_of(base: Base, request: Request) -> Table
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Births } fails { BaseError }
+{
+    let opened = try focus.core.Vault.open("/v", focus.core.VaultOptions {})
+    let .Ok(vault) = opened else { fail BaseError.NotABase("/v") }
+    defer vault.release()
+    let _ = vault.scan()
+    let reader = vault.reader()
+    defer reader.release()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let table = reader.read { s => (try base.table(s, request, stop)) }?
+    table ?? fail BaseError.NoView
+}
+
+priv fn base_asking(sources: Vec<str>) -> Base {
+    Base {
+        formulas: [Definition { name: "f$i", source: sources[i].clone() } for i in 0..sources.len()]
+        views: [View { kind: "table", filter: .Some(.Holds("file.path == \"$HOST\"")), order: ["formula.f$i" for i in 0..sources.len()] }]
+    }
+}
+
+priv fn cells_of(sources: Vec<str>) -> Vec<Result<Value, EvalError>> fails { BaseError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, Births.Edited } {
+        put_vault()?
+        let table = table_of(base_asking(sources), Request { shown_in: .Some("Index.md"), now: NOON })?
+        table.rows[0].cells.clone()
+    }
+}
+
+priv fn spelled(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) | .Number(_) | .Tag(_) => v.text(NOON)
+        .Text(s) => "'$s'"
+        .List(items) => "[${std.text.join([spelled(item) for item in items], ", ")}]"
+        .Object(entries) => "{${std.text.join(["${entry.name}: ${spelled(entry.value)}" for entry in entries], ", ")}}"
+        .Link(link) => "${link.written()} to ${if link.file is .Some(file) { file.path.clone() } else { "nothing" }}"
+        .Distance(_) => "distance ${v.text(NOON)}"
+        _ => "${v.kind().name()} ${v.text(NOON)}"
+    }
+}
+
+priv fn spelled_cell(cell: Result<Value, EvalError>) -> str {
+    match cell {
+        .Ok(value) => spelled(value)
+        .Err(error) => "! ${error.message()}"
+    }
+}
+
+priv fn mistakes(cases: Vec<(str, str)>) -> str fails { BaseError } {
+    let cells = cells_of([source.clone() for (source, _) in cases])?
+    let lines = ""
+    for i in 0..cases.len() {
+        let (source, expected) = cases[i]
+        let found = spelled_cell(cells[i])
+        if found != expected { lines.push("$source gives $found, not $expected\n") }
+    }
+    lines
+}
+
+priv fn refusal(source: str) -> str {
+    let base = base_asking([source.clone()])
+    provide { std.sys.Random.Fixed } {
+        match (try plan_of(base, base.views[0], .Shown)) {
+            .Ok(_) => "nothing"
+            .Err(error) => error.message()
+        }
+    }
+}

@@ -1,0 +1,135 @@
+namespace focus.bases
+
+priv const MAX_TEXT: u64 = 1 << 20
+
+priv fn run_method(s: Scope, mut w: Work, of: ExprId, method: Method, arguments: Vec<ExprId>) -> Value
+    needs { std.sys.Clock, Births } fails { EvalError }
+{
+    let value = value_of(s, mut w, of)?
+    if method is .Filter | .Map | .Reduce { return run_for_each(s, mut w, value, method, arguments)? }
+    let values = values_of(s, mut w, arguments)?
+    match method {
+        .IsTruthy => return .Bool(value.is_truthy())
+        .IsEmpty => return .Bool(value.is_empty())
+        .IsType => {
+            let name = text_in(method.name(), 0, values)?
+            return .Bool(value.kind() == (kind_named(name) ?? fail EvalError.UnknownType(name.to_owned())))
+        }
+        _ => {}
+    }
+    if value is .Null { return if is_question(method) { .Bool(false) } else { .Null } }
+    if !is_question(method) && (values.any { it => it is .Null }) { return .Null }
+    if method is .ToString { return .Text(value.text(s.request.now)) }
+    let made: Option<Value> = match value {
+        .Text(text) | .Tag(text) => text_method(s, text, method, values)?
+        .Url(url) => text_method(s, url.address, method, values)?
+        .List(items) => list_method(s, mut w, items, method, values)?
+        .Number(n) => of_number(n, method, values)?
+        .Date(moment) | .Distance(moment) => of_date(moment, method, values)?
+        .Link(link) => link_method(s, link, method, values)
+        .File(file) => file_method(s, file, method, values)?
+        .Object(entries) => of_object(entries, method)
+        .Regex(pattern) if method is .Matches => .Some(.Bool(as_text(values[0]) is .Some(text) && regex.is_match(search_of(s, pattern).matcher, text)))
+        _ => .None
+    }
+    if made is .Some(result) { return result }
+    if is_question(method) { return .Bool(false) }
+    fail EvalError.NoMethod { on: value.kind(), method }
+}
+
+priv fn search_of(s: Scope, pattern: Pattern) -> view Search from { s } { s.program.patterns.at_view(pattern.id) }
+
+priv fn run_for_each(s: Scope, mut w: Work, value: Value, method: Method, arguments: Vec<ExprId>) -> Value
+    needs { std.sys.Clock, Births } fails { EvalError }
+{
+    if value is .Null { return .Null }
+    let .List(items) = value else { fail EvalError.NoMethod { on: value.kind(), method } }
+    let kept: Vec<Value> = []
+    let total: Option<Value> = if method is .Reduce { .Some(value_of(s, mut w, arguments[1])?) } else { .None }
+    for i in 0..items.len() {
+        w.frames.push(Frame { item: items[i].clone(), index: i, total: move total })
+        let result = value_of(s, mut w, arguments[0])?
+        total = .None
+        let _ = (try w.frames.pop()).ok()
+        match method {
+            .Map => kept.push(result)
+            .Filter => if result.is_truthy() { kept.push(items[i].clone()) }
+            _ => {
+                if deeper_than(result, MAX_VALUE_DEPTH) { fail EvalError.TooDeep }
+                total = .Some(result)
+            }
+        }
+    }
+    total ?? .List(kept)
+}
+
+priv fn of_number(n: f64, method: Method, values: Vec<Value>) -> Option<Value> fails { EvalError } {
+    match method {
+        .Abs => .Some(.Number(n.abs()))
+        .Ceil => .Some(.Number(std.f64.ceil(n)))
+        .Floor => .Some(.Number(std.f64.floor(n)))
+        .Round if values.is_empty() => .Some(.Number(rounded(n)))
+        .Round => {
+            let digits = whole_in(number_at(method.name(), 0, values)?, -100, 100) ?? fail wrong(method.name(), 0, "a whole number", values[0])
+            let scale = std.f64.pow(10.0, digits.to_f64())
+            .Some(.Number(rounded(n * scale) / scale))
+        }
+        .ToFixed => {
+            let expected = "a whole number from 0 to 100"
+            let places = whole_in(number_at(method.name(), 0, values)?, 0, 100) ?? fail wrong(method.name(), 0, expected, values[0])
+            .Some(.Text(fixed(n, places.to_u64())))
+        }
+        _ => .None
+    }
+}
+
+priv fn of_date(moment: Moment, method: Method, values: Vec<Value>) -> Option<Value> needs { std.sys.Clock } fails { EvalError } {
+    match method {
+        .Date => .Some(.Date(moment.day() ?? fail EvalError.DateRange))
+        .Format => .Some(.Text(moment.format(text_in(method.name(), 0, values)?)?))
+        .Time => .Some(.Text(time_text(moment)))
+        .Relative => .Some(.Distance(moment))
+        _ => .None
+    }
+}
+
+priv fn of_object(entries: Vec<Entry>, method: Method) -> Option<Value> {
+    match method {
+        .Keys => .Some(.List([Value.Text(entry.name.clone()) for entry in entries]))
+        .Values => .Some(.List([entry.value.clone() for entry in entries]))
+        _ => .None
+    }
+}
+
+priv fn link_method(s: Scope, link: Link, method: Method, values: Vec<Value>) -> Option<Value> {
+    match method {
+        .AsFile => .Some(if link.file is .Some(file) { .File(file.clone()) } else { .Null })
+        .LinksTo => .Some(.Bool(link.file is .Some(file) && leads_to(s, file, values[0])))
+        _ => .None
+    }
+}
+
+priv fn leads_to(s: Scope, file: File, value: Value) -> bool {
+    goal_of(s.snapshot, own_file(s), value) is .Some(goal) && has_link_to(s.snapshot, file, goal)
+}
+
+priv fn file_method(s: Scope, file: File, method: Method, values: Vec<Value>) -> Option<Value> needs { std.sys.Clock } fails { EvalError } {
+    match method {
+        .LinksTo | .HasLink => .Some(.Bool(leads_to(s, file, values[0])))
+        .AsLink => {
+            if !values.is_empty() && !(values[0] is .Text(_) | .Icon(_)) { fail wrong(method.name(), 0, "string", values[0]) }
+            let shows: Option<Label> = if values.is_empty() { .None } else { label_of(values[0], s.request.now) }
+            .Some(.Link(Link { shows, ..link_to(file) }))
+        }
+        .HasProperty => {
+            let .Some(name) = as_text(values[0]) else { return .None }
+            .Some(.Bool(property_of(s.snapshot, subject_of(s.snapshot, file), name) is .Some(_)))
+        }
+        .HasTag => {
+            let tags = subject_of(s.snapshot, file).meta.tags
+            .Some(.Bool(values.any { it => as_text(it) is .Some(wanted) && (tags.any { tag => is_tag_within(tag, wanted) }) }))
+        }
+        .InFolder => .Some(.Bool(as_text(values[0]) is .Some(folder) && is_in_folder(file, folder)))
+        _ => .None
+    }
+}

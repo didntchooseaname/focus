@@ -1,0 +1,266 @@
+namespace focus.bases
+
+@derive(Eq, Show)
+pub enum Change {
+    Sort(Vec<SortKey>)
+    Columns(Vec<str>)
+    Group(Option<SortKey>)
+    Width { property: str, points: Option<u64> }
+    Summary { property: str, name: Option<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Unwritable {}
+
+pub fn Base.change(mut b: Base, at: u64, change: Change) {
+    if at >= b.views.len() { return }
+    match change {
+        .Sort(keys) => b.views[at].sort = keys.clone()
+        .Columns(names) => b.views[at].order = names.clone()
+        .Group(key) => {
+            b.views[at].group_by = key.clone()
+            b.views[at].group_order = .None
+        }
+        .Width { property, points } => {
+            let known = b.views[at].widths.find_index { it => same_property(it.property, property) }
+            match (known, points) {
+                (.Some(i), .Some(n)) => b.views[at].widths[i].points = n.to_f64()
+                (.None, .Some(n)) => b.views[at].widths.push(ColumnWidth { property: property.clone(), points: n.to_f64() })
+                (.Some(i), .None) => { let _ = (try b.views[at].widths.remove(i)).ok() }
+                (.None, .None) => ()
+            }
+        }
+        .Summary { property, name } => {
+            let known = b.views[at].summaries.find_index { it => same_property(it.name, property) }
+            match (known, name) {
+                (.Some(i), .Some(summary)) => b.views[at].summaries[i].source = summary.clone()
+                (.None, .Some(summary)) => b.views[at].summaries.push(Definition { name: property.clone(), source: summary.clone() })
+                (.Some(i), .None) => { let _ = (try b.views[at].summaries.remove(i)).ok() }
+                (.None, .None) => ()
+            }
+        }
+    }
+}
+
+pub fn View.width_of(v: View, property: Property) -> Option<f64> { width_of(v.widths, property) }
+
+pub fn View.order_of(v: View, property: Property) -> Option<Direction> {
+    for key in v.sort { if names_property(key.property, property) { return .Some(key.direction) } }
+    .None
+}
+
+pub fn View.summary_of(v: View, property: Property) -> Option<str> {
+    for one in v.summaries { if names_property(one.name, property) { return .Some(one.source.clone()) } }
+    .None
+}
+
+pub fn View.is_grouped_by(v: View, property: Property) -> bool { v.group_by is .Some(key) && names_property(key.property, property) }
+
+priv fn same_property(a: str, b: str) -> bool { a == b || (try property_in(a)).ok() is .Some(property) && names_property(b, property) }
+
+pub fn with_change(text: str, at: u64, change: Change) -> str fails { Unwritable } {
+    let wanted = read_again(text)?
+    if at >= wanted.views.len() { fail Unwritable {} }
+    let paper = Paper.of(text)
+    paper.write(paper.view_lines(at)?, change)?
+    let changed = paper.text()
+    wanted.change(at, change)
+    if read_again(changed)? != wanted { fail Unwritable {} }
+    changed
+}
+
+priv fn read_again(text: str) -> Base fails { Unwritable } {
+    match (try Base.parse(text)) {
+        .Ok(base) => base
+        .Err(_) => fail Unwritable {}
+    }
+}
+
+priv struct Paper {
+    priv lines: Vec<str>
+    priv end: str
+}
+
+@derive(Copy)
+priv struct Stretch { priv from: u64, priv to: u64, priv indent: u64 }
+
+priv fn Paper.of(text: str) -> Paper {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(text.find_byte_in(at, text.len(), '\n') + 1, text.len())
+        lines.push(text[at..end].clone())
+        at = end
+    }
+    let end = if !lines.is_empty() && lines[0].ends_with("\r\n") { "\r\n" } else { "\n" }
+    if !lines.is_empty() && !lines[lines.len() - 1].ends_with("\n") { lines[lines.len() - 1].push(end) }
+    Paper { lines, end: end.clone() }
+}
+
+priv fn Paper.text(p: Paper) -> str { std.text.join(p.lines, "") }
+
+priv fn indent_of(line: str) -> u64 { line.skip_bytes(0) { b => b == ' ' } }
+
+priv fn is_blank(line: str) -> bool {
+    let said = line.trim_view()
+    said.is_empty() || said.starts_with("#")
+}
+
+priv fn is_item(line: str) -> bool {
+    let said = line.trim_view()
+    said == "-" || said.starts_with("- ")
+}
+
+priv fn Paper.first_said(p: Paper, from: u64, to: u64) -> u64 {
+    for at in from..to { if !is_blank(p.lines[at]) { return at } }
+    to
+}
+
+priv fn Paper.key_lines(p: Paper, part: Stretch, wanted: str -> bool) -> Option<Stretch> {
+    let found: Option<u64> = .None
+    let last: u64 = 0
+    for at in part.from..part.to {
+        let line = p.lines[at]
+        if is_blank(line) { continue }
+        if indent_of(line) <= part.indent && !is_item(line) {
+            if found is .Some(from) { return .Some(Stretch { from, to: last + 1, indent: part.indent }) }
+            if indent_of(line) == part.indent && wanted(key_of_line(line)) { found = .Some(at) }
+        }
+        last = at
+    }
+    .Some(Stretch { from: found?, to: last + 1, indent: part.indent })
+}
+
+priv fn key_of_line(line: str) -> str {
+    let said = line.trim_view()
+    if !said.is_empty() && (said.byte(0) == '"' || said.byte(0) == '\'') { return said[1..said.find_byte_in(1, said.len(), said.byte(0))].clone() }
+    let colon: u64 = said.find_byte_in(0, said.len(), ':')
+    while colon + 1 < said.len() && said.byte(colon + 1) != ' ' { colon = said.find_byte_in(colon + 1, said.len(), ':') }
+    said[..colon].trim()
+}
+
+priv fn Paper.view_lines(p: Paper, at: u64) -> Stretch fails { Unwritable } {
+    let whole = Stretch { from: 0, to: p.lines.len(), indent: 0 }
+    let views = p.key_lines(whole) { key => key == "views" } ?? fail Unwritable {}
+    let first = p.first_said(views.from + 1, views.to)
+    if first == views.to || !is_item(p.lines[first]) { fail Unwritable {} }
+    let depth = indent_of(p.lines[first])
+    let starts = [i for i in first..views.to if !is_blank(p.lines[i]) && is_item(p.lines[i]) && indent_of(p.lines[i]) == depth]
+    if at >= starts.len() { fail Unwritable {} }
+    let to = if at + 1 < starts.len() { starts[at + 1] } else { views.to }
+    let line = p.lines[starts[at]]
+    if line.trim_view() == "-" {
+        let next = p.first_said(starts[at] + 1, to)
+        if next == to { fail Unwritable {} }
+        return Stretch { from: next, to, indent: indent_of(p.lines[next]) }
+    }
+    let indent = depth + 1 + line[depth + 1..].skip_bytes(0) { b => b == ' ' }
+    Stretch { from: starts[at], to, indent }
+}
+
+priv fn Paper.write(mut p: Paper, view_: Stretch, change: Change) fails { Unwritable } {
+    let deep = " ".repeat(view_.indent)
+    let dash = view_.from
+    let lead = p.lines[dash][..view_.indent].clone()
+    p.lines[dash] = "$deep${p.lines[dash][view_.indent..]}"
+    let part = view_
+    match change {
+        .Sort(keys) => {
+            let lines: Vec<str> = []
+            for key in keys {
+                lines.push("$deep  - property: ${scalar_of(key.property)}")
+                lines.push("$deep    direction: ${direction_name(key.direction)}")
+            }
+            p.set_key(mut part, "sort", lines)
+        }
+        .Columns(names) => p.set_key(mut part, "order", ["$deep  - ${scalar_of(name)}" for name in names])
+        .Group(key) => {
+            p.set_key(mut part, "groupOrder", [])
+            let lines: Vec<str> = if key is .Some(by) { ["$deep  property: ${scalar_of(by.property)}", "$deep  direction: ${direction_name(by.direction)}"] } else { [] }
+            p.set_key(mut part, "groupBy", lines)
+        }
+        .Width { property, points } => p.set_entry(mut part, "columnSize", property, if points is .Some(n) { .Some("$n") } else { .None })
+        .Summary { property, name } => p.set_entry(mut part, "summaries", property, if name is .Some(summary) { .Some(scalar_of(summary)) } else { .None })
+    }
+    if part.to == part.from { fail Unwritable {} }
+    let first = p.first_said(part.from, part.to)
+    if first == part.to || indent_of(p.lines[first]) < view_.indent { fail Unwritable {} }
+    p.lines[first] = "$lead${p.lines[first][view_.indent..]}"
+}
+
+priv fn direction_name(direction: Direction) -> str { if direction == .Ascending { "ASC" } else { "DESC" } }
+
+priv fn Paper.set_key(mut p: Paper, mut part: Stretch, name: str, under: Vec<str>) {
+    let found = p.key_lines(part) { key => key == name }
+    if found is .None && under.is_empty() { return }
+    let lines: Vec<str> = []
+    if !under.is_empty() {
+        lines.push("${" ".repeat(part.indent)}$name:")
+        lines.append_move(under.clone())
+    }
+    let place = found ?? p.after(part)
+    p.put_lines(mut part, place, lines)
+}
+
+priv fn Paper.set_entry(mut p: Paper, mut part: Stretch, name: str, property: str, value: Option<str>) {
+    let deep = " ".repeat(part.indent + 2)
+    let .Some(map) = p.key_lines(part) { key => key == name } else {
+        if value is .Some(written) { p.set_key(mut part, name, ["$deep${scalar_of(property)}: $written"]) }
+        return
+    }
+    let first = p.first_said(map.from + 1, map.to)
+    let inner = Stretch { from: first, to: map.to, indent: if first < map.to { indent_of(p.lines[first]) } else { part.indent + 2 } }
+    let entry = p.key_lines(inner) { key => same_property(key, property) }
+    match (entry, value) {
+        (.Some(at), .Some(written)) => {
+            let line = p.lines[at.from]
+            p.put_lines(mut part, at, ["${line[..value_start(line)]}$written"])
+        }
+        (.Some(at), .None) => {
+            let is_alone = p.first_said(first, at.from) == at.from && p.first_said(at.to, map.to) == map.to
+            p.put_lines(mut part, if is_alone { map } else { at }, [])
+        }
+        (.None, .Some(written)) => p.put_lines(mut part, Stretch { from: map.to, to: map.to, indent: 0 }, ["${" ".repeat(inner.indent)}${scalar_of(property)}: $written"])
+        (.None, .None) => ()
+    }
+}
+
+priv fn value_start(line: str) -> u64 {
+    let indent = indent_of(line)
+    let quote = line.byte(indent)
+    let from = if quote == '"' || quote == '\'' { line.find_byte_in(indent + 1, line.len(), quote) } else { indent }
+    let colon = line.find_byte_in(from, line.len(), ':')
+    std.num.min(colon + 2, line.len())
+}
+
+priv fn Paper.after(p: Paper, part: Stretch) -> Stretch {
+    let to = part.to
+    while to > part.from && is_blank(p.lines[to - 1]) { to -= 1 }
+    Stretch { from: to, to, indent: part.indent }
+}
+
+priv fn Paper.put_lines(mut p: Paper, mut part: Stretch, at: Stretch, lines: Vec<str>) {
+    let all = p.lines[..at.from].to_vec()
+    for line in lines { all.push("$line${p.end}") }
+    all.append_move(p.lines[at.to..].to_vec())
+    part.to = part.to + lines.len() - (at.to - at.from)
+    p.lines = all
+}
+
+priv fn scalar_of(text: str) -> str {
+    if text.skip_bytes(0, { b => b >= ' ' && b != 0x7f }) < text.len() { return in_double_quotes(text) }
+    let is_plain = !text.is_empty() && (std.text.is_ascii_alpha(text.byte(0)) || text.byte(0) == '_')
+        && text.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' || b == '/' || b == ' ' } == text.len() && !text.ends_with(" ")
+    let is_word = ["true", "false", "null", "yes", "no", "on", "off", "y", "n"].any { word => std.text.eq_fold(word, text) }
+    if is_plain && !is_word { text.clone() } else { "'${text.replace("'", "''")}'" }
+}
+
+priv fn in_double_quotes(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        if c < 0x20 || c == 0x7f { out.push("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}") } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}

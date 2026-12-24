@@ -1,0 +1,106 @@
+namespace focus.bases
+
+priv const BOOK: str = r#"# The work of the team.
+filters: 'file.ext == "md"'
+views:
+  - type: table
+    name: All   # everything
+    order:
+      - file.name
+      # what is left to do
+      - status
+    sort:
+      - property: note.status
+        direction: DESC
+    columnSize:
+      file.name: 200   # wide
+      note.status: 90
+
+  # The second one.
+  - type: cards
+    name: Shelf
+    image: note.cover
+    unknown: [1, 2]
+"#
+
+priv fn told(before: str, after: str) -> str {
+    let (a, b) = (before.split("\n"), after.split("\n"))
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let end: u64 = 0
+    while end < a.len() - from && end < b.len() - from && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    let lines = ["-$line" for line in a[from..a.len() - end]]
+    for line in b[from..b.len() - end] { lines.push("+$line") }
+    std.text.join(lines, "\n")
+}
+
+priv fn changed(at: u64, change: Change) -> str fails { Unwritable } { told(BOOK, with_change(BOOK, at, change)?) }
+
+test "only the lines of what changed are written" {
+    assert changed(0, .Sort([SortKey { property: "note.status", direction: .Ascending }]))? == "-        direction: DESC\n+        direction: ASC"
+    assert changed(0, .Sort([]))? == "-    sort:\n-      - property: note.status\n-        direction: DESC"
+    assert changed(0, .Columns(["status", "file.name"]))? == "-      - file.name\n-      # what is left to do\n-      - status\n+      - status\n+      - file.name"
+    assert changed(0, .Group(.Some(SortKey { property: "status", direction: .Descending })))? == "+    groupBy:\n+      property: status\n+      direction: DESC"
+    assert changed(1, .Columns(["file.name", "Due date"]))? == "+    order:\n+      - file.name\n+      - Due date"
+}
+
+test "a width and a summary are one entry among the others" {
+    assert changed(0, .Width { property: "status", points: .Some(120) })? == "-      note.status: 90\n+      note.status: 120"
+    assert changed(0, .Width { property: "note.due", points: .Some(80) })? == "+      note.due: 80"
+    assert changed(0, .Width { property: "note.status", points: .None })? == "-      note.status: 90"
+    assert changed(1, .Width { property: "file.name", points: .Some(300) })? == "+    columnSize:\n+      file.name: 300"
+    assert changed(1, .Summary { property: "note.hours", name: .Some("Sum") })? == "+    summaries:\n+      note.hours: Sum"
+    let one = with_change(BOOK, 1, .Width { property: "file.name", points: .Some(300) })?
+    assert told(one, with_change(one, 1, .Width { property: "file.name", points: .None })?) == "-    columnSize:\n-      file.name: 300"
+}
+
+test "a key on the line of the dash can change and go" {
+    let text = "views:\n- sort:\n  - property: a\n  type: table\n"
+    assert with_change(text, 0, .Sort([]))? == "views:\n- type: table\n"
+    assert with_change(text, 0, .Sort([SortKey { property: "b", direction: .Ascending }]))? == "views:\n- sort:\n    - property: b\n      direction: ASC\n  type: table\n"
+    assert with_change("views:\n  -\n    type: table\n", 0, .Columns(["a"]))? == "views:\n  -\n    type: table\n    order:\n      - a\n"
+}
+
+test "a file keeps what ends its lines, and a last line without an end gets one" {
+    assert with_change("views:\r\n  - type: table\r\n", 0, .Columns(["a"]))? == "views:\r\n  - type: table\r\n    order:\r\n      - a\r\n"
+    assert with_change("views:\n  - type: table", 0, .Columns(["a"]))? == "views:\n  - type: table\n    order:\n      - a\n"
+}
+
+test "a name that YAML would take for something else is in quotes" {
+    let names: Vec<str> = ["yes", "3", "it's", "a: b", "note.été", "- x", "#tag", "[a]", "two\nlines", "a\tb\"c\\d", "\x01"]
+    let text = with_change("views:\n  - type: table\n", 0, .Columns(names.clone()))?
+    assert Base.parse(text)?.views[0].order == names
+}
+
+test "a text that is written in another way is left alone" {
+    for text in ["views: [{type: table}]\n", "views:\n  - {type: table, name: a}\n", "a: &x {type: table}\nviews:\n  - *x\n", "views:\n  - type: table\n    columnSize: {a: 1}\n", ""] {
+        assert (try with_change(text, 0, .Width { property: "a", points: .Some(9) })) is .Err(_)
+    }
+}
+
+test "whatever the changes are, the file says what the window shows" {
+    let changes: Vec<Change> = [
+        .Sort([SortKey { property: "note.due", direction: .Ascending }, SortKey { property: "file.name", direction: .Descending }])
+        .Columns(["formula.left", "note.a b"])
+        .Group(.Some(SortKey { property: "status", direction: .Ascending }))
+        .Width { property: "file.name", points: .Some(64) }
+        .Width { property: "file.name", points: .None }
+        .Summary { property: "status", name: .Some("Filled") }
+        .Group(.None)
+        .Summary { property: "status", name: .None }
+        .Sort([])
+        .Columns([])
+    ]
+    let text = BOOK
+    let base = Base.parse(text)?
+    for turn in 0..40u64 {
+        let at = turn % 2
+        let change = changes[(turn * 7 + turn / 10) % changes.len()]
+        text = with_change(text, at, change)?
+        base.change(at, change)
+        assert Base.parse(text)? == base
+    }
+    assert text.contains("# The second one.")
+    assert text.contains("unknown: [1, 2]")
+    assert text.starts_with("# The work of the team.\n")
+}

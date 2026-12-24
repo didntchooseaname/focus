@@ -1,0 +1,293 @@
+namespace focus.bases
+
+priv const MAX_NESTING: u64 = 100
+priv const MAX_CHAIN: u64 = 64
+
+@derive(Copy, Eq, Show)
+priv enum Names { OfRow, OfColumn }
+
+@derive(Copy, Eq, Show)
+priv enum Host { Shown, Nowhere }
+
+@derive(Copy, Eq, Show)
+priv enum Lambda { Item, ItemAndTotal }
+
+priv struct Reading {
+    priv names: Names = .OfRow
+    priv tokens: Vec<Placed> = []
+    priv next: u64 = 0
+    priv end: u64 = 0
+    priv depth: u64 = 0
+    priv lambdas: Vec<Lambda> = []
+    priv needs: Vec<FormulaId> = []
+}
+
+priv struct Compiler {
+    priv base: view Base
+    priv host: Host
+    priv formula_names: std.SecureMap<str, FormulaId>
+    priv program: Program = Program {}
+    priv reading: Reading = Reading {}
+    priv chain: Vec<FormulaId> = []
+}
+
+priv fn compiler_of(base: view Base, host: Host) -> Compiler needs { std.sys.Random } fails { BaseError } {
+    let program = Program {}
+    let formula_names: std.SecureMap<str, FormulaId> = on_disk("the random numbers of the system", try std.SecureMap.new())?
+    for formula in base.formulas { formula_names.insert(formula.name.clone(), program.formulas.alloc(.Unread)) }
+    Compiler { base, host, formula_names: move formula_names, program: move program }
+}
+
+priv fn compiled(mut c: Compiler, source: str, names: Names) -> ExprId fails { BaseError } {
+    let root = c.parsed(source, names)?
+    for needed in std.mem.take(mut c.reading.needs) { link_formula(mut c, needed)? }
+    root
+}
+
+priv fn Compiler.parsed(mut c: Compiler, source: str, names: Names) -> ExprId fails { BaseError } {
+    match (try c.whole(source, names)) {
+        .Ok(root) => root
+        .Err(problem) => fail BaseError.Expression { source: source.clone(), problem }
+    }
+}
+
+priv fn Compiler.whole(mut c: Compiler, source: str, names: Names) -> ExprId fails { Problem } {
+    c.reading = Reading { names, tokens: tokens_of(source)?, end: source.len() }
+    if c.reading.tokens.is_empty() { fail malformed(0, "nothing to read") }
+    let root = c.binary(0)?
+    if peek(c) is .Some(_) { fail c.unexpected("more after the end of the formula") }
+    root
+}
+
+priv fn link_formula(mut c: Compiler, id: FormulaId) fails { BaseError } {
+    match c.program.formulas.at_view(id) {
+        .Ready { .. } => return
+        .Reading => fail BaseError.Cycle(c.cycle_from(id))
+        .Unread => {}
+    }
+    if c.chain.len() == MAX_CHAIN { fail BaseError.LongChain }
+    c.program.formulas.set_at(id, .Reading)
+    c.chain.push(id)
+    let source = c.definition(id).source.clone()
+    let root = compiled(mut c, source, .OfRow)?
+    let _ = (try c.chain.pop()).ok()
+    let depth = depth_of(c.program, root)
+    c.program.formulas.set_at(id, .Ready { root, depth })
+}
+
+priv fn Compiler.definition(c: Compiler, id: FormulaId) -> view Definition from { c } { c.base.formulas[std.arena.Ordinal.index(id)] }
+
+priv fn Compiler.cycle_from(c: Compiler, id: FormulaId) -> Vec<str> {
+    let first = c.chain.find_index { it => it == id } ?? 0
+    let names = [c.definition(it).name.clone() for it in c.chain[first..]]
+    names.push(c.definition(id).name.clone())
+    names
+}
+
+priv fn add_expr(mut c: Compiler, move expr: Expr) -> ExprId { c.program.exprs.alloc(expr) }
+
+priv fn peek(c: Compiler) -> Option<view Token> from { c } { token_after(c, 0) }
+
+priv fn token_after(c: Compiler, count: u64) -> Option<view Token> from { c } {
+    let at = c.reading.next + count
+    if at < c.reading.tokens.len() { .Some(c.reading.tokens[at].token) } else { .None }
+}
+
+priv fn Compiler.take(mut c: Compiler) -> Option<Token> {
+    let token = peek(c)?.to_owned()
+    c.reading.next += 1
+    .Some(token)
+}
+
+priv fn took(mut c: Compiler, token: Token) -> bool {
+    let found = peek(c) is .Some(next) && next == token
+    if found { c.reading.next += 1 }
+    found
+}
+
+priv fn Compiler.unexpected(c: Compiler, what: str) -> Problem {
+    let at = c.reading.next
+    malformed(if at < c.reading.tokens.len() { c.reading.tokens[at].at } else { c.reading.end }, what)
+}
+
+priv fn Compiler.expect(mut c: Compiler, token: Token, what: str) fails { Problem } { if !took(mut c, token) { fail c.unexpected(what) } }
+
+priv fn Compiler.deeper(mut c: Compiler) fails { Problem } {
+    c.reading.depth += 1
+    if c.reading.depth > MAX_NESTING { fail c.unexpected("a formula that is nested too deeply") }
+}
+
+priv fn Compiler.inner(mut c: Compiler) -> ExprId fails { Problem } {
+    let depth = c.reading.depth
+    c.deeper()?
+    let id = c.binary(0)?
+    c.reading.depth = depth
+    id
+}
+
+priv fn Compiler.binary(mut c: Compiler, least: u64) -> ExprId fails { Problem } {
+    let depth = c.reading.depth
+    let left = c.unary()?
+    while c.operator_from(least)? is .Some(operator) {
+        c.reading.next += 1
+        c.deeper()?
+        let right = c.binary(binding(operator) + 1)?
+        left = add_expr(mut c, .Binary { operator, left, right })
+    }
+    c.reading.depth = depth
+    left
+}
+
+priv fn Compiler.operator_from(c: Compiler, least: u64) -> Option<Operator> fails { Problem } {
+    match peek(c) {
+        .Some(.Operator(operator)) if binding(operator) >= least => .Some(operator)
+        .Some(.Assign) => fail c.unexpected("a single =, and == compares")
+        _ => .None
+    }
+}
+
+priv fn Compiler.unary(mut c: Compiler) -> ExprId fails { Problem } {
+    let negated = took(mut c, .Operator(.Minus))
+    if !negated && !took(mut c, .Not) { return c.postfix()? }
+    let depth = c.reading.depth
+    c.deeper()?
+    let of = c.unary()?
+    c.reading.depth = depth
+    if !negated { return add_expr(mut c, .Not(of)) }
+    if c.program.exprs.at_view(of) is .Literal(.Number(n)) { return add_expr(mut c, .Literal(.Number(-n))) }
+    add_expr(mut c, .Negate(of))
+}
+
+priv fn Compiler.postfix(mut c: Compiler) -> ExprId fails { Problem } {
+    let depth = c.reading.depth
+    let value = c.primary()?
+    while true {
+        if took(mut c, .Dot) {
+            c.deeper()?
+            let name = name_after_dot(mut c)?
+            value = if took(mut c, .Open) { c.method(value, name)? } else { add_expr(mut c, .Member { of: value, name: move name }) }
+        } else if took(mut c, .OpenBracket) {
+            c.deeper()?
+            let key = bracketed(mut c)?
+            value = add_expr(mut c, .At { of: value, key })
+        } else {
+            break
+        }
+    }
+    c.reading.depth = depth
+    value
+}
+
+priv fn name_after_dot(mut c: Compiler) -> str fails { Problem } {
+    if !(peek(c) is .Some(.Name(_))) { fail c.unexpected("no name after a dot") }
+    if c.take() is .Some(.Name(name)) { name } else { "" }
+}
+
+priv fn bracketed(mut c: Compiler) -> ExprId fails { Problem } {
+    let id = c.inner()?
+    c.expect(.CloseBracket, "a ] that is missing")?
+    id
+}
+
+priv fn Compiler.method(mut c: Compiler, of: ExprId, name: str) -> ExprId fails { Problem } {
+    let method = method_named(name) ?? fail if c.program.exprs.at_view(of) is .File {
+        Problem.Unsupported { feature: .Function, name: "file.$name" }
+    } else {
+        Problem.Unsupported { feature: .Method, name: name.clone() }
+    }
+    let lambda: Option<Lambda> = match method {
+        .Filter | .Map => .Some(.Item)
+        .Reduce => .Some(.ItemAndTotal)
+        _ => .None
+    }
+    let arguments = read_arguments(mut c, lambda, arity_of(method), name)?
+    add_expr(mut c, .Method { of, method, arguments })
+}
+
+priv fn read_arguments(mut c: Compiler, lambda: Option<Lambda>, arity: Arity, name: str) -> Vec<ExprId> fails { Problem } {
+    let arguments: Vec<ExprId> = []
+    if !took(mut c, .Close) {
+        if lambda is .Some(names) { c.reading.lambdas.push(names) }
+        arguments.push(c.inner()?)
+        if lambda is .Some(_) { let _ = (try c.reading.lambdas.pop()).ok() }
+        while took(mut c, .Comma) { arguments.push(c.inner()?) }
+        c.expect(.Close, "a , or a ) that is missing")?
+    }
+    if !takes(arity, arguments.len()) { fail c.unexpected("$name takes ${arity_words(arity)}, not ${arguments.len()}") }
+    arguments
+}
+
+priv fn Compiler.primary(mut c: Compiler) -> ExprId fails { Problem } {
+    let at = c.reading.next
+    match c.take() {
+        .Some(.Text(text)) => add_expr(mut c, .Literal(.Text(text)))
+        .Some(.Number(n)) => add_expr(mut c, .Literal(.Number(n)))
+        .Some(.Pattern { source, flags }) => c.pattern(at, source, flags)?
+        .Some(.Name(name)) => read_name(mut c, name)?
+        .Some(.Open) => {
+            let id = c.inner()?
+            c.expect(.Close, "a ) that is missing")?
+            id
+        }
+        .Some(.OpenBracket) => c.list()?
+        .Some(.OpenBrace) => c.object()?
+        .Some(_) => {
+            c.reading.next = at
+            fail c.unexpected("a value that is missing")
+        }
+        .None => fail c.unexpected("a value that is missing at the end")
+    }
+}
+
+priv fn Compiler.list(mut c: Compiler) -> ExprId fails { Problem } {
+    let items: Vec<ExprId> = []
+    if !took(mut c, .CloseBracket) {
+        items.push(c.inner()?)
+        while took(mut c, .Comma) { items.push(c.inner()?) }
+        c.expect(.CloseBracket, "a , or a ] that is missing")?
+    }
+    add_expr(mut c, .List(items))
+}
+
+priv fn Compiler.object(mut c: Compiler) -> ExprId fails { Problem } {
+    let members: Vec<Member> = []
+    if !took(mut c, .CloseBrace) {
+        members.push(c.member()?)
+        while took(mut c, .Comma) { members.push(c.member()?) }
+        c.expect(.CloseBrace, "a , or a } that is missing")?
+    }
+    add_expr(mut c, .Object(members))
+}
+
+priv fn Compiler.member(mut c: Compiler) -> Member fails { Problem } {
+    let at = c.reading.next
+    let name = match c.take() {
+        .Some(.Text(name)) | .Some(.Name(name)) => name
+        _ => {
+            c.reading.next = at
+            fail c.unexpected("a name that is missing")
+        }
+    }
+    c.expect(.Colon, "a : that is missing after a name")?
+    Member { name, value: c.inner()? }
+}
+
+priv fn Compiler.pattern(mut c: Compiler, at: u64, source: str, flags: str) -> ExprId fails { Problem } {
+    let start = c.reading.tokens[at].at
+    let inline = ""
+    let replaces: Extent = .First
+    for i in 0..flags.len() {
+        match flags.byte(i) {
+            'i' | 'm' | 's' => inline.push(flags[i..i + 1])
+            'g' => replaces = .Every
+            'u' => {}
+            _ => fail malformed(start, "a flag of a regular expression that is none of g, i, m, s and u")
+        }
+    }
+    let whole = if inline.is_empty() { source.clone() } else { "(?$inline)$source" }
+    let matcher = regex.Matcher.compile(whole, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail malformed(start, "a regular expression that cannot be read: $why")
+    }
+    let id = c.program.patterns.alloc(Search { matcher: move matcher, replaces })
+    add_expr(mut c, .Literal(.Regex(Pattern { written: "/$source/$flags", id })))
+}

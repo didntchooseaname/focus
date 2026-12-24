@@ -1,0 +1,124 @@
+namespace focus.bases
+
+priv fn run_function(s: Scope, mut w: Work, id: ExprId, function: Function, arguments: Vec<ExprId>) -> Value
+    needs { std.sys.Clock, Births } fails { EvalError }
+{
+    if function is .If {
+        let chosen: u64 = if value_of(s, mut w, arguments[0])?.is_truthy() { 1 } else { 2 }
+        return if chosen < arguments.len() { value_of(s, mut w, arguments[chosen])? } else { .Null }
+    }
+    let values = values_of(s, mut w, arguments)?
+    match function {
+        .Now => return .Date(s.request.now)
+        .Today => return .Date(s.request.now.day() ?? fail EvalError.DateRange)
+        .Random => return .Number(random_number(s, w, id))
+        .Max | .Min => return extreme(function, values)?
+        .List => return if values[0] is .List(_) { values[0].clone() } else { .List(values) }
+        _ => {}
+    }
+    if values[0] is .Null { return .Null }
+    match function {
+        .Date => read_as(function, values[0], .Date)?
+        .Duration => read_as(function, values[0], .Duration)?
+        .Number => read_as(function, values[0], .Number)?
+        .Link => run_link(s, values)?
+        .File => run_file(s, values[0])?
+        .Image => image(values[0])?
+        .Html => .Html(text_in(name_of(function), 0, values)?.to_owned())
+        .Icon => .Icon(text_in(name_of(function), 0, values)?.to_owned())
+        _ => .Text(html.escape_text(text_in(name_of(function), 0, values)?.to_owned()))
+    }
+}
+
+priv fn random_number(s: Scope, w: Work, id: ExprId) -> f64 {
+    let place = "${s.request.now.instant()} ${std.arena.Ordinal.index(id)}"
+    if s.row is .Some(subject) { place.push(" ${subject.file.path}") }
+    for frame in w.frames { place.push(" ${frame.index}") }
+    let numbers = std.rand.seeded(std.hash.fnv1a(place))
+    numbers.unit()
+}
+
+priv fn extreme(function: Function, values: Vec<Value>) -> Value fails { EvalError } {
+    if (values.any { it => it is .Null }) { return .Null }
+    let best = number_at(name_of(function), 0, values)?
+    for i in 1..values.len() {
+        let n = number_at(name_of(function), i, values)?
+        best = if function is .Max { std.f64.max(best, n) } else { std.f64.min(best, n) }
+    }
+    .Number(best)
+}
+
+priv fn read_as(function: Function, value: Value, kind: Kind) -> Value needs { std.sys.Clock } fails { EvalError } {
+    if value.kind() == kind { return value.clone() }
+    if value is .Text(text) {
+        let read: Option<Value> = match kind {
+            .Date => if Moment.parse(text) is .Some(moment) { .Some(.Date(moment)) } else { .None }
+            .Duration => if Period.parse(text) is .Some(period) { .Some(.Duration(period)) } else { .None }
+            _ => if number_in(text) is .Some(n) { .Some(.Number(n)) } else { .None }
+        }
+        return read ?? fail EvalError.Unreadable { text: text.clone(), as_kind: kind }
+    }
+    if kind is .Number {
+        if value is .Bool(b) { return .Number(if b { 1.0 } else { 0.0 }) }
+        if as_moment(value) is .Some(moment) { return .Number(moment.instant().to_f64()) }
+        fail wrong(name_of(function), 0, "number, string, boolean or date", value)
+    }
+    fail wrong(name_of(function), 0, "string", value)
+}
+
+priv fn run_link(s: Scope, values: Vec<Value>) -> Value fails { EvalError } {
+    let shows: Option<Label> = if values.len() < 2 { .None } else { label_of(values[1], s.request.now) }
+    match values[0] {
+        .File(file) => .Link(Link { shows, ..link_to(file) })
+        .Link(link) => .Link(Link { shows: either(shows, link.shows), ..link.clone() })
+        .Url(url) => .Url(Url { address: url.address.clone(), shows: either(shows, url.shows) })
+        .Text(text) if is_address(text) => .Url(Url { address: text.clone(), shows })
+        .Text(text) => {
+            let link = link_from(s.snapshot, own_file(s), text)
+            .Link(Link { shows: either(shows, link.shows), ..link })
+        }
+        _ => fail wrong(name_of(.Link), 0, "string or file", values[0])
+    }
+}
+
+priv fn either(first: Option<Label>, second: Option<Label>) -> Option<Label> { if first is .None { second.clone() } else { first.clone() } }
+
+priv fn label_of(value: Value, now: Moment) -> Option<Label> {
+    match value {
+        .Null => .None
+        .Icon(name) => .Some(.Icon(name.clone()))
+        _ => .Some(.Text(value.text(now)))
+    }
+}
+
+priv fn own_file(s: Scope) -> Option<File> { if s.row is .Some(subject) { .Some(subject.file.clone()) } else { .None } }
+
+priv fn run_file(s: Scope, value: Value) -> Value fails { EvalError } {
+    if value is .Url(_) { return .Null }
+    match goal_of(s.snapshot, own_file(s), value) {
+        .Some(.File(path)) => .File(file_named(s.snapshot, path))
+        .Some(.Missing(_)) => .Null
+        .None => fail wrong(name_of(.File), 0, "string, file or link", value)
+    }
+}
+
+priv fn image(value: Value) -> Value fails { EvalError } {
+    match value {
+        .Image(_) => value.clone()
+        .File(file) => .Image(file.path.clone())
+        .Link(link) => .Image(if link.file is .Some(file) { file.path.clone() } else { link.target.clone() })
+        _ => .Image(text_in(name_of(.Image), 0, [value.clone()])?.to_owned())
+    }
+}
+
+priv fn wrong(function: str, at: u64, expected: str, found: Value) -> EvalError {
+    .Argument { function: function.clone(), position: at + 1, expected: expected.clone(), found: found.kind() }
+}
+
+priv fn text_in(function: str, at: u64, values: Vec<Value>) -> view str from { values } fails { EvalError } {
+    as_text(values[at]) ?? fail wrong(function, at, "string", values[at])
+}
+
+priv fn number_at(function: str, at: u64, values: Vec<Value>) -> f64 fails { EvalError } {
+    if values[at] is .Number(n) { n } else { fail wrong(function, at, "number", values[at]) }
+}

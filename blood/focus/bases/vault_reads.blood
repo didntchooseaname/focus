@@ -1,0 +1,126 @@
+namespace focus.bases
+
+priv struct Subject {
+    priv file: File
+    priv meta: focus.core.ParsedMeta
+}
+
+@derive(Copy, Eq, Show)
+priv enum Which { Every, Embedded }
+
+priv enum Goal { File(str), Missing(str) }
+
+priv fn subject_of(s: focus.core.Snapshot, file: File) -> Subject {
+    let meta = if file.note is .Some(id) { s.parsed(id) ?? focus.core.ParsedMeta {} } else { focus.core.ParsedMeta {} }
+    Subject { file: file.clone(), meta: move meta }
+}
+
+priv fn file_named(s: focus.core.Snapshot, path: str) -> File { File { path: path.clone(), note: s.note_at(path) } }
+
+priv fn file_of(s: focus.core.Snapshot, target: focus.core.LinkTarget) -> Option<File> {
+    match target {
+        .Note(id) => .Some(File { path: s.path(id)?.to_owned(), note: .Some(id) })
+        .File(file) => .Some(File { path: s.file_path(file).to_owned(), note: .None })
+        .External | .Missing => .None
+    }
+}
+
+priv fn resolved(s: focus.core.Snapshot, from: Option<File>, target: str) -> Option<File> {
+    if target.trim_view().is_empty() { return .None }
+    let to = if from is .Some(file) && file.note is .Some(id) { s.resolve(id, target) } else { s.resolve_from_root(target) }
+    file_of(s, to)
+}
+
+priv fn link_from(s: focus.core.Snapshot, from: Option<File>, text: str) -> Link {
+    let link = link_in(text)
+    link.file = resolved(s, from, link.target)
+    link
+}
+
+priv fn tag_of(name: str) -> Value {
+    let bare = bare_tag(name)
+    .Tag(if bare.is_empty() { "" } else { "#$bare" })
+}
+
+priv fn property_value(s: focus.core.Snapshot, from: File, name: str, value: focus.core.PropValue) -> Value needs { std.sys.Clock } {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        .Text(text) => text_property(s, from, name, text)
+        .List(items) => .List([property_value(s, from, name, item) for item in items])
+        .Map(entries) => .Object(property_entries(s, from, entries))
+    }
+}
+
+priv fn property_entries(s: focus.core.Snapshot, from: File, entries: Vec<focus.core.Property>) -> Vec<Entry> needs { std.sys.Clock } {
+    [Entry { name: entry.name.clone(), value: property_value(s, from, entry.name, entry.value) } for entry in entries]
+}
+
+priv fn text_property(s: focus.core.Snapshot, from: File, name: str, text: str) -> Value needs { std.sys.Clock } {
+    if name.eq_ignore_ascii_case("tags") { return tag_of(text) }
+    if is_link(text.trim_view()) { return .Link(link_from(s, .Some(from.clone()), text)) }
+    if moment_of_property(text) is .Some(moment) { return .Date(moment) }
+    let one_word = text.skip_bytes(0) { c => !std.text.is_ascii_space(c) } == text.len()
+    if one_word && is_address(text) { return .Url(Url { address: text.clone() }) }
+    .Text(text.clone())
+}
+
+priv fn property_of(s: focus.core.Snapshot, subject: Subject, name: str) -> Option<Value> needs { std.sys.Clock } {
+    let props: view Vec<focus.core.Property> = subject.meta.props
+    let at = focus.core.prop_named(subject.meta.props, name) ?? return .None
+    .Some(property_value(s, subject.file, props[at].name, props[at].value))
+}
+
+priv fn links_of(s: focus.core.Snapshot, file: File, which: Which) -> Vec<Link> {
+    let .Some(id) = file.note else { return [] }
+    let links: Vec<Link> = []
+    for linked in s.links(id) {
+        let includes = linked.link.kind is .Include
+        let wanted = which is .Every || includes || (linked.link.kind is .Embed)
+        if !wanted || (linked.to is .External) || (includes && (linked.to is .Missing)) { continue }
+        links.push(Link { target: linked.link.target.clone(), anchor: linked.link.anchor.clone(), file: file_of(s, linked.to) })
+    }
+    links
+}
+
+priv fn backlinks_of(s: focus.core.Snapshot, file: File) -> Vec<Link> {
+    let from = if file.note is .Some(id) {
+        s.linked_from(id)
+    } else if s.file_at(file.path) is .Some(at) {
+        s.file_linked_from(at)
+    } else {
+        []
+    }
+    let links: Vec<Link> = []
+    for id in from { if file_of(s, .Note(id)) is .Some(source) { links.push(link_to(source)) } }
+    links
+}
+
+priv fn goal_of(s: focus.core.Snapshot, from: Option<File>, v: Value) -> Option<Goal> {
+    let link = match v {
+        .File(file) => return .Some(.File(file.path.clone()))
+        .Link(link) => link.clone()
+        .Text(text) => link_from(s, from, text)
+        _ => return .None
+    }
+    .Some(if link.file is .Some(file) { .File(file.path) } else { .Missing(link.target) })
+}
+
+priv fn has_link_to(s: focus.core.Snapshot, file: File, goal: Goal) -> bool {
+    links_of(s, file, .Every).any { link =>
+        match goal {
+            .File(path) => link.file is .Some(own) && own.path == path
+            .Missing(target) => (link.file is .None) && std.text.eq_fold(link.target, target)
+        }
+    }
+}
+
+priv fn stamp_of(s: focus.core.Snapshot, file: File) -> Option<(u64, std.time.Timestamp)> {
+    if file.note is .Some(id) {
+        let note = s.note(id)?
+        return .Some((note.size, note.modified))
+    }
+    let other = s.file(s.file_at(file.path)?)?
+    .Some((other.size, other.modified))
+}

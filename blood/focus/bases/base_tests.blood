@@ -1,0 +1,123 @@
+namespace focus.bases
+
+priv const SECTIONS: str = r#"formulas:
+  ppu: price / age
+  count: 5
+summaries:
+  customAverage: 'values.mean().round(3)'
+properties:
+  note.age:
+    displayName: Age
+  note.price: {}
+views:
+  - type: table
+    name: 2024
+    order: [file.name, note.age]
+    sort:
+      - property: age
+        direction: desc
+    limit: 10
+    groupBy:
+      property: note.age
+      direction: DESC
+    groupOrder: [3, null, done]
+    summaries:
+      formula.ppu: Average
+"#
+
+test "the sections of a base are read as they are written" {
+    let base = Base.parse(SECTIONS)?
+    assert base.formulas == [Definition { name: "ppu", source: "price / age" }, Definition { name: "count", source: "5" }]
+    assert base.summaries == [Definition { name: "customAverage", source: "values.mean().round(3)" }]
+    assert base.display_names == [Definition { name: "note.age", source: "Age" }]
+    assert base.views == [View {
+        kind: "table"
+        name: .Some("2024")
+        order: ["file.name", "note.age"]
+        sort: [SortKey { property: "age", direction: .Descending }]
+        limit: .Some(10)
+        group_by: .Some(SortKey { property: "note.age", direction: .Descending })
+        group_order: .Some([Value.Number(3.0), .Null, .Text("done")])
+        summaries: [Definition { name: "formula.ppu", source: "Average" }]
+    }]
+}
+
+test "a file without a section is a base without views" {
+    assert Base.parse("")? == Base {}
+    assert Base.parse("views:\n")? == Base {}
+}
+
+test "filters nest" {
+    let base = Base.parse("filters:\n  and:\n    - a\n    - or: [b, true]\n    - not: [5]\n")?
+    assert base.filter == Option.Some(Filter.All([.Holds("a"), .Any([.Holds("b"), .Holds("true")]), .NoneOf([.Holds("5")])]))
+}
+
+priv fn parse_failure(text: str) -> str {
+    match (try Base.parse(text)) {
+        .Ok(_) => "nothing"
+        .Err(error) => error.message()
+    }
+}
+
+test "a section of the wrong shape says where and what it has to be" {
+    assert parse_failure("- a") == "the base has to be a mapping"
+    assert parse_failure("formulas: [a]\n") == "formulas has to be a mapping"
+    assert parse_failure("formulas:\n  a: [1]\n") == "formulas.a has to be a text"
+    assert parse_failure("summaries: text\n") == "summaries has to be a mapping"
+    assert parse_failure("properties: text\n") == "properties has to be a mapping"
+    assert parse_failure("views: {}\n") == "views has to be a list"
+    assert parse_failure("views: [a]\n") == "views[0] has to be a mapping"
+    assert parse_failure("views:\n  - name: a\n") == "views[0].type has to be the kind of the view"
+    assert parse_failure("views:\n  - type: table\n    order: [1]\n") == "views[0].order[0] has to be the name of a property"
+    assert parse_failure("views:\n  - type: table\n    limit: -1\n") == "views[0].limit has to be a whole number, zero or more"
+    assert parse_failure("views:\n  - type: table\n    limit: 1.5\n") == "views[0].limit has to be a whole number, zero or more"
+    assert parse_failure("views:\n  - type: table\n    groupBy: status\n") == "views[0].groupBy has to be a mapping with a property"
+    assert parse_failure("views:\n  - type: table\n    groupBy:\n      direction: ASC\n") == "views[0].groupBy.property has to be the name of a property"
+    assert parse_failure("views:\n  - type: table\n    groupOrder: done\n") == "views[0].groupOrder has to be a list"
+    assert parse_failure("views:\n  - type: table\n    groupOrder: [{a: 1}]\n") == "views[0].groupOrder has to be a list of plain values"
+    assert parse_failure("views:\n  - type: table\n    summaries: [price]\n") == "views[0].summaries has to be a mapping"
+    assert parse_failure("views:\n  - type: table\n    sort:\n      - property: file.name\n        direction: SIDEWAYS\n") == "views[0].sort[0].direction has to be ASC or DESC"
+    assert parse_failure("filters: [a]\n") == "filters has to be a formula, or one of and, or and not with a list"
+    assert parse_failure("filters:\n  and:\n    - xor: [a]\n") == "filters.and[0] has to be a formula, or one of and, or and not with a list"
+}
+
+test "filters nest within a bound" {
+    assert parse_failure("filters: ${"{and: [".repeat(17)}a${"]}".repeat(17)}").contains("at most 16 filters inside one another")
+}
+
+test "the first view is the one without a name" {
+    let base = Base.parse("views:\n  - type: table\n    name: A\n  - type: list\n    name: B\n")?
+    assert base.view_named(.None)? == 0
+    assert base.view_named(.Some("B"))? == 1
+    assert (try base.view_named(.Some("C"))) == Result.Err(BaseError.NoView)
+    assert (try Base {}.view_named(.None)) == Result.Err(BaseError.NoView)
+}
+
+priv fn load_failure(path: str) -> str needs { std.sys.Fs } {
+    match (try Base.load("/v", path)) {
+        .Ok(_) => "nothing"
+        .Err(error) => error.message()
+    }
+}
+
+test "only a base file inside the vault is read" {
+    provide { std.sys.MemFs } {
+        put("Work.base", "views:\n  - type: table\n")?
+        put("Red/note.md", "x")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/Out.base", std.bytes.of_str("views:\n  - type: table\n"))?
+        std.sys.Fs.symlink("/out/Out.base", "/v/Link.base")?
+        assert Base.load("/v", "Work.base")?.views.len() == 1
+        for path in ["../out/Out.base", "/out/Out.base", "Red/note.md", "Red/../../out/Out.base", "Link.base"] {
+            assert load_failure(path) == "not a base file inside the vault: $path"
+        }
+        assert load_failure("Missing.base").starts_with("Missing.base: ")
+    }
+}
+
+test "a base file that is too large is not read" {
+    provide { std.sys.MemFs } {
+        put("Large.base", "#".repeat(MAX_BASE_BYTES + 1))?
+        assert load_failure("Large.base") == "the base file is larger than 1024 KiB"
+    }
+}

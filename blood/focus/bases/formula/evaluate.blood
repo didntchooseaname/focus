@@ -1,0 +1,189 @@
+namespace focus.bases
+
+priv const MAX_DEPTH: u64 = 256
+priv const MAX_VALUE_DEPTH: u64 = 64
+priv const MAX_WORK: u64 = 1 << 22
+
+@derive(Copy)
+priv struct Scope {
+    priv snapshot: view focus.core.Snapshot
+    priv program: view Program
+    priv request: view Request
+    priv row: Option<view Subject>
+    priv this: Option<view Subject>
+    priv column: view Vec<Value>
+}
+
+priv struct Frame {
+    priv item: Value
+    priv index: u64
+    priv total: Option<Value>
+}
+
+priv struct Work {
+    priv frames: Vec<Frame> = []
+    priv done: Vec<Option<Result<Value, EvalError>>>
+    priv left: u64 = MAX_WORK
+}
+
+priv fn work_on(program: Program) -> Work { Work { done: [Option.None for _ in 0..program.formulas.len()] } }
+
+priv fn cell_of(s: Scope, mut w: Work, id: ExprId) -> Result<Value, EvalError> needs { std.sys.Clock, Births } {
+    w.frames.clear()
+    w.left = MAX_WORK
+    try value_of(s, mut w, id)
+}
+
+priv fn value_of(s: Scope, mut w: Work, id: ExprId) -> Value needs { std.sys.Clock, Births } fails { EvalError } {
+    let value = s.fresh(mut w, id)?
+    spend(mut w, weight(value))?
+    value
+}
+
+priv fn spend(mut w: Work, work: u64) fails { EvalError } {
+    if work > w.left { fail EvalError.TooLarge }
+    w.left -= work
+}
+
+priv fn total(numbers: Vec<u64>) -> u64 { numbers.fold(0, { a, b => a + b }) }
+
+priv fn weight(v: Value) -> u64 {
+    1 + match v {
+        .Text(s) | .Html(s) | .Tag(s) | .Icon(s) | .Image(s) => s.len() / 64
+        .List(items) => total([weight(item) for item in items])
+        .Object(entries) => total([weight(entry.value) for entry in entries])
+        _ => 0
+    }
+}
+
+priv fn values_of(s: Scope, mut w: Work, ids: Vec<ExprId>) -> Vec<Value> needs { std.sys.Clock, Births } fails { EvalError } {
+    let values: Vec<Value> = []
+    for id in ids { values.push(value_of(s, mut w, id)?) }
+    values
+}
+
+priv fn Scope.fresh(s: Scope, mut w: Work, id: ExprId) -> Value needs { std.sys.Clock, Births } fails { EvalError } {
+    match s.program.exprs.at_view(id) {
+        .Literal(value) => value.clone()
+        .List(items) => .List(values_of(s, mut w, items)?)
+        .Object(members) => {
+            let entries: Vec<Entry> = []
+            for member in members { entries.push(Entry { name: member.name.clone(), value: value_of(s, mut w, member.value)? }) }
+            .Object(entries)
+        }
+        .Formula(formula) => s.formula(mut w, formula)?
+        .Not(of) => .Bool(!value_of(s, mut w, of)?.is_truthy())
+        .Negate(of) => negated(value_of(s, mut w, of)?)?
+        .Binary { operator, left, right } => run_operator(s, mut w, operator, left, right)?
+        .Member { of, name } => s.member(value_of(s, mut w, of)?, name.clone())?
+        .At { of, key } => {
+            let value = value_of(s, mut w, of)?
+            s.at(value, value_of(s, mut w, key)?)?
+        }
+        .Call { function, arguments } => run_function(s, mut w, id, function, arguments)?
+        .Method { of, method, arguments } => run_method(s, mut w, of, method, arguments)?
+        .Property(_) | .Properties | .File | .FileField(_) | .This | .ThisProperty(_) => s.read(id)
+        .Item | .Index | .Total | .Column => s.local(w, id)
+    }
+}
+
+priv fn Scope.read(s: Scope, id: ExprId) -> Value needs { std.sys.Clock, Births } {
+    let expr = s.program.exprs.at_view(id)
+    let .Some(subject) = (if expr is .This | .ThisProperty(_) { s.this } else { s.row }) else { return .Null }
+    match expr {
+        .Property(name) | .ThisProperty(name) => property_of(s.snapshot, subject, name) ?? .Null
+        .Properties => .Object(property_entries(s.snapshot, subject.file, subject.meta.props))
+        .FileField(field) => s.field(subject, field)
+        _ => .File(subject.file.clone())
+    }
+}
+
+priv fn Scope.local(s: Scope, w: Work, id: ExprId) -> Value {
+    if s.program.exprs.at_view(id) is .Column { return .List(s.column.to_owned()) }
+    let count = w.frames.len()
+    if count == 0 { return .Null }
+    match s.program.exprs.at_view(id) {
+        .Item => w.frames[count - 1].item.clone()
+        .Index => .Number(w.frames[count - 1].index.to_f64())
+        _ => {
+            for i in 0..count { if w.frames[count - 1 - i].total is .Some(total) { return total.clone() } }
+            .Null
+        }
+    }
+}
+
+priv fn Scope.formula(s: Scope, mut w: Work, id: FormulaId) -> Value needs { std.sys.Clock, Births } fails { EvalError } {
+    let at = std.arena.Ordinal.index(id)
+    if at < w.done.len() && w.done[at] is .Some(done) { return done.clone()? }
+    let .Ready { root, depth } = s.program.formulas.at_view(id) else { return .Null }
+    if depth > MAX_DEPTH { fail EvalError.TooDeep }
+    let result = try value_of(s, mut w, root)
+    if at < w.done.len() { w.done[at] = .Some(result.clone()) }
+    result?
+}
+
+priv fn Scope.field(s: Scope, subject: Subject, field: FileField) -> Value needs { std.sys.Clock, Births } {
+    let file: view File = subject.file
+    match field {
+        .Name => .Text(focus.core.file_name(file.path).to_owned())
+        .Basename => .Text(focus.core.stem(file.path).to_owned())
+        .Ext => .Text(extension_of(file.path))
+        .Folder => .Text(focus.core.parent_dir(file.path).to_owned())
+        .Path => .Text(file.path.clone())
+        .Mtime => if stamp_of(s.snapshot, file) is .Some((_, time)) { .Date(Moment.from_time(time)) } else { .Null }
+        .Ctime => if Births.of(file.path) is .Some(time) { .Date(Moment.from_time(time)) } else { .Null }
+        .Size => if stamp_of(s.snapshot, file) is .Some((size, _)) { .Number(size.to_f64()) } else { .Null }
+        .Tags => .List([tag_of(tag) for tag in subject.meta.tags])
+        .Links => .List([Value.Link(link.clone()) for link in links_of(s.snapshot, file, .Every)])
+        .Embeds => .List([Value.Link(link.clone()) for link in links_of(s.snapshot, file, .Embedded)])
+        .Backlinks => .List([Value.Link(link.clone()) for link in backlinks_of(s.snapshot, file)])
+        .Properties => .Object(property_entries(s.snapshot, file, subject.meta.props))
+        .File => .File(file.to_owned())
+    }
+}
+
+priv fn extension_of(path: str) -> str {
+    let name = focus.core.file_name(path)
+    let stem = focus.core.stem(path)
+    if stem.len() < name.len() { name[stem.len() + 1..].clone() } else { "" }
+}
+
+priv fn Scope.member(s: Scope, value: Value, move name: str) -> Value needs { std.sys.Clock, Births } fails { EvalError } {
+    match value {
+        .Null => return .Null
+        .Object(entries) => {
+            let .Some(found) = entry_named(entries, name) else { return .Null }
+            return found.to_owned()
+        }
+        .List(items) if name == "length" => return .Number(items.len().to_f64())
+        .Date(moment) | .Distance(moment) => if part_of(moment, name) is .Some(part) { return .Number(part) }
+        .File(file) => if field_named(name) is .Some(field) { return s.field(subject_of(s.snapshot, file), field) }
+        _ => if name == "length" && as_text(value) is .Some(text) { return .Number(text.char_count().to_f64()) }
+    }
+    fail EvalError.NoField { on: value.kind(), field: name }
+}
+
+priv fn Scope.at(s: Scope, value: Value, key: Value) -> Value needs { std.sys.Clock, Births } fails { EvalError } {
+    if (value is .Null) || (key is .Null) { return .Null }
+    if key is .Number(n) {
+        let place = whole_in(n, 0, 1 << 53)
+        if value is .List(items) {
+            return if place is .Some(at) && at.to_u64() < items.len() { items[at.to_u64()].clone() } else { .Null }
+        }
+        if value is .Text(text) {
+            let chars = characters(text)
+            return if place is .Some(at) && at.to_u64() < chars.len() { .Text(chars[at.to_u64()].clone()) } else { .Null }
+        }
+    }
+    if key is .Text(name) && value is .Object(_) | .File(_) { return s.member(value, name.clone())? }
+    fail EvalError.NoIndex { on: value.kind(), key: key.kind() }
+}
+
+priv fn negated(value: Value) -> Value fails { EvalError } {
+    match value {
+        .Null => .Null
+        .Number(n) => .Number(-n)
+        .Duration(period) => .Duration(period.scaled(-1.0))
+        _ => fail EvalError.Negate(value.kind())
+    }
+}
