@@ -1,0 +1,200 @@
+namespace focus.search
+
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub title: f32 = 0.0
+    pub file: f32 = 0.0
+    pub headings: f32 = 0.0
+    pub tags: f32 = 0.0
+    pub body: f32 = 0.0
+    pub closeness: f32 = 0.0
+    pub recency: f32 = 0.0
+}
+
+pub fn Score.total(s: Score) -> f32 { s.title + s.file + s.headings + s.tags + s.body + s.closeness + s.recency }
+
+@derive(Copy)
+priv struct TermRank {
+    priv role: Role
+    priv weight: f32
+}
+
+priv struct Ranking {
+    priv terms: Vec<TermRank>
+    priv order: Vec<u64>
+    priv total_weight: f32
+    priv average_size: f32
+}
+
+@derive(Copy, Eq)
+priv enum Beside { Others, Nothing }
+
+priv fn rank_terms(clause: Clause, postings: Postings, catalog: Catalog) -> Ranking fails { Postings.Error } {
+    let terms: Vec<TermRank> = []
+    weigh(clause, .Nothing, postings, catalog, mut terms)?
+    if !(terms.any { term => term.role is .Wanted }) {
+        for term in mut terms {
+            if term.role is .Quiet { term.role = .Wanted }
+        }
+    }
+    let total_weight: f32 = 0.0
+    for term in terms {
+        if term.role is .Wanted { total_weight += term.weight }
+    }
+    let order = [i for i in 0..terms.len() if !(terms[i].role is .Unwanted)]
+    Ranking { terms: move terms, order: move order, total_weight, average_size: catalog.average_size }
+}
+
+priv fn weigh(clause: Clause, beside: Beside, postings: Postings, catalog: Catalog, mut out: Vec<TermRank>) fails { Postings.Error } {
+    match clause {
+        .Nothing => {}
+        .All(items) => { for item in items { weigh(item, if items.len() > 1 { .Others } else { .Nothing }, postings, catalog, mut out)? } }
+        .Any(items) => { for item in items { weigh(item, .Nothing, postings, catalog, mut out)? } }
+        .Not(inner) => weigh(inner.view(), .Nothing, postings, catalog, mut out)?
+        .Term(term) => {
+            let count = std.num.max(catalog.len(), 1).to_f32()
+            let holders = holders_of(term, postings, catalog)?.to_f32()
+            let weight = std.f32.max(std.f32.ln(1.0 + (count - holders + 0.5) / (holders + 0.5)), 0.05)
+            let is_noise = beside is .Others && term.role is .Wanted && term.is_short && holders / count > 0.25
+            out.push(TermRank { role: if is_noise { .Quiet } else { term.role }, weight })
+        }
+    }
+}
+
+priv fn holders_of(term: Term, postings: Postings, catalog: Catalog) -> u64 fails { Postings.Error } {
+    let is_text = term.want is .Text { .. }
+    let .Some(notes) = postings.eval(term.req)? else {
+        return if is_text { catalog.len() } else { catalog.len() / 4 }
+    }
+    if !is_text || !(term.field is .Any) { return notes.len() }
+    let all = set_of(notes)
+    all.union_with(catalog.named([NAME_FOLD.str(term.raw)]))
+    all.len()
+}
+
+priv fn Ranking.share(r: Ranking, found: [u64]) -> f32 {
+    if r.total_weight <= 0.0 { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..r.terms.len() {
+        if r.terms[i].role is .Wanted && (found.any { term => term == i }) { sum += r.terms[i].weight }
+    }
+    sum / r.total_weight
+}
+
+priv fn Ranking.counts(r: Ranking, term: u64) -> bool { r.terms[term].role is .Wanted }
+
+priv struct Verified {
+    priv card: u64
+    priv text: str
+    priv lines: LineStarts
+    priv hits: Vec<Hit>
+    priv title_spans: Vec<focus.core.Span>
+    priv score: Score
+}
+
+priv fn verified(move reading: Reading, card: Catalog.Card, place: u64, ranking: Ranking, now: std.time.Timestamp) -> Verified {
+    let Reading { text, parsed, lines, hits, title_hits, file_terms, tag_terms, .. } = move reading
+    hits.sort_by { a, b => a.span.from.cmp(b.span.from).then(a.span.to.cmp(b.span.to)) }
+    hits.dedup_by { a, b => a.span == b.span }
+
+    let title_spans = [hit.span for hit in title_hits if ranking.counts(hit.term)]
+    title_spans.sort_by { a, b => a.from.cmp(b.from).then(a.to.cmp(b.to)) }
+    title_spans.dedup()
+    let title_terms = [hit.term for hit in title_hits]
+    let other_files = [term for term in file_terms if !title_terms.contains(term)]
+    let heading_terms = [hit.term for hit in hits if is_heading(parsed, line_of(lines, hit.span.from))]
+    let days = std.num.max(now.ns - card.modified.ns, 0).to_f32() / 86_400_000_000_000.0
+    let score = Score {
+        title: 10.0 * ranking.share(title_terms) + 10.0 * covered(card.title, title_spans)
+        file: 6.0 * ranking.share(other_files)
+        headings: 5.0 * ranking.share(heading_terms)
+        tags: 4.0 * ranking.share(tag_terms)
+        body: 6.0 * ranking.body(hits, card.size)
+        closeness: ranking.closeness(text, lines, hits)
+        recency: std.f32.exp(0.0 - days / 60.0)
+    }
+    hits.retain { hit => ranking.counts(hit.term) }
+    Verified { card: place, text: move text, lines: move lines, hits: move hits, title_spans: move title_spans, score }
+}
+
+priv fn covered(title: str, spans: [focus.core.Span]) -> f32 {
+    let count: u64 = 0
+    let end: u64 = 0
+    for span in spans {
+        let from = std.num.max(span.from, end)
+        if span.to <= from { continue }
+        count += title[from..span.to].char_count()
+        end = span.to
+    }
+    count.to_f32() / std.num.max(title.char_count(), 1).to_f32()
+}
+
+priv fn Ranking.body(r: Ranking, hits: [Hit], size: u64) -> f32 {
+    if r.total_weight <= 0.0 { return 0.0 }
+    let k: f32 = 1.2
+    let b: f32 = 0.75
+    let norm = 1.0 - b + b * (size.to_f32() / std.f32.max(r.average_size, 1.0))
+    let sum: f32 = 0.0
+    for i in 0..r.terms.len() {
+        if !r.counts(i) { continue }
+        let frequency: f32 = 0.0
+        for hit in hits {
+            if hit.term == i { frequency += fit_weight(hit.fit) }
+        }
+        sum += r.terms[i].weight * frequency / (frequency + k * norm)
+    }
+    sum / r.total_weight
+}
+
+priv fn fit_weight(fit: WordFit) -> f32 {
+    match fit {
+        .Inside => 0.25
+        .Start => 0.6
+        .Whole => 1.0
+    }
+}
+
+priv fn Ranking.closeness(r: Ranking, text: str, lines: LineStarts, hits: [Hit]) -> f32 {
+    if r.order.len() < 2 { return 0.0 }
+    let on_a_line: f32 = if r.all_on_a_line(lines, hits) { 3.0 } else { 0.0 }
+    let pairs: u64 = 0
+    for i in 1..r.order.len() {
+        if follows(text, hits, r.order[i - 1], r.order[i]) { pairs += 1 }
+    }
+    on_a_line + 8.0 * pairs.to_f32() / (r.order.len() - 1).to_f32()
+}
+
+priv fn Ranking.all_on_a_line(r: Ranking, lines: LineStarts, hits: [Hit]) -> bool {
+    let wanted = [term for term in r.order if r.counts(term)]
+    if wanted.len() < 2 { return false }
+    let from: u64 = 0
+    while from < hits.len() {
+        let line = line_of(lines, hits[from].span.from)
+        let to = from + 1
+        while to < hits.len() && line_of(lines, hits[to].span.from) == line { to += 1 }
+        let here = hits[from..to]
+        if (wanted.all { term => here.any({ hit => hit.term == term }) }) { return true }
+        from = to
+    }
+    false
+}
+
+priv fn follows(text: str, hits: [Hit], first: u64, second: u64) -> bool {
+    for i in 0..hits.len() {
+        if hits[i].term != first { continue }
+        let end = hits[i].span.to
+        for j in i + 1..hits.len() {
+            let next = hits[j]
+            if next.span.from > end + 3 { break }
+            if next.term == second && next.span.from >= end && is_gap(text[end..next.span.from]) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_gap(between: str) -> bool {
+    for scalar in between.chars() {
+        if is_word_char(std.text.Char(scalar)) || scalar == '\n' { return false }
+    }
+    true
+}

@@ -1,0 +1,97 @@
+namespace focus.find
+
+priv const SAVE_EVERY: std.time.Duration = std.time.seconds(30)
+
+priv const REST: std.time.Duration = std.time.millis(300)
+
+priv fn seek(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let index: Option<focus.index.Index> = .None
+    while move f.seeker.next() is .Some(order) {
+        match move order {
+            .Vault(next) => if move std.mem.replace(mut index, .Some(next)) is .Some(last) { last.release() }
+            .Look(question) => if index is .Some(known) && !question.stop.is_cancelled() { answer(f, known, question) } else { drop_question(question) }
+        }
+    }
+    if move index is .Some(last) { last.release() }
+}
+
+priv fn answer(f: Finder, index: focus.index.Index, move question: Question) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let number = question.number
+    let pace = match question.about {
+        .Lines(pace) => pace
+        .With(words) => {
+            let changes = provide { focus.search.Notes.OnDisk(index.reader()) } { index.replacements(question.query.root, words, question.options, question.stop.token()) }
+            tell(f, question, .Planned { number, changes })
+            return drop_question(question)
+        }
+    }
+    let unread: focus.search.Unread = match pace { .AtOnce => .Dropped, .ThenAll => .Kept, .Whole => .WithRead }
+    let options = focus.search.Options { unread, ..question.options }
+    let results = provide { focus.search.Notes.OnDisk(index.reader()) } { index.search(question.query.root, options, question.stop.token()) }
+    let rest = std.mem.take(mut results.rest)
+    if pace != .Whole || rest is .None { tell(f, question, .Found { number, results }) }
+    let .Some(rest) = move rest else { return drop_question(question) }
+    match move f.unfinished.try_send(Unfinished { question, rest, reader: index.reader() }) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_unfinished(item)
+    }
+}
+
+priv fn tell(f: Finder, question: Question, move news: News) needs { std.os.Libc } {
+    if question.stop.is_cancelled() { return news.release() }
+    f.seeker.tell(news, { move news => news.release() })
+}
+
+priv fn read_on(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let one = f.unfinished.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let is_stopped = one.question.stop.token().wait_timeout(REST.ns.to_u64())
+        if is_stopped || f.is_behind.load(.Acquire) { drop_unfinished(one) } else { finish(f, one) }
+    }
+}
+
+priv fn finish(f: Finder, move one: Unfinished) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let Unfinished { question, rest, reader } = move one
+    let results = provide { focus.search.Notes.OnDisk(reader) } { rest.read(question.stop.token()) }
+    let number = question.number
+    tell(f, question, if question.about is .Lines(.Whole) { .Found { number, results } } else { .FoundMore { number, results } })
+    drop_question(question)
+}
+
+priv fn keep_index(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let index: Option<focus.index.Index> = .None
+    let saved = std.time.Timer.start()
+    loop {
+        let chore = f.chores.recv() catch { std.sync.ChannelClosed { .. } => break }
+        f.is_behind.store(true, .Release)
+        let is_rebuilt = chore is .Rebuild
+        if move chore is .Open { reader, place } {
+            let next = focus.index.Index.open(reader, place)
+            f.seeker.ask(.Vault(next.share()), { move order => drop_order(order) })
+            f.seeker.tell(.Ready(next.share()), { move news => news.release() })
+            if move std.mem.replace(mut index, .Some(next)) is .Some(last) { leave(f, last) }
+        }
+        if index is .Some(known) {
+            if is_rebuilt { known.begin_again() }
+            known.catch_up()
+            f.is_behind.store(false, .Release)
+            if is_rebuilt { f.seeker.tell(.Rebuilt, { move news => news.release() }) }
+            f.seeker.tell(.CaughtUp, { move news => news.release() })
+            if saved.elapsed_ns() > SAVE_EVERY.ns.to_u64() {
+                save(f, known)
+                saved = std.time.Timer.start()
+            }
+        }
+    }
+    if move index is .Some(last) { leave(f, last) }
+}
+
+priv fn leave(f: Finder, move index: focus.index.Index) needs { std.os.Libc, std.sys.Fs } {
+    save(f, index)
+    index.release()
+}
+
+priv fn save(f: Finder, index: focus.index.Index) needs { std.os.Libc, std.sys.Fs } {
+    let saved: Option<()> = try index.save()
+    if saved is .None { f.seeker.tell(.NotKept, { move news => news.release() }) }
+}

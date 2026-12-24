@@ -1,0 +1,340 @@
+namespace focus.search
+
+pub struct Query {
+    pub source: str
+    pub root: Node
+    pub diagnostics: Vec<Diagnostic>
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub problem: Problem
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq, Show)
+pub enum Problem {
+    UnclosedQuote
+    InvalidRegex { message: str }
+    UnknownOperator { name: str }
+    MissingValue { operator: str }
+    UnclosedParenthesis
+    UnmatchedParenthesis
+}
+
+pub enum Node {
+    And(Vec<Node>)
+    Or(Vec<Node>)
+    Not(Box<Node>)
+    Term { field: Field, pattern: Pattern }
+    Empty
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Any
+    Content
+    Title
+    Heading
+    Tag
+    Path
+    File
+    Task { state: TaskState }
+    Prop
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskState { Either, Todo, Done }
+
+@derive(Eq, Show)
+pub enum Pattern {
+    Text(str)
+    Phrase(str)
+    Regex(str)
+    KeyValue(str, str)
+}
+
+priv enum Token {
+    Open
+    Close
+    Or
+    Not
+    Term { field: Field, pattern: Pattern }
+}
+
+priv struct Spanned {
+    priv token: Token
+    priv from: u64
+    priv to: u64
+}
+
+pub fn parse_query(source: str) -> Query {
+    let lexer = Lexer { source: source.clone(), at: 0, diagnostics: [] }
+    let tokens: Vec<Spanned> = []
+    while lexer.next() is .Some(token) { tokens.push(token) }
+    tokens.reverse()
+    let parser = Parser { left: move tokens, diagnostics: move lexer.diagnostics }
+    let root = parser.any_of()
+    while (try parser.left.pop()).ok() is .Some(stray) {
+        if stray.token is .Close {
+            parser.diagnostics.push(Diagnostic { problem: .UnmatchedParenthesis, from: stray.from, to: stray.to })
+        }
+        root = both(move root, parser.any_of())
+    }
+    let diagnostics = move parser.diagnostics
+    diagnostics.sort_by { a, b => a.from.cmp(b.from) }
+    Query { source: move lexer.source, root: move root, diagnostics: move diagnostics }
+}
+
+priv fn both(move a: Node, move b: Node) -> Node {
+    if a is .Empty { return move b }
+    if b is .Empty { return move a }
+    match move a {
+        .And(items) => {
+            items.push(move b)
+            .And(move items)
+        }
+        other => .And([move other, move b])
+    }
+}
+
+priv fn gather(move items: Vec<Node>, many: fn(move Vec<Node>) -> Node) -> Node {
+    match items.len() {
+        0 => .Empty
+        1 => items.pop() ?? .Empty
+        _ => many(move items)
+    }
+}
+
+priv struct Lexer {
+    priv source: str
+    priv at: u64
+    priv diagnostics: Vec<Diagnostic>
+}
+
+@inline
+priv fn space_at(s: str, at: u64) -> bool { std.text.is_whitespace(std.text.Char(s.decode_char(at).c)) }
+
+priv fn word_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s.byte(at) != '(' && s.byte(at) != ')' && !space_at(s, at) { at += s.decode_char(at).len }
+    at
+}
+
+priv fn Lexer.word(mut l: Lexer) -> str {
+    let from = l.at
+    l.at = word_end(l.source, from)
+    l.source[from..l.at].clone()
+}
+
+priv fn Lexer.phrase(mut l: Lexer) -> str {
+    let from = l.at
+    let out = ""
+    let at = from + 1
+    while at < l.source.len() {
+        let c = l.source.decode_char(at)
+        at += c.len
+        if c.c == '"' {
+            l.at = at
+            return move out
+        }
+        if c.c != '\\' {
+            out.push_scalar(c.c)
+        } else if at < l.source.len() {
+            let escaped = l.source.decode_char(at)
+            out.push_scalar(escaped.c)
+            at += escaped.len
+        }
+    }
+    l.at = l.source.len()
+    l.diagnostics.push(Diagnostic { problem: .UnclosedQuote, from, to: l.at })
+    move out
+}
+
+priv fn Lexer.regex(mut l: Lexer) -> Option<str> {
+    let from = l.at
+    let at = from + 1
+    let escaped = false
+    while at < l.source.len() {
+        let c = l.source.byte(at)
+        if c == '/' && !escaped {
+            let ends_word = at + 1 == l.source.len() || l.source.byte(at + 1) == ')' || space_at(l.source, at + 1)
+            if at == from + 1 || !ends_word { return .None }
+            let body = l.source[from + 1..at]
+            l.at = at + 1
+            if (try regex.parse_unicode(body)) is .Err(refused) {
+                l.diagnostics.push(Diagnostic { problem: .InvalidRegex(refused.why.clone()), from, to: l.at })
+            }
+            return .Some(body.clone())
+        }
+        escaped = c == '\\' && !escaped
+        at += 1
+    }
+    .None
+}
+
+priv fn Lexer.value(mut l: Lexer) -> Pattern {
+    match l.source.byte(l.at) {
+        '"' => .Phrase(l.phrase())
+        '/' => match l.regex() {
+            .Some(body) => .Regex(move body)
+            .None => .Text(l.word())
+        }
+        _ => .Text(l.word())
+    }
+}
+
+pub fn regex_query(source: str) -> Query {
+    if source == "" { return parse_query("") }
+    let diagnostics: Vec<Diagnostic> = if (try regex.parse_unicode(source)) is .Err(refused) {
+        [Diagnostic { problem: .InvalidRegex { message: refused.why.clone() }, from: 0, to: source.len() }]
+    } else { [] }
+    Query { source: source.clone(), root: .Term { field: .Any, pattern: .Regex(source.clone()) }, diagnostics }
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.root is .Empty }
+
+priv fn field_named(name: str) -> Option<Field> {
+    match name.ascii_lower_str() {
+        "content" => .Some(.Content)
+        "title" => .Some(.Title)
+        "heading" | "section" => .Some(.Heading)
+        "tag" => .Some(.Tag)
+        "path" => .Some(.Path)
+        "file" => .Some(.File)
+        "task" => .Some(.Task(.Either))
+        "task-todo" => .Some(.Task(.Todo))
+        "task-done" => .Some(.Task(.Done))
+        "prop" => .Some(.Prop)
+        _ => .None
+    }
+}
+
+priv fn looks_like_operator(name: str, value: str) -> bool {
+    name.len() >= 2 && name.find_byte_from(0) { b => !(std.text.is_ascii_alpha(b) || b == '-') } is .None
+        && !value.is_empty() && !value.starts_with("//") && !space_at(value, 0)
+}
+
+priv fn Lexer.next(mut l: Lexer) -> Option<Spanned> {
+    while true {
+        while l.at < l.source.len() && space_at(l.source, l.at) { l.at += l.source.decode_char(l.at).len }
+        if l.at >= l.source.len() { return .None }
+        let from = l.at
+        if l.token() is .Some(token) { return .Some(Spanned { token, from, to: l.at }) }
+    }
+    .None
+}
+
+priv fn Lexer.token(mut l: Lexer) -> Option<Token> {
+    let from = l.at
+    match l.source.byte(from) {
+        '(' => {
+            l.at += 1
+            return .Some(.Open)
+        }
+        ')' => {
+            l.at += 1
+            return .Some(.Close)
+        }
+        '-' if from + 1 < l.source.len() && !space_at(l.source, from + 1) => {
+            l.at += 1
+            return .Some(.Not)
+        }
+        '"' | '/' => return .Some(.Term { field: .Any, pattern: l.value() })
+        _ => ()
+    }
+    let end = word_end(l.source, from)
+    let colon = l.source.find_byte_in(from, end, ':')
+    if colon < end {
+        let name = l.source[from..colon].clone()
+        if field_named(name) is .Some(field) { return l.operator(move name, field) }
+        if looks_like_operator(name, l.source[colon + 1..]) {
+            l.diagnostics.push(Diagnostic { problem: .UnknownOperator(move name), from, to: colon + 1 })
+        }
+    }
+    let word = l.word()
+    if word == "OR" { .Some(.Or) } else { .Some(.Term { field: .Any, pattern: .Text(move word) }) }
+}
+
+priv fn key_value(text: str) -> Pattern {
+    let equals = text.find_byte_in(0, text.len(), '=')
+    if equals == text.len() { return .Text(text.clone()) }
+    .KeyValue(text[..equals].clone(), text[equals + 1..].clone())
+}
+
+priv fn Lexer.operator(mut l: Lexer, move name: str, field: Field) -> Option<Token> {
+    let from = l.at
+    l.at += name.len() + 1
+    if l.at >= l.source.len() || l.source.byte(l.at) == ')' || space_at(l.source, l.at) {
+        l.diagnostics.push(Diagnostic { problem: .MissingValue(move name), from, to: l.at })
+        return .None
+    }
+    let value = l.value()
+    let pattern: Pattern = match move value {
+        .Text(text) if field is .Prop => key_value(text)
+        .Text(text) if field is .Tag => .Text(text[text.skip_bytes(0) { b => b == '#' }..].clone())
+        other => move other
+    }
+    .Some(.Term { field, pattern: move pattern })
+}
+
+priv struct Parser {
+    priv left: Vec<Spanned>
+    priv diagnostics: Vec<Diagnostic>
+}
+
+priv fn Parser.next_is(p: Parser, wanted: fn(Token) -> bool) -> bool {
+    !p.left.is_empty() && wanted(p.left[p.left.len() - 1].token)
+}
+
+priv fn Parser.any_of(mut p: Parser) -> Node {
+    let choices: Vec<Node> = []
+    while true {
+        let choice = p.all_of()
+        if !(choice is .Empty) { choices.push(move choice) }
+        if !p.next_is(is_or) { break }
+        p.left.truncate(p.left.len() - 1)
+    }
+    gather(move choices, Node.Or)
+}
+
+priv fn Parser.all_of(mut p: Parser) -> Node {
+    let items: Vec<Node> = []
+    while !p.left.is_empty() && !p.next_is(ends_all_of) {
+        let item = p.one()
+        if !(item is .Empty) { items.push(move item) }
+    }
+    gather(move items, Node.And)
+}
+
+priv fn is_or(t: Token) -> bool { t is .Or }
+priv fn is_close(t: Token) -> bool { t is .Close }
+priv fn ends_all_of(t: Token) -> bool { t is .Or | .Close }
+
+priv fn Parser.one(mut p: Parser) -> Node {
+    let .Some(next) = (try p.left.pop()).ok() else { return .Empty }
+    match move next.token {
+        .Not => {
+            let node = p.one()
+            if node is .Empty { .Empty } else { .Not(Box.new(move node)) }
+        }
+        .Open => {
+            let node = p.any_of()
+            if p.next_is(is_close) {
+                p.left.truncate(p.left.len() - 1)
+            } else {
+                p.diagnostics.push(Diagnostic { problem: .UnclosedParenthesis, from: next.from, to: next.to })
+            }
+            move node
+        }
+        .Term { field, pattern } => {
+            let empty = match pattern {
+                .Text(t) | .Phrase(t) | .Regex(t) => t.is_empty()
+                .KeyValue(k, _) => k.is_empty()
+            }
+            if empty { .Empty } else { .Term { field, pattern: move pattern } }
+        }
+        .Or | .Close => .Empty
+    }
+}

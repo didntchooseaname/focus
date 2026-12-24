@@ -1,0 +1,241 @@
+namespace focus.graph
+
+priv enum End {
+    Note(focus.core.NoteId)
+    File(str)
+    Missing(str)
+}
+
+priv struct Source {
+    priv id: focus.core.NoteId
+    priv path: str
+    priv title: str
+    priv links: Vec<(End, EdgeKind)> = []
+    priv tags: Vec<str> = []
+}
+
+pub fn Graph.of(s: focus.core.Snapshot, scope: Scope) -> Graph needs { std.tasks.Tasks } {
+    let notes = [id for id in s.notes() if is_visible(s, id, scope)]
+    if scope.only is .Some(chosen) {
+        let kept = set_of(chosen)
+        notes.retain { id => kept.contains(id.raw.to_u64()) }
+    }
+    if scope.around is .Some(around) {
+        let near = near(s, around, scope)
+        notes.retain { id => near.contains(id.raw.to_u64()) }
+    }
+    joined(std.tasks.par_map(notes) { id => source_of(s, id, scope) }, scope)
+}
+
+priv fn set_of(notes: [focus.core.NoteId]) -> bitmap.Dense {
+    let out = bitmap.Dense.new()
+    for note in notes { let _ = out.insert(note.raw.to_u64()) }
+    out
+}
+
+priv fn is_visible(s: focus.core.Snapshot, id: focus.core.NoteId, scope: Scope) -> bool {
+    scope.files is .Shown || !focus.core.is_canvas(s.path(id) ?? return false)
+}
+
+priv fn near(s: focus.core.Snapshot, around: Around, scope: Scope) -> bitmap.Dense {
+    let seen = set_of([around.note])
+    let edge: Vec<focus.core.NoteId> = [around.note]
+    for _ in 0..around.steps {
+        let next: Vec<focus.core.NoteId> = []
+        for note in edge {
+            let others = s.linked_to(note)
+            others.append_move(s.linked_from(note))
+            for other in others {
+                if is_visible(s, other, scope) && seen.insert(other.raw.to_u64()) { next.push(other) }
+            }
+        }
+        edge = move next
+    }
+    seen
+}
+
+priv fn source_of(s: focus.core.Snapshot, id: focus.core.NoteId, scope: Scope) -> Source {
+    let links: Vec<(End, EdgeKind)> = []
+    for linked in s.links(id) {
+        let kind: EdgeKind = if linked.link.kind is .Embed || linked.link.kind is .Include { .Embed } else { .Link }
+        match linked.to {
+            .Note(to) => links.push((.Note(to), kind))
+            .File(file) => if scope.files is .Shown { links.push((.File(s.file_path(file).to_owned()), kind)) }
+            .Missing => {
+                let is_name = linked.link.target != "" && !(linked.link.kind is .Include)
+                if is_name && scope.missing is .Shown { links.push((.Missing(linked.link.target.clone()), kind)) }
+            }
+            .External => {}
+        }
+    }
+    Source {
+        id
+        path: (s.path(id) ?? "").to_owned()
+        title: (s.title(id) ?? "").to_owned()
+        links: move links
+        tags: if scope.tags == .Shown || scope.tint == .Tag { (s.parsed(id) ?? focus.core.ParsedMeta {}).tags } else { [] }
+    }
+}
+
+priv struct Named {
+    priv key: str
+    priv kind: NodeKind
+    priv by: Option<(u32, EdgeKind)>
+}
+
+priv const NAME_FOLD: focus.text.FoldMode = focus.text.FoldMode { accents: false }
+
+priv fn Named.tag(tag: str, by: Option<(u32, EdgeKind)>) -> Named {
+    Named { key: "#${NAME_FOLD.str(tag)}", kind: .Tag(tag.clone()), by }
+}
+
+priv fn joined(move sources: Vec<Source>, scope: Scope) -> Graph {
+    sources.sort_by { a, b => a.path.cmp(b.path) }
+    let groups = grouping_of(sources, scope)
+    if !scope.hidden.is_empty() { sources.retain { source => !is_hidden(groups, source, scope.tint) } }
+    let g = Graph {}
+    let nodes: Map<u32, u32> = Map.new()
+    for i in 0..sources.len() {
+        let id = sources[i].id
+        nodes.insert(id.raw, i.to_u32())
+        let kind: NodeKind = if focus.core.is_canvas(sources[i].path) { .Canvas(id) } else { .Note(id) }
+        g.nodes.push(Node { kind, label: sources[i].title.clone(), group: group_of(groups, sources[i], scope.tint) })
+    }
+    let edges: Vec<Edge> = []
+    let named: Vec<Named> = []
+    for i in 0..sources.len() {
+        let a = i.to_u32()
+        for (end, kind) in sources[i].links {
+            match end {
+                .Note(id) => if nodes.get_cloned(id.raw) is .Some(b) && b != a { edges.push(Edge { a, b, kind }) }
+                .File(path) => named.push(Named { key: "/$path", kind: .File(path.clone()), by: .Some((a, kind)) })
+                .Missing(name) => named.push(Named { key: "?${NAME_FOLD.str(name)}", kind: .Missing(name.clone()), by: .Some((a, kind)) })
+            }
+        }
+        if scope.tags == .Shown { for tag in sources[i].tags { named.push(Named.tag(tag, .Some((a, .Tagged)))) } }
+    }
+    add_named(mut g, mut edges, move named)
+    g.edges = merged(move edges)
+    add_relations(mut g, sources, scope.relations)
+    count_edges(mut g)
+    if scope.tint == .Tag { for node in mut g.nodes { if node.kind is .Tag(tag) { node.group = place_in(groups, top_tag(tag)) } } }
+    g.groups = move groups.all
+    without_lonely(mut g, scope.lonely)
+    g
+}
+
+priv fn add_named(mut g: Graph, mut edges: Vec<Edge>, move named: Vec<Named>) {
+    named.sort_by { a, b => a.key.cmp(b.key) }
+    let above = tags_above(named)
+    named.append_move(move above)
+    named.sort_by { a, b => a.key.cmp(b.key) }
+    let first = g.nodes.len()
+    let keys: Vec<str> = []
+    for name in named {
+        if keys.is_empty() || keys[keys.len() - 1] != name.key {
+            keys.push(name.key.clone())
+            g.nodes.push(Node { kind: name.kind.clone(), label: label_of(name.kind) })
+        }
+        if name.by is .Some((a, kind)) { edges.push(Edge { a, b: (g.nodes.len() - 1).to_u32(), kind }) }
+    }
+    for i in 0..keys.len() {
+        let .Some(parent) = parent_tag(keys[i]) else { continue }
+        let place = std.slice.partition_point(keys) { key => key < parent }
+        if keys[place] == parent { edges.push(Edge { a: (first + i).to_u32(), b: (first + place).to_u32(), kind: .Under }) }
+    }
+}
+
+priv fn label_of(kind: NodeKind) -> str {
+    match kind {
+        .Tag(tag) => "#$tag"
+        .Missing(name) => name.clone()
+        .File(path) => focus.core.file_name(path).to_owned()
+        .Note(_) | .Canvas(_) => ""
+    }
+}
+
+priv fn parent_tag(tag: str) -> Option<view str> from { tag } {
+    if !tag.starts_with("#") { return .None }
+    let at = (try tag.rfind("/")).ok()?
+    .Some(tag[..at])
+}
+
+priv const DEEPEST: u64 = 32
+
+priv fn tags_above(named: [Named]) -> Vec<Named> {
+    let out: Vec<Named> = []
+    for i in 0..named.len() {
+        if i > 0 && named[i - 1].key == named[i].key { continue }
+        if named[i].kind is .Tag(tag) { add_tags_above(tag, mut out) }
+    }
+    out
+}
+
+priv fn add_tags_above(tag: str, mut out: Vec<Named>) {
+    let end = tag.len()
+    for _ in 0..DEEPEST {
+        end = tag[..end].rfind("/") ?? break
+        let above = tag[..end].clone()
+        out.push(Named.tag(above, .None))
+    }
+}
+
+priv fn merged(move edges: Vec<Edge>) -> Vec<Edge> {
+    edges.sort_by { x, y => pair_of(x).cmp(pair_of(y)) }
+    let out: Vec<Edge> = []
+    for edge in edges {
+        if out.is_empty() || pair_of(out[out.len() - 1]) != pair_of(edge) {
+            out.push(edge)
+            continue
+        }
+        let last = out.len() - 1
+        out[last].weight += edge.weight
+        if out[last].a != edge.a { out[last].ways = .Both }
+    }
+    out
+}
+
+priv fn pair_of(edge: Edge) -> u64 {
+    std.num.min(edge.a, edge.b).to_u64() << 32 | std.num.max(edge.a, edge.b).to_u64()
+}
+
+priv fn add_relations(mut g: Graph, sources: [Source], relations: [(str, str)]) {
+    let found: Vec<(u32, u32)> = []
+    for (from, to) in relations {
+        let .Some(a) = node_at(sources, from) else { continue }
+        let .Some(b) = node_at(sources, to) else { continue }
+        if a != b { found.push((a, b)) }
+    }
+    found.sort_unstable()
+    found.dedup()
+    for (a, b) in found { g.edges.push(Edge { a, b, kind: .Relation }) }
+}
+
+priv fn node_at(sources: [Source], path: str) -> Option<u32> {
+    let at = std.slice.partition_point(sources) { source => source.path < path }
+    if at < sources.len() && sources[at].path == path { .Some(at.to_u32()) } else { .None }
+}
+
+priv fn count_edges(mut g: Graph) {
+    for edge in g.edges {
+        g.nodes[edge.a.to_u64()].degree += 1
+        g.nodes[edge.b.to_u64()].degree += 1
+    }
+}
+
+priv fn without_lonely(mut g: Graph, lonely: Extra) {
+    let places: Vec<u32> = []
+    let count: u32 = 0
+    for node in g.nodes {
+        places.push(count)
+        if stays(node, lonely) { count += 1 }
+    }
+    if count.to_u64() == g.nodes.len() { return }
+    g.nodes.retain { node => stays(node, lonely) }
+    for edge in mut g.edges {
+        edge.a = places[edge.a.to_u64()]
+        edge.b = places[edge.b.to_u64()]
+    }
+}
+
+priv fn stays(node: Node, lonely: Extra) -> bool { node.degree > 0 || lonely is .Shown && node.kind is .Note(_) }

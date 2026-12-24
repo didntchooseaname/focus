@@ -1,0 +1,77 @@
+namespace focus.graph
+
+priv fn vault_of(root: str, files: [(str, str)]) -> focus.core.Vault needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, focus.core.VaultError } {
+    std.sys.Fs.make_dir_all(root)?
+    for (name, text) in files { std.sys.Fs.write(std.path.join(root, name), std.bytes.of_str(text))? }
+    let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+    let _ = vault.scan()
+    vault
+}
+
+priv fn old_file(entries: [(str, f32, f32)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("FCSG")
+    out.push_u32_le(1)
+    out.push_u32_le(entries.len().to_u32())
+    for (key, x, y) in entries {
+        out.push_u32_le(key.len().to_u32())
+        out.push_str(key)
+        out.push_u32_le(std.f32.to_bits(x))
+        out.push_u32_le(std.f32.to_bits(y))
+    }
+    out
+}
+
+test "nodes keep their place under another name, and in the next run by their path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let vault = vault_of(dir.join("vault")?, [("a.md", "[[b]] #T"), ("b.md", "")])?
+        defer vault.release()
+        let reader = vault.reader()
+        defer reader.release()
+        let scope = Scope { tags: .Shown }
+        let before = reader.read { s => Graph.of(s, scope) }
+        let places = Places.new()
+        places.learn(before, [Point { x: 1.0 }, Point { x: 2.0 }, Point { x: 3.0 }])
+        let _ = vault.rename("b.md", "z.md", .Follow, { _ => true })?
+        let after = reader.read { s => Graph.of(s, scope) }
+        let known = places.known(after)
+        assert [node.label.clone() for node in after.nodes] == ["a", "z", "#T"]
+        assert known.get_cloned(1) == .Some(Point { x: 2.0 })
+        places.learn(reader.read { s => Graph.of(s, Scope {}) }, [Point { y: 5.0 }, Point { y: 6.0 }])
+        assert places.known(after).get_cloned(2) == .Some(Point { x: 3.0 })
+        assert places.known(after).get_cloned(1) == .Some(Point { y: 6.0 })
+        let file = dir.join("places.bin")?
+        assert reader.read { s => (try Places.open(s, file)).ok() }.map({ move p => p.is_empty() }) == .Some(true)
+        reader.read { s => try places.save(s, file) }?
+        assert std.sys.Fs.read(file)?.view_of() == old_file([("n:a.md", 0.0, 5.0), ("n:z.md", 0.0, 6.0), ("t:t", 3.0, 0.0)]).view_of()
+        assert reader.read { s => try Places.open(s, file) }?.known(after).len() == 3
+    }
+}
+
+test "the places that the Rust version kept are read, and a damaged file is none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let vault = vault_of(dir.join("vault")?, [("a.md", "[[later]] ![[pic.png]]"), ("b.canvas", "{}"), ("pic.png", "x")])?
+        defer vault.release()
+        let reader = vault.reader()
+        defer reader.release()
+        let g = reader.read { s => Graph.of(s, Scope { files: .Shown, missing: .Shown }) }
+        let file = dir.join("places.bin")?
+        let whole = old_file([("n:gone.md", 9.0, 9.0), ("n:a.md", 1.0, 2.0), ("u:later", 3.0, 4.0), ("a:pic.png", 5.0, 6.0), ("t:odd", std.f32.NAN, 0.0)])
+        std.sys.Fs.write(file, whole.view_of().to_vec())?
+        let known = reader.read { s => try Places.open(s, file) }?.known(g)
+        let labels: Vec<(str, Option<Point>)> = [(g.nodes[i].label.clone(), known.get_cloned(i.to_u32())) for i in 0..g.nodes.len()]
+        assert labels == [("a", .Some(Point { x: 1.0, y: 2.0 })), ("pic.png", .Some(Point { x: 5.0, y: 6.0 })), ("later", .Some(Point { x: 3.0, y: 4.0 }))]
+        for len in [0u64, 3, 11, 20, whole.len() - 1] {
+            std.sys.Fs.write(file, whole.view_of()[..len].to_vec())?
+            assert reader.read { s => try Places.open(s, file) }?.is_empty()
+        }
+        let lying = old_file([])
+        lying.put_u32_le(8, 4_000_000_000)
+        std.sys.Fs.write(file, lying.view_of().to_vec())?
+        assert reader.read { s => try Places.open(s, file) }?.is_empty()
+    }
+}

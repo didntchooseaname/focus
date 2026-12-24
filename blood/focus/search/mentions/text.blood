@@ -1,0 +1,186 @@
+namespace focus.search
+
+priv const MENTION_FOLD: focus.text.FoldMode = focus.text.FoldMode { case: true, accents: false }
+
+priv fn names_of(path: str, aliases: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    add_name(mut names, mut seen, focus.core.stem(path))
+    for alias in aliases { add_name(mut names, mut seen, alias) }
+    names
+}
+
+priv fn add_name(mut names: Vec<str>, mut seen: Vec<str>, name: str) {
+    let trimmed = name.trim_view()
+    let lowered = trimmed.lower()
+    if lowered.is_empty() || seen.contains(lowered) { return }
+    names.push(trimmed.to_owned())
+    seen.push(lowered)
+}
+
+priv fn find_mentions(text: str, needles: [str]) -> Vec<focus.core.Span> {
+    let skip = excluded(text)
+    let folded = focus.text.Folded.new(text, MENTION_FOLD)
+    let found: Vec<focus.core.Span> = []
+    for needle in needles {
+        if needle.is_empty() { continue }
+        let at: u64 = 0
+        while folded.text.find_sub_in(at, folded.text.len(), needle) is .Some(start) {
+            at = start + needle.len()
+            let span = focus.core.Span { from: folded.original(start), to: folded.original(at) }
+            if !overlaps(skip, span) && word_fit(text, span) is .Whole { found.push(span) }
+        }
+    }
+    found.sort_by { a, b => a.from.cmp(b.from).then(b.to.cmp(a.to)) }
+    let end: u64 = 0
+    let out: Vec<focus.core.Span> = []
+    for span in found {
+        if span.from < end { continue }
+        end = span.to
+        out.push(span)
+    }
+    out
+}
+
+priv fn overlaps(skip: [focus.core.Span], span: focus.core.Span) -> bool {
+    let next = std.slice.partition_point(skip) { s => s.to <= span.from }
+    next < skip.len() && skip[next].from < span.to
+}
+
+priv fn frontmatter_end(text: str) -> u64 {
+    let at = next_line(text, 0)
+    if text[..at].trim_end_view() != "---" || at == text.len() && !text.ends_with("\n") { return 0 }
+    while at < text.len() {
+        let end = next_line(text, at)
+        let line = text[at..end].trim_end_view()
+        if line == "---" || line == "..." { return end }
+        at = end
+    }
+    0
+}
+
+priv fn next_line(text: str, at: u64) -> u64 {
+    if text.find_sub_in(at, text.len(), "\n") is .Some(end) { end + 1 } else { text.len() }
+}
+
+@derive(Copy)
+priv struct Fence {
+    priv mark: u8
+    priv count: u64
+    priv is_bare: bool
+}
+
+priv fn fence_of(line: str) -> Option<Fence> {
+    let from = line.skip_bytes(0) { c => c == ' ' || c == '\t' || c == '>' }
+    if from == line.len() { return .None }
+    let mark = line.byte(from)
+    if mark != '`' && mark != '~' { return .None }
+    let to = line.skip_bytes(from) { c => c == mark }
+    if to - from < 3 { return .None }
+    .Some(Fence { mark, count: to - from, is_bare: line[to..].trim_view().is_empty() })
+}
+
+priv fn excluded(text: str) -> Vec<focus.core.Span> {
+    let out: Vec<focus.core.Span> = []
+    let at = frontmatter_end(text)
+    if at > 0 { out.push(focus.core.Span { from: 0, to: at }) }
+    let open: Option<(Fence, u64)> = .None
+    while at < text.len() {
+        let start = at
+        at = next_line(text, start)
+        let line: view str = text[start..at].trim_end_view()
+        let fence = fence_of(line)
+        if open is .Some((opened, from)) {
+            if fence is .Some(f) && f.mark == opened.mark && f.count >= opened.count && f.is_bare {
+                out.push(focus.core.Span { from, to: at })
+                open = .None
+            }
+        } else if fence is .Some(f) {
+            open = .Some((f, start))
+        } else {
+            add_inline(text, start, start + line.len(), mut out)
+        }
+    }
+    if open is .Some((_, from)) { out.push(focus.core.Span { from, to: text.len() }) }
+    out
+}
+
+priv fn add_inline(text: str, from: u64, to: u64, mut out: Vec<focus.core.Span>) {
+    let at = from
+    while at < to {
+        let end: Option<u64> = match text.byte(at) {
+            '`' => code_end(text, at, to)
+            '[' => link_end(text, at, to)
+            '<' => angle_end(text, at, to)
+            '%' => if text.matches_at(at, "%%") { .Some(closed_by(text, at + 2, to, "%%") ?? to) } else { .None }
+            '#' => tag_end(text, from, at, to)
+            ':' => if text.matches_at(at, "://") { .Some(address_end(text, at, to)) } else { .None }
+            _ => .None
+        }
+        let .Some(stop) = end else {
+            at = if text.byte(at) == '`' { text.skip_bytes(at) { c => c == '`' } } else { at + 1 }
+            continue
+        }
+        let start = if text.byte(at) == ':' { scheme_start(text, from, at, out) } else { at }
+        out.push(focus.core.Span { from: start, to: stop })
+        at = stop
+    }
+}
+
+priv fn closed_by(text: str, from: u64, to: u64, mark: str) -> Option<u64> {
+    if from > to { return .None }
+    .Some(text.find_sub_in(from, to, mark)? + mark.len())
+}
+
+priv fn code_end(text: str, at: u64, to: u64) -> Option<u64> {
+    let opened = text.skip_bytes(at) { c => c == '`' }
+    let from = opened
+    while from < to {
+        let start = text.find_sub_in(from, to, "`")?
+        from = text.skip_bytes(start) { c => c == '`' }
+        if from - start == opened - at { return .Some(from) }
+    }
+    .None
+}
+
+priv fn link_end(text: str, at: u64, to: u64) -> Option<u64> {
+    if text.matches_at(at, "[[") { return closed_by(text, at + 2, to, "]]") }
+    let close = closed_by(text, at + 1, to, "]")?
+    if close < to && text.byte(close) == '(' { closed_by(text, close + 1, to, ")") } else { .None }
+}
+
+priv fn angle_end(text: str, at: u64, to: u64) -> Option<u64> {
+    if text.matches_at(at, "<!--") { return .Some(closed_by(text, at + 4, to, "-->") ?? to) }
+    let end = closed_by(text, at + 1, to, ">")?
+    let inside: view str = text[at + 1..end - 1]
+    if !inside.contains(" ") && (inside.contains(":") || inside.contains("@")) { .Some(end) } else { .None }
+}
+
+priv fn tag_end(text: str, from: u64, at: u64, to: u64) -> Option<u64> {
+    if at > from {
+        let before = text.byte(at - 1)
+        if !std.text.is_ascii_space(before) && before != '(' { return .None }
+    }
+    let end = at + 1
+    while end < to {
+        let next = text.decode_char(end)
+        if !is_word_char(next.c) && next.c != '-' && next.c != '/' { break }
+        end += next.len
+    }
+    if end > at + 1 { .Some(end) } else { .None }
+}
+
+priv fn address_end(text: str, at: u64, to: u64) -> u64 {
+    std.num.min(to, text.skip_bytes(at) { c => !std.text.is_ascii_space(c) && c != '>' && c != ')' })
+}
+
+priv fn scheme_start(text: str, from: u64, at: u64, out: [focus.core.Span]) -> u64 {
+    let least = if out.len() > 0 { std.num.max(from, out[out.len() - 1].to) } else { from }
+    let start = at
+    while start > least {
+        let c = text.byte(start - 1)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { break }
+        start -= 1
+    }
+    start
+}

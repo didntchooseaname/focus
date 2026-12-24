@@ -1,0 +1,242 @@
+namespace focus.semantic.index_tests
+
+priv const AT: focus.semantic.Stamp = focus.semantic.Stamp { size: 42, modified_ns: 1_700_000_000_000_000_123 }
+
+priv fn reading(path: str, passages: [(u32, Vec<f32>)]) -> focus.semantic.Reading {
+    focus.semantic.Reading {
+        path: path.clone()
+        stamp: AT
+        text_hash: std.hash.fnv1a(path)
+        parts: [focus.semantic.Part { lines: focus.semantic.Lines { first: line, last: line + 1 }, words_hash: line, vector: .Some(vector.clone()) } for (line, vector) in passages]
+    }
+}
+
+priv fn paths(found: [focus.semantic.Found]) -> Vec<(str, u32)> { [(f.path.clone(), f.lines.first) for f in found] }
+
+test "a note is found once, by its closest passage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        let _ = ix.put(reading("cats.md", [(0, [0.1, 1.0, 0.0]), (8, [1.0, 0.05, 0.0])]))
+        let _ = ix.put(reading("dogs.md", [(3, [0.8, 0.6, 0.0])]))
+        let _ = ix.put(reading("tax.md", [(1, [0.0, 0.0, 1.0])]))
+        let _ = ix.put(reading("against.md", [(2, [-1.0, 0.0, 0.0])]))
+        let _ = ix.put(reading("empty.md", []))
+        let found = ix.find([2.0, 0.0, 0.0], 10)
+        assert paths(found) == [("cats.md", 8), ("dogs.md", 3)]
+        assert found[0].score > 0.99 && found[1].score < 0.81 && found[0].lines.last == 9
+        assert ix.find([1.0, 0.0, 0.0], 1).len() == 1
+        assert ix.find([1.0, 0.0], 5).is_empty() && ix.find([1.0, 0.0, 0.0], 0).is_empty() && ix.find([0.0, 0.0, 0.0], 5).is_empty()
+        assert ix.counts() == focus.semantic.Counts { notes: 5, passages: 5 }
+    }
+}
+
+test "equal notes come in the order of their paths, and the first of two equal passages is shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        let _ = ix.put(reading("b.md", [(0, [1.0, 0.0, 0.0])]))
+        let _ = ix.put(reading("a.md", [(0, [1.0, 0.0, 0.0])]))
+        let _ = ix.put(reading("c.md", [(2, [0.0, 1.0, 0.0]), (4, [0.0, 1.0, 0.0])]))
+        assert paths(ix.find([0.6, 0.8, 0.0], 3)) == [("c.md", 2), ("a.md", 0), ("b.md", 0)]
+    }
+}
+
+test "the score is close to the cosine" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { trials: 200 }) { tape =>
+            let width = 1 + tape.pick(200)
+            let a: Vec<f32> = [tape.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..width]
+            let b: Vec<f32> = [tape.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..width]
+            let cosine = product(a, b) / std.f32.sqrt(product(a, a) * product(b, b))
+            let score = score_of(a, b) ?? return false
+            !std.f32.is_finite(cosine) || std.f32.abs(score - std.f32.max(cosine, 0.0)) < 0.02
+        }
+    }
+}
+
+priv fn product(a: [f32], b: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn score_of(a: [f32], b: [f32]) -> f32 needs { std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let ix = focus.semantic.Index.new("m")?
+    defer { (move ix).close()? }
+    let _ = ix.put(reading("a.md", [(0, a.to_vec())]))
+    let found = ix.find(b, 1)
+    if found.is_empty() { 0.0 } else { found[0].score }
+}
+
+test "vectors of another size start the index again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        assert ix.put(reading("a.md", [(0, [1.0, 0.0])])) == .Added
+        assert ix.put(reading("b.md", [(0, [1.0, 0.0, 0.0])])) == .StartedAgain
+        assert ix.stamp("a.md") is .None && ix.counts().notes == 1
+        assert ix.put(reading("c.md", [(0, [0.0 / 0.0, 0.0, 1.0]), (1, [0.0, 0.0, 0.0]), (2, [0.0, 1.0, 0.0])])) == .Added
+        assert ix.counts().passages == 2
+    }
+}
+
+test "a note whose text did not change only gets its new stamp" {
+    provide { std.sys.Host } {
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        let _ = ix.put(reading("a.md", [(0, [1.0])]))
+        let later = focus.semantic.Stamp { size: 42, modified_ns: AT.modified_ns + 1 }
+        assert !ix.confirm("a.md", later, 7) && ix.stamp("a.md") == .Some(AT)
+        assert ix.confirm("a.md", later, std.hash.fnv1a("a.md")) && ix.stamp("a.md") == .Some(later)
+        assert !ix.confirm("b.md", later, 7)
+    }
+}
+
+priv fn changed(path: str, move vector: Vec<f32>, kept: [(u32, u32)]) -> focus.semantic.Reading {
+    let r = reading(path, [(90, vector)])
+    for (hash, line) in kept { r.parts.push(focus.semantic.Part { lines: focus.semantic.Lines { first: line, last: line }, words_hash: hash }) }
+    r
+}
+
+test "a passage whose words did not change keeps its vector, from the memory and from the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        for place in ["memory", "file"] {
+            let _ = ix.put(reading("a.md", [(1, [1.0, 0.0]), (2, [0.0, 1.0])]))
+            if place == "file" { ix.save("/v", dir.join("meaning.bin")?)? }
+            assert ix.has("a.md", 2) && !ix.has("a.md", 3) && !ix.has("b.md", 2)
+            assert ix.put(changed("a.md", [-1.0, 0.0], [(2, 7), (3, 8)])) == .Added
+            assert ix.counts().passages == 2 && !ix.has("a.md", 1)
+            assert paths(ix.find([0.0, 1.0], 5)) == [("a.md", 7)]
+        }
+        assert ix.put(changed("a.md", [1.0, 0.0, 0.0], [(2, 7)])) == .StartedAgain
+        assert ix.stamp("a.md") is .None
+    }
+}
+
+test "the notes that are gone are forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        for path in ["a.md", "b.md", "c.md", "d.md"] { let _ = ix.put(reading(path, [(0, [1.0])])) }
+        assert ix.retain { path => path == "b.md" || path == "d.md" } == 2
+        assert paths(ix.find([1.0], 5)) == [("b.md", 0), ("d.md", 0)]
+        assert ix.retain { _ => true } == 0
+    }
+}
+
+test "only its owner reads the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let path = dir.join("meaning.bin")?
+        let ix = focus.semantic.Index.new("m")?
+        defer { (move ix).close()? }
+        let _ = ix.put(reading("a.md", [(0, [1.0])]))
+        for _ in 0..2 {
+            ix.save("/v", path)?
+            assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        }
+        assert std.sys.Fs.list(std.path.parent(path) ?? ".")?.len() == 1
+    }
+}
+
+test "only a whole file of the same vault and model is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let path = dir.join("meaning.bin")?
+        {
+            let ix = focus.semantic.Index.new("m")?
+            defer { (move ix).close()? }
+            let _ = ix.put(reading("Notes/a.md", [(2, [3.0, 4.0, 0.0])]))
+            ix.save("/vaults/demo", path)?
+        }
+        assert opens("/vaults/demo", "m", path)?
+        assert !opens("/vaults/demo", "other", path)? && !opens("/vaults/other", "m", path)?
+        assert !opens("/vaults/demo", "m", dir.join("none.bin")?)?
+        let whole = std.sys.Fs.read(path)?
+        for cut in [0u64, 3, 20, whole.len() - 1] {
+            std.sys.Fs.write(path, whole.view_of()[..cut].to_vec())?
+            assert !opens("/vaults/demo", "m", path)?
+        }
+        whole.push(0)
+        std.sys.Fs.write(path, whole)?
+        assert !opens("/vaults/demo", "m", path)?
+    }
+}
+
+priv fn opens(root: str, model: str, path: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    match focus.semantic.Index.open(root, model, path)? {
+        .Some(ix) => {
+            (move ix).close()?
+            true
+        }
+        .None => false
+    }
+}
+
+@derive(Copy)
+priv struct Known { priv line: u32, priv axis: u64 }
+
+priv const AXES: u64 = 5
+
+priv fn along(axis: u64) -> Vec<f32> { [if i == axis { 1.0 } else { 0.0 } for i in 0..AXES] }
+
+priv fn walk(mut tape: std.Tape, file: str) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno }
+{
+    let known: Vec<Option<Known>> = [.None for _ in 0..12]
+    let ix = focus.semantic.Index.new("m")?
+    defer { (move ix).close()? }
+    for step in 0..tape.pick(30) {
+        let note = tape.pick(known.len())
+        match tape.pick(5) {
+            0 => {
+                ix.remove("n$note.md")
+                known[note] = .None
+            }
+            1 => ix.save("/v", file)?
+            2 => {
+                ix.save("/v", file)?
+                let .Some(again) = focus.semantic.Index.open("/v", "m", file)? else { return false }
+                (std.mem.replace(mut ix, move again)).close()?
+            }
+            _ => {
+                let one = Known { line: step.to_u32(), axis: tape.pick(AXES) }
+                let _ = ix.put(reading("n$note.md", [(one.line, along(one.axis))]))
+                known[note] = .Some(one)
+            }
+        }
+        if !holds(ix, known) { return false }
+    }
+    ix.save("/v", file)?
+    let .Some(again) = focus.semantic.Index.open("/v", "m", file)? else { return false }
+    defer { (move again).close()? }
+    holds(again, known)
+}
+
+priv fn holds(ix: focus.semantic.Index, known: [Option<Known>]) -> bool needs { std.tasks.Tasks } {
+    for axis in 0..AXES {
+        let wanted: Vec<(str, u32)> = []
+        for note in 0..known.len() {
+            if known[note] is .Some(k) && k.axis == axis { wanted.push(("n$note.md", k.line)) }
+        }
+        wanted.sort_by { a, b => a.0.cmp(b.0) }
+        if paths(ix.find(along(axis), known.len())) != wanted { return false }
+    }
+    true
+}
+
+test "an index holds what was last put in it, whatever is saved and removed in between" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { (move dir).close()? }
+        let file = dir.join("meaning.bin")?
+        verify.property(verify.TrialOptions { trials: 60 }) { tape => walk(mut tape, file) ?? false }
+    }
+}

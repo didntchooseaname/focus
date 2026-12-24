@@ -1,0 +1,134 @@
+namespace focus.search
+
+@derive(Copy)
+pub struct Options {
+    pub exact: focus.text.Exact = focus.text.Exact {}
+    pub whole_word: bool = false
+    pub max_files: u64 = 500
+    pub max_matches_per_file: u64 = 20
+    pub sort: SortOrder = .Relevance
+    pub budget: std.time.Duration = std.time.millis(40)
+    pub unread: Unread = .Dropped
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unread {
+    Dropped
+    Kept
+    WithRead
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortOrder {
+    Relevance
+    Path
+    Newest
+    Oldest
+}
+
+priv enum Clause {
+    All(Vec<Clause>)
+    Any(Vec<Clause>)
+    Not(Box<Clause>)
+    Term(Term)
+    Nothing
+}
+
+@derive(Copy, Eq)
+priv enum Role {
+    Wanted
+    Quiet
+    Unwanted
+}
+
+priv struct Term {
+    priv field: Field
+    priv want: Want
+    priv req: Req
+    priv raw: str
+    priv tag: str
+    priv index: u64
+    priv role: Role
+    priv is_short: bool
+    priv whole_word: bool
+}
+
+priv enum Want {
+    Text { folded: str, mode: focus.text.FoldMode }
+    Pattern(regex.Matcher)
+    HasProperty(str)
+    Property { name: str, folded: str, mode: focus.text.FoldMode }
+    Nothing
+}
+
+priv fn compile(node: Node, options: Options, role: Role, mut next: u64) -> Clause {
+    match node {
+        .And(items) => .All([compile(item, options, role, mut next) for item in items])
+        .Or(items) => .Any([compile(item, options, role, mut next) for item in items])
+        .Not(inner) => .Not(Box.new(compile(inner.view(), options, if role is .Wanted { .Unwanted } else { .Wanted }, mut next)))
+        .Empty => .Nothing
+        .Term { field, pattern } => {
+            next += 1
+            .Term(term_of(field, pattern, options, role, next - 1))
+        }
+    }
+}
+
+priv fn reads_text(clause: Clause) -> bool {
+    match clause {
+        .All(items) | .Any(items) => items.any { item => reads_text(item) }
+        .Not(inner) => reads_text(inner.view())
+        .Term(term) => term.field is .Any | .Content | .Heading | .Task { .. }
+        .Nothing => false
+    }
+}
+
+priv fn term_of(field: Field, pattern: Pattern, options: Options, role: Role, index: u64) -> Term {
+    let (want, req, raw): (Want, Req, str) = match pattern {
+        .Text(text) | .Phrase(text) => if field is .Prop {
+            (.HasProperty(text.lower()), .All, text.clone())
+        } else {
+            let mode = focus.text.FoldMode.for_term(text, options.exact)
+            (.Text { folded: mode.str(text), mode }, literal_req(text), text.clone())
+        }
+        .Regex(source) => {
+            let sense: Sense = if options.exact.case || has_capital(source) { .Exact } else { .AnyCase }
+            match (try pattern_of(source, sense)) {
+                .Ok(matcher) => (.Pattern(move matcher), regex_req(source, sense), source.clone())
+                .Err(_) => (.Nothing, .All, source.clone())
+            }
+        }
+        .KeyValue(name, value) => {
+            let mode = focus.text.FoldMode.for_term(value, options.exact)
+            (.Property { name: name.lower(), folded: mode.str(value), mode }, .All, value.clone())
+        }
+    }
+    let reads_words = field is .Any | .Content | .Heading | .Task { .. } | .Title
+    let is_short = reads_words && pattern is .Text(_) && raw.char_count() < 3
+    Term {
+        field
+        want: move want
+        req: move req
+        index
+        role
+        tag: raw[raw.skip_bytes(0) { c => c == '#' }..].lower()
+        is_short
+        whole_word: is_short || reads_words && options.whole_word
+        raw: move raw
+    }
+}
+
+priv fn pattern_of(source: str, sense: Sense) -> regex.Matcher fails { regex.Refused } {
+    let flags = if sense is .AnyCase { "(?mi)" } else { "(?m)" }
+    regex.Matcher.compile("$flags$source", regex.CompileOptions { budget: .Runtime })?
+}
+
+priv fn has_capital(source: str) -> bool {
+    let escaped = false
+    for scalar in source.chars() {
+        let c = std.text.Char(scalar)
+        if !escaped && c != '\\' && std.text.lower_char(c) != c { return true }
+        escaped = !escaped && c == '\\'
+    }
+    false
+}

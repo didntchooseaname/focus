@@ -1,0 +1,100 @@
+namespace focus.index
+
+priv const AT_ONCE: u64 = 256
+
+pub fn Index.catch_up(i: Index) needs { std.sys.Fs, std.tasks.Tasks } {
+    i.seen.with_mutex { mut seen => take_in(i, mut seen) }
+}
+
+priv fn take_in(i: Index, mut seen: Seen) needs { std.sys.Fs, std.tasks.Tasks } {
+    if seen.version == .Some(i.reader.version()) { return }
+    let (version, notes, files) = i.reader.read { s => (s.version, s.all_notes(), s.files()) }
+    files.retain { file => !file.outside }
+    let palette = focus.search.Palette.new([entry_of(note) for note in notes])
+    i.names.with_mutex { mut names => names.notes = move palette }
+    let mark = mark_of(files)
+    if mark != seen.files {
+        let palette = focus.search.Palette.new([file_entry(files[at], at) for at in 0..files.len()])
+        let paths = [file.path.clone() for file in files]
+        i.names.with_mutex { mut names => names.files = move palette; names.paths = move paths }
+        seen.files = mark
+    }
+    i.read_changed(notes)
+    seen.version = .Some(version)
+}
+
+priv fn mark_of(files: [focus.core.VaultFile]) -> u64 {
+    let mark: u64 = std.hash.FNV_BASIS
+    for file in files { mark = (mark ^ std.hash.fnv1a(file.path) ^ file.modified.ns.unsigned_abs()).wrapping_mul(std.hash.FNV_PRIME) }
+    mark
+}
+
+priv fn file_entry(file: focus.core.VaultFile, at: u64) -> focus.search.Entry {
+    focus.search.Entry {
+        note: at.to_u32()
+        title: focus.search.Hay.new(focus.core.file_name(file.path).to_owned())
+        aliases: []
+        stem: .None
+        path: focus.search.Hay.new(file.path.clone())
+        modified: file.modified.ns / 1_000_000_000
+    }
+}
+
+priv fn Index.read_changed(i: Index, notes: [focus.core.Note]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let there: Set<u32> = []
+    for note in notes { let _ = there.insert(note.id.raw) }
+    let changed = i.texts.with_mutex { mut t =>
+        drop_missing(mut t, there)
+        t.catalog = focus.search.Catalog.new([card_of(note) for note in notes])
+        [at for at in 0..notes.len() if t.postings.stamp(notes[at].id.raw) != .Some(stamp_of(notes[at]))]
+    }
+    let from: u64 = 0
+    while from < changed.len() {
+        let upto = std.num.min(from + AT_ONCE, changed.len())
+        let docs = std.tasks.par_map(changed[from..upto]) { at => i.doc_of(notes[at]) }
+        let added = i.texts.with_mutex { mut t =>
+            t.file = behind_by(t.file, docs.len())
+            let added = try t.postings.add(docs)
+            if added is .Err(_) { forget(mut t) }
+            added
+        }
+        if added is .Err(.Damaged) { return i.read_changed(notes) }
+        from = upto
+    }
+}
+
+priv fn drop_missing(mut t: Texts, there: Set<u32>) {
+    let gone = [note for note in t.postings.notes() if !there.contains(note)]
+    if gone.is_empty() { return }
+    t.postings.remove(gone)
+    t.file = behind_by(t.file, gone.len())
+}
+
+priv fn forget(mut t: Texts) {
+    let _ = (try std.mem.replace(mut t.postings, focus.search.Postings.new()).close()).err()
+    t.file = .Nothing
+}
+
+priv fn Index.doc_of(i: Index, note: focus.core.Note) -> focus.search.Postings.Doc needs { std.sys.Fs } {
+    focus.search.Postings.Doc { note: note.id.raw, stamp: stamp_of(note), text: i.reader.text(note.id) ?? "" }
+}
+
+priv fn stamp_of(note: focus.core.Note) -> focus.search.Postings.Stamp {
+    focus.search.Postings.Stamp { path_hash: std.hash.fnv1a(note.path), size: note.size, modified_ns: note.modified.ns }
+}
+
+priv fn card_of(note: focus.core.Note) -> focus.search.Catalog.Card {
+    focus.search.Catalog.Card { note: note.id, path: note.path.clone(), title: note.title.clone(), size: note.size, modified: note.modified }
+}
+
+priv fn entry_of(note: focus.core.Note) -> focus.search.Entry {
+    let stem = focus.core.stem(note.path)
+    focus.search.Entry {
+        note: note.id.raw
+        title: focus.search.Hay.new(note.title.clone())
+        aliases: [focus.search.Hay.new(alias.clone()) for alias in note.aliases]
+        stem: if stem == note.title { .None } else { .Some(focus.search.Hay.new(stem.to_owned())) }
+        path: focus.search.Hay.new(note.path.clone())
+        modified: note.modified.ns / 1_000_000_000
+    }
+}

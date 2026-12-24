@@ -1,0 +1,174 @@
+namespace focus.search
+
+priv fn doc_of(note: u32, text: str) -> Postings.Doc {
+    Postings.Doc { note, stamp: stamp_of(note.to_u64()), text: text.clone() }
+}
+
+priv fn stamp_of(n: u64) -> Postings.Stamp { Postings.Stamp { path_hash: n * 1_000_003, size: n + 7, modified_ns: 0 - n.to_i64() } }
+
+priv fn asked(p: Postings, text: str) -> Option<Vec<u32>> fails { Postings.Error } { p.eval(regex_req(text, .AnyCase))? }
+
+priv fn text_of(seed: u64) -> str {
+    let words: [str; 12] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]
+    let out = ""
+    let state = seed.wrapping_mul(0x9E3779B97F4A7C15)
+    for i in 0..6 {
+        state = (state ^ (state >> 29)).wrapping_mul(0xBF58476D1CE4E5B9)
+        out.push(words[(state >> 32) % 12])
+        out.push(if i % 2 == 0 { " " } else { "\n" })
+    }
+    out
+}
+
+priv fn holders(docs: [Postings.Doc], word: str) -> Vec<u32> {
+    let folded = std.bytes.Bytes.new()
+    focus.text.fold_for_index(word, mut folded)
+    let wanted = keys_of(folded)
+    let out: Vec<u32> = []
+    for doc in docs {
+        let own = std.bytes.Bytes.new()
+        focus.text.fold_for_index(doc.text, mut own)
+        let keys = keys_of(own)
+        if (wanted.all { key => keys.contains(key) }) { out.push(doc.note) }
+    }
+    out
+}
+
+priv fn keys_of(bytes: [u8]) -> Vec<u32> { [trigram_key(bytes[i - 2], bytes[i - 1], bytes[i]) for i in 2..bytes.len()] }
+
+test "the notes that hold a word are found, whatever its case and accents" {
+    provide { std.tasks.PoolTasks } {
+        let p = Postings.new()
+        defer (move p).close()?
+        p.add([doc_of(3, "Réunion d'équipe"), doc_of(9, "la reunion de lundi"), doc_of(12, "rien à voir")])?
+        assert p.len() == 3
+        assert asked(p, "réunion")? == .Some([3, 9])
+        assert asked(p, "REUNION")? == .Some([3, 9])
+        assert asked(p, "xylophone")? == .Some([])
+        assert asked(p, "re")? is .None
+    }
+}
+
+test "a note indexed again answers for its new text only" {
+    provide { std.tasks.PoolTasks } {
+        let p = Postings.new()
+        defer (move p).close()?
+        p.add([doc_of(1, "first draft"), doc_of(2, "first idea")])?
+        p.add([doc_of(1, "second draft")])?
+        assert p.len() == 2
+        assert asked(p, "first")? == .Some([2])
+        assert asked(p, "second")? == .Some([1])
+        assert asked(p, "draft")? == .Some([1])
+    }
+}
+
+test "a removed note is not found, and removing it twice changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let p = Postings.new()
+        defer (move p).close()?
+        p.add([doc_of(1, "alpha"), doc_of(2, "alpha")])?
+        p.remove([1])
+        p.remove([1, 77])
+        assert p.len() == 1
+        assert p.stamp(1) is .None
+        assert p.stamp(2) == .Some(stamp_of(2))
+        assert asked(p, "alpha")? == .Some([2])
+    }
+}
+
+test "many small additions and one large one give the same answers as reading every note" {
+    provide { std.tasks.PoolTasks } {
+        let docs = [doc_of(i.to_u32() * 3, text_of(i)) for i in 0..300]
+        let at_once = Postings.new()
+        defer (move at_once).close()?
+        at_once.add(docs)?
+        let by_few = Postings.new()
+        defer (move by_few).close()?
+        for i in 0..60 { by_few.add(docs[i * 5..i * 5 + 5])? }
+        for word in ["alpha", "foxtrot", "lima", "alpha bravo", "tel"] {
+            let expected = holders(docs, word)
+            assert asked(at_once, word)? == .Some(expected.clone())
+            assert asked(by_few, word)? == .Some(move expected)
+        }
+    }
+}
+
+test "small parts are merged as they come: few remain" {
+    provide { std.tasks.PoolTasks } {
+        let p = Postings.new()
+        defer (move p).close()?
+        for i in 0..200 { p.add([doc_of(i.to_u32(), text_of(i))])? }
+        assert p.parts.len() <= 9
+    }
+}
+
+test "an index saved and opened again answers the same, and takes changes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let docs = [doc_of(i.to_u32(), text_of(i)) for i in 0..150]
+        save_index(docs)?
+
+        let .Some(again) = Postings.open("/vault", "/index")? else { assert false; return }
+        defer (move again).close()?
+        assert again.len() == 150
+        assert again.stamp(149) == .Some(stamp_of(149))
+        assert asked(again, "golf")? == .Some(holders(docs, "golf"))
+        again.add([doc_of(5, "zeppelin")])?
+        again.remove([6])
+        assert asked(again, "zeppelin")? == .Some([5])
+        let left = [note for note in holders(docs, "golf") if note != 5 && note != 6]
+        assert asked(again, "golf")? == .Some(left.clone())
+        again.save("/vault", "/index")?
+        assert again.len() == 149
+        assert asked(again, "golf")? == .Some(move left)
+    }
+}
+
+test "the index of another vault, a missing one and an empty one are not opened" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        save_index([doc_of(1, "alpha")])?
+        std.sys.Fs.write("/empty", [])?
+        for (root, path) in [("/other", "/index"), ("/vault", "/none"), ("/vault", "/empty")] {
+            if move Postings.open(root, path)? is .Some(found) {
+                (move found).close()?
+                assert false
+            }
+        }
+    }
+}
+
+test "a file cut short or changed is refused or answers without a trap" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        save_index([doc_of(1, text_of(1)), doc_of(2, text_of(2)), doc_of(3, text_of(3))])?
+        let whole = std.sys.Fs.read("/index")?
+        let refused: u64 = 0
+        for at in 0..whole.len() {
+            std.sys.Fs.write("/bad", whole.view_of()[..at].to_vec())?
+            if !try_index("/bad")? { refused += 1 }
+            let changed = whole.clone()
+            changed[at] = changed[at] ^ 0x81
+            std.sys.Fs.write("/bad", changed)?
+            let _ = try_index("/bad")?
+        }
+        assert refused == whole.len()
+    }
+}
+
+priv fn save_index(docs: [Postings.Doc]) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.os.Errno, Postings.Error } {
+    let p = Postings.new()
+    defer (move p).close()?
+    p.add(docs)?
+    let before = asked(p, "golf")?
+    p.save("/vault", "/index")?
+    assert p.parts.is_empty()
+    assert asked(p, "golf")? == before
+}
+
+priv fn try_index(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    if move Postings.open("/vault", path)? is .Some(p) {
+        let _ = asked(p, "alpha") catch { Postings.Error.Damaged => .None }
+        (move p).close()?
+        true
+    } else {
+        false
+    }
+}

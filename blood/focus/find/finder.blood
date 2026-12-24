@@ -1,0 +1,161 @@
+namespace focus.find
+
+pub struct Finder {
+    priv seeker: focus.wire.Wire<Order, News>
+    priv chores: std.sync.Channel<Chore>
+    priv unfinished: std.sync.Channel<Unfinished>
+    priv asked: std.sync.Atomic<u64>
+    priv is_behind: std.sync.Atomic<bool>
+}
+
+pub enum News {
+    Ready(focus.index.Index)
+    CaughtUp
+    Rebuilt
+    Found { number: u64, results: focus.search.Results }
+    FoundMore { number: u64, results: focus.search.Results }
+    Planned { number: u64, changes: focus.search.Replacements }
+    NotKept
+}
+
+pub fn News.release(move news: News) { if move news is .Ready(index) { index.release() } }
+
+priv enum Order {
+    Vault(focus.index.Index)
+    Look(Question)
+}
+
+priv struct Question {
+    priv number: u64
+    priv query: focus.search.Query
+    priv options: focus.search.Options
+    priv about: About
+    priv stop: std.tasks.CancelSource
+}
+
+priv enum About {
+    Lines(Pace)
+    With(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pace {
+    AtOnce
+    ThenAll
+    Whole
+}
+
+priv struct Unfinished {
+    priv question: Question
+    priv rest: focus.search.Rest
+    priv reader: focus.core.Reader
+}
+
+priv enum Chore {
+    Open { reader: focus.core.Reader, place: Option<focus.index.Place> }
+    CatchUp
+    Rebuild
+}
+
+pub fn Finder.new() -> Finder needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    Finder {
+        seeker: focus.wire.Wire.new()?, chores: std.sync.Channel.new(0), unfinished: std.sync.Channel.new(0)
+        asked: std.sync.Atomic.new(0), is_behind: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Finder.release(move f: Finder) needs { std.os.Libc } {
+    let Finder { seeker, chores, unfinished, .. } = move f
+    chores.close_drain { move chore => drop_chore(chore) }
+    unfinished.close_drain { move one => drop_unfinished(one) }
+    seeker.release({ move order => drop_order(order) }, { move news => news.release() })
+}
+
+priv fn drop_chore(move chore: Chore) { if move chore is .Open { reader, .. } { reader.release() } }
+
+priv fn drop_order(move order: Order) {
+    match move order {
+        .Vault(index) => index.release()
+        .Look(question) => drop_question(question)
+    }
+}
+
+priv fn drop_question(move question: Question) {
+    let Question { stop, .. } = move question
+    stop.close()
+}
+
+priv fn drop_unfinished(move one: Unfinished) {
+    let Unfinished { question, reader, .. } = move one
+    drop_question(question)
+    reader.release()
+}
+
+pub fn Finder.serve(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let librarian = fork { keep_index(f) }
+        defer librarian.join_ok()
+        let second = fork { read_on(f) }
+        defer second.join_ok()
+        seek(f)
+    }
+}
+
+pub fn Finder.close(f: Finder) {
+    f.chores.close()
+    f.unfinished.close()
+    f.seeker.close()
+}
+
+pub fn Finder.descriptor(f: Finder) -> i32 { f.seeker.descriptor() }
+
+pub fn Finder.news(f: Finder) -> Vec<News> needs { std.os.Libc } { f.seeker.heard() }
+
+pub fn Finder.open(f: Finder, move reader: focus.core.Reader, place: Option<focus.index.Place>) { hand(f, .Open { reader, place: place.clone() }) }
+
+pub fn Finder.catch_up(f: Finder) { hand(f, .CatchUp) }
+
+pub fn Finder.rebuild(f: Finder) { hand(f, .Rebuild) }
+
+priv fn hand(f: Finder, move chore: Chore) {
+    match move f.chores.try_send(chore) {
+        .Ok(_) => ()
+        .Err(.Full { item } | .Closed { item }) => drop_chore(item)
+    }
+}
+
+pub struct Asking { priv stop: Option<std.tasks.CancelSource> = .None }
+
+pub fn Asking.new() -> Asking { Asking {} }
+
+pub fn Asking.ask(mut a: Asking, f: Finder, query: focus.search.Query, options: focus.search.Options, pace: Pace) -> u64 {
+    a.put(f, query, options, .Lines(pace))
+}
+
+pub fn Asking.ask_replacing(mut a: Asking, f: Finder, query: focus.search.Query, with: str, options: focus.search.Options) -> u64 {
+    a.put(f, query, options, .With(with[..].clone()))
+}
+
+priv fn Asking.put(mut a: Asking, f: Finder, query: focus.search.Query, options: focus.search.Options, move about: About) -> u64 {
+    let number = f.asked.fetch_add(1, .Relaxed) + 1
+    let stop = std.tasks.CancelSource.new()
+    let question = Question { number, query: query.clone(), options, about, stop: stop.share() }
+    a.turn(.Some(stop))
+    f.seeker.ask(.Look(question), { move order => drop_order(order) })
+    number
+}
+
+pub fn Asking.cancel(mut a: Asking) { a.turn(.None) }
+
+priv fn Asking.turn(mut a: Asking, move next: Option<std.tasks.CancelSource>) {
+    if move std.mem.replace(mut a.stop, next) is .Some(last) {
+        last.cancel()
+        last.close()
+    }
+}
+
+pub fn Asking.release(move a: Asking) {
+    a.cancel()
+    let Asking { stop } = move a
+    if move stop is .Some(left) { left.close() }
+}

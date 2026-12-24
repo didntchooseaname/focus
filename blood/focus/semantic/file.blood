@@ -1,0 +1,97 @@
+namespace focus.semantic
+
+priv const MAGIC: [u8; 4] = b"FSMV"
+priv const VERSION: u8 = 2
+priv const PRIVATE: u32 = 0o600
+
+@derive(bind.Pack)
+priv struct FileHead {
+    priv root: str
+    priv model: str
+    priv width: u64
+    priv rows: u64
+    priv notes: Vec<Held>
+}
+
+priv fn FileHead.read(bytes: [u8], mut r: bind.Reader) -> FileHead fails { Malformed } {
+    bind.expect_header(bytes, mut r, MAGIC, VERSION)?
+    bind.Pack.unpack(bytes, mut r)?
+}
+
+pub fn Index.save(mut ix: Index, root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let rows: u64 = 0
+    let notes: Vec<Held> = []
+    for note in ix.notes {
+        notes.push(Held { path: note.path.clone(), first: rows, ..note })
+        rows += note.count
+    }
+    let packed = std.buf.new<u8>()
+    (FileHead { root: root.clone(), model: ix.model.clone(), width: ix.width, rows, notes: move notes }).pack(mut packed)
+    let head = std.bytes.Bytes.with_capacity(MAGIC.len() + 1 + packed.len())
+    head.push_bytes(MAGIC)
+    head.push_byte(VERSION)
+    head.push_bytes(packed.view_of())
+    let rows_at = head.len()
+    ix.write_private(path, head)?
+    let old = std.mem.replace(mut ix.file, std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
+    ix.file_at = rows_at
+    ix.file_rows = rows
+    ix.fresh.clear()
+    let next: u64 = 0
+    for note in mut ix.notes {
+        note.first = next
+        next += note.count
+    }
+    (move old).close()?
+}
+
+priv const STRETCH: u64 = 1 << 20
+
+priv fn Index.write_private(ix: Index, path: str, move head: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (process, nonce) = std.sys.Fs.temp_seed(path)
+    let temporary = "$path.$process-$nonce-${std.sync.next_unique_id()}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, PRIVATE)?
+    errdefer std.sys.Fs.remove(temporary) ?? ()
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        let next = move head
+        for note in ix.notes {
+            for row in note.first..note.first + note.count { next.push_bytes(row_of(ix, row)) }
+            if next.len() >= STRETCH {
+                std.sys.Fs.write_all(fd, next)?
+                next.clear()
+            }
+        }
+        std.sys.Fs.write_all(fd, next)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.rename(temporary, path)?
+}
+
+pub fn Index.open(root: str, model: str, path: str) -> Option<Index> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let places: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    let .Some((head, file_at)) = read_head(file.view_of(), root, model) else {
+        (move file).close()?
+        return .None
+    }
+    let FileHead { model: known, width, rows, notes, .. } = move head
+    for i in 0..notes.len() { places.insert(notes[i].path.clone(), i) }
+    .Some(Index { model: move known, width, notes: move notes, places: move places, file: move file, file_at, file_rows: rows })
+}
+
+priv fn read_head(bytes: [u8], root: str, model: str) -> Option<(FileHead, u64)> {
+    let r = (try bind.reader_with_limit(bytes, bytes.len())).ok()?
+    let head = (try FileHead.read(bytes, mut r)).ok()?
+    if head.root != root || head.model != model || head.width > bytes.len() { return .None }
+    let size = ROW_HEAD + cells_of(head.width)
+    let room = bytes.len() - r.at
+    if room % size != 0 || head.rows != room / size { return .None }
+    for note in head.notes {
+        if note.count > head.rows || note.first > head.rows - note.count { return .None }
+    }
+    .Some((move head, r.at))
+}

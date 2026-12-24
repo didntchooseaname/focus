@@ -1,0 +1,228 @@
+namespace focus.search
+
+priv layer NotesInMemory(files: Vec<(str, str)>): Notes {
+    fn text(note: focus.core.NoteId) -> Option<str> {
+        let at = note.raw.to_u64()
+        if at < files.len() { .Some(files[at].1.clone()) } else { .None }
+    }
+    fn parsed(note: focus.core.NoteId) -> Option<focus.core.ParsedMeta> {
+        let at = note.raw.to_u64()
+        if at < files.len() { .Some(focus.core.parse(files[at].1)) } else { .None }
+    }
+    fn tagged(tag: str) -> Vec<focus.core.NoteId> {
+        [focus.core.NoteId { raw: i.to_u32() } for i in 0..files.len() if has_tag(focus.core.parse(files[i].1), tag)]
+    }
+}
+
+priv const DAY: i64 = 86_400_000_000_000
+
+priv fn catalog_of(files: [(str, str)]) -> Catalog {
+    let cards: Vec<Catalog.Card> = []
+    for i in 0..files.len() {
+        let (path, text) = files[i]
+        cards.push(Catalog.Card {
+            note: focus.core.NoteId { raw: i.to_u32() }
+            path: path.clone()
+            title: focus.core.stem(path).to_owned()
+            size: text.len()
+            modified: std.time.Timestamp { ns: 0 - i.to_i64() * DAY }
+        })
+    }
+    Catalog.new(move cards)
+}
+
+priv fn look(files: [(str, str)], query: str, options: Options) -> Results
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Postings.Error, std.os.Errno } {
+    let source = std.tasks.CancelSource.new()
+    defer (move source).close()
+    look_until(files, query, options, source)?
+}
+
+priv fn look_until(files: [(str, str)], query: str, options: Options, source: std.tasks.CancelSource) -> Results
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Postings.Error, std.os.Errno } {
+    provide { NotesInMemory(files.to_vec()) } {
+        let postings = Postings.new()
+        defer (move postings).close()?
+        let docs = [doc_of(i.to_u32(), files[i].1) for i in 0..files.len()]
+        postings.add(docs)?
+        search(postings, catalog_of(files), parse_query(query).root, options, source.token())?
+    }
+}
+
+priv fn patient() -> Options { Options { budget: std.time.seconds(3600) } }
+
+priv fn paths_of(results: Results, files: [(str, str)]) -> Vec<str> {
+    let out = [files[hit.note.raw.to_u64()].0.clone() for hit in results.hits]
+    out.sort()
+    out
+}
+
+priv const KERBEROAST: str = "Red_Team/Kerberoasting.md"
+priv const GOLDEN: str = "Red_Team/Golden.md"
+priv const ELEVATION: str = "Sandbox/Box Elevation.md"
+priv const LOGS: str = "Tools_Blue/Logs.md"
+
+priv fn four_notes() -> Vec<(str, str)> {
+    [
+        (KERBEROAST, "---\nstatus: ready\ntags: [ad/kerberos]\n---\n# Kerberoasting\n\n## Énumération des SPN\nL'élévation de privilèges passe par un ticket.\n- [ ] lancer GetUserSPNs\n- [x] relever les hash\n")
+        (GOLDEN, "# Golden ticket\nUn TICKET forgé. Kerberos encore.\n```\n#not-a-tag\n```\n")
+        (ELEVATION, "---\nstatus: draft\n---\n# Box\nelevation sans accent, Elevation majuscule.\nmot entier: tickets ticket.\n")
+        (LOGS, "# Logs\nÉvénements 4769 : demande de ticket de service.\nkerberos #blue\n")
+    ]
+}
+
+test "a query finds the notes that satisfy it" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let files = four_notes()
+        let cases: Vec<(str, Vec<str>)> = [
+            ("elevation", [KERBEROAST, ELEVATION])
+            ("élévation", [KERBEROAST])
+            ("Elevation", [ELEVATION])
+            ("TICKET", [GOLDEN])
+            ("ticket kerberos", [GOLDEN, KERBEROAST, LOGS])
+            ("ticket -kerberos", [ELEVATION])
+            ("\"ticket de service\" OR golden", [GOLDEN, LOGS])
+            ("/4[0-9]{3}/", [LOGS])
+            ("/kerb.ros/", [GOLDEN, KERBEROAST, LOGS])
+            ("tag:#ad", [KERBEROAST])
+            ("tag:blue", [LOGS])
+            ("tag:not-a-tag", [])
+            ("path:Red", [GOLDEN, KERBEROAST])
+            ("file:box", [ELEVATION])
+            ("title:golden", [GOLDEN])
+            ("heading:spn", [KERBEROAST])
+            ("heading:privilèges", [])
+            ("task-todo:getuserspns", [KERBEROAST])
+            ("task-todo:hash", [])
+            ("task-done:hash", [KERBEROAST])
+            ("prop:status=draft", [ELEVATION])
+            ("prop:status", [KERBEROAST, ELEVATION])
+            ("kerberoasting", [KERBEROAST])
+            ("box elevation", [ELEVATION])
+            ("hs", [])
+            ("4769", [LOGS])
+            ("", [])
+        ]
+        for (query, expected) in cases {
+            let found = paths_of(look(files, query, patient())?, files)
+            assert "$query: $found" == "$query: $expected"
+        }
+    }
+}
+
+test "the options narrow what matches" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let files = four_notes()
+        let accents = Options { exact: focus.text.Exact { accents: true }, ..patient() }
+        let found = look(files, "elevation", accents)?
+        assert paths_of(found, files) == [ELEVATION]
+        assert (found.total_files, found.total_matches) == (1, 2)
+        assert paths_of(look(files, "file:elevation", accents)?, files) == [ELEVATION]
+
+        let capitals = Options { exact: focus.text.Exact { case: true }, ..patient() }
+        assert paths_of(look(files, "kerberos", capitals)?, files) == [KERBEROAST, LOGS]
+
+        let whole = look(files, "ticket", Options { whole_word: true, ..patient() })?
+        assert [hit.match_count for hit in whole.hits if hit.note.raw == 2] == [1]
+    }
+}
+
+test "a search says when it did not show or read everything" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let files = four_notes()
+        let one = look(files, "ticket", Options { max_files: 1, ..patient() })?
+        assert (one.hits.len(), one.total_files, one.extent) == (1, 4, .Whole)
+
+        let source = std.tasks.CancelSource.new()
+        defer (move source).close()
+        source.cancel()
+        assert look_until(files, "ticket", patient(), source)?.extent == .Cancelled
+    }
+}
+
+priv const WORDS: [str; 12] = ["ticket", "tickets", "Ticket", "élévation", "elevation", "Elevation", "le", "là", "la", "hash", "hachage", "SPN"]
+
+priv fn holds_word(text: str, word: str) -> bool {
+    let mode = focus.text.FoldMode.for_term(word, focus.text.Exact {})
+    let folded = focus.text.Folded.new(text, mode)
+    let needle = mode.str(word)
+    let at: u64 = 0
+    while folded.text.find_sub_in(at, folded.text.len(), needle) is .Some(start) {
+        at = start + needle.len()
+        let span = focus.core.Span { from: folded.original(start), to: folded.original(at) }
+        if word.char_count() > 2 || word_fit(text, span) is .Whole { return true }
+    }
+    false
+}
+
+test "a search finds the notes that reading them all finds" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { trials: 60 }) { tape =>
+            let files: Vec<(str, str)> = []
+            for i in 0..1 + tape.pick(12) {
+                let text = ""
+                for _ in 0..tape.pick(8) { text.push("${WORDS[tape.pick(WORDS.len())]}${if tape.pick(4) == 0 { "\n" } else { " " }}") }
+                files.push(("n$i.md", move text))
+            }
+            let word = WORDS[tape.pick(WORDS.len())]
+            let other = WORDS[tape.pick(WORDS.len())]
+            tape.show("words", "$word, $other")
+            let both = [path.clone() for (path, text) in files if holds_word(text, word) && !holds_word(text, other)]
+            both.sort()
+            let found: Option<Results> = try look(files, "$word -$other", patient())
+            found is .Some(results) && paths_of(results, files) == both
+        }
+    }
+}
+
+test "the note named after the words comes first, with its matches marked" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let files = four_notes()
+        let found = look(files, "golden", patient())?
+        assert files[found.hits[0].note.raw.to_u64()].0 == GOLDEN
+        assert found.hits[0].title_spans == [focus.core.Span { from: 0, to: 6 }]
+        let events = look(files, "evenements", patient())?.hits[0].matches[0].clone()
+        assert events.line == 1
+        assert events.spans[0].of(events.text) == "Événements"
+    }
+}
+
+test "without any time left, one note of the first few is still found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("n$i.md", if i == 5 { "needle" } else { "hay" }) for i in 0..4000]
+        let found = look(files, "needle OR hay", Options { budget: std.time.nanos(0) })?
+        assert found.total_files > 0 && found.total_files < 4000 && found.extent == .Partial
+        assert look_twice(files, "needle OR hay", Options { budget: std.time.nanos(0), unread: .Kept })?.total_files == 4000
+    }
+}
+
+test "what a search had no time for is read later, and nothing is read twice or forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { trials: 40 }) { tape =>
+            let files: Vec<(str, str)> = [("n$i.md", if tape.pick(3) == 0 { "needle and needle" } else { "hay" }) for i in 0..200 + tape.pick(800)]
+            let (all, room) = ([i.to_u32() for i in 0..files.len() if files[i].1 != "hay"], 1 + tape.pick(400))
+            let unread: Unread = if tape.pick(2) == 0 { .Kept } else { .WithRead }
+            let options = Options { budget: std.time.nanos(tape.pick(400_000)), unread, max_files: room }
+            tape.show("asked", "${files.len()} notes, room for $room, $unread")
+            let read: Option<Results> = try look_twice(files, "needle", options)
+            let .Some(found) = read else { return false }
+            let notes = [hit.note.raw for hit in found.hits]
+            notes.sort()
+            notes.dedup()
+            found.extent == .Whole && found.total_files == all.len() && found.total_matches == 2 * all.len()
+                && notes.len() == found.hits.len() && notes.len() == std.num.min(all.len(), room) && notes.all { note => all.contains(note) }
+        }
+    }
+}
+
+priv fn look_twice(files: [(str, str)], query: str, options: Options) -> Results
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Postings.Error, std.os.Errno } {
+    let found = look(files, query, options)?
+    let .Some(rest) = std.mem.take(mut found.rest) else { return found }
+    let source = std.tasks.CancelSource.new()
+    defer (move source).close()
+    let more = provide { NotesInMemory(files.to_vec()) } { rest.read(source.token()) }
+    if options.unread == .WithRead { return more }
+    more.hits.append_move(found.hits)
+    Results { total_files: found.total_files + more.total_files, total_matches: found.total_matches + more.total_matches, ..more }
+}

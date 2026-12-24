@@ -1,0 +1,85 @@
+namespace focus.search
+
+@derive(Copy)
+pub struct MentionOptions {
+    pub max_notes: u64 = 100
+    pub max_per_note: u64 = 20
+    pub budget: std.time.Duration = std.time.millis(200)
+}
+
+@derive(Eq, Show)
+pub struct Mention {
+    pub line: u64
+    pub text: str
+    pub shown: focus.core.Span
+    pub at: focus.core.Span
+}
+
+@derive(Eq, Show)
+pub struct MentionHit {
+    pub note: focus.core.NoteId
+    pub mentions: Vec<Mention>
+    pub count: u64
+}
+
+pub struct Mentions {
+    pub hits: Vec<MentionHit>
+    pub total_notes: u64
+    pub total_mentions: u64
+    pub extent: Extent
+}
+
+pub fn mentions(postings: Postings, catalog: Catalog, of: focus.core.NoteId, aliases: [str], options: MentionOptions, cancel: std.tasks.CancelToken) -> Mentions
+    needs { Notes, std.sys.Clock, std.tasks.Tasks } fails { Postings.Error } {
+    let timer = std.time.Timer.start()
+    let .Some(card) = card_of(catalog, of) else { return Mentions { hits: [], total_notes: 0, total_mentions: 0, extent: .Whole } }
+    let names = names_of(card.path, aliases)
+    let candidates = holders_of_any(postings, names)?
+    let order: Vec<u64> = []
+    for i in 0..catalog.cards.len() {
+        let note = catalog.cards[i].note
+        if candidates is .Some(set) && !set.contains(note.raw.to_u64()) || note == of { continue }
+        order.push(i)
+    }
+    let needles = [MENTION_FOLD.str(name) for name in names]
+    let turns = turns_until(Until { timer, budget: options.budget, cancel })
+    let found: Vec<(u64, MentionHit)> = []
+    while next_turn(mut turns, order) is .Some(part) {
+        let read = std.tasks.par_map(part) { (place: u64) -> Look<(u64, MentionHit)> =>
+            if is_over(turns) { return .Left }
+            let .Some(hit) = mentions_in_note(catalog.cards[place].note, place, needles, options.max_per_note) else { return .Nothing }
+            turns.any_match.store(true, .Relaxed)
+            .Found(move hit)
+        }
+        keep_found(mut turns, move read, mut found)
+    }
+    found.sort_by { a, b => catalog.cards[a.0].path.cmp(catalog.cards[b.0].path) }
+    let total_mentions: u64 = 0
+    for (_, hit) in found { total_mentions += hit.count }
+    let total_notes = found.len()
+    found.truncate(options.max_notes)
+    let hits: Vec<MentionHit> = []
+    for (_, hit) in move found { hits.push(move hit) }
+    Mentions { hits: move hits, total_notes, total_mentions, extent: turns.extent }
+}
+
+priv fn holders_of_any(postings: Postings, names: [str]) -> Option<bitmap.Dense> fails { Postings.Error } {
+    let out = bitmap.Dense.new()
+    for name in names { out.union_with(set_of((postings.eval(literal_req(name))?)?)) }
+    .Some(move out)
+}
+
+priv fn mentions_in_note(note: focus.core.NoteId, place: u64, needles: [str], limit: u64) -> Option<(u64, MentionHit)> needs { Notes } {
+    let text = Notes.text(note)?
+    let spans = find_mentions(text, needles)
+    if spans.is_empty() { return .None }
+    let lines = line_starts(text)
+    let mentions: Vec<Mention> = []
+    for at in spans[..std.num.min(limit, spans.len())] {
+        let line = line_of(lines, at.from)
+        let whole = line_span(lines, line, text)
+        let shown = excerpt(whole.of(text), [focus.core.Span { from: at.from - whole.from, to: at.to - whole.from }])
+        mentions.push(Mention { line, text: move shown.text, shown: shown.spans[0], at })
+    }
+    .Some((place, MentionHit { note, mentions: move mentions, count: spans.len() }))
+}

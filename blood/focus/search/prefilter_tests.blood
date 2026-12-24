@@ -1,0 +1,120 @@
+namespace focus.search
+
+priv fn collect(r: Req, mut out: Vec<str>) {
+    match r {
+        .Tri(k) => out.push(std.text.from_utf8_lossy([(k >> 16).to_u8(), (k >> 8).to_u8(), k.to_u8()]))
+        .And(v) | .Or(v) => { for x in v { collect(x, mut out) } }
+        .All => {}
+    }
+}
+
+priv fn tris(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    collect(regex_req(pattern, .AnyCase), mut out)
+    unique(move out)
+}
+
+priv fn passes(r: Req, text: str) -> bool {
+    let folded = std.bytes.Bytes.with_capacity(0)
+    focus.text.fold_for_index(text, mut folded)
+    let bytes = folded.view_of()
+    let keys: Vec<u32> = if bytes.len() < 3 { [] } else { [trigram_key(bytes[i], bytes[i + 1], bytes[i + 2]) for i in 0..bytes.len() - 2] }
+    holds(r, keys)
+}
+
+priv fn holds(r: Req, keys: Vec<u32>) -> bool {
+    match r {
+        .All => true
+        .Tri(k) => keys.contains(k)
+        .And(v) => {
+            for x in v {
+                if !holds(x, keys) { return false }
+            }
+            true
+        }
+        .Or(v) => {
+            for x in v {
+                if holds(x, keys) { return true }
+            }
+            false
+        }
+    }
+}
+
+test "literals from regexes" {
+    let k = tris("kerberos")
+    for x in ["ber", "erb", "ero", "ker", "ros", "rbe"] { assert k.contains(x) }
+    assert tris("Kerb.*ros").contains("erb")
+    assert !tris("Kerb.*ros").contains("b.r")
+    let t = tris("(golden|silver) ticket")
+    for x in ["gol", "sil", "tic", "ket", "en ", "er "] { assert t.contains(x) }
+    assert regex_req("(golden|silver) ticket", .AnyCase) is .And(_) | .Or(_)
+    assert regex_req("a.b", .AnyCase) == .All
+    assert regex_req("(abc)?", .AnyCase) == .All
+    assert regex_req("x(abc)+y", .AnyCase) is .And(_)
+    assert tris("Élévation") == tris("elevation")
+}
+
+test "a note that matches always passes" {
+    let cases: [(str, str); 25] = [
+        ("password", "PASSWORD"), ("pas\u{17f}word", "password"), ("assessment", "a\u{17f}\u{17f}essment"),
+        ("(?i:KEL)vin", "kelvin"), ("K", "\u{212a}elvin"), ("[Pp]ass(wd|word)?s", "Passwds"),
+        ("ab{2,3}c", "abbc"), ("(?:foo|bar){2}", "foobar"), ("a{1}bcd", "abcd"), ("\\bword\\b", "a word"),
+        ("CVE-\\d{4}-\\d+", "cve-2024-3094"), ("[a-c]xyz", "bxyz"), ("[^a-c]xyz", "dxyz"), ("a\\.b\\.c", "a.b.c"),
+        ("(?P<year>20)26", "2026"), ("(?<y>20)26", "2026"), ("foo(?!bar)baz", "foobaz"), ("[\\]x]yz1", "]yz1"),
+        ("Straße", "STRAßE"), ("été|hiver", "Hiver"), ("λόγος", "ΛΌΓΟΣ"), ("日本語", "日本語"),
+        ("cve-(\\d+)-(\\d+)", "cve-2024-12"), ("foo(a\\d+b)bar", "fooa12bbar"), ("x([a-p]{3}[a-p][a-p]c)yz", "xabcdecyz"),
+    ]
+    for (pattern, text) in cases { assert passes(regex_req(pattern, .AnyCase), text) }
+}
+
+test "a note without the letters does not pass" {
+    let cases: [(str, str); 5] = [
+        ("password", "passport"), ("(golden|silver) ticket", "bronze ticket"), ("CVE-\\d{4}", "cwe-79"),
+        ("[Pp]ass(wd|word)", "pasta"), ("日本語", "日本"),
+    ]
+    for (pattern, text) in cases { assert !passes(regex_req(pattern, .AnyCase), text) }
+}
+
+test "what the reader does not know lets every note pass" {
+    for pattern in ["[[:alpha:]]bcd", "[a[bc]]def", "[]a]bcd", "(?x) a b c d", "\\<word\\>", "\\x41bcd", "\\p{Greek}abc", "a**bcd", "(abcd", "abcd)", "a{,3}bcd", "\\"] {
+        assert regex_req(pattern, .AnyCase) == .All
+    }
+}
+
+test "a pattern nested without end is given up" {
+    let open = std.text.repeat("(", 5000)
+    let close = std.text.repeat(")", 5000)
+    assert regex_req("${open}abcd${close}", .AnyCase) == .All
+}
+
+test "a class with many repeated letters stays small" {
+    let classes = std.text.repeat("[ab]", 40)
+    assert !(regex_req("${classes}sessions", .AnyCase) is .All)
+}
+
+priv fn part(mut tape: std.Tape, depth: u64) -> (str, str) {
+    let atoms: [(str, str); 8] = [("abc", "abc"), ("\\d+", "12"), ("[ab]", "b"), ("x?", ""), (".", "z"), ("\\w{2}", "qr"), ("[a-p][a-p]", "cd"), ("y", "Y")]
+    if depth == 0 { return atoms[tape.pick(atoms.len())].clone() }
+    let (pattern, text) = ("", "")
+    for _ in 0..1 + tape.pick(3) {
+        let (more, matched) = part(mut tape, depth - 1)
+        pattern.push(more)
+        text.push(matched)
+    }
+    match tape.pick(5) {
+        0 => ("($pattern)", text)
+        1 => ("(?:$pattern|zzz)", text)
+        2 => ("($pattern)+", "$text$text")
+        3 => ("($pattern)?", "")
+        _ => (pattern, text)
+    }
+}
+
+test "whatever a pattern is made of, a text that it matches passes" {
+    verify.property(verify.TrialOptions { trials: 3000 }) { tape =>
+        let (pattern, text) = part(mut tape, 3)
+        tape.show("pattern", "$pattern on $text")
+        passes(regex_req(pattern, .AnyCase), text)
+    }
+}

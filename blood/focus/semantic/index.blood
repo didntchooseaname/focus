@@ -1,0 +1,241 @@
+namespace focus.semantic
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Stamp {
+    pub size: u64
+    pub modified_ns: i64
+}
+
+@derive(bind.Pack)
+priv struct Held {
+    priv path: str
+    priv stamp: Stamp
+    priv text_hash: u64
+    priv first: u64
+    priv count: u64
+}
+
+pub linear struct Index {
+    priv model: str
+    priv width: u64 = 0
+    priv notes: Vec<Held> = []
+    priv places: std.SecureMap<str, u64>
+    priv file: std.ReadMap
+    priv file_at: u64 = 0
+    priv file_rows: u64 = 0
+    priv fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub notes: u64
+    pub passages: u64
+}
+
+pub fn Index.new(move model: str) -> Index needs { std.sys.Random } fails { std.sys.IoError } {
+    Index { model: move model, places: std.SecureMap.new()?, file: std.ReadMap.empty() }
+}
+
+pub fn Index.close(move ix: Index) fails { std.os.Errno } {
+    let Index { file, .. } = move ix
+    (move file).close()?
+}
+
+pub fn Index.counts(ix: Index) -> Counts {
+    let passages: u64 = 0
+    for note in ix.notes { passages += note.count }
+    Counts { notes: ix.notes.len(), passages }
+}
+
+pub fn Index.stamp(ix: Index, path: str) -> Option<Stamp> {
+    let place = ix.places.get_cloned(path)?
+    .Some(ix.notes[place].stamp)
+}
+
+pub fn Index.has(ix: Index, path: str, words_hash: u32) -> bool {
+    let .Some(place) = ix.places.get_cloned(path) else { return false }
+    row_with(ix, ix.notes[place], words_hash) is .Some(_)
+}
+
+priv fn row_with(ix: Index, note: Held, words_hash: u32) -> Option<u64> {
+    for row in note.first..note.first + note.count {
+        if std.bytes.load_u32_le(row_of(ix, row), HASH_AT) == words_hash { return .Some(row) }
+    }
+    .None
+}
+
+pub fn Index.stamps(ix: Index) -> Vec<(str, Stamp)> { [(note.path.clone(), note.stamp) for note in ix.notes] }
+
+pub fn Index.rename(mut ix: Index, from: str, to: str) {
+    if ix.places.contains(to) { return }
+    let .Some(place) = ix.places.get_cloned(from) else { return }
+    let _ = ix.places.remove(from)
+    ix.places.insert(to.clone(), place)
+    ix.notes[place] = Held { path: to.clone(), stamp: Stamp { size: 0, modified_ns: 0 }, text_hash: 0, ..ix.notes[place] }
+}
+
+pub fn Index.confirm(mut ix: Index, path: str, stamp: Stamp, text_hash: u64) -> bool {
+    let .Some(place) = ix.places.get_cloned(path) else { return false }
+    if ix.notes[place].text_hash != text_hash { return false }
+    ix.notes[place].stamp = stamp
+    true
+}
+
+priv fn cells_of(width: u64) -> u64 { (width + LANES - 1) / LANES * LANES }
+
+priv const LANES: u64 = 16
+priv const ROW_HEAD: u64 = 16
+priv const SCALE_AT: u64 = 8
+priv const HASH_AT: u64 = 12
+
+priv fn row_of(ix: Index, row: u64) -> [u8] from { ix } {
+    let size = ROW_HEAD + cells_of(ix.width)
+    if row < ix.file_rows {
+        let at = ix.file_at + row * size
+        return ix.file.view_of()[at..at + size]
+    }
+    let at = (row - ix.file_rows) * size
+    ix.fresh.view_of()[at..at + size]
+}
+
+pub struct Part {
+    pub lines: Lines
+    pub words_hash: u32
+    pub vector: Option<Vec<f32>> = .None
+}
+
+pub struct Reading {
+    pub path: str
+    pub stamp: Stamp
+    pub text_hash: u64
+    pub parts: Vec<Part>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Put {
+    Added
+    StartedAgain
+}
+
+pub fn Index.put(mut ix: Index, move reading: Reading) -> Put {
+    let width = width_in(reading) ?? ix.width
+    let again = width != ix.width && !ix.notes.is_empty()
+    if again && reading.parts.any({ part => part.vector is .None }) {
+        ix.restart(width)
+        return .StartedAgain
+    }
+    if width != ix.width { ix.restart(width) }
+    let first = ix.file_rows + ix.fresh.len() / (ROW_HEAD + cells_of(width))
+    let place = ix.places.get_cloned(reading.path)
+    let count: u64 = 0
+    for part in reading.parts {
+        if part.vector is .Some(vector) {
+            if push_row(mut ix.fresh, part, vector, width) { count += 1 }
+        } else if place is .Some(at) && row_with(ix, ix.notes[at], part.words_hash) is .Some(row) {
+            let kept = row_of(ix, row).to_vec()
+            push_lines(mut ix.fresh, part.lines)
+            ix.fresh.push_bytes(kept[SCALE_AT..])
+            count += 1
+        }
+    }
+    let Reading { path, stamp, text_hash, .. } = move reading
+    let held = Held { path: path.clone(), stamp, text_hash, first, count }
+    match place {
+        .Some(at) => ix.notes[at] = move held
+        .None => {
+            ix.places.insert(move path, ix.notes.len())
+            ix.notes.push(move held)
+        }
+    }
+    if again { .StartedAgain } else { .Added }
+}
+
+pub fn Index.fits(ix: Index, reading: Reading) -> bool { ix.notes.is_empty() || (width_in(reading) ?? ix.width) == ix.width }
+
+priv fn width_in(reading: Reading) -> Option<u64> {
+    for part in reading.parts { if part.vector is .Some(vector) { return .Some(vector.len()) } }
+    .None
+}
+
+priv fn Index.restart(mut ix: Index, width: u64) {
+    ix.width = width
+    ix.notes.clear()
+    ix.places.clear()
+    ix.file_rows = 0
+    ix.fresh.clear()
+}
+
+pub fn Index.remove(mut ix: Index, path: str) {
+    let .Some(place) = ix.places.get_cloned(path) else { return }
+    let _ = ix.places.remove(path)
+    let last = ix.notes.pop() catch { NotFound {} => return }
+    if place == ix.notes.len() { return }
+    ix.places.insert(last.path.clone(), place)
+    ix.notes[place] = move last
+}
+
+pub fn Index.retain(mut ix: Index, is_there: str -> bool) -> u64 {
+    let gone = [note.path.clone() for note in ix.notes if !is_there(note.path)]
+    for path in gone { ix.remove(path) }
+    gone.len()
+}
+
+priv const PEAK: f32 = 127.0
+
+priv fn push_row(mut rows: std.bytes.Bytes, part: Part, vector: [f32], width: u64) -> bool {
+    if vector.len() != width { return false }
+    let .Some(scale) = scale_of(vector) else { return false }
+    push_lines(mut rows, part.lines)
+    rows.push_u32_le(std.f32.to_bits(scale.unit))
+    rows.push_u32_le(part.words_hash)
+    push_cells(mut rows, vector, scale)
+    true
+}
+
+priv fn push_lines(mut rows: std.bytes.Bytes, lines: Lines) {
+    rows.push_u32_le(lines.first)
+    rows.push_u32_le(lines.last)
+}
+
+@derive(Copy)
+priv struct Scale {
+    priv unit: f32
+    priv to_cell: f32
+}
+
+priv const NUMBERS: u64 = 8
+priv const TO_WHOLE: f32 = 12582912.0
+
+priv fn scale_of(vector: [f32]) -> Option<Scale> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (sums, peaks, at) = (zero, zero, 0u64)
+    while at + NUMBERS <= vector.len() {
+        let x = std.simd.f32x8.load_slice(vector, at)
+        let squares = x * x
+        sums += squares
+        peaks = std.simd.f32x8.select(squares > peaks, squares, peaks)
+        at += NUMBERS
+    }
+    let (sum, highest) = (std.simd.f32x8.reduce_add(sums), 0.0f32)
+    for square in std.simd.f32x8.to_array(peaks) { highest = std.f32.max(highest, square) }
+    for x in vector[at..] {
+        sum += x * x
+        highest = std.f32.max(highest, x * x)
+    }
+    let peak = std.f32.sqrt(highest)
+    let length = std.f32.sqrt(sum)
+    if !std.f32.is_finite(length) || length <= 1.0e-12 { return .None }
+    .Some(Scale { unit: peak / PEAK / length, to_cell: PEAK / peak })
+}
+
+priv fn push_cells(mut out: std.bytes.Bytes, vector: [f32], scale: Scale) {
+    let (to_cell, to_whole) = (std.simd.f32x8.splat(scale.to_cell), std.simd.f32x8.splat(TO_WHOLE))
+    let (bytes, at): ([u8; 32], u64) = ([0; 32], 0)
+    while at + NUMBERS <= vector.len() {
+        std.simd.f32x8.store(std.simd.f32x8.load_slice(vector, at) * to_cell + to_whole, mut bytes, 0)
+        out.push_bytes([bytes[0], bytes[4], bytes[8], bytes[12], bytes[16], bytes[20], bytes[24], bytes[28]])
+        at += NUMBERS
+    }
+    for x in vector[at..] { out.push_byte((std.f32.to_bits(x * scale.to_cell + TO_WHOLE) & 0xFF).to_u8()) }
+    for _ in vector.len()..cells_of(vector.len()) { out.push_byte(0) }
+}

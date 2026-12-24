@@ -1,0 +1,70 @@
+namespace focus.search
+
+@derive(Copy)
+priv struct Until {
+    priv timer: std.time.Timer
+    priv budget: std.time.Duration
+    priv cancel: std.tasks.CancelToken
+}
+
+priv fn Until.is_late(u: Until) -> bool needs { std.sys.Clock } { u.timer.elapsed_ns() > u.budget.ns.to_u64() }
+
+priv const STRIDE: u64 = 8
+
+@derive(Copy)
+priv enum Look<T> {
+    Left
+    Nothing
+    Found(T)
+}
+
+priv struct Turns {
+    priv until: Until
+    priv start: u64 = 0
+    priv from: u64 = 0
+    priv any_match: std.sync.Atomic<bool>
+    priv left: Vec<u64> = []
+    priv extent: Extent = .Whole
+}
+
+priv fn turns_until(until: Until) -> Turns { Turns { until, any_match: std.sync.Atomic.new(false) } }
+
+priv fn next_turn(mut t: Turns, order: [u64]) -> Option<Vec<u64>> needs { std.sys.Clock, std.tasks.Tasks } {
+    if t.from == order.len() || !(t.extent is .Whole) { return .None }
+    if t.until.cancel.is_cancelled() {
+        t.extent = .Cancelled
+        return .None
+    }
+    if t.from > 0 && t.until.is_late() {
+        t.extent = .Partial
+        return .None
+    }
+    t.start = t.from
+    t.from = std.num.min(t.start + STRIDE * std.num.max(std.tasks.Tasks.width(), 1), order.len())
+    .Some(order[t.start..t.from].to_vec())
+}
+
+priv fn is_over(t: Turns) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let may_stop = t.start > 0 || t.any_match.load(.Relaxed)
+    t.until.cancel.is_cancelled() || may_stop && t.until.is_late()
+}
+
+priv fn keep_found<T>(mut t: Turns, move looks: Vec<Look<T>>, mut into: Vec<T>) needs { std.tasks.Tasks } {
+    let at = t.start
+    for look in move looks {
+        match move look {
+            .Found(one) => into.push(move one)
+            .Left => t.left.push(at)
+            .Nothing => ()
+        }
+        at += 1
+    }
+    if t.left.is_empty() { return }
+    t.extent = if t.until.cancel.is_cancelled() { .Cancelled } else { .Partial }
+}
+
+priv fn unread(t: Turns, order: [u64]) -> Vec<u64> {
+    let all = [order[at] for at in t.left]
+    for place in order[t.from..] { all.push(place) }
+    all
+}

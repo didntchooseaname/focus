@@ -1,0 +1,265 @@
+namespace focus.search
+
+pub struct Replacements {
+    pub notes: Vec<NoteChange> = []
+    pub kept: u64 = 0
+    pub extent: Extent = .Whole
+    pub elapsed: std.time.Duration = std.time.Duration { ns: 0 }
+}
+
+pub struct NoteChange {
+    pub note: focus.core.NoteId
+    pub path: str
+    pub lines: Vec<LineChange>
+    priv seen: str
+}
+
+@derive(Eq, Show)
+pub struct LineChange {
+    pub before: LineMatch
+    pub after: LineMatch
+    pub links: LinkFate
+    priv edits: Vec<focus.core.Edit>
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkFate { Same, LeadsElsewhere }
+
+pub fn LineChange.count(l: LineChange) -> u64 { l.before.spans.len() }
+
+pub fn NoteChange.edits(n: NoteChange, chosen: [u64]) -> focus.core.NoteEdits {
+    let edits: Vec<focus.core.Edit> = []
+    for at in chosen { if at < n.lines.len() { edits.append_move(n.lines[at].edits.clone()) } }
+    focus.core.NoteEdits { note: n.note, path: n.path.clone(), seen: n.seen.clone(), edits }
+}
+
+pub const MOST_CHANGED_LINES: u64 = 20_000
+
+pub fn has_words(query: Node) -> bool {
+    match query {
+        .And(items) | .Or(items) => items.any { item => has_words(item) }
+        .Term { field, .. } => is_in_text(field)
+        .Not(_) | .Empty => false
+    }
+}
+
+priv fn is_in_text(field: Field) -> bool { field is .Any | .Content | .Heading | .Task { .. } }
+
+pub fn replacements(postings: Postings, catalog: Catalog, query: Node, with: str, options: Options, cancel: std.tasks.CancelToken) -> Replacements
+    needs { Notes, std.sys.Clock, std.tasks.Tasks } fails { Postings.Error } {
+    let timer = std.time.Timer.start()
+    let count: u64 = 0
+    let clause = compile(query, options, .Wanted, mut count)
+    let target = target_of(query, options)
+    let order = order_of(clause, postings, catalog, options)?
+    sort_places(mut order, catalog, options.sort)
+    let turns = turns_until(Until { timer, budget: options.budget, cancel })
+    let read: Vec<Changed> = []
+    let out = Replacements {}
+    let lines: u64 = 0
+    while next_turn(mut turns, order) is .Some(part) {
+        let found = std.tasks.par_map(part) { (place: u64) -> Look<Changed> =>
+            if is_over(turns) { return .Left }
+            if changed(catalog.cards[place], clause, target, with) is .Some(one) { .Found(one) } else { .Nothing }
+        }
+        let first = read.len()
+        keep_found(mut turns, move found, mut read)
+        for one in read[first..] { lines += one.lines.len() }
+        if lines > MOST_CHANGED_LINES { break }
+    }
+    out.extent = turns.extent
+    lines = 0
+    for one in move read {
+        out.kept += one.kept
+        if one.lines.is_empty() { continue }
+        if lines > 0 && lines + one.lines.len() > MOST_CHANGED_LINES {
+            out.extent = .Partial
+            break
+        }
+        lines += one.lines.len()
+        out.notes.push(NoteChange { note: one.note, path: one.path, lines: one.lines, seen: one.seen })
+    }
+    out.elapsed = std.time.nanos(timer.elapsed_ns())
+    out
+}
+
+priv fn sort_places(mut order: Vec<u64>, catalog: Catalog, sort: SortOrder) {
+    order.sort_by { a, b =>
+        let x: view Catalog.Card = catalog.cards[a]
+        let y: view Catalog.Card = catalog.cards[b]
+        match sort {
+            .Relevance | .Path => x.path.cmp(y.path)
+            .Newest => y.modified.cmp(x.modified).then(x.path.cmp(y.path))
+            .Oldest => x.modified.cmp(y.modified).then(x.path.cmp(y.path))
+        }
+    }
+}
+
+priv struct Changed {
+    priv note: focus.core.NoteId
+    priv path: str
+    priv seen: str
+    priv lines: Vec<LineChange>
+    priv kept: u64
+}
+
+priv fn changed(card: Catalog.Card, clause: Clause, target: Target, with: str) -> Option<Changed> needs { Notes } {
+    let reading = read_note(card.note, clause)
+    let words: Vec<focus.core.Edit> = []
+    if !finds(mut reading, card, target, with, mut words) || words.is_empty() { return .None }
+    let done = focus.core.reworded(card.path, reading.text, words)
+    if done.edits.is_empty() && done.kept == 0 { return .None }
+    .Some(Changed {
+        note: card.note, path: card.path.clone(), seen: focus.core.text_hash(reading.text)
+        lines: lines_changed(reading.text, reading.lines, done), kept: done.kept
+    })
+}
+
+priv enum Target {
+    All(Vec<Target>)
+    Any(Vec<Target>)
+    Not(Box<Target>)
+    Term(Term)
+    Row(Vec<Term>)
+    Nothing
+}
+
+priv fn target_of(query: Node, options: Options) -> Target {
+    match query {
+        .And(items) => {
+            let out: Vec<Target> = []
+            let row: Vec<Term> = []
+            for item in items {
+                if item is .Term { field: .Any, pattern: .Text(text) } {
+                    row.push(term_of(.Any, .Text(text.clone()), options, .Wanted, 0))
+                    continue
+                }
+                end_row(mut out, std.mem.take(mut row))
+                out.push(target_of(item, options))
+            }
+            end_row(mut out, row)
+            .All(out)
+        }
+        .Or(items) => .Any([target_of(item, options) for item in items])
+        .Not(inner) => .Not(Box.new(target_of(inner.view(), options)))
+        .Term { field, pattern } => .Term(term_of(field, pattern, options, .Wanted, 0))
+        .Empty => .Nothing
+    }
+}
+
+priv fn end_row(mut out: Vec<Target>, move row: Vec<Term>) {
+    if row.len() == 1 { for term in move row { out.push(.Term(term)) } } else if row.len() > 1 { out.push(.Row(row)) }
+}
+
+priv fn finds(mut r: Reading, card: Catalog.Card, target: Target, with: str, mut out: Vec<focus.core.Edit>) -> bool {
+    let first = out.len()
+    match target {
+        .Nothing => false
+        .Not(inner) => {
+            let is_there = finds(mut r, card, inner.view(), with, mut out)
+            out.truncate(first)
+            !is_there
+        }
+        .All(items) => {
+            for item in items {
+                if !finds(mut r, card, item, with, mut out) {
+                    out.truncate(first)
+                    return false
+                }
+            }
+            true
+        }
+        .Any(items) => {
+            let any = false
+            for item in items { any = finds(mut r, card, item, with, mut out) || any }
+            any
+        }
+        .Row(terms) => {
+            let spans = spans_of_row(mut r, terms)
+            for at in spans { out.push(focus.core.Edit { at, text: with[..].clone() }) }
+            !spans.is_empty()
+        }
+        .Term(term) => {
+            r.hits.clear()
+            if !note_holds(mut r, card, term, .Matches) { return false }
+            for hit in r.hits { out.push(focus.core.Edit { at: hit.span, text: words_for(r.text, term, hit.span, with) }) }
+            true
+        }
+    }
+}
+
+priv fn spans_of_row(mut r: Reading, terms: [Term]) -> Vec<focus.core.Span> {
+    let rows: Vec<focus.core.Span> = []
+    for i in 0..terms.len() {
+        let spans = spans_of(mut r, terms[i])
+        if i == 0 {
+            rows = spans
+            continue
+        }
+        let longer: Vec<focus.core.Span> = []
+        for row in rows {
+            let from = next_word(r.text, row.to) ?? continue
+            let at = std.slice.partition_point(spans) { span => span.from < from }
+            if at < spans.len() && spans[at].from == from { longer.push(focus.core.Span { from: row.from, to: spans[at].to }) }
+        }
+        rows = longer
+    }
+    rows
+}
+
+priv fn next_word(text: str, from: u64) -> Option<u64> {
+    let at = from
+    let ends: u64 = 0
+    while at < text.len() {
+        let c = text.decode_char(at)
+        if !std.text.is_whitespace(std.text.Char(c.c)) { break }
+        if c.c == 10 { ends += 1 }
+        at += c.len
+    }
+    if at == from || at == text.len() || ends > 1 { .None } else { .Some(at) }
+}
+
+priv fn words_for(text: str, term: Term, span: focus.core.Span, with: str) -> str {
+    let .Pattern(matcher) = term.want else { return with[..].clone() }
+    if !with.contains("$") { return with[..].clone() }
+    let .Some(groups) = matcher.captures_at(text, span.from) else { return with[..].clone() }
+    let out = regex.expand_template(with, text, groups)
+    (try out.into_str()).ok() ?? with[..].clone()
+}
+
+priv fn lines_changed(text: str, lines: LineStarts, done: focus.core.Reworded) -> Vec<LineChange> {
+    let out: Vec<LineChange> = []
+    let next: u64 = 0
+    while next < done.edits.len() {
+        let first = next
+        let line = line_of(lines, done.edits[first].at.from)
+        let last = line
+        while next < done.edits.len() && line_of(lines, done.edits[next].at.from) <= last {
+            last = std.num.max(last, line_of(lines, done.edits[next].at.to))
+            next += 1
+        }
+        let whole = focus.core.Span { from: line_span(lines, line, text).from, to: line_span(lines, last, text).to }
+        let edits = done.edits[first..next].to_vec()
+        for edit in edits { whole.to = std.num.max(whole.to, edit.at.to) }
+        let leads = done.links.any { at => at >= first && at < next }
+        let (before, after) = both_sides(text, whole, line, edits)
+        out.push(LineChange { before, after, links: if leads { .LeadsElsewhere } else { .Same }, edits })
+    }
+    out
+}
+
+priv fn both_sides(text: str, whole: focus.core.Span, line: u64, edits: [focus.core.Edit]) -> (LineMatch, LineMatch) {
+    let new = std.text.with_capacity(whole.len())
+    let (gone, come): (Vec<focus.core.Span>, Vec<focus.core.Span>) = ([], [])
+    let at = whole.from
+    for edit in edits {
+        new.push(text[at..edit.at.from])
+        gone.push(focus.core.Span { from: edit.at.from - whole.from, to: edit.at.to - whole.from })
+        come.push(focus.core.Span { from: new.len(), to: new.len() + edit.text.len() })
+        new.push(edit.text)
+        at = edit.at.to
+    }
+    new.push(text[at..whole.to])
+    let (old, now) = (excerpt(whole.of(text), gone), excerpt(new, come))
+    (LineMatch { line, text: old.text, spans: old.spans }, LineMatch { line, text: now.text, spans: now.spans })
+}

@@ -1,0 +1,242 @@
+namespace focus.graph
+
+@derive(Copy, Eq, Show)
+pub struct Forces {
+    pub repulsion: f32 = 1.0
+    pub attraction: f32 = 1.0
+    pub link_length: f32 = 30.0
+    pub gravity: f32 = 0.05
+}
+
+@derive(Copy, Eq, Show)
+pub struct Link {
+    pub a: u32
+    pub b: u32
+}
+
+priv struct Springs {
+    priv starts: Vec<u32>
+    priv others: Vec<u32>
+    priv strengths: Vec<f32>
+    priv lengths: Vec<f32>
+}
+
+priv enum Moving {
+    All
+    Only(Vec<u32>)
+}
+
+pub struct Layout {
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv speeds: Vec<Point>
+    priv mass: Vec<f32>
+    priv radius: Vec<f32>
+    priv springs: Springs
+    priv forces: Forces
+    priv tree: Tree
+    priv moving: Moving
+    priv pins: Map<u32, Point>
+    priv heat: f32
+    priv is_settled: bool
+}
+
+priv const GLIDE: f32 = 0.6
+priv const CHARGE: f32 = 30.0
+priv const COLLIDE: f32 = 0.7
+priv const THETA: f32 = 0.9
+priv const COOLING: f32 = 0.977237
+priv const COLD: f32 = 0.001
+priv const SHARE: u64 = 256
+
+pub fn radius_of(degree: u32) -> f32 { 3.0 + 1.5 * std.f32.sqrt(degree.to_f32()) }
+
+pub fn Layout.new(count: u64, links: [Link], known: Map<u32, Point>, forces: Forces) -> Layout {
+    let degrees = degrees_of(count, links)
+    let radius = [radius_of(degree) for degree in degrees]
+    let springs = Springs.new(links, degrees, radius, forces)
+    let (x, y, added) = first_places(count, springs, known, forces.link_length)
+    let is_small_change = !known.is_empty() && added.len() * 100 <= count
+    let heat: f32 = if is_small_change { 0.5 } else if known.len() * 10 >= count * 9 { 0.25 } else { 1.0 }
+    Layout {
+        x: move x
+        y: move y
+        speeds: [Point {} for _ in 0..count]
+        mass: [1.0 + std.f32.sqrt(degree.to_f32()) for degree in degrees]
+        radius: move radius
+        springs: move springs
+        forces
+        tree: Tree.new()
+        is_settled: count == 0 || is_small_change && added.is_empty()
+        moving: if is_small_change { .Only(move added) } else { .All }
+        pins: Map.new()
+        heat
+    }
+}
+
+priv fn degrees_of(count: u64, links: [Link]) -> Vec<u32> {
+    let out: Vec<u32> = [0 for _ in 0..count]
+    for link in links {
+        out[link.a.to_u64()] += 1
+        out[link.b.to_u64()] += 1
+    }
+    out
+}
+
+priv fn Springs.new(links: [Link], degrees: [u32], radius: [f32], forces: Forces) -> Springs {
+    let starts: Vec<u32> = [0]
+    for degree in degrees { starts.push(starts[starts.len() - 1] + degree) }
+    let next = starts.clone()
+    let total = links.len() * 2
+    let s = Springs { starts: move starts, others: [0 for _ in 0..total], strengths: [0.0 for _ in 0..total], lengths: [0.0 for _ in 0..total] }
+    for link in links {
+        let length = forces.link_length + radius[link.a.to_u64()] + radius[link.b.to_u64()]
+        for (own, other) in [(link.a, link.b), (link.b, link.a)] {
+            let own_degree = degrees[own.to_u64()].to_f32()
+            let other_degree = degrees[other.to_u64()].to_f32()
+            let at = next[own.to_u64()].to_u64()
+            next[own.to_u64()] += 1
+            s.others[at] = other
+            s.strengths[at] = forces.attraction / smaller(own_degree, other_degree) * other_degree / (own_degree + other_degree)
+            s.lengths[at] = length
+        }
+    }
+    s
+}
+
+priv fn first_places(count: u64, springs: Springs, known: Map<u32, Point>, link_length: f32) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    let places: Vec<Option<Point>> = [known.get_cloned(i.to_u32()) for i in 0..count]
+    let added: Vec<u32> = []
+    let alone: u64 = 0
+    for i in 0..count {
+        if places[i] is .Some(_) { continue }
+        added.push(i.to_u32())
+        let sum = Point {}
+        let near: f32 = 0.0
+        for k in springs.starts[i]..springs.starts[i + 1] {
+            let .Some(place) = places[springs.others[k.to_u64()].to_u64()] else { continue }
+            sum = sum.plus(place)
+            near += 1.0
+        }
+        places[i] = .Some(if near > 0.0 {
+            sum.times(1.0 / near).plus(on_spiral(i % 64 + 1, link_length / 8.0))
+        } else {
+            alone += 1
+            on_spiral(alone - 1, link_length / 3.0)
+        })
+    }
+    let x = [(place ?? Point {}).x for place in places]
+    let y = [(place ?? Point {}).y for place in places]
+    (move x, move y, move added)
+}
+
+priv const GOLDEN_ANGLE: f32 = 2.399963
+
+priv fn on_spiral(k: u64, scale: f32) -> Point {
+    let (sin, cos) = std.f32.sin_cos(k.to_f32() * GOLDEN_ANGLE)
+    Point { x: cos, y: sin }.times(scale * std.f32.sqrt(0.5 + k.to_f32()))
+}
+
+pub fn Layout.len(l: Layout) -> u64 { l.x.len() }
+pub fn Layout.place(l: Layout, node: u64) -> Point { Point { x: l.x[node], y: l.y[node] } }
+pub fn Layout.places(l: Layout) -> Vec<Point> { [l.place(i) for i in 0..l.len()] }
+
+pub fn Layout.is_settled(l: Layout) -> bool { l.is_settled }
+pub fn Layout.bounds(l: Layout) -> Rect { bounds_of(l.x, l.y) }
+
+pub fn Layout.hold(mut l: Layout, node: u32, at: Point) {
+    let _ = l.pins.insert(node, at)
+    l.warm(0.3)
+}
+
+pub fn Layout.let_go(mut l: Layout, node: u32) {
+    let _ = l.pins.remove(node)
+    l.warm(0.3)
+}
+
+pub fn Layout.set_forces(mut l: Layout, links: [Link], forces: Forces) {
+    l.springs = Springs.new(links, degrees_of(l.len(), links), l.radius, forces)
+    l.forces = forces
+    l.warm(0.5)
+}
+
+priv fn Layout.warm(mut l: Layout, heat: f32) {
+    l.moving = .All
+    l.heat = larger(heat, l.heat)
+    l.is_settled = l.x.is_empty()
+}
+
+pub fn Layout.step(mut l: Layout, count: u64) needs { std.tasks.Tasks } {
+    for _ in 0..count {
+        if l.is_settled { return }
+        l.tick()
+    }
+}
+
+priv fn Layout.tick(mut l: Layout) needs { std.tasks.Tasks } {
+    if l.moving is .All || l.tree.len() != l.len() { l.tree.rebuild(l.x, l.y, l.mass, l.radius) }
+    let nodes = match l.moving {
+        .All => l.tree.order().to_vec()
+        .Only(few) => few.clone()
+    }
+    let push = Push { charge: CHARGE * l.forces.repulsion * l.heat, theta: THETA, collide: COLLIDE }
+    let pulls = [Point {} for _ in nodes]
+    std.tasks.par_for_chunks_mut(mut pulls, SHARE) { chunk, mut part =>
+        let from = chunk * SHARE
+        for block in 0..(part.len() + 7) / 8 {
+            let k = block * 8
+            let own = nodes[from + k..from + std.num.min(k + 8, part.len())]
+            let pushes = l.tree.push_on(l.eight(own), push)
+            for i in 0..own.len() { part[k + i] = pushes[i].plus(l.pull_on(own[i].to_u64())) }
+        }
+    }
+    let fastest: f32 = 0.0
+    for i in 0..nodes.len() { fastest = larger(l.advance(nodes[i], pulls[i]), fastest) }
+    l.heat *= COOLING
+    let is_still = fastest < 0.002 * l.forces.link_length
+    l.is_settled = l.heat < COLD || l.heat < 0.05 && is_still
+}
+
+priv fn Layout.eight(l: Layout, nodes: [u32]) -> Eight {
+    let first = nodes[0].to_u64()
+    let e = Eight { index: [nodes[0]; 8], x: [l.x[first]; 8], y: [l.y[first]; 8], radius: [l.radius[first]; 8] }
+    for i in 1..nodes.len() {
+        let node = nodes[i].to_u64()
+        e.index[i] = nodes[i]
+        e.x[i] = l.x[node]
+        e.y[i] = l.y[node]
+        e.radius[i] = l.radius[node]
+    }
+    e
+}
+
+priv fn Layout.pull_on(l: Layout, node: u64) -> Point {
+    let at = l.place(node)
+    let sum = at.times(0.0 - l.forces.gravity * l.heat)
+    let next = at.plus(l.speeds[node])
+    for k in l.springs.starts[node].to_u64()..l.springs.starts[node + 1].to_u64() {
+        let other = l.springs.others[k].to_u64()
+        let along = l.place(other).plus(l.speeds[other]).minus(next)
+        let length = larger(along.length(), 1.0e-3)
+        sum = sum.plus(along.times((length - l.springs.lengths[k]) / length * l.heat * l.springs.strengths[k]))
+    }
+    sum
+}
+
+priv fn Layout.advance(mut l: Layout, node: u32, pull: Point) -> f32 {
+    let i = node.to_u64()
+    if l.pins.get_cloned(node) is .Some(place) {
+        l.x[i] = place.x
+        l.y[i] = place.y
+        l.speeds[i] = Point {}
+        return 0.0
+    }
+    let speed = l.speeds[i].plus(pull).times(GLIDE)
+    let length = speed.length()
+    let most = 4.0 * l.forces.link_length
+    if length > most { speed = speed.times(most / length) }
+    l.speeds[i] = speed
+    l.x[i] += speed.x
+    l.y[i] += speed.y
+    smaller(length, most)
+}

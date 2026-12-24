@@ -1,0 +1,209 @@
+namespace focus.search
+
+@derive(Eq, Show)
+pub struct LineMatch {
+    pub line: u64
+    pub text: str
+    pub spans: Vec<focus.core.Span>
+}
+
+pub struct FileHit {
+    pub note: focus.core.NoteId
+    pub score: Score
+    pub title_spans: Vec<focus.core.Span>
+    pub matches: Vec<LineMatch>
+    pub match_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Extent {
+    Whole
+    Partial
+    Cancelled
+}
+
+pub struct Results {
+    pub hits: Vec<FileHit> = []
+    pub total_files: u64 = 0
+    pub total_matches: u64 = 0
+    pub elapsed: std.time.Duration = std.time.Duration { ns: 0 }
+    pub extent: Extent = .Whole
+    pub rest: Option<Rest> = .None
+}
+
+pub struct Rest {
+    priv clause: Clause
+    priv ranking: Ranking
+    priv cards: Vec<Catalog.Card>
+    priv options: Options
+}
+
+pub fn Rest.read(r: Rest, cancel: std.tasks.CancelToken) -> Results needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    let order: Vec<u64> = [place for place in 0..r.cards.len()]
+    read_all(r.cards, r.clause, r.ranking, order, r.options, std.time.Timer.start(), cancel).0
+}
+
+priv fn set_of(notes: [u32]) -> bitmap.Dense {
+    let out = bitmap.Dense.new()
+    for note in notes { let _ = out.insert(note.to_u64()) }
+    out
+}
+
+pub fn search(postings: Postings, catalog: Catalog, query: Node, options: Options, cancel: std.tasks.CancelToken) -> Results
+    needs { Notes, std.sys.Clock, std.tasks.Tasks } fails { Postings.Error } {
+    let timer = std.time.Timer.start()
+    let count: u64 = 0
+    let clause = compile(query, options, .Wanted, mut count)
+    let ranking = rank_terms(clause, postings, catalog)?
+    let order = order_of(clause, postings, catalog, options)?
+    let (results, left) = read_all(catalog.cards, clause, ranking, order, options, timer, cancel)
+    if results.extent is .Partial && options.unread != .Dropped {
+        let (places, taken): (Vec<u64>, u64) = if options.unread == .Kept { (left, results.hits.len()) } else { (order, 0) }
+        let cards = [catalog.cards[at].clone() for at in places]
+        results.rest = .Some(Rest { clause, ranking, cards, options: Options { max_files: options.max_files - taken, budget: NO_HURRY, ..options } })
+    }
+    results
+}
+
+priv const NO_HURRY: std.time.Duration = std.time.seconds(86_400)
+
+priv fn read_all(cards: [Catalog.Card], clause: Clause, ranking: Ranking, order: [u64], options: Options, timer: std.time.Timer, cancel: std.tasks.CancelToken)
+    -> (Results, Vec<u64>) needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    let (found, extent, left) = verify_all(cards, clause, ranking, order, options, timer, cancel)
+    let total_matches: u64 = 0
+    for v in found { total_matches += v.hits.len() }
+    let total_files = found.len()
+    sort_found(mut found, cards, options.sort)
+    found.truncate(options.max_files)
+    let hits = [hit_of(v, cards, options.max_matches_per_file) for v in found]
+    (Results { hits: move hits, total_files, total_matches, elapsed: std.time.nanos(timer.elapsed_ns()), extent }, move left)
+}
+
+priv fn order_of(clause: Clause, postings: Postings, catalog: Catalog, options: Options) -> Vec<u64> needs { Notes } fails { Postings.Error } {
+    let needles: Vec<str> = []
+    name_needles(clause, mut needles)
+    let preferred = catalog.named(needles)
+    let candidates = candidates_of(clause, postings, catalog)?
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..catalog.cards.len() {
+        let note = catalog.cards[i].note.raw.to_u64()
+        if candidates is .Some(set) && !set.contains(note) { continue }
+        if preferred.contains(note) { first.push(i) } else { rest.push(i) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+priv fn name_needles(clause: Clause, mut out: Vec<str>) {
+    match clause {
+        .All(items) | .Any(items) => { for item in items { name_needles(item, mut out) } }
+        .Term(term) => {
+            let names_a_note = term.field is .Any | .Title | .File
+            if names_a_note && term.role is .Wanted && term.want is .Text { .. } { out.push(NAME_FOLD.str(term.raw)) }
+        }
+        .Not(_) | .Nothing => {}
+    }
+}
+
+priv fn candidates_of(clause: Clause, postings: Postings, catalog: Catalog) -> Option<bitmap.Dense> needs { Notes } fails { Postings.Error } {
+    match clause {
+        .Nothing => .Some(bitmap.Dense.new())
+        .Not(_) => .None
+        .All(items) => {
+            let kept: Option<bitmap.Dense> = .None
+            for item in items {
+                let .Some(set) = candidates_of(item, postings, catalog)? else { continue }
+                if std.mem.take(mut kept) is .Some(held) { set.intersection_with(held) }
+                kept = .Some(move set)
+            }
+            kept
+        }
+        .Any(items) => {
+            let all = bitmap.Dense.new()
+            for item in items {
+                let .Some(set) = candidates_of(item, postings, catalog)? else { return .None }
+                all.union_with(set)
+            }
+            .Some(move all)
+        }
+        .Term(term) => candidates_for(term, postings, catalog)?
+    }
+}
+
+priv fn candidates_for(term: Term, postings: Postings, catalog: Catalog) -> Option<bitmap.Dense> needs { Notes } fails { Postings.Error } {
+    match term.field {
+        .Content | .Heading | .Task { .. } => .Some(set_of((postings.eval(term.req)?)?))
+        .Any => {
+            let set = set_of((postings.eval(term.req)?)?)
+            match term.want {
+                .Text { .. } => set.union_with(catalog.named([NAME_FOLD.str(term.raw)]))
+                .Pattern(matcher) => set.union_with(catalog.such_that { card => regex.is_match(matcher, card.title) || regex.is_match(matcher, card.path) })
+                .HasProperty(_) | .Property { .. } | .Nothing => {}
+            }
+            .Some(move set)
+        }
+        .Title | .File | .Path => .Some(catalog.such_that { card => card_holds(card, term) })
+        .Tag => {
+            let notes: Vec<u32> = [note.raw for note in Notes.tagged(term.tag)]
+            .Some(set_of(notes))
+        }
+        .Prop => {
+            let set = bitmap.Dense.new()
+            for card in catalog.cards {
+                if Notes.parsed(card.note) is .Some(parsed) && has_property(parsed, term) { let _ = set.insert(card.note.raw.to_u64()) }
+            }
+            .Some(move set)
+        }
+    }
+}
+
+priv fn verify_all(cards: [Catalog.Card], clause: Clause, ranking: Ranking, order: [u64], options: Options, timer: std.time.Timer, cancel: std.tasks.CancelToken)
+    -> (Vec<Verified>, Extent, Vec<u64>) needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    let now = std.sys.Clock.wall()
+    let turns = turns_until(Until { timer, budget: options.budget, cancel })
+    let found: Vec<Verified> = []
+    while next_turn(mut turns, order) is .Some(part) {
+        let read = std.tasks.par_map(part) { (place: u64) -> Look<Verified> =>
+            if is_over(turns) { return .Left }
+            let card = cards[place]
+            let reading = read_note(card.note, clause)
+            if !satisfies(mut reading, card, clause, ranking, .Matches) { return .Nothing }
+            turns.any_match.store(true, .Relaxed)
+            .Found(verified(move reading, card, place, ranking, now))
+        }
+        keep_found(mut turns, move read, mut found)
+    }
+    (move found, turns.extent, unread(turns, order))
+}
+
+priv fn sort_found(mut found: Vec<Verified>, cards: [Catalog.Card], sort: SortOrder) {
+    found.sort_by { a, b =>
+        let x = cards[a.card]
+        let y = cards[b.card]
+        match sort {
+            .Relevance => b.score.total().cmp(a.score.total()).then(x.path.cmp(y.path))
+            .Path => x.path.cmp(y.path)
+            .Newest => y.modified.cmp(x.modified)
+            .Oldest => x.modified.cmp(y.modified)
+        }
+    }
+}
+
+priv fn hit_of(v: Verified, cards: [Catalog.Card], limit: u64) -> FileHit {
+    let matches: Vec<LineMatch> = []
+    let i: u64 = 0
+    while i < v.hits.len() && matches.len() < limit {
+        let line = line_of(v.lines, v.hits[i].span.from)
+        let bytes = line_span(v.lines, line, v.text)
+        let spans: Vec<focus.core.Span> = []
+        while i < v.hits.len() && line_of(v.lines, v.hits[i].span.from) == line {
+            let span = v.hits[i].span
+            if span.from < bytes.to { spans.push(focus.core.Span { from: span.from - bytes.from, to: std.num.min(span.to, bytes.to) - bytes.from }) }
+            i += 1
+        }
+        let shown = excerpt(bytes.of(v.text), spans)
+        matches.push(LineMatch { line, text: move shown.text, spans: move shown.spans })
+    }
+    FileHit { note: cards[v.card].note, score: v.score, title_spans: v.title_spans.clone(), matches: move matches, match_count: v.hits.len() }
+}

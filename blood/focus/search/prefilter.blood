@@ -1,0 +1,380 @@
+namespace focus.search
+
+@derive(Eq, Show)
+pub enum Req {
+    All
+    Tri(u32)
+    And(Vec<Req>)
+    Or(Vec<Req>)
+}
+
+@inline
+pub fn trigram_key(a: u8, b: u8, c: u8) -> u32 { a.to_u32() << 16 | b.to_u32() << 8 | c.to_u32() }
+
+priv fn req_and(move a: Req, move b: Req) -> Req {
+    if a is .All { return move b }
+    if b is .All { return move a }
+    let all: Vec<Req> = []
+    add_terms(mut all, move a)
+    add_terms(mut all, move b)
+    .And(move all)
+}
+
+priv fn add_terms(mut all: Vec<Req>, move r: Req) {
+    match move r {
+        .And(terms) => all.append_move(move terms)
+        term => all.push(move term)
+    }
+}
+
+priv fn req_or(move items: Vec<Req>) -> Req {
+    if items.is_empty() { return .All }
+    for item in items {
+        if item is .All { return .All }
+    }
+    if items.len() == 1 && (try items.pop()).ok() is .Some(only) { return move only }
+    .Or(move items)
+}
+
+pub fn literal_req(text: str) -> Req {
+    let folded = std.bytes.Bytes.with_capacity(text.len())
+    focus.text.fold_for_index(text, mut folded)
+    let bytes = folded.view_of()
+    if bytes.len() < 3 { return .All }
+    let keys = [trigram_key(bytes[i], bytes[i + 1], bytes[i + 2]) for i in 0..bytes.len() - 2]
+    std.slice.sort_u32(mut keys)
+    let all: Vec<Req> = []
+    for i in 0..keys.len() {
+        if i == 0 || keys[i] != keys[i - 1] { all.push(.Tri(keys[i])) }
+    }
+    .And(move all)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sense {
+    Exact
+    AnyCase
+}
+
+pub fn regex_req(pattern: str, sense: Sense) -> Req {
+    let p = Reader { chars: scalars(pattern), sense }
+    let seen = p.choice(0)
+    if p.lost || p.at < p.chars.len() { return .All }
+    seen.req()
+}
+
+priv const MAX_EXACT: u64 = 32
+priv const MAX_CLASS: u32 = 16
+priv const MAX_DEPTH: u64 = 64
+
+priv struct Seen {
+    priv exact: Option<Vec<str>> = .None
+    priv besides: Req = .All
+}
+
+priv fn empty_string() -> Seen { Seen { exact: .Some([""]) } }
+
+priv fn exact_req(set: Vec<str>) -> Req { req_or([literal_req(s) for s in set]) }
+
+priv fn Seen.req(move s: Seen) -> Req {
+    let Seen { exact, besides } = move s
+    match exact {
+        .Some(set) => req_and(exact_req(set), move besides)
+        .None => move besides
+    }
+}
+
+priv fn unique(move set: Vec<str>) -> Vec<str> {
+    set.sort()
+    let out: Vec<str> = Vec.with_capacity(set.len())
+    for s in set {
+        if out.is_empty() || out[out.len() - 1] != s { out.push(s.clone()) }
+    }
+    out
+}
+
+priv struct Reader {
+    priv chars: Vec<u32>
+    priv at: u64 = 0
+    priv sense: Sense
+    priv lost: bool = false
+}
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.decode_char(at)
+        let c: u32 = next.c
+        out.push(c)
+        at += next.len
+    }
+    out
+}
+
+priv fn Reader.peek(p: Reader) -> Option<u32> {
+    if p.at < p.chars.len() { .Some(p.chars[p.at]) } else { .None }
+}
+
+priv fn Reader.take(mut p: Reader, c: u32) -> bool {
+    let there = p.at < p.chars.len() && p.chars[p.at] == c
+    if there { p.at += 1 }
+    there
+}
+
+priv fn Reader.give_up(mut p: Reader) -> Seen {
+    p.lost = true
+    Seen {}
+}
+
+priv fn Reader.choice(mut p: Reader, depth: u64) -> Seen {
+    if depth > MAX_DEPTH { return p.give_up() }
+    let arms: Vec<Seen> = [p.sequence(depth)]
+    while !p.lost && p.take('|') { arms.push(p.sequence(depth)) }
+    if p.lost { return Seen {} }
+    if arms.len() == 1 && (try arms.pop()).ok() is .Some(only) { return move only }
+    if spelled(arms) is .Some(set) { return Seen { exact: .Some(move set) } }
+    let reqs: Vec<Req> = []
+    while (try arms.pop()).ok() is .Some(arm) { reqs.push((move arm).req()) }
+    Seen { besides: req_or(move reqs) }
+}
+
+priv fn spelled(arms: Vec<Seen>) -> Option<Vec<str>> {
+    let all: Vec<str> = []
+    for arm in arms {
+        if !(arm.besides is .All) { return .None }
+        let .Some(set) = arm.exact else { return .None }
+        for s in set { all.push(s.clone()) }
+    }
+    let set = unique(move all)
+    if set.len() <= MAX_EXACT { .Some(move set) } else { .None }
+}
+
+priv fn Reader.sequence(mut p: Reader, depth: u64) -> Seen {
+    let besides: Req = .All
+    let was_cut = false
+    let sofar: Vec<str> = [""]
+    while !p.lost && !(p.peek() is .None | .Some('|') | .Some(')')) {
+        let atom = p.atom(depth)
+        let Seen { exact, besides: more } = p.repeated(move atom)
+        besides = req_and(move besides, move more)
+        match move exact {
+            .Some(set) => {
+                if sofar.len() * set.len() <= MAX_EXACT {
+                    sofar = product(sofar, set)
+                } else {
+                    besides = req_and(move besides, exact_req(sofar))
+                    sofar = move set
+                    was_cut = true
+                }
+            }
+            .None => {
+                besides = req_and(move besides, exact_req(sofar))
+                sofar = [""]
+                was_cut = true
+            }
+        }
+    }
+    if was_cut { return Seen { besides: req_and(move besides, exact_req(sofar)) } }
+    Seen { exact: .Some(move sofar), besides: move besides }
+}
+
+priv fn product(left: Vec<str>, right: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = Vec.with_capacity(left.len() * right.len())
+    for a in left {
+        for b in right { all.push("$a$b") }
+    }
+    unique(move all)
+}
+
+priv fn Reader.repeated(mut p: Reader, move atom: Seen) -> Seen {
+    let .Some(sign) = p.peek() else { return move atom }
+    let (least, most): (u64, Option<u64>) = match sign {
+        '*' => (0, .None)
+        '?' => (0, .Some(1))
+        '+' => (1, .None)
+        '{' => {
+            let .Some(bounds) = p.bounds() else { return p.give_up() }
+            bounds
+        }
+        _ => return move atom
+    }
+    if sign != '{' { p.at += 1 }
+    let _ = p.take('?')
+    if p.peek() is .Some('*') | .Some('+') | .Some('?') | .Some('{') { return p.give_up() }
+    if least == 0 { return Seen {} }
+    if least == 1 && most == .Some(1) { return move atom }
+    Seen { besides: (move atom).req() }
+}
+
+priv fn Reader.bounds(mut p: Reader) -> Option<(u64, Option<u64>)> {
+    if !p.take('{') { return .None }
+    let .Some(least) = p.number() else { return .None }
+    if p.take('}') { return .Some((least, .Some(least))) }
+    if !p.take(',') { return .None }
+    if p.take('}') { return .Some((least, .None)) }
+    let .Some(most) = p.number() else { return .None }
+    if p.take('}') { .Some((least, .Some(most))) } else { .None }
+}
+
+priv fn Reader.number(mut p: Reader) -> Option<u64> {
+    let from = p.at
+    let n: u64 = 0
+    while p.peek() is .Some(c) && c >= '0' && c <= '9' && p.at - from < 6 {
+        n *= 10
+        n += (c - '0').to_u64()
+        p.at += 1
+    }
+    if p.at > from { .Some(n) } else { .None }
+}
+
+priv fn Reader.atom(mut p: Reader, depth: u64) -> Seen {
+    let .Some(c) = p.peek() else { return p.give_up() }
+    p.at += 1
+    match c {
+        '(' => p.group(depth)
+        '[' => p.class()
+        '.' => Seen {}
+        '^' | '$' => empty_string()
+        '\\' => p.escape()
+        '*' | '+' | '?' | '{' => p.give_up()
+        _ => p.spell(c)
+    }
+}
+
+priv fn Reader.spell(p: Reader, c: u32) -> Seen {
+    match spellings(c, p.sense) {
+        .Some(set) => Seen { exact: .Some(move set) }
+        .None => Seen {}
+    }
+}
+
+priv const LONG_S: u32 = 0x17F
+priv const MICRO: u32 = 0xB5
+
+priv fn spellings(c: u32, sense: Sense) -> Option<Vec<str>> {
+    let char = std.text.Char(c)
+    let folded = std.text.from_scalar((focus.text.FoldMode {}).char(char))
+    if sense == .Exact { return .Some([move folded]) }
+    if c == 's' || c == 'S' || c == LONG_S { return .Some(["s", std.text.from_scalar(LONG_S)]) }
+    let latin = c < 0x80 || (c >= 0xC0 && c < 0x180)
+    let caseless = std.text.lower_char(char) == char && std.text.upper_char(char) == char
+    if c != MICRO && (latin || caseless) { .Some([move folded]) } else { .None }
+}
+
+priv fn Reader.group(mut p: Reader, depth: u64) -> Seen {
+    let outside = p.sense
+    if p.take('?') {
+        if p.take('P') || p.peek() is .Some('<') {
+            if !p.take('<') || p.peek() is .Some('=') | .Some('!') { return p.give_up() }
+            while p.peek() is .Some(c) && c != '>' { p.at += 1 }
+            if !p.take('>') { return p.give_up() }
+        } else if p.take('!') {
+            let _ = p.choice(depth + 1)
+            p.sense = outside
+            return if p.take(')') { empty_string() } else { p.give_up() }
+        } else {
+            let .Some(end) = p.flags() else { return p.give_up() }
+            if end == .Rest { return empty_string() }
+        }
+    }
+    let inner = p.choice(depth + 1)
+    p.sense = outside
+    if p.take(')') { move inner } else { p.give_up() }
+}
+
+@derive(Copy, Eq)
+priv enum Reach {
+    Rest
+    Group
+}
+
+priv fn Reader.flags(mut p: Reader) -> Option<Reach> {
+    let off = false
+    while p.peek() is .Some(c) {
+        p.at += 1
+        match c {
+            ':' => return .Some(.Group)
+            ')' => return .Some(.Rest)
+            '-' => off = true
+            'i' => p.sense = if off { .Exact } else { .AnyCase }
+            'm' | 's' => {}
+            'u' if !off => {}
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn Reader.escape(mut p: Reader) -> Seen {
+    let .Some(c) = p.peek() else { return p.give_up() }
+    p.at += 1
+    match c {
+        'n' => p.spell('\n')
+        't' => p.spell('\t')
+        'r' => p.spell('\r')
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' => Seen {}
+        'b' | 'B' | 'A' | 'z' => if p.peek() is .Some('{') { p.give_up() } else { empty_string() }
+        '<' | '>' => p.give_up()
+        _ => if is_punctuation(c) { p.spell(c) } else { p.give_up() }
+    }
+}
+
+priv fn is_punctuation(c: u32) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+priv fn Reader.class(mut p: Reader) -> Seen {
+    if p.peek() is .Some(']') { return p.give_up() }
+    if p.peek() is .Some('^') { return p.skip_class() }
+    let from = p.at
+    let set: Vec<str> = []
+    let count: u32 = 0
+    while p.peek() is .Some(first) && first != ']' {
+        if first == '[' || first == '&' || first == '~' { return p.rewind(from) }
+        let .Some(low) = p.member() else { return p.rewind(from) }
+        let high = low
+        if p.take('-') {
+            if p.peek() is .Some(']') | .Some('-') { return p.rewind(from) }
+            let .Some(end) = p.member() else { return p.rewind(from) }
+            high = end
+        }
+        if high < low || high - low >= MAX_CLASS || count + (high - low) + 1 > MAX_CLASS { return p.rewind(from) }
+        count += high - low + 1
+        for c in low..=high {
+            let .Some(forms) = spellings(c, p.sense) else { return p.rewind(from) }
+            for form in forms { set.push(form.clone()) }
+        }
+    }
+    if !p.take(']') { return p.give_up() }
+    Seen { exact: .Some(unique(move set)) }
+}
+
+priv fn Reader.member(mut p: Reader) -> Option<u32> {
+    let .Some(c) = p.peek() else { return .None }
+    p.at += 1
+    if c != '\\' { return if c >= 0xD800 && c < 0xE000 { .None } else { .Some(c) } }
+    let .Some(escaped) = p.peek() else { return .None }
+    p.at += 1
+    if is_punctuation(escaped) { .Some(escaped) } else { .None }
+}
+
+priv fn Reader.rewind(mut p: Reader, from: u64) -> Seen {
+    p.at = from
+    p.skip_class()
+}
+
+priv fn Reader.skip_class(mut p: Reader) -> Seen {
+    let _ = p.take('^')
+    if p.peek() is .Some(']') { return p.give_up() }
+    while p.peek() is .Some(c) {
+        p.at += 1
+        match c {
+            ']' => return Seen {}
+            '[' => return p.give_up()
+            '\\' => p.at += 1
+            _ => {}
+        }
+    }
+    p.give_up()
+}

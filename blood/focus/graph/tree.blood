@@ -1,0 +1,333 @@
+namespace focus.graph
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Point.plus(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+pub fn Point.minus(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+pub fn Point.times(a: Point, k: f32) -> Point { Point { x: a.x * k, y: a.y * k } }
+pub fn Point.length(a: Point) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y) }
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+priv const WIDE: u64 = 8
+
+priv struct Cells {
+    priv x: Vec<f32> = []
+    priv y: Vec<f32> = []
+    priv mass: Vec<f32> = []
+    priv left: Vec<f32> = []
+    priv top: Vec<f32> = []
+    priv right: Vec<f32> = []
+    priv bottom: Vec<f32> = []
+}
+
+pub struct Tree {
+    priv order: Vec<u32>
+    priv count: u64
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv mass: Vec<f32>
+    priv radius: Vec<f32>
+    priv cells: Cells
+    priv levels: Vec<u64>
+    priv keys: Vec<u64>
+}
+
+@derive(Copy)
+pub struct Push {
+    pub charge: f32
+    pub theta: f32
+    pub collide: f32
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { order: [], count: 0, x: [], y: [], mass: [], radius: [], cells: Cells {}, levels: [], keys: [] }
+}
+
+pub fn Tree.len(t: Tree) -> u64 { t.count }
+
+pub fn Tree.order(t: Tree) -> [u32] from { t } { t.order[..t.count] }
+
+pub fn Tree.rebuild(mut t: Tree, x: [f32], y: [f32], mass: [f32], radius: [f32]) requires x.len() == y.len() && x.len() == mass.len() && x.len() == radius.len() {
+    sort_along_curve(x, y, mut t.keys)
+    t.order.clear()
+    t.x.clear()
+    t.y.clear()
+    t.mass.clear()
+    t.radius.clear()
+    for key in t.keys {
+        let i = key & 0xFFFF_FFFF
+        t.order.push(i.to_u32())
+        t.x.push(x[i])
+        t.y.push(y[i])
+        t.mass.push(mass[i])
+        t.radius.push(radius[i])
+    }
+    t.count = t.order.len()
+    while t.x.len() % WIDE != 0 {
+        t.order.push(std.u32.MAX)
+        t.x.push(0.0)
+        t.y.push(0.0)
+        t.mass.push(0.0)
+        t.radius.push(0.0)
+    }
+    t.raise()
+}
+
+priv const NOWHERE: f32 = -1.0e30
+
+priv fn sort_along_curve(x: [f32], y: [f32], mut keys: Vec<u64>) {
+    keys.clear()
+    let box = bounds_of(x, y)
+    let side = larger(larger(box.right - box.left, box.bottom - box.top), 1.0e-6)
+    let scale = 65_535.0 / side
+    for i in 0..x.len() {
+        let along = along_hilbert(((x[i] - box.left) * scale).to_u32(), ((y[i] - box.top) * scale).to_u32())
+        keys.push((along.to_u64() << 32) | i)
+    }
+    std.slice.sort_u64(mut keys)
+}
+
+priv fn along_hilbert(across: u32, down: u32) -> u32 {
+    let x = across
+    let y = down
+    let out: u32 = 0
+    let half: u32 = 32_768
+    while half > 0 {
+        let right = if x & half != 0 { 1u32 } else { 0 }
+        let low = if y & half != 0 { 1u32 } else { 0 }
+        out = (out << 2) | ((3 * right) ^ low)
+        if low == 0 {
+            if right == 1 {
+                x = 65_535 - x
+                y = 65_535 - y
+            }
+            let kept = x
+            x = y
+            y = kept
+        }
+        half >>= 1
+    }
+    out
+}
+
+pub fn bounds_of(x: [f32], y: [f32]) -> Rect {
+    if x.is_empty() { return Rect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+    let box = Rect { left: x[0], top: y[0], right: x[0], bottom: y[0] }
+    for i in 1..x.len() {
+        box.left = smaller(x[i], box.left)
+        box.top = smaller(y[i], box.top)
+        box.right = larger(x[i], box.right)
+        box.bottom = larger(y[i], box.bottom)
+    }
+    box
+}
+
+priv fn Tree.raise(mut t: Tree) {
+    t.cells.clear()
+    t.levels.clear()
+    if t.count == 0 { return }
+    t.levels.push(0)
+    for block in 0..t.x.len() / WIDE { t.cells.push(cell_of_points(t, block * WIDE)) }
+    t.cells.fill_group()
+    let from: u64 = 0
+    while t.cells.x.len() - from > WIDE {
+        let to = t.cells.x.len()
+        t.levels.push(to)
+        for group in from / WIDE..to / WIDE { t.cells.push(t.cells.around(group * WIDE)) }
+        t.cells.fill_group()
+        from = to
+    }
+}
+
+@derive(Copy)
+priv struct Cell {
+    priv center: Point
+    priv mass: f32
+    priv box: Rect
+}
+
+priv fn cell_of_points(t: Tree, at: u64) -> Cell {
+    let end = std.num.min(at + WIDE, t.count)
+    let mass: f32 = 0.0
+    let sum = Point {}
+    for i in at..end {
+        mass += t.mass[i]
+        sum = sum.plus(Point { x: t.x[i], y: t.y[i] }.times(t.mass[i]))
+    }
+    Cell { center: sum.times(1.0 / mass), mass, box: bounds_of(t.x[at..end], t.y[at..end]) }
+}
+
+priv fn Cells.clear(mut c: Cells) {
+    c.x.clear()
+    c.y.clear()
+    c.mass.clear()
+    c.left.clear()
+    c.top.clear()
+    c.right.clear()
+    c.bottom.clear()
+}
+
+priv fn Cells.push(mut c: Cells, cell: Cell) {
+    c.x.push(cell.center.x)
+    c.y.push(cell.center.y)
+    c.mass.push(cell.mass)
+    c.left.push(cell.box.left)
+    c.top.push(cell.box.top)
+    c.right.push(cell.box.right)
+    c.bottom.push(cell.box.bottom)
+}
+
+priv fn Cells.fill_group(mut c: Cells) {
+    let far = 0.0 - NOWHERE
+    while c.x.len() % WIDE != 0 { c.push(Cell { center: Point {}, mass: 0.0, box: Rect { left: far, top: far, right: NOWHERE, bottom: NOWHERE } }) }
+}
+
+priv fn Cells.around(c: Cells, at: u64) -> Cell {
+    let mass: f32 = 0.0
+    let sum = Point {}
+    let far = 0.0 - NOWHERE
+    let box = Rect { left: far, top: far, right: NOWHERE, bottom: NOWHERE }
+    for i in at..at + WIDE {
+        mass += c.mass[i]
+        sum = sum.plus(Point { x: c.x[i], y: c.y[i] }.times(c.mass[i]))
+        box.left = smaller(c.left[i], box.left)
+        box.top = smaller(c.top[i], box.top)
+        box.right = larger(c.right[i], box.right)
+        box.bottom = larger(c.bottom[i], box.bottom)
+    }
+    Cell { center: sum.times(1.0 / mass), mass, box }
+}
+
+priv struct Waiting {
+    priv groups: [u32; 96] = [0; 96]
+    priv count: u64 = 0
+}
+
+priv const LEVEL_SHIFT: u32 = 28
+
+priv fn Waiting.push(mut w: Waiting, level: u64, group: u64) {
+    w.groups[w.count] = (level.to_u32() << LEVEL_SHIFT) | group.to_u32()
+    w.count += 1
+}
+
+priv fn Waiting.pop(mut w: Waiting) -> Option<(u64, u64)> {
+    if w.count == 0 { return .None }
+    w.count -= 1
+    let entry = w.groups[w.count]
+    .Some(((entry >> LEVEL_SHIFT).to_u64(), (entry & 0x0FFF_FFFF).to_u64()))
+}
+
+priv fn Tree.top(t: Tree) -> Waiting {
+    let waiting = Waiting {}
+    if !t.levels.is_empty() { waiting.push(t.levels.len() - 1, 0) }
+    waiting
+}
+
+pub struct Eight {
+    pub index: [u32; 8]
+    pub x: [f32; 8]
+    pub y: [f32; 8]
+    pub radius: [f32; 8]
+}
+
+@derive(Copy)
+priv struct Pushed {
+    priv x: simd<f32, 8>
+    priv y: simd<f32, 8>
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Tree.push_on(t: Tree, eight: Eight, push: Push) -> [Point; 8] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let sum = Pushed { x: zero, y: zero }
+    let box = bounds_of(eight.x, eight.y)
+    let waiting = t.top()
+    while waiting.pop() is .Some((level, group)) {
+        let first = t.levels[level] + group * WIDE
+        let (far, near) = t.cells.far_and_near(first, box, push.theta)
+        while far != 0 {
+            sum = t.cells.push_eight(first + far.trailing_zeros().to_u64(), eight, push.charge, sum)
+            far &= far - 1
+        }
+        while near != 0 {
+            let under = group * WIDE + near.trailing_zeros().to_u64()
+            if level == 0 { sum = t.push_from_points(under * WIDE, eight, push, sum) } else { waiting.push(level - 1, under) }
+            near &= near - 1
+        }
+    }
+    let x = std.simd.f32x8.to_array(sum.x)
+    let y = std.simd.f32x8.to_array(sum.y)
+    let out: [Point; 8] = [Point {}; 8]
+    for i in 0..WIDE { out[i] = Point { x: x[i], y: y[i] } }
+    out
+}
+
+@inline
+priv fn Cells.far_and_near(c: Cells, first: u64, box: Rect, theta: f32) -> (u32, u32) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let x = std.simd.f32x8.load_slice(c.x, first)
+    let y = std.simd.f32x8.load_slice(c.y, first)
+    let dx = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.splat(box.left) - x, x - std.simd.f32x8.splat(box.right)), zero)
+    let dy = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.splat(box.top) - y, y - std.simd.f32x8.splat(box.bottom)), zero)
+    let wide = std.simd.f32x8.load_slice(c.right, first) - std.simd.f32x8.load_slice(c.left, first)
+    let high = std.simd.f32x8.load_slice(c.bottom, first) - std.simd.f32x8.load_slice(c.top, first)
+    let side = std.simd.f32x8.max(wide, high)
+    let near = (side * side >= std.simd.f32x8.splat(theta * theta) * (dx * dx + dy * dy)).bitmask()
+    let holds = (std.simd.f32x8.load_slice(c.mass, first) > zero).bitmask()
+    (holds ^ (holds & near), holds & near)
+}
+
+@inline
+priv fn Cells.push_eight(c: Cells, i: u64, eight: Eight, charge: f32, sum: Pushed) -> Pushed {
+    let dx = std.simd.f32x8.from_array(eight.x) - std.simd.f32x8.splat(c.x[i])
+    let dy = std.simd.f32x8.from_array(eight.y) - std.simd.f32x8.splat(c.y[i])
+    let square = std.simd.f32x8.max(std.simd.f32x8.fma(dx, dx, dy * dy), std.simd.f32x8.splat(1.0))
+    let away = std.simd.f32x8.splat(charge * c.mass[i]) / square
+    Pushed { x: std.simd.f32x8.fma(dx, away, sum.x), y: std.simd.f32x8.fma(dy, away, sum.y) }
+}
+
+@inline
+priv fn Tree.push_from_points(t: Tree, first: u64, eight: Eight, push: Push, sum: Pushed) -> Pushed {
+    let zero = std.simd.f32x8.splat(0.0)
+    let index = std.simd.u32x8.from_array(eight.index)
+    let radius = std.simd.f32x8.from_array(eight.radius)
+    let (lean_x, lean_y) = leans_of(index)
+    let x = std.simd.f32x8.from_array(eight.x) + lean_x
+    let y = std.simd.f32x8.from_array(eight.y) + lean_y
+    let out = sum
+    for i in first..std.num.min(first + WIDE, t.count) {
+        let dx = x - std.simd.f32x8.splat(t.x[i])
+        let dy = y - std.simd.f32x8.splat(t.y[i])
+        let square = std.simd.f32x8.fma(dx, dx, dy * dy)
+        let distance = std.simd.f32x8.max(roots_of(square), std.simd.f32x8.splat(LEAN))
+        let away = std.simd.f32x8.splat(push.charge * t.mass[i]) / std.simd.f32x8.max(square, std.simd.f32x8.splat(1.0))
+        let reach = radius + std.simd.f32x8.splat(t.radius[i])
+        let apart = (reach - distance) / distance * std.simd.f32x8.splat(0.5 * push.collide)
+        let both = away + std.simd.f32x8.select(distance < reach, apart, zero)
+        let from_others = std.simd.f32x8.select(index != std.simd.u32x8.splat(t.order[i]), both, zero)
+        out = Pushed { x: std.simd.f32x8.fma(dx, from_others, out.x), y: std.simd.f32x8.fma(dy, from_others, out.y) }
+    }
+    out
+}
+
+priv const LEAN: f32 = 0.01
+
+@inline
+priv fn leans_of(index: simd<u32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let one = std.simd.u32x8.splat(1)
+    let less = std.simd.f32x8.splat(0.0 - LEAN)
+    let more = std.simd.f32x8.splat(LEAN)
+    let none = std.simd.u32x8.splat(0)
+    (std.simd.f32x8.select((index & one) == none, less, more), std.simd.f32x8.select((index & std.simd.u32x8.splat(2)) == none, less, more))
+}

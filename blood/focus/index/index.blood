@@ -1,0 +1,140 @@
+namespace focus.index
+
+pub struct Index {
+    priv reader: focus.core.Reader
+    priv texts: std.sync.Shared<std.sync.Mutex<Texts>>
+    priv names: std.sync.Shared<std.sync.Mutex<Names>>
+    priv seen: std.sync.Shared<std.sync.Mutex<Seen>>
+}
+
+priv linear struct Texts {
+    priv postings: focus.search.Postings
+    priv catalog: focus.search.Catalog
+    priv place: Option<Place>
+    priv file: File
+}
+
+priv struct Names {
+    priv notes: focus.search.Palette
+    priv files: focus.search.Palette
+    priv paths: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct Seen {
+    priv version: Option<u64> = .None
+    priv files: u64 = 0
+}
+
+pub struct Place {
+    pub root: str
+    pub file: str
+}
+
+@derive(Copy, Eq)
+priv enum File {
+    Nothing
+    AllBut(u64)
+}
+
+priv const WORTH_WRITING: u64 = 256
+
+priv fn behind_by(file: File, notes: u64) -> File { if file is .AllBut(others) { .AllBut(others + notes) } else { file } }
+
+pub fn Index.open(move reader: focus.core.Reader, move place: Option<Place>) -> Index needs { std.sys.Fs } {
+    let held: Option<focus.search.Postings> = if place is .Some(p) {
+        (try focus.search.Postings.open(p.root, p.file)).ok() ?? Option.None
+    } else {
+        .None
+    }
+    let (postings, file) = match move held {
+        .Some(known) => (known, File.AllBut(0))
+        .None => (focus.search.Postings.new(), File.Nothing)
+    }
+    Index {
+        reader
+        texts: std.sync.Shared.new_mutex(Texts { postings, catalog: focus.search.Catalog.new([]), place, file })
+        names: std.sync.Shared.new_mutex(Names { notes: focus.search.Palette.new([]), files: focus.search.Palette.new([]) })
+        seen: std.sync.Shared.new_mutex(Seen {})
+    }
+}
+
+pub fn Index.share(i: Index) -> Index {
+    Index { reader: i.reader.share(), texts: i.texts.share(), names: i.names.share(), seen: i.seen.share() }
+}
+
+pub fn Index.reader(i: Index) -> focus.core.Reader { i.reader.share() }
+
+pub fn Index.release(move i: Index) {
+    let Index { reader, texts, names, seen } = move i
+    reader.release()
+    texts.release_mutex_with { move last => last.close() }
+    names.release_mutex()
+    seen.release_mutex()
+}
+
+priv fn Texts.close(move t: Texts) {
+    let Texts { postings, .. } = move t
+    let _ = (try postings.close()).err()
+}
+
+pub fn Index.search(i: Index, query: focus.search.Node, options: focus.search.Options, cancel: std.tasks.CancelToken) -> focus.search.Results
+    needs { focus.search.Notes, std.sys.Clock, std.tasks.Tasks } {
+    i.believed(i.texts.with_mutex { t => try focus.search.search(t.postings, t.catalog, query, options, cancel) })
+}
+
+pub fn Index.search_as_shown(i: Index, query: focus.search.Node, titles: Map<u32, str>, options: focus.search.Options, cancel: std.tasks.CancelToken) -> focus.search.Results
+    needs { focus.search.Notes, std.sys.Clock, std.tasks.Tasks } {
+    if titles.is_empty() { return i.search(query, options, cancel) }
+    let notes = i.reader.read { s => s.all_notes() }
+    let catalog = focus.search.Catalog.new([focus.search.Catalog.Card { title: titles.get_cloned(note.id.raw) ?? note.title.clone(), ..card_of(note) } for note in notes])
+    i.believed(i.texts.with_mutex { t => try focus.search.search(t.postings, catalog, query, options, cancel) })
+}
+
+priv fn Index.believed(i: Index, move found: Result<focus.search.Results, focus.search.Postings.Error>) -> focus.search.Results {
+    if move found is .Ok(results) { return results }
+    i.begin_again()
+    focus.search.Results { extent: .Partial }
+}
+
+pub fn Index.mentions(i: Index, note: focus.core.NoteId, options: focus.search.MentionOptions, cancel: std.tasks.CancelToken) -> focus.search.Mentions
+    needs { focus.search.Notes, std.sys.Clock, std.tasks.Tasks } {
+    let aliases = i.reader.read { s => if s.note(note) is .Some(known) { known.aliases } else { [] } }
+    let found = i.texts.with_mutex { t => try focus.search.mentions(t.postings, t.catalog, note, aliases, options, cancel) }
+    if move found is .Ok(mentions) { return mentions }
+    i.begin_again()
+    focus.search.Mentions { hits: [], total_notes: 0, total_mentions: 0, extent: .Partial }
+}
+
+pub fn Index.named(i: Index, text: str, recent: [u32], limit: u64) -> Vec<focus.search.Found> {
+    i.names.with_mutex { mut names => names.notes.find(text, recent, limit) }
+}
+
+pub struct NamedFile {
+    pub path: str
+    pub found: focus.search.Found
+}
+
+pub fn Index.files_named(i: Index, text: str, limit: u64) -> Vec<NamedFile> {
+    i.names.with_mutex { mut names =>
+        let out: Vec<NamedFile> = []
+        for one in move names.files.find(text, [], limit) {
+            if one.note is .Some(at) { out.push(NamedFile { path: names.paths[at.to_u64()].clone(), found: focus.search.Found { note: .None, ..one } }) }
+        }
+        out
+    }
+}
+
+pub fn Index.begin_again(i: Index) {
+    i.seen.with_mutex { mut seen => seen.version = .None }
+    i.texts.with_mutex { mut t => forget(mut t) }
+}
+
+pub fn Index.save(i: Index) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, focus.search.Postings.Error } {
+    i.texts.with_mutex { mut t =>
+        let .Some(place) = t.place else { return }
+        if t.file is .AllBut(notes) && notes < WORTH_WRITING { return }
+        t.postings.save(place.root, place.file)?
+        t.file = .AllBut(0)
+    }
+}

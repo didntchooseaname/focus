@@ -1,0 +1,233 @@
+namespace focus.search
+
+priv const MAGIC: [u8; 4] = b"FSIX"
+priv const VERSION: u8 = 1
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Postings.Stamp {
+    pub path_hash: u64
+    pub size: u64
+    pub modified_ns: i64
+}
+
+@derive(bind.Pack)
+priv struct Postings.Head {
+    priv root: str
+    priv docs: Vec<(u32, Postings.Stamp)>
+}
+
+priv fn Postings.Head.read(bytes: [u8], mut r: bind.Reader) -> Postings.Head fails { Malformed } {
+    bind.expect_header(bytes, mut r, MAGIC, VERSION)?
+    bind.Pack.unpack(bytes, mut r)?
+}
+
+pub linear struct Postings {
+    priv file: std.ReadMap
+    priv file_layout: PartLayout
+    priv file_gone: Vec<u32>
+    priv parts: Vec<Part>
+    priv docs: Map<u32, Postings.Stamp>
+}
+
+pub fn Postings.new() -> Postings {
+    Postings { file: std.ReadMap.empty(), file_layout: PartLayout {}, file_gone: [], parts: [], docs: Map.new() }
+}
+
+pub fn Postings.close(move p: Postings) fails { std.os.Errno } {
+    let Postings { file, .. } = move p
+    (move file).close()?
+}
+
+pub fn Postings.len(p: Postings) -> u64 { p.docs.len() }
+
+pub fn Postings.stamp(p: Postings, note: u32) -> Option<Postings.Stamp> { p.docs.get_cloned(note) }
+
+pub fn Postings.notes(p: Postings) -> [u32] from { p } { p.docs.keys_view() }
+
+pub fn Postings.memory_bytes(p: Postings) -> u64 {
+    let bytes = p.docs.len() * 40 + p.file_gone.len() * 4
+    for part in p.parts { bytes += part.bytes.len() + part.gone.len() * 4 }
+    bytes
+}
+
+pub fn Postings.remove(mut p: Postings, notes: [u32]) {
+    let gone = [note for note in notes if p.docs.remove(note) is .Some(_)]
+    if gone.is_empty() { return }
+    if p.file_layout.keys > 0 { add_gone(mut p.file_gone, gone) }
+    for part in mut p.parts { add_gone(mut part.gone, gone) }
+}
+
+priv fn add_gone(mut into: Vec<u32>, more: Vec<u32>) {
+    into.append_copy(more)
+    std.slice.sort_u32(mut into)
+    into.dedup()
+}
+
+priv const GROUP: u64 = 64
+priv const FAN: u64 = 8
+
+pub fn Postings.add(mut p: Postings, docs: [Postings.Doc]) needs { std.tasks.Tasks } fails { Postings.Error } {
+    if docs.is_empty() { return }
+    let notes = [doc.note for doc in docs]
+    p.remove(notes)
+    let parts = std.tasks.par_map(starts_of(docs.len(), GROUP)) { from => part_of(docs[from..std.num.min(from + GROUP, docs.len())]) }
+    while parts.len() > 1 { parts = merge_groups(parts)? }
+    for part in move parts { p.push_part(move part)? }
+    for doc in docs { p.docs.insert(doc.note, doc.stamp) }
+}
+
+priv fn starts_of(count: u64, size: u64) -> Vec<u64> { [i * size for i in 0..(count + size - 1) / size] }
+
+priv fn merge_groups(parts: [Part]) -> Vec<Part> needs { std.tasks.Tasks } fails { Postings.Error } {
+    let merged = std.tasks.par_map(starts_of(parts.len(), FAN)) { from => merge_some(parts[from..std.num.min(from + FAN, parts.len())]) }
+    let out = Vec.with_capacity(merged.len())
+    for part in move merged {
+        match move part {
+            .Ok(whole) => out.push(move whole)
+            .Err(e) => fail e
+        }
+    }
+    out
+}
+
+priv fn merge_some(parts: [Part]) -> Result<Part, Postings.Error> {
+    let views = [view_of_part(part) for part in parts]
+    try merge(views, std.bytes.Bytes.new())
+}
+
+priv fn Postings.push_part(mut p: Postings, move part: Part) fails { Postings.Error } {
+    let from = p.parts.len()
+    let size = part.bytes.len()
+    while from > 0 && p.parts[from - 1].bytes.len() < 2 * size {
+        from -= 1
+        size += p.parts[from].bytes.len()
+    }
+    p.parts.push(move part)
+    if from + 1 == p.parts.len() { return }
+    let merged = (merge_some(p.parts[from..]))?
+    p.parts.truncate(from)
+    p.parts.push(move merged)
+}
+
+priv fn views_of(p: Postings) -> Vec<PartView> from { p } {
+    let views: Vec<PartView> = [PartView { bytes: p.file.view_of(), layout: p.file_layout, gone: p.file_gone.view_of() }]
+    let count = p.parts.len()
+    for i in 0..count { views.push(view_of_part(p.parts[i])) }
+    views
+}
+
+pub fn Postings.eval(p: Postings, req: Req) -> Option<Vec<u32>> fails { Postings.Error } {
+    let views = views_of(p)
+    eval_in(views, req)?
+}
+
+priv fn eval_in(parts: [PartView], req: Req) -> Option<Vec<u32>> fails { Postings.Error } {
+    match req {
+        .All => .None
+        .Tri(key) => .Some(notes_with(parts, key)?)
+        .And(all) => eval_all(parts, all)?
+        .Or(any) => {
+            let out: Vec<u32> = []
+            for one in any {
+                let .Some(notes) = eval_in(parts, one)? else { return .None }
+                out.append_copy(notes)
+            }
+            std.slice.sort_u32(mut out)
+            out.dedup()
+            .Some(move out)
+        }
+    }
+}
+
+priv fn eval_all(parts: [PartView], all: [Req]) -> Option<Vec<u32>> fails { Postings.Error } {
+    let keys: Vec<(u64, u32)> = []
+    for one in all {
+        if one is .Tri(key) { keys.push((count_at_most(parts, key), key)) }
+    }
+    keys.sort_unstable()
+    let kept: Option<Vec<u32>> = .None
+    for (count, key) in keys {
+        if count == 0 { return .Some([]) }
+        keep_common(mut kept, notes_with(parts, key)?)
+        if kept is .Some(notes) && notes.is_empty() { return kept }
+    }
+    for one in all {
+        if one is .Tri(_) { continue }
+        if move eval_in(parts, one)? is .Some(notes) { keep_common(mut kept, move notes) }
+    }
+    kept
+}
+
+priv fn keep_common(mut kept: Option<Vec<u32>>, move notes: Vec<u32>) {
+    let .Some(held) = std.mem.take(mut kept) else {
+        kept = .Some(move notes)
+        return
+    }
+    let at: u64 = 0
+    held.retain { note =>
+        while at < notes.len() && notes[at] < note { at += 1 }
+        at < notes.len() && notes[at] == note
+    }
+    kept = .Some(move held)
+}
+
+priv fn count_at_most(parts: [PartView], key: u32) -> u64 {
+    let count: u64 = 0
+    for part in parts {
+        if find_row(part, key) is .Some(row) { count += row.count }
+    }
+    count
+}
+
+priv fn notes_with(parts: [PartView], key: u32) -> Vec<u32> fails { Postings.Error } {
+    let out: Vec<u32> = []
+    for part in parts {
+        if find_row(part, key) is .Some(row) { read_list(part, row, mut out)? }
+    }
+    put_in_order(mut out)
+    out
+}
+
+pub fn Postings.save(mut p: Postings, root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, Postings.Error } {
+    let docs = Vec.with_capacity<(u32, Postings.Stamp)>(p.docs.len())
+    p.docs.for_each { note, stamp => docs.push((note, stamp)) }
+    docs.sort_by { a, b => a.0.cmp(b.0) }
+    let packed = std.buf.new<u8>()
+    (Postings.Head { root: root.clone(), docs: move docs }).pack(mut packed)
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(MAGIC)
+    head.push_byte(VERSION)
+    head.push_bytes(packed.view_of())
+    let whole = {
+        let views = views_of(p)
+        merge(views, move head)?
+    }
+    focus.private.write_file(path, whole.bytes)?
+    let old = std.mem.replace(mut p.file, std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
+    p.file_layout = whole.layout
+    p.file_gone.clear()
+    p.parts.clear()
+    (move old).close()?
+}
+
+pub fn Postings.open(root: str, path: str) -> Option<Postings> needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    let docs: Map<u32, Postings.Stamp> = Map.new()
+    let .Some(file_layout) = read_head(file.view_of(), root, mut docs) else {
+        (move file).close()?
+        return .None
+    }
+    .Some(Postings { file: move file, file_layout, file_gone: [], parts: [], docs: move docs })
+}
+
+priv fn read_head(bytes: [u8], root: str, mut docs: Map<u32, Postings.Stamp>) -> Option<PartLayout> {
+    let r = (try bind.reader_with_limit(bytes, bytes.len())).ok()?
+    let head = (try Postings.Head.read(bytes, mut r)).ok()?
+    if head.root != root { return .None }
+    docs.reserve(head.docs.len())
+    for (note, stamp) in head.docs { docs.insert(note, stamp) }
+    read_layout(bytes, r.at)
+}

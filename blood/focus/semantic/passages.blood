@@ -1,0 +1,217 @@
+namespace focus.semantic
+
+@derive(Copy, Eq, Show)
+pub struct Passage {
+    pub lines: Lines
+    pub heading: focus.core.Span
+    pub body: focus.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lines {
+    pub first: u32
+    pub last: u32
+}
+
+priv const ENOUGH: u64 = 600
+priv const MOST: u64 = 1000
+
+@derive(Copy)
+priv struct Paragraph {
+    priv lines: Lines
+    priv span: focus.core.Span
+    priv chars: u64
+}
+
+@derive(Copy)
+priv struct Line {
+    priv number: u32
+    priv span: focus.core.Span
+}
+
+priv struct Cutter {
+    priv done: Vec<Passage> = []
+    priv open: Option<Passage> = .None
+    priv open_chars: u64 = 0
+    priv heading: focus.core.Span = focus.core.Span { from: 0, to: 0 }
+    priv heading_line: Option<u32> = .None
+    priv paragraph: Option<Paragraph> = .None
+    priv fence: Option<u8> = .None
+}
+
+pub fn passages_of(text: str) -> Vec<Passage> {
+    let cut = Cutter {}
+    let (number, at) = after_properties(text)
+    while at < text.len() {
+        let end = text.find_sub_in(at, text.len(), "\n") ?? text.len()
+        cut.take(text, Line { number, span: trimmed(text, at, end) })
+        number += 1
+        at = end + 1
+    }
+    cut.end_paragraph(text)
+    cut.end_passage()
+    let Cutter { done, .. } = move cut
+    done
+}
+
+priv fn after_properties(text: str) -> (u32, u64) {
+    let number: u32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_sub_in(at, text.len(), "\n") ?? text.len()
+        let line: view str = text[at..end].trim_end_view()
+        if number == 0 && line != "---" { return (0, 0) }
+        number += 1
+        at = end + 1
+        if number > 1 && (line == "---" || line == "...") { return (number, at) }
+    }
+    (0, 0)
+}
+
+priv fn trimmed(text: str, from: u64, to: u64) -> focus.core.Span {
+    focus.core.Span { from, to: from + text[from..to].trim_end_view().len() }
+}
+
+priv fn Cutter.take(mut cut: Cutter, text: str, line: Line) {
+    let words: view str = text[line.span.from..line.span.to].trim_start_view()
+    let mark = fence_of(words)
+    if cut.fence is .Some(open) {
+        if mark == .Some(open) { cut.fence = .None }
+    } else if words == "" {
+        cut.end_paragraph(text)
+        return
+    } else if heading_of(text, line.span) is .Some(heading) {
+        cut.end_paragraph(text)
+        cut.end_passage()
+        cut.heading = heading
+        cut.heading_line = .Some(line.number)
+        return
+    } else {
+        cut.fence = mark
+    }
+    let chars = text[line.span.from..line.span.to].char_count()
+    cut.paragraph = match cut.paragraph {
+        .Some(p) => .Some(Paragraph { lines: Lines { first: p.lines.first, last: line.number }, span: focus.core.Span { from: p.span.from, to: line.span.to }, chars: p.chars + 1 + chars })
+        .None => .Some(Paragraph { lines: Lines { first: line.number, last: line.number }, span: line.span, chars })
+    }
+}
+
+priv fn fence_of(words: str) -> Option<u8> {
+    if words.starts_with("```") { .Some('`') } else if words.starts_with("~~~") { .Some('~') } else { .None }
+}
+
+pub fn heading_of(text: str, span: focus.core.Span) -> Option<focus.core.Span> {
+    let from = span.from
+    while from < span.to && (text.byte(from) == ' ' || text.byte(from) == '\t') { from += 1 }
+    let marks = from
+    while from < span.to && text.byte(from) == '#' { from += 1 }
+    if from == marks || from - marks > 6 { return .None }
+    if from < span.to && text.byte(from) != ' ' && text.byte(from) != '\t' { return .None }
+    while from < span.to && (text.byte(from) == ' ' || text.byte(from) == '\t') { from += 1 }
+    let to = span.to
+    while to > from && text.byte(to - 1) == '#' { to -= 1 }
+    .Some(trimmed(text, from, to))
+}
+
+priv fn Cutter.end_passage(mut cut: Cutter) {
+    if cut.open is .Some(passage) { cut.done.push(passage) }
+    cut.open = .None
+}
+
+priv fn Cutter.end_paragraph(mut cut: Cutter, text: str) {
+    let .Some(p) = cut.paragraph else { return }
+    cut.paragraph = .None
+    let first = cut.heading_line ?? p.lines.first
+    cut.heading_line = .None
+    if p.chars > MOST {
+        cut.end_passage()
+        cut.split(text, p, first)
+        return
+    }
+    if cut.open is .Some(open) && cut.open_chars < ENOUGH && cut.open_chars + 2 + p.chars <= MOST {
+        cut.open = .Some(Passage { lines: Lines { first: open.lines.first, last: p.lines.last }, body: focus.core.Span { from: open.body.from, to: p.span.to }, ..open })
+        cut.open_chars += 2 + p.chars
+        return
+    }
+    cut.end_passage()
+    cut.open = .Some(Passage { lines: Lines { first, last: p.lines.last }, heading: cut.heading, body: p.span })
+    cut.open_chars = p.chars
+}
+
+priv fn Cutter.split(mut cut: Cutter, text: str, p: Paragraph, first: u32) {
+    let number = p.lines.first
+    let part = Lines { first, last: number }
+    let from = p.span.from
+    let to = from
+    let chars: u64 = 0
+    let at = from
+    while at <= p.span.to {
+        let end = text.find_sub_in(at, p.span.to, "\n") ?? p.span.to
+        let count = text[at..end].char_count()
+        if chars > 0 && chars + 1 + count > MOST {
+            cut.done.push(Passage { lines: part, heading: cut.heading, body: focus.core.Span { from, to } })
+            part = Lines { first: number, last: number }
+            chars = 0
+            from = at
+        }
+        while count > MOST {
+            let middle = after_chars(text, from, MOST)
+            cut.done.push(Passage { lines: Lines { first: part.first, last: number }, heading: cut.heading, body: focus.core.Span { from, to: middle } })
+            part = Lines { first: number, last: number }
+            from = middle
+            count -= MOST
+        }
+        chars = if chars == 0 { count } else { chars + 1 + count }
+        part = Lines { first: part.first, last: number }
+        to = end
+        number += 1
+        at = end + 1
+    }
+    if chars > 0 { cut.done.push(Passage { lines: part, heading: cut.heading, body: focus.core.Span { from, to } }) }
+}
+
+priv fn after_chars(text: str, from: u64, count: u64) -> u64 {
+    let at = from
+    for _ in 0..count { at += text.decode_char(at).len }
+    at
+}
+
+pub fn Passage.words(passage: Passage, title: str, text: str) -> str {
+    let name: view str = title.trim_view()
+    let heading: view str = text[passage.heading.from..passage.heading.to]
+    let body: view str = text[passage.body.from..passage.body.to].trim_view()
+    let out = name.to_owned()
+    if heading != name { push_line(mut out, heading) }
+    push_line(mut out, body)
+    out
+}
+
+priv fn push_line(mut out: str, line: str) {
+    if out != "" && line != "" { out.push("\n") }
+    out.push(line)
+}
+
+pub fn hash_of_words(words: str) -> u32 { std.hash.fnv1a32(words) }
+
+priv const EXCERPT: u64 = 240
+
+pub fn excerpt_of(text: str, lines: Lines) -> str {
+    let out = ""
+    let chars: u64 = 0
+    let number: u32 = 0
+    let at: u64 = 0
+    while at < text.len() && number <= lines.last && chars < EXCERPT {
+        let end = text.find_sub_in(at, text.len(), "\n") ?? text.len()
+        if number >= lines.first && heading_of(text, trimmed(text, at, end)) is .None {
+            for word in text[at..end].words_views() {
+                if chars >= EXCERPT { break }
+                if out != "" { out.push(" ") }
+                out.push(word)
+                chars += 1 + word.char_count()
+            }
+        }
+        number += 1
+        at = end + 1
+    }
+    out
+}

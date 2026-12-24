@@ -1,0 +1,205 @@
+namespace focus.search
+
+@derive(Copy)
+priv struct Hit {
+    priv span: focus.core.Span
+    priv term: u64
+    priv fit: WordFit
+}
+
+priv struct Reading {
+    priv text: str
+    priv parsed: focus.core.ParsedMeta
+    priv lines: LineStarts
+    priv folds: Vec<(focus.text.FoldMode, focus.text.Folded)>
+    priv hits: Vec<Hit>
+    priv title_hits: Vec<Hit>
+    priv file_terms: Vec<u64>
+    priv tag_terms: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum Keep { Matches, Nothing }
+
+priv fn read_note(note: focus.core.NoteId, clause: Clause) -> Reading needs { Notes } {
+    let text = if reads_text(clause) { Notes.text(note) ?? "" } else { "" }
+    let lines = line_starts(text)
+    let parsed = Notes.parsed(note) ?? focus.core.ParsedMeta {}
+    Reading { text: move text, parsed: move parsed, lines: move lines, folds: [], hits: [], title_hits: [], file_terms: [], tag_terms: [] }
+}
+
+priv fn satisfies(mut r: Reading, card: Catalog.Card, clause: Clause, ranking: Ranking, keep: Keep) -> bool {
+    match clause {
+        .Nothing => false
+        .Not(inner) => !satisfies(mut r, card, inner.view(), ranking, .Nothing)
+        .All(items) => {
+            for item in items {
+                if !satisfies(mut r, card, item, ranking, keep) { return false }
+            }
+            true
+        }
+        .Any(items) => {
+            let any = false
+            for item in items {
+                any = satisfies(mut r, card, item, ranking, keep) || any
+                if any && keep is .Nothing { break }
+            }
+            any
+        }
+        .Term(term) => {
+            let kept: Keep = if term.role is .Unwanted { .Nothing } else { keep }
+            let found = note_holds(mut r, card, term, kept)
+            found || ranking.terms[term.index].role is .Quiet
+        }
+    }
+}
+
+priv fn note_holds(mut r: Reading, card: Catalog.Card, term: Term, keep: Keep) -> bool {
+    match term.field {
+        .Any => {
+            let spans = spans_of(mut r, term)
+            let in_title = spans_in(card.title, term)
+            let in_path = spans_in(card.path, term)
+            let found = !spans.is_empty() || !in_title.is_empty() || !in_path.is_empty()
+            if keep is .Nothing { return found }
+            let name_at = card.path.len() - focus.core.file_name(card.path).len()
+            if (in_path.any { span => span.from >= name_at }) { r.file_terms.push(term.index) }
+            if has_tag(r.parsed, term.tag) { r.tag_terms.push(term.index) }
+            add_hits(mut r.title_hits, card.title, in_title, term)
+            add_hits(mut r.hits, r.text, spans, term)
+            found
+        }
+        .Content => {
+            let spans = spans_of(mut r, term)
+            if keep is .Matches { add_hits(mut r.hits, r.text, spans, term) }
+            !spans.is_empty()
+        }
+        .Heading => {
+            let spans = spans_of(mut r, term)
+            spans.retain { span => is_heading(r.parsed, line_of(r.lines, span.from)) }
+            if keep is .Matches { add_hits(mut r.hits, r.text, spans, term) }
+            !spans.is_empty()
+        }
+        .Task { state } => {
+            let spans = spans_of(mut r, term)
+            spans.retain { span => is_task(r.parsed, line_of(r.lines, span.from), state) }
+            if keep is .Matches { add_hits(mut r.hits, r.text, spans, term) }
+            !spans.is_empty()
+        }
+        .Title => {
+            let spans = spans_in(card.title, term)
+            if keep is .Matches { add_hits(mut r.title_hits, card.title, spans, term) }
+            !spans.is_empty()
+        }
+        .File => {
+            let found = card_holds(card, term)
+            if found && keep is .Matches { r.file_terms.push(term.index) }
+            found
+        }
+        .Path => card_holds(card, term)
+        .Tag => {
+            let found = has_tag(r.parsed, term.tag)
+            if found && keep is .Matches { r.tag_terms.push(term.index) }
+            found
+        }
+        .Prop => has_property(r.parsed, term)
+    }
+}
+
+priv fn spans_of(mut r: Reading, term: Term) -> Vec<focus.core.Span> {
+    let out: Vec<focus.core.Span> = []
+    match term.want {
+        .Text { folded, mode } => {
+            let at = if r.folds.find_index({ fold => fold.0 == mode }) is .Some(i) { i } else {
+                r.folds.push((mode, focus.text.Folded.new(r.text, mode)))
+                r.folds.len() - 1
+            }
+            find_folded(r.folds[at].1, folded, mut out)
+        }
+        .Pattern(matcher) => find_pattern(r.text, matcher, mut out)
+        .HasProperty(_) | .Property { .. } | .Nothing => {}
+    }
+    if term.whole_word { out.retain { span => word_fit(r.text, span) is .Whole } }
+    out
+}
+
+priv fn spans_in(text: str, term: Term) -> Vec<focus.core.Span> {
+    let out: Vec<focus.core.Span> = []
+    match term.want {
+        .Text { folded, mode } => {
+            find_folded(focus.text.Folded.new(text, mode), folded, mut out)
+            if term.whole_word { out.retain { span => word_fit(text, span) is .Whole } }
+        }
+        .Pattern(matcher) => find_pattern(text, matcher, mut out)
+        .HasProperty(_) | .Property { .. } | .Nothing => {}
+    }
+    out
+}
+
+priv fn find_folded(folded: focus.text.Folded, needle: str, mut out: Vec<focus.core.Span>) {
+    if needle.is_empty() { return }
+    let at: u64 = 0
+    while folded.text.find_sub_in(at, folded.text.len(), needle) is .Some(start) {
+        at = start + needle.len()
+        out.push(focus.core.Span { from: folded.original(start), to: folded.original(at) })
+    }
+}
+
+priv fn find_pattern(text: str, matcher: regex.Matcher, mut out: Vec<focus.core.Span>) {
+    for span in regex.find_all(matcher, text).view_of() {
+        if span.hi > span.lo { out.push(focus.core.Span { from: span.lo, to: span.hi }) }
+    }
+}
+
+priv fn add_hits(mut into: Vec<Hit>, text: str, spans: [focus.core.Span], term: Term) {
+    for span in spans { into.push(Hit { span, term: term.index, fit: word_fit(text, span) }) }
+}
+
+priv fn card_holds(card: Catalog.Card, term: Term) -> bool {
+    let text: view str = match term.field {
+        .Title => card.title
+        .File => focus.core.file_name(card.path)
+        .Path | .Any | .Content | .Heading | .Task { .. } | .Tag | .Prop => card.path
+    }
+    !spans_in(text, term).is_empty()
+}
+
+priv fn is_heading(parsed: focus.core.ParsedMeta, line: u64) -> bool { parsed.headings.any { h => h.line == line } }
+
+priv fn is_task(parsed: focus.core.ParsedMeta, line: u64, state: TaskState) -> bool {
+    parsed.tasks.any { task => task.line == line && (state is .Either || task.done == (state is .Done)) }
+}
+
+priv fn has_tag(parsed: focus.core.ParsedMeta, tag: str) -> bool {
+    parsed.tags.any { own =>
+        let own = own.lower()
+        own.starts_with(tag) && (own.len() == tag.len() || own.byte(tag.len()) == '/')
+    }
+}
+
+priv fn has_property(parsed: focus.core.ParsedMeta, term: Term) -> bool {
+    match term.want {
+        .HasProperty(name) => parsed.props.any { prop => prop.name.lower() == name }
+        .Property { name, folded, mode } => parsed.props.any { prop => prop.name.lower() == name && mode.str(text_of_value(prop.value)).contains(folded) }
+        .Text { .. } | .Pattern(_) | .Nothing => false
+    }
+}
+
+priv fn text_of_value(value: focus.core.PropValue) -> str {
+    match value {
+        .Null => ""
+        .Bool(on) => if on { "true" } else { "false" }
+        .Number(n) => focus.core.format_number(n)
+        .Text(text) => text.clone()
+        .List(items) => {
+            let out = ""
+            for item in items { out.push("${text_of_value(item)}\n") }
+            out
+        }
+        .Map(props) => {
+            let out = ""
+            for prop in props { out.push("${prop.name}: ${text_of_value(prop.value)}\n") }
+            out
+        }
+    }
+}

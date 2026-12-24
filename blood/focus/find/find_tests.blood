@@ -1,0 +1,118 @@
+namespace focus.find
+
+priv struct Heard {
+    priv index: Option<focus.index.Index> = .None
+    priv caught_up: u64 = 0
+    priv rebuilt: u64 = 0
+    priv found: Vec<(u64, u64)> = []
+    priv more: Vec<(u64, u64)> = []
+    priv planned: Vec<(u64, str)> = []
+}
+
+priv fn hear(mut h: Heard, f: Finder) needs { std.os.Libc } {
+    for news in move f.news() {
+        match move news {
+            .Ready(index) => if move std.mem.replace(mut h.index, .Some(index)) is .Some(last) { last.release() }
+            .CaughtUp => h.caught_up += 1
+            .Found { number, results } => h.found.push((number, results.total_files))
+            .FoundMore { number, results } => h.more.push((number, results.total_files))
+            .Planned { number, changes } => for note in changes.notes { for line in note.lines { h.planned.push((number, line.after.text.clone())) } }
+            .Rebuilt => h.rebuilt += 1
+            .NotKept => ()
+        }
+    }
+}
+
+priv fn wait(mut h: Heard, f: Finder, enough: Heard -> bool) needs { std.os.Libc, std.tasks.Tasks } {
+    for _ in 0..500 {
+        hear(mut h, f)
+        if enough(h) { return }
+        let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+    }
+}
+
+test "a window finds names and texts, and only the last question is answered" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("find")?
+        defer temp.close_quiet()
+        let place = focus.index.Place { root: temp.join("vault")?, file: temp.join("cache/search")? }
+        std.sys.Fs.make_dir_all(place.root)?
+        for name in ["One", "Two", "Three"] { std.sys.Fs.write("${place.root}/$name.md", std.bytes.of_str("# $name\n\nzebra $name\n"))? }
+        let vault = focus.core.Vault.open(place.root, focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let f = Finder.new()?
+        defer f.release()
+        let (heard, asking) = (Heard {}, Asking {})
+        scope {
+            let task = fork { f.serve() }
+            f.open(vault.reader(), .Some(place.clone()))
+            wait(mut heard, f) { h => h.caught_up == 1 }
+            let _ = asking.ask(f, focus.search.parse_query("zebra"), focus.search.Options {}, .AtOnce)
+            let last = asking.ask(f, focus.search.parse_query("two"), focus.search.Options {}, .ThenAll)
+            wait(mut heard, f) { h => h.found.contains((last, 1)) }
+            f.rebuild()
+            wait(mut heard, f) { h => h.rebuilt == 1 }
+            let again = asking.ask(f, focus.search.parse_query("three"), focus.search.Options {}, .Whole)
+            wait(mut heard, f) { h => h.found.contains((again, 1)) }
+            let change = asking.ask_replacing(f, focus.search.parse_query("zebra two"), "lion", focus.search.Options {})
+            wait(mut heard, f) { h => h.planned.contains((change, "lion")) }
+            f.close()
+            task.join_ok()
+        }
+        asking.release()
+        hear(mut heard, f)
+        let Heard { index, found, planned, .. } = move heard
+        assert found.contains((2, 1))
+        assert found.contains((3, 1))
+        assert planned == [(4, "lion")]
+        let .Some(names) = move index else { fail NotFound {} }
+        defer names.release()
+        assert names.named("thr", [], 5)[0].text == "Three"
+        assert std.sys.Fs.exists(place.file)?
+    }
+}
+
+test "what an answer had no time for is read once the questions rest, and never for a question that was left" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("find")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        std.sys.Fs.make_dir_all(root)?
+        for i in 0..MANY { std.sys.Fs.write("$root/$i.md", std.bytes.of_str("zebra $i\n"))? }
+        let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let f = Finder.new()?
+        defer f.release()
+        let (heard, asking) = (Heard {}, Asking {})
+        let (query, hurried) = (focus.search.parse_query("zebra"), focus.search.Options { budget: std.time.nanos(0) })
+        scope {
+            let task = fork { f.serve() }
+            f.open(vault.reader(), .None)
+            wait(mut heard, f) { h => h.caught_up == 1 }
+            for pace in [Pace.AtOnce, .ThenAll] {
+                let number = asking.ask(f, query, hurried, pace)
+                wait(mut heard, f) { h => has_answer(h, number) }
+            }
+            let _ = asking.ask(f, query, hurried, .ThenAll)
+            wait(mut heard, f) { h => !h.more.is_empty() }
+            let whole = asking.ask(f, query, hurried, .Whole)
+            wait(mut heard, f) { h => has_answer(h, whole) }
+            f.close()
+            task.join_ok()
+        }
+        asking.release()
+        let Heard { index, found, more, .. } = move heard
+        if move index is .Some(names) { names.release() }
+        assert [number for (number, _) in found] == [1, 2, 3, 4]
+        assert [number for (number, _) in more] == [3]
+        assert found[0].1 < MANY
+        assert found[2].1 + more[0].1 == MANY
+        assert found[3].1 == MANY
+    }
+}
+
+priv fn has_answer(h: Heard, number: u64) -> bool { h.found.any { one => one.0 == number } }
+
+priv const MANY: u64 = 1500

@@ -1,0 +1,310 @@
+namespace focus.search
+
+pub struct Hay {
+    pub text: str
+    priv letters: Letters
+    priv plain: Option<focus.text.Folded>
+}
+
+pub fn Hay.new(move text: str) -> Hay {
+    let plain: Option<focus.text.Folded> = if std.bytes.is_ascii(text) {
+        .None
+    } else {
+        .Some(focus.text.Folded.new(text, focus.text.FoldMode { case: false, accents: true }))
+    }
+    let letters = Letters.of(text)
+    if plain is .Some(folded) { letters = letters.with(Letters.of(folded.text)) }
+    Hay { text: move text, letters, plain: move plain }
+}
+
+@derive(Copy, Eq)
+priv struct Letters { priv bits: u64 = 0 }
+
+priv const FOREIGN: u64 = 1 << 63
+
+priv fn Letters.of(text: [u8]) -> Letters {
+    let bits: u64 = 0
+    for b in text { bits |= LETTER_BITS[b.to_u64()] }
+    Letters { bits }
+}
+
+priv const LETTER_BITS: [u64; 256] = letter_bits()
+
+priv fn letter_bits() -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    let (small, large, digit): (u8, u8, u8) = ('a', 'A', '0')
+    for i in 0..26u32 {
+        out[(small.to_u32() + i).to_u64()] = 1u64 << i
+        out[(large.to_u32() + i).to_u64()] = 1u64 << i
+    }
+    for i in 0..10u32 { out[(digit.to_u32() + i).to_u64()] = 1u64 << (26 + i) }
+    for i in 128..256u64 { out[i] = FOREIGN }
+    out
+}
+
+priv fn Letters.with(a: Letters, b: Letters) -> Letters { Letters { bits: a.bits | b.bits } }
+
+priv fn Letters.may_have(a: Letters, word: Letters) -> bool {
+    let known = if a.bits & FOREIGN == 0 { a.bits } else { a.bits | Letters.of("ks").bits }
+    word.bits & known == word.bits
+}
+
+priv struct Atom {
+    priv term: fuzzy.Term
+    priv fold: fuzzy.CaseFold
+    priv accents: bool
+    priv letters: Letters
+    priv slot: fuzzy.AnchorSlot
+}
+
+pub struct Typed {
+    priv atoms: Vec<Atom>
+    priv matcher: fuzzy.Matcher
+}
+
+pub fn Typed.new(text: str) -> Typed {
+    let atoms: Vec<Atom> = []
+    for term in move fuzzy.parse_terms(text, .Fuzzy) {
+        let fold = fuzzy.fold_of(.Smart, term.text)
+        let accents = focus.text.FoldMode.for_term(term.text, focus.text.Exact {}).accents
+        let slot = fuzzy.AnchorSlot.new(term.text, fold)
+        let letters = Letters.of(term.text)
+        atoms.push(Atom { term: move term, fold, accents, letters, slot: move slot })
+    }
+    Typed { atoms: move atoms, matcher: fuzzy.Matcher.new(.Smart) }
+}
+
+pub fn Typed.score(mut t: Typed, hay: Hay) -> Option<i64> {
+    let total: i64 = 0
+    for atom in t.atoms { total += atom_score(mut t.matcher, atom, hay)? }
+    .Some(total)
+}
+
+priv fn atom_score(mut m: fuzzy.Matcher, atom: Atom, hay: Hay) -> Option<i64> {
+    let hit: Option<i64> = if hay.letters.may_have(atom.letters) {
+        let text: [u8] = hay_text(atom, hay)
+        match anchor_of(atom.term.kind) {
+            .None => m.score_only_folded(atom.term.text, text, atom.fold)
+            .Some(anchor) => m.anchored_score(atom.slot, text, anchor)
+        }
+    } else { .None }
+    if !atom.term.negate { return hit }
+    if hit is .Some(_) { .None } else { .Some(0) }
+}
+
+pub fn Typed.positions(mut t: Typed, hay: Hay) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for atom in t.atoms { atom_positions(mut t.matcher, atom, hay, mut out) }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+priv fn atom_positions(mut m: fuzzy.Matcher, atom: Atom, hay: Hay, mut out: Vec<u64>) {
+    if atom.term.negate { return }
+    let text = hay_text(atom, hay)
+    let found: Vec<u64> = []
+    match anchor_of(atom.term.kind) {
+        .None => { let _ = m.match_indices_folded_into(atom.term.text, text, atom.fold, mut found) }
+        .Some(anchor) => {
+            if m.anchored_span(atom.slot, text, anchor) is .Some(span) {
+                for at in span.start..span.end { found.push(at) }
+            }
+        }
+    }
+    for at in found {
+        if !text.is_char_boundary(at) { continue }
+        out.push(if atom.accents && hay.plain is .Some(plain) { plain.original(at) } else { at })
+    }
+}
+
+priv fn hay_text(atom: Atom, hay: Hay) -> view str from { hay } {
+    if atom.accents && hay.plain is .Some(plain) { plain.text } else { hay.text }
+}
+
+priv fn anchor_of(kind: fuzzy.TermKind) -> Option<fuzzy.Anchor> {
+    match kind {
+        .Fuzzy => .None
+        .Exact => .Some(.Exact)
+        .Boundary => .Some(.Boundary)
+        .Prefix => .Some(.Prefix)
+        .Suffix => .Some(.Suffix)
+        .Whole => .Some(.Whole)
+    }
+}
+
+pub struct Entry {
+    pub note: u32
+    pub title: Hay
+    pub aliases: Vec<Hay>
+    pub stem: Option<Hay>
+    pub path: Hay
+    pub modified: i64
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    pub note: Option<u32>
+    pub text: str
+    pub positions: Vec<u64>
+    pub score: i64
+    pub line: Option<u32>
+}
+
+@derive(Copy, Eq)
+priv enum Which {
+    Title
+    Alias(u64)
+    Stem
+    Path
+}
+
+@derive(Copy)
+priv struct Scored {
+    priv score: i64
+    priv index: u64
+    priv which: Which
+}
+
+pub struct Palette {
+    priv entries: Vec<Entry>
+    priv steps: Vec<Step>
+}
+
+priv struct Step {
+    priv text: str
+    priv kept: Vec<u32>
+}
+
+priv const MOST_STEPS: u64 = 12
+
+pub fn Palette.new(move entries: Vec<Entry>) -> Palette { Palette { entries: move entries, steps: [] } }
+
+pub fn Palette.find(mut p: Palette, text: str, recent: [u32], limit: u64) -> Vec<Found> {
+    if text.trim().is_empty() {
+        p.steps.clear()
+        return latest(p.entries, recent, limit)
+    }
+    let from: Option<Step> = loop {
+        let step = p.steps.pop() catch { NotFound { .. } => break .None }
+        if narrows_from(text, step.text) { break .Some(move step) }
+    }
+    let typed = Typed.new(text)
+    let look_in: LookIn = if text.contains("/") { .Paths } else { .Names }
+    let kept: Vec<u32> = []
+    let top: Vec<Scored> = []
+    let count = if from is .Some(step) { step.kept.len() } else { p.entries.len() }
+    for i in 0..count {
+        let index = if from is .Some(step) { step.kept[i].to_u64() } else { i }
+        let entry = p.entries[index]
+        let .Some((score, which)) = best_name(mut typed, entry, look_in) else { continue }
+        kept.push(index.to_u32())
+        let scored = Scored { score: score + recent_bonus(recent, entry.note), index, which }
+        top.insert_top_k(scored, limit, before)
+    }
+    if move from is .Some(step) && step.text != text { p.steps.push(move step) }
+    if p.steps.len() == MOST_STEPS { let _ = try p.steps.remove(0) }
+    p.steps.push(Step { text: text.clone(), kept: move kept })
+    [found(mut typed, p.entries[s.index], s) for s in top]
+}
+
+pub fn Palette.matched(p: Palette) -> u64 { if p.steps.is_empty() { 0 } else { p.steps[p.steps.len() - 1].kept.len() } }
+
+priv fn narrows_from(text: str, last: str) -> bool {
+    text.starts_with(last) && !has_sign(text) && text.contains("/") == last.contains("/")
+}
+
+priv fn has_sign(text: [u8]) -> bool {
+    for b in text { if b == '!' || b == '^' || b == '$' || b == '\'' || b == '\\' || b == '|' { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum LookIn {
+    Names
+    Paths
+}
+
+priv fn before(a: Scored, b: Scored) -> bool { a.score > b.score || a.score == b.score && a.index < b.index }
+
+priv fn best_name(mut typed: Typed, entry: Entry, look_in: LookIn) -> Option<(i64, Which)> {
+    let best: Option<(i64, Which)> = .None
+    keep_best(mut best, typed.score(entry.title), 8, .Title)
+    for i in 0..entry.aliases.len() {
+        keep_best(mut best, typed.score(entry.aliases[i]), 4, .Alias(i))
+    }
+    if look_in == .Paths {
+        keep_best(mut best, typed.score(entry.path), 0, .Path)
+    } else if entry.stem is .Some(stem) {
+        keep_best(mut best, typed.score(stem), 2, .Stem)
+    }
+    best
+}
+
+priv fn keep_best(mut best: Option<(i64, Which)>, score: Option<i64>, bonus: i64, which: Which) {
+    let .Some(s) = score else { return }
+    if best is .Some((held, _)) && held >= s + bonus { return }
+    best = .Some((s + bonus, which))
+}
+
+priv fn recent_bonus(recent: [u32], note: u32) -> i64 {
+    let rank = recent_rank(recent, note)
+    if rank == recent.len() { 0 } else if rank >= 16 { 8 } else { 40 - 2 * rank.to_i64() }
+}
+
+priv fn recent_rank(recent: [u32], note: u32) -> u64 {
+    for i in 0..recent.len() {
+        if recent[i] == note { return i }
+    }
+    recent.len()
+}
+
+priv fn found(mut typed: Typed, entry: Entry, s: Scored) -> Found {
+    let hay = name_of(entry, s.which)
+    Found { note: .Some(entry.note), text: hay.text.clone(), positions: typed.positions(hay), score: s.score, line: .None }
+}
+
+priv fn name_of(entry: Entry, which: Which) -> view Hay from { entry } {
+    match which {
+        .Title => entry.title
+        .Alias(i) => entry.aliases[i]
+        .Stem => if entry.stem is .Some(stem) { stem } else { entry.title }
+        .Path => entry.path
+    }
+}
+
+priv fn latest(entries: [Entry], recent: [u32], limit: u64) -> Vec<Found> {
+    let order: Vec<(u64, i64, u64)> = []
+    for i in 0..entries.len() {
+        let key = (recent_rank(recent, entries[i].note), 0 - entries[i].modified, i)
+        order.insert_top_k(key, limit) { a, b => a < b }
+    }
+    [Found { note: .Some(entries[o.2].note), text: entries[o.2].title.text.clone(), positions: [], score: 0, line: .None } for o in order]
+}
+
+pub struct Item {
+    pub text: str
+    pub note: Option<u32>
+    pub line: Option<u32>
+}
+
+pub fn find_items(move items: Vec<Item>, text: str, limit: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if text.trim().is_empty() {
+        items.truncate(limit)
+        for item in move items {
+            out.push(Found { note: item.note, text: move item.text, positions: [], score: 0, line: item.line })
+        }
+        return out
+    }
+    let typed = Typed.new(text)
+    for item in move items {
+        let hay = Hay.new(move item.text)
+        let .Some(score) = typed.score(hay) else { continue }
+        let positions = typed.positions(hay)
+        out.push(Found { note: item.note, text: move hay.text, positions: move positions, score, line: item.line })
+    }
+    out.sort_by { a, b => b.score.cmp(a.score).then(a.text.cmp(b.text)) }
+    out.truncate(limit)
+    out
+}

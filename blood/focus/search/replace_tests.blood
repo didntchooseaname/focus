@@ -1,0 +1,141 @@
+namespace focus.search
+
+priv fn plan(files: [(str, str)], query: Query, with: str, options: Options) -> Replacements
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Postings.Error, std.os.Errno } {
+    let source = std.tasks.CancelSource.new()
+    defer (move source).close()
+    provide { NotesInMemory(files.to_vec()) } {
+        let postings = Postings.new()
+        defer (move postings).close()?
+        let docs = [doc_of(i.to_u32(), files[i].1) for i in 0..files.len()]
+        postings.add(docs)?
+        replacements(postings, catalog_of(files), query.root, with, options, source.token())?
+    }
+}
+
+priv fn swap(text: str, query: str, with: str, options: Options) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { Postings.Error, std.os.Errno } {
+    let done = plan([("a.md", text.clone())], parse_query(query), with, options)?
+    if done.notes.is_empty() { text.clone() } else { written(text, done.notes[0]) }
+}
+
+priv fn written(text: str, n: NoteChange) -> str {
+    let out = ""
+    let at: u64 = 0
+    let every: Vec<u64> = [i for i in 0..n.lines.len()]
+    let done = n.edits(every)
+    for edit in done.edits {
+        out.push("${text[at..edit.at.from]}${edit.text}")
+        at = edit.at.to
+    }
+    "$out${text[at..]}"
+}
+
+test "what is replaced is what the search finds, with its case, its accents and its whole words" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "Red red reddish Été ete\n"
+        assert swap(text, "red", "x", patient())? == "x x xdish Été ete\n"
+        assert swap(text, "Red", "x", patient())? == "x red reddish Été ete\n"
+        assert swap(text, "red", "x", Options { whole_word: true, ..patient() })? == "x x reddish Été ete\n"
+        assert swap(text, "red", "x", Options { exact: focus.text.Exact { case: true }, ..patient() })? == "Red x xdish Été ete\n"
+        assert swap(text, "ete", "x", patient())? == "Red red reddish x x\n"
+        assert swap(text, "red", "$$1", patient())? == "$$1 $$1 $$1dish Été ete\n"
+    }
+}
+
+test "words that were typed one after the other are replaced where they follow each other" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "old name, name old, old  name, old\nname, old\n\nname, cold names\n"
+        assert swap(text, "old name", "new", patient())? == "new, name old, new, new, old\n\nname, cnews\n"
+        assert swap(text, "\"old name\"", "new", patient())? == "new, name old, old  name, old\nname, old\n\nname, cnews\n"
+        assert swap(text, "old OR name", "x", patient())? == "x x, x x, x  x, x\nx, x\n\nx, cx xs\n"
+        assert swap("old and name", "old name", "x", patient())? == "old and name"
+    }
+}
+
+test "what a filter names chooses the notes and stays as it is" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("red.md", "#tag red path"), ("other.md", "red"), ("dir/red.md", "---\ntags: [tag]\n---\ntag red")]
+        for (query, paths) in [("tag:tag red", "dir/red.md red.md"), ("path:dir red", "dir/red.md"), ("red -path", "dir/red.md other.md"), ("title:red red", "dir/red.md red.md"), ("tag:tag", ""), ("-red", "")] {
+            let done = plan(files, parse_query(query), "x", patient())?
+            assert std.text.join([note.path.clone() for note in done.notes], " ") == paths
+            for note in done.notes { for line in note.lines { assert line.after.text == line.before.text.replace("red", "x") } }
+        }
+        assert has_words(parse_query("tag:a b").root)
+        assert has_words(parse_query("task:x").root)
+        assert !has_words(parse_query("tag:a -b path:c").root)
+        assert !has_words(parse_query("").root)
+    }
+}
+
+test "a branch of the query that a note does not satisfy changes nothing in it" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert swap("red blue", "(red tag:none) OR blue", "x", patient())? == "red x"
+        assert swap("# red\nred\n- [ ] red\n- [x] red\n", "heading:red OR task-todo:red", "x", patient())? == "# x\nred\n- [ ] x\n- [x] red\n"
+    }
+}
+
+test "a regular expression gives its groups to the new words" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "CVE-2024-12 and cve-2023-7\n\nend"
+        for (source, with, new) in [
+            ("cve-(\\d+)-(\\d+)", "$$2/$$1", "12/2024 and 7/2023\n\nend"), ("(?P<year>20\\d\\d)", "<$${year}>", "CVE-<2024>-12 and cve-<2023>-7\n\nend"), ("\\d+$$", "[$$0]", "CVE-2024-12 and cve-2023-[7]\n\nend")
+            ("7\\n+end", "7 $$$$", "CVE-2024-12 and cve-2023-7 $$"), ("x*", "y", text.clone()), ("(", "y", text.clone())
+        ] {
+            let done = plan([("a.md", text.clone())], regex_query(source), with, patient())?
+            assert if done.notes.is_empty() { new == text } else { written(text, done.notes[0]) == new }
+        }
+    }
+}
+
+test "each line says what goes and what comes, and only those that are chosen are written" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "---\nred: a red one\nn: 12\n---\nred, red\nnone\nsee [[red]]\n"
+        let done = plan([("a.md", text.clone())], parse_query("red"), "blue", patient())?
+        assert done.kept == 1
+        assert done.extent == .Whole
+        assert done.notes.len() == 1
+        let lines = done.notes[0].lines
+        assert [(line.before.line, line.before.text.clone(), line.after.text.clone(), line.count()) for line in lines]
+            == [(1u64, "red: a red one", "red: a blue one", 1u64), (4, "red, red", "blue, blue", 2), (6, "see [[red]]", "see [[blue]]", 1)]
+        assert lines[1].after.spans == [focus.core.Span { from: 0, to: 4 }, focus.core.Span { from: 6, to: 10 }]
+        assert [line.links for line in lines] == [LinkFate.Same, .Same, .LeadsElsewhere]
+        let some = done.notes[0].edits([1])
+        assert some.edits.len() == 2
+        assert some.path == "a.md"
+        assert some.seen == focus.core.text_hash(text)
+        assert done.notes[0].edits([]).edits.is_empty()
+        assert done.notes[0].edits([99]).edits.is_empty()
+    }
+}
+
+test "a match over the end of a line shows its lines as one change" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let done = plan([("a.md", "a old\nname b\nold\n")], parse_query("old name"), "x", patient())?
+        let line = done.notes[0].lines[0]
+        assert done.notes[0].lines.len() == 1
+        assert line.before.text == "a old\nname b"
+        assert line.after.text == "a x b"
+    }
+}
+
+test "words that are the same already change nothing" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "red Red"), ("b.md", "red")]
+        let done = plan(files, parse_query("red"), "red", patient())?
+        assert done.notes.len() == 1
+        assert done.notes[0].path == "a.md"
+        assert written("red Red", done.notes[0]) == "red red"
+    }
+}
+
+test "notes that would change more lines than a reader can look at are left for the next time, and are told" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let many = "red\n".repeat(MOST_CHANGED_LINES)
+        let files: Vec<(str, str)> = [("a.md", many.clone()), ("b.md", "red"), ("c.md", "red")]
+        let done = plan(files, parse_query("red"), "x", patient())?
+        assert done.notes.len() == 1
+        assert done.notes[0].lines.len() == MOST_CHANGED_LINES
+        assert done.extent == .Partial
+        assert plan(files, parse_query("red path:b"), "x", patient())?.extent == .Whole
+    }
+}

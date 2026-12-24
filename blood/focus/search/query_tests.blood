@@ -1,0 +1,77 @@
+namespace focus.search
+
+priv fn join(name: str, nodes: Vec<Node>) -> str {
+    let out = "($name"
+    for node in nodes {
+        out.push(" ")
+        out.push(shown(node))
+    }
+    out.push(")")
+    out
+}
+
+priv fn shown(node: Node) -> str {
+    match node {
+        .And(nodes) => join("and", nodes)
+        .Or(nodes) => join("or", nodes)
+        .Not(inner) => "(not ${shown(inner.view())})"
+        .Term { field, pattern } => {
+            let name = match field {
+                .Any => ""
+                .Task(state) => "$state:"
+                other => "$other:"
+            }
+            match pattern {
+                .Text(t) => "$name$t"
+                .Phrase(t) => "$name\"$t\""
+                .Regex(t) => "$name/$t/"
+                .KeyValue(k, v) => "$name$k=$v"
+            }
+        }
+        .Empty => "∅"
+    }
+}
+
+priv fn read(source: str) -> str { shown(parse_query(source).root) }
+
+test "the grammar" {
+    assert read("kerberos") == "kerberos"
+    assert read("a b") == "(and a b)"
+    assert read("a b OR c") == "(or (and a b) c)"
+    assert read("a (b OR c) -d") == "(and a (or b c) (not d))"
+    assert read("\"golden ticket\" -\"silver\"") == "(and \"golden ticket\" (not \"silver\"))"
+    assert read("/ker+beros?/ x") == "(and /ker+beros?/ x)"
+    assert read("/etc/passwd") == "/etc/passwd"
+    assert read("tag:#red/ad path:Red_Team file:index title:Kerb heading:Outils")
+        == "(and Field.Tag:red/ad Field.Path:Red_Team Field.File:index Field.Title:Kerb Field.Heading:Outils)"
+    assert read("task-todo:nmap task-done:x task:y") == "(and TaskState.Todo:nmap TaskState.Done:x TaskState.Either:y)"
+    assert read("prop:status=ready prop:type") == "(and Field.Prop:status=ready Field.Prop:type)"
+    assert read("path:\"Red Team\"") == "Field.Path:\"Red Team\""
+    assert read("http://x.org a-b") == "(and http://x.org a-b)"
+    assert read("") == "∅"
+    assert read("  - OR )") == "-"
+}
+
+test "what is wrong is named and located" {
+    let open = parse_query("x \"open")
+    assert open.diagnostics == [Diagnostic { problem: .UnclosedQuote, from: 2, to: 7 }]
+    assert shown(open.root) == "(and x \"open\")"
+    let bad = parse_query("/a(b/ x").diagnostics
+    assert bad.len() == 1
+    assert bad[0].from == 0
+    assert bad[0].to == 5
+    assert bad[0].problem is .InvalidRegex(message) && !message.is_empty()
+    assert parse_query("tagg:red x").diagnostics == [Diagnostic { problem: .UnknownOperator("tagg"), from: 0, to: 5 }]
+    assert parse_query("x tag: y").diagnostics == [Diagnostic { problem: .MissingValue("tag"), from: 2, to: 6 }]
+    assert parse_query("(a b").diagnostics == [Diagnostic { problem: .UnclosedParenthesis, from: 0, to: 1 }]
+    assert parse_query("a) b").diagnostics == [Diagnostic { problem: .UnmatchedParenthesis, from: 1, to: 2 }]
+    assert parse_query("https://x.org 12:30 C:\\x").diagnostics.is_empty()
+}
+
+test "a regular expression is taken whole, and one that is wrong is told" {
+    let q = regex_query("tag:a b/c")
+    assert q.root is .Term { field: .Any, pattern: .Regex(_) }
+    assert q.diagnostics.is_empty()
+    assert regex_query("(").diagnostics.len() == 1
+    assert regex_query("").is_empty()
+}
