@@ -1,0 +1,85 @@
+namespace focus.sync
+
+priv const PROBE_WITHIN: std.time.Duration = std.time.seconds(60)
+
+@derive(Eq, Show)
+pub struct Inspection {
+    pub git: Option<str>
+    pub repository: Option<Repository>
+}
+
+@derive(Eq, Show)
+pub struct Repository {
+    pub top: str
+    pub inside: bool
+    pub branch: Option<str>
+    pub origin: Option<str>
+    pub unborn: bool
+    pub changes: u64
+    pub unfinished: Option<Operation>
+}
+
+pub fn inspect(root: str) -> Inspection needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let git = Git.new(root)
+    let .Ok(version) = (try git.text(["--version"])) else { return Inspection { git: .None, repository: .None } }
+    let number = if version.starts_with("git version ") { version["git version ".len()..].clone() } else { version.clone() }
+    Inspection { git: .Some(move number), repository: git.describe() }
+}
+
+pub fn Git.describe(git: Git) -> Option<Repository> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(top) = git.try_text(["rev-parse", "--show-toplevel"]) ?? .None else { return .None }
+    let folder = git.try_text(["rev-parse", "--absolute-git-dir"]) ?? .None
+    .Some(Repository {
+        inside: !is_same_folder(top, git.root)
+        top: move top
+        branch: git.branch() ?? .None
+        origin: git.try_text(["remote", "get-url", REMOTE]) ?? .None
+        unborn: (git.head() ?? .None) is .None
+        changes: git.changes() ?? 0
+        unfinished: if folder is .Some(folder) { unfinished(folder) } else { .None }
+    })
+}
+
+pub fn Git.changes(git: Git) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    split_z(git.local(["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])?.view_of()).len()
+}
+
+pub fn pending_changes(root: str) -> Option<u64> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    (try Git.new(root).changes()).ok()
+}
+
+pub fn probe(remote: Remote, stop: std.tasks.CancelSource) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let git = Git.new(std.sys.temp_dir())
+    git.configure(settings_of(remote)?)
+    let answer = git.network_within(["ls-remote", "--heads", "--", remote.url.clone()], PROBE_WITHIN, stop)?
+    if !answer.success { fail failure_of("ls-remote", answer) }
+    let out: Vec<str> = []
+    for line in answer.text().lines() {
+        let tab = line.find_byte_in(0, line.len(), '\t')
+        let name = line[std.num.min<u64>(tab + 1, line.len())..]
+        if name.starts_with("refs/heads/") { out.push(name["refs/heads/".len()..].clone()) }
+    }
+    out
+}
+
+pub fn restore(root: str, paths: Vec<std.path.OsPath>) -> Vec<std.path.OsPath>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let git = Git.new(root)
+    if git.head()? is .None { return [] }
+    let known = git.files_of("HEAD")?
+    let back: Vec<std.path.OsPath> = []
+    for path in paths {
+        if is_among(known, path) && !git.holds(path) { back.push(path.clone()) }
+    }
+    git.on_paths(["checkout", "HEAD"], back)?
+    back
+}
+
+pub fn blob(root: str, id: BlobId) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    Git.new(root).read_blob(id)?
+}
+
+pub fn Git.read_blob(git: Git, id: BlobId) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    git.local(["cat-file", "blob", id.hex.clone()])?
+}

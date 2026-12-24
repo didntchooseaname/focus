@@ -1,0 +1,99 @@
+namespace focus.update
+
+priv const TEXT: str = "0000  focus-1.2.0-linux-x86_64.tar.gz\n"
+
+priv fn opens(key: ReleaseKey, text: str, signature: str) -> bool { (try key.open(text.clone(), signature)) is .Ok(_) }
+
+test "the key of the releases is the one of the repository" {
+    provide { std.sys.Host } { assert ReleaseKey.parse(std.sys.Fs.read_text("../assets/release.pub")?)? == RELEASE_KEY }
+}
+
+test "a file that is not a public key is refused" {
+    let good = "untrusted comment: a key\nRWSW/A+SVt7Jprp93kKZCGTi8xPfs8xUvNB02erAvXeawR245toKJg8W\n"
+    assert ReleaseKey.parse(good)? == RELEASE_KEY
+    for bad in [
+        "", "untrusted comment: a key\n", "RWSW/A+SVt7Jprp93kKZCGTi8xPfs8xUvNB02erAvXeawR245toKJg8W\n",
+        good.replace("RWSW", "RUSW"), good.replace("Jg8W", "Jg8"), good.replace("Jg8W", "Jg8WAAAA"), good.replace("+", "?"),
+    ] {
+        assert (try ReleaseKey.parse(bad)) == .Err(Error.Signature)
+    }
+}
+
+test "a signature that another library made is accepted, and none that was altered" {
+    provide { std.sys.Host } {
+        let read = 0u64
+        for line in std.sys.Fs.read_text("focus/update/fixtures/minisign.tsv")?.lines() {
+            let parts = line.split("\t")
+            let text = std.text.from_utf8(std.text.from_hex(parts[2])?)?
+            let signature = std.text.from_utf8(std.text.from_hex(parts[3])?)?
+            let key = try ReleaseKey.parse(std.text.from_utf8(std.text.from_hex(parts[1])?)?)
+            let accepted = if key is .Ok(key) { opens(key, text, signature) } else { false }
+            assert accepted == (parts[0] == "1")
+            read += 1
+        }
+        assert read == 200
+    }
+}
+
+test "a signature opens the text it was made for, with its key, and nothing else" {
+    let key = key_of(SEED)
+    let signature = sign(TEXT, SEED)
+    assert opens(key, TEXT, signature)
+    assert opens(key, "", sign("", SEED))
+    assert !opens(key, "$TEXT ", signature)
+    assert !opens(key_of(OTHER_SEED), TEXT, signature)
+    assert !opens(ReleaseKey { id: [9; 8], ..key }, TEXT, signature)
+    assert !opens(key, TEXT, "")
+    assert !opens(key, TEXT, signature.replace("untrusted comment: ", "comment: "))
+    assert !opens(key, TEXT, signature.replace("\ntrusted comment: ", "\ncomment: "))
+    assert !opens(key, TEXT, signature.replace("timestamp:1700000000", "timestamp:1800000000"))
+    assert !opens(key, TEXT, "$signature\n$signature")
+}
+
+test "a signature with any byte changed is refused" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let key = key_of(SEED)
+    let lines = sign(TEXT, SEED).lines()
+    for line in [1u64, 3] {
+        let bytes = std.enc.base64_decode_vec(lines[line], .Standard)?
+        for _ in 0..20 {
+            let altered = bytes.clone()
+            altered[rng.below(bytes.len())] ^= 1u8 << rng.below(8).to_u8()
+            let changed = lines.clone()
+            changed[line] = std.enc.base64_str(altered, .Standard)
+            assert !opens(key, TEXT, std.text.join(changed, "\n"))
+        }
+    }
+}
+
+priv const ORDER: [u8; 32] = [
+    0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10
+]
+
+test "a second signature cannot be made out of a good one" {
+    let key = key_of(SEED)
+    let lines = sign(TEXT, SEED).lines()
+    let bytes = std.enc.base64_decode_vec(lines[3], .Standard)?
+    let carry: u32 = 0
+    for i in 0..ORDER.len() {
+        let sum = bytes[32 + i].to_u32() + ORDER[i].to_u32() + carry
+        bytes[32 + i] = (sum & 0xFF).to_u8()
+        carry = sum >> 8
+    }
+    lines[3] = std.enc.base64_str(bytes, .Standard)
+    assert !opens(key, TEXT, std.text.join(lines, "\n"))
+}
+
+test "a key without a secret opens nothing" {
+    let neutral: [u8; 32] = [0; 32]
+    neutral[0] = 1
+    let zeros: [u8; 64] = [0; 64]
+    zeros[0] = 1
+    let packed = std.bytes.Bytes.new()
+    packed.push_bytes(SIGNATURE_KIND[..])
+    packed.push_bytes(KEY_ID[..])
+    packed.push_bytes(zeros[..])
+    let signature = "$COMMENT\n${std.enc.base64_str(packed, .Standard)}\n$TRUSTED_COMMENT\n${std.enc.base64_str(zeros[..], .Standard)}\n"
+    assert !opens(ReleaseKey { id: KEY_ID, point: neutral }, TEXT, signature)
+}

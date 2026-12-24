@@ -1,0 +1,93 @@
+namespace focus.update
+
+priv layer Host = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc }
+
+test "the file asked for is the one of the package that is installed" {
+    let version = semver.Version.new(1, 4, 2)
+    assert Installation.AppImage("/opt/Focus.AppImage").file(version) == "Focus-1.4.2-x86_64.AppImage"
+    assert Installation.Tree("/opt/focus").file(version) == "focus-1.4.2-linux-x86_64.tar.gz"
+    assert Installation.Tree("/opt/focus").program() == "/opt/focus/bin/focus"
+}
+
+test "only the tree of a release is one that Focus replaces" {
+    provide { Host } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("focus-1.0.0")?
+        plant(root, "1.0.0")?
+        assert tree_of("$root/bin/focus") == .Some(root.clone())
+        assert tree_of("$root/bin/focus-mcp") is .None
+        assert tree_of("$root/focus") is .None
+        assert tree_of("/bin/focus") is .None
+        assert tree_of("focus") is .None
+        assert tree_of("") is .None
+        std.sys.Fs.remove("$root/share/focus/files")?
+        assert tree_of("$root/bin/focus") is .None
+        assert Installation.detect() is .None
+    }
+}
+
+test "a file that someone put in the tree, or a link in it, is found" {
+    provide { std.sys.MemFs } {
+        plant("/opt/focus", "1.0.0")?
+        assert stranger_in("/opt/focus")? is .None
+        std.sys.Fs.make_dir_all("/opt/focus/share/empty")?
+        assert stranger_in("/opt/focus")? is .None
+        std.sys.write_text("/opt/focus/share/empty/Notes.md", "mine")?
+        assert stranger_in("/opt/focus")? == .Some("share/empty/Notes.md")
+        std.sys.Fs.remove("/opt/focus/share/empty/Notes.md")?
+        std.sys.Fs.remove("/opt/focus/lib/libwgpu_native.so")?
+        std.sys.Fs.symlink("/usr/lib/libwgpu_native.so", "/opt/focus/lib/libwgpu_native.so")?
+        assert stranger_in("/opt/focus")? == .Some("lib/libwgpu_native.so")
+    }
+}
+
+priv fn image_of(image: str, mount: str, program: str) -> Option<str> needs { std.sys.Fs } {
+    mounted_image(.Some(image.clone()), .Some(mount.clone()), program)
+}
+
+test "an image named by the environment counts only for a program that runs from inside it" {
+    provide { Host } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let image = std.path.join(std.sys.Fs.resolve(t.path())?, "Focus.AppImage")
+        std.sys.write_text(image, "image")?
+        let link = t.join("link")?
+        std.sys.Fs.symlink(image, link)?
+        let mount = "/mnt/.mount_Focus"
+        let inside = "$mount/usr/bin/focus"
+        assert image_of(image, mount, inside) == .Some(image.clone())
+        assert image_of(link, mount, inside) == .Some(image.clone())
+        assert image_of(image, mount, "/usr/bin/focus") is .None
+        assert image_of(image, mount, "/mnt/.mount_Focus2/usr/bin/focus") is .None
+        assert mounted_image(.Some(image.clone()), .None, inside) is .None
+        assert image_of(image, "", inside) is .None
+        assert image_of("$mount/missing", mount, inside) is .None
+        assert image_of("Focus.AppImage", mount, inside) is .None
+        assert mounted_image(.None, .Some(mount), inside) is .None
+    }
+}
+
+test "what an update that was cut left beside an image is removed, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/opt")?
+        for name in ["Focus.AppImage", "notes.md", ".notes.blood-tmp-1-2", ".Focus.AppImage.blood-tmp-1-2", ".focus-update-812-download"] {
+            std.sys.write_text("/opt/$name", "x")?
+        }
+        Installation.AppImage("/opt/Focus.AppImage").tidy()
+        let left = [entry.name.clone() for entry in std.sys.Fs.list("/opt")?]
+        left.sort()
+        assert left == [".notes.blood-tmp-1-2", "Focus.AppImage", "notes.md"]
+    }
+}
+
+test "a file that an update is still writing is left to it" {
+    provide { Host } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("Focus.AppImage")?, "program")?
+        std.sys.write_text(t.join(".Focus.AppImage.blood-tmp-1-2")?, "half")?
+        Installation.AppImage(t.join("Focus.AppImage")?).tidy()
+        assert std.sys.Fs.exists(t.join(".Focus.AppImage.blood-tmp-1-2")?)?
+    }
+}

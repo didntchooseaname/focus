@@ -1,0 +1,75 @@
+namespace focus.sync
+
+priv const POLL: std.time.Duration = std.time.millis(20)
+priv const GRACE: std.time.Duration = std.time.seconds(3)
+
+pub struct Answer {
+    pub success: bool
+    pub stdout: std.bytes.Bytes
+    pub stderr: str
+}
+
+pub fn Answer.text(a: Answer) -> str { std.text.from_utf8_lossy(a.stdout.view_of()) }
+
+@derive(Copy, Eq, Show)
+priv enum Cut { Stopped, TooLong }
+
+priv fn run_command(command: std.sys.Command, input: [u8], within: std.time.Duration, stop: Option<view std.tasks.CancelSource>) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Cut }
+{
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = true
+    options.own_group = false
+    if input.is_empty() { options.stdin = .Null }
+    let running = Running { child: std.sys.spawn_io(command, options)?, stdout: std.bytes.Bytes.new() }
+    let exit = {
+        errdefer end(move running)
+        running.finish(input, std.sys.Clock.now().saturating_add(within.ns.to_u64()), stop)?
+    }
+    let Running { child, stdout } = move running
+    let stderr = std.bytes.Bytes.new()
+    while ((try child.read_stderr_within(mut stderr, 0)).ok() ?? 0) > 0 {}
+    child.close_exit()?
+    Answer { success: exit == .Code(0), stdout: move stdout, stderr: std.text.from_utf8_lossy(stderr.view_of()) }
+}
+
+priv struct Running {
+    priv child: std.sys.IoChild
+    priv stdout: std.bytes.Bytes
+}
+
+priv fn Running.finish(mut r: Running, input: [u8], deadline: u64, stop: Option<view std.tasks.CancelSource>) -> std.sys.Exit
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Cut }
+{
+    if !input.is_empty() {
+        r.child.write_all(input) catch {
+            error => if !(error.kind is .BrokenPipe) { fail error }
+        }
+        r.child.close_stdin()
+    }
+    loop {
+        if r.step()? is .Some(exit) { return exit }
+        if stop is .Some(source) && source.is_cancelled() { fail Cut.Stopped }
+        if std.sys.Clock.now() >= deadline { fail Cut.TooLong }
+    }
+}
+
+priv fn Running.step(mut r: Running) -> Option<std.sys.Exit> fails { std.sys.IoError } {
+    let open = match (try r.child.read_stdout_within(mut r.stdout, POLL.ns.to_u64())) {
+        .Ok(count) => count > 0
+        .Err(error) if error.kind is .TimedOut => true
+        .Err(error) => fail error
+    }
+    let exit = if open { r.child.try_wait()? } else { r.child.wait_within(POLL.ns.to_u64())? }
+    while exit is .Some(_) && ((try r.child.read_stdout_within(mut r.stdout, 0)).ok() ?? 0) > 0 {}
+    exit
+}
+
+priv fn end(move running: Running) needs { std.sys.Process } {
+    let Running { child, .. } = move running
+    let pid = child.pid()
+    if pid > 0 && (try std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Term.number())) is .Ok(_) {
+        let _ = (try child.wait_within(GRACE.ns.to_u64())).ok()
+    }
+    child.abort()
+}

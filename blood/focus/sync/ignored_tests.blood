@@ -1,0 +1,103 @@
+namespace focus.sync
+
+priv const LEFT_OUT: str = "cache/w.json"
+
+priv fn alpha_and_beta(dir: str) -> (Place, Place) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, Error } {
+    let remote = new_server(dir)?
+    let alpha = new_device(dir, "alpha", remote)?
+    alpha.write("Plan.md", NOTE)?
+    let _ = alpha.sync()?
+    let beta = new_device(dir, "beta", remote)?
+    let _ = beta.sync()?
+    beta.write(LEFT_OUT, "of beta\n")?
+    beta.write("cache/same.json", "same\n")?
+    alpha.write(LEFT_OUT, "of alpha\n")?
+    alpha.write("cache/same.json", "same\n")?
+    (move alpha, move beta)
+}
+
+priv fn leaving_out(p: Place, pattern: str) -> Options { Options { leave_out: [pattern.clone()], ..p.options() } }
+
+priv fn contents(p: Place, report: Report) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for replaced in report.replaced { out.push((replaced.path.to_str()?, blob(p.root, replaced.blob)?.to_str()?)) }
+    out
+}
+
+test "a file left out of a device is given back when the server brings one of its name" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let (alpha, beta) = alpha_and_beta(dir)?
+        let _ = alpha.sync()?
+        let report = beta.sync_with(leaving_out(beta, "cache/"))?
+        assert contents(beta, report)? == [(LEFT_OUT, "of beta\n")]
+        assert beta.read(LEFT_OUT) == "of alpha\n"
+    }
+}
+
+test "a file left out of a device is given back when a merge replaces it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let (alpha, beta) = alpha_and_beta(dir)?
+        let _ = alpha.sync()?
+        beta.write("Idea.md", "idea\n")?
+        let report = beta.sync_with(leaving_out(beta, "cache/"))?
+        assert report.pushed
+        assert contents(beta, report)? == [(LEFT_OUT, "of beta\n")]
+    }
+}
+
+test "a file left out is given back when the server has a folder of its name, or the other way round" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let (alpha, beta) = alpha_and_beta(dir)?
+        beta.write("deep", "a file\n")?
+        alpha.write("deep/Note.md", "a note\n")?
+        alpha.remove("cache/same.json")?
+        alpha.remove(LEFT_OUT)?
+        std.sys.Fs.remove_tree("${alpha.root}/cache")?
+        alpha.write("cache", "a file\n")?
+        let _ = alpha.sync()?
+        let options = leaving_out(beta, "cache/")
+        options.leave_out.push("deep")
+        let report = beta.sync_with(options)?
+        let found = contents(beta, report)?
+        assert found.contains((LEFT_OUT, "of beta\n"))
+        assert found.contains(("cache/same.json", "same\n"))
+        assert found.contains(("deep", "a file\n"))
+    }
+}
+
+priv fn point_sub(p: Place, commit: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("${p.root}/sub")?
+    let _ = git(p.root, ["update-index", "--add", "--cacheinfo", "160000,$commit,sub"])?
+}
+
+test "a merge that is undone leaves the files left out as they were" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let (alpha, beta) = alpha_and_beta(dir)?
+        std.sys.Fs.remove_tree("${alpha.root}/cache")?
+        point_sub(alpha, "1".repeat(40))?
+        let _ = alpha.sync()?
+        let options = leaving_out(beta, "cache/")
+        let _ = beta.sync_with(options)?
+        alpha.write(LEFT_OUT, "of alpha\n")?
+        point_sub(alpha, "2".repeat(40))?
+        let _ = alpha.sync()?
+        point_sub(beta, "3".repeat(40))?
+        let outcome = try beta.sync_with(options)
+        assert outcome is .Err(Error.Git { step, message }) && step == "merge" && message.contains("submodule")
+        assert beta.read(LEFT_OUT) == "of beta\n"
+        assert !std.sys.Fs.exists("${beta.root}/.git/MERGE_HEAD")?
+        assert beta.read("cache/same.json") == "same\n"
+    }
+}

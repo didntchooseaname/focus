@@ -1,0 +1,143 @@
+namespace focus.sync
+
+@derive(Copy, Eq, Show)
+priv enum Fall {
+    Forever
+    Once
+}
+
+priv layer ScriptedGit(move script: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "FOCUS_GIT" { .Some(script.clone()) } else { std.sys.Env.var(name) } }
+    ..
+}
+
+priv fn write_script(dir: str, at: u64, fall: Fall) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let script = std.path.join(dir, "git.sh")
+    let count = std.path.join(dir, "count")
+    let comparison = if fall is .Forever { "-ge" } else { "-eq" }
+    std.sys.write_text(count, "0")?
+    std.sys.write_text(script, "#!/bin/sh\nn=$$(($$(cat '$count') + 1))\necho $$n > '$count'\nif [ $$n $comparison $at ]; then exit 137; fi\nexec git \"$$@\"\n")?
+    run("chmod", ["+x", script.clone()])?
+    script
+}
+
+priv fn run(program: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    command.args = [arg.clone() for arg in args]
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn write_scene(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, Error } {
+    let (alpha, beta) = devices_in(dir)
+    std.sys.Fs.make_dir_all(alpha.root)?
+    std.sys.Fs.make_dir_all(beta.root)?
+    let _ = new_server(dir)?
+    for name in ["Plan.md", "Old.md", "Gone.md"] { alpha.write(name, NOTE)? }
+    let _ = alpha.sync()?
+    let _ = beta.sync()?
+    alpha.write("Plan.md", NOTE.replace("five\n", "five by alpha\n"))?
+    std.sys.Fs.rename("${alpha.root}/Old.md", "${alpha.root}/New.md")?
+    alpha.remove("Gone.md")?
+    alpha.write("cache/w.json", "of alpha\n")?
+    let _ = alpha.sync()?
+    beta.write("Plan.md", NOTE.replace("five\n", "five by beta\n"))?
+    beta.write("Old.md", NOTE.replace("ten\n", "ten by beta\n"))?
+    beta.write("Idea.md", "an idea\n")?
+    beta.write("cache/w.json", "of beta\n")?
+}
+
+priv fn devices_in(dir: str) -> (Place, Place) {
+    let remote = Remote { url: std.path.join(dir, "server.git"), token: .None }
+    let alpha = Place { root: std.path.join(dir, "alpha"), name: "alpha", remote: remote.clone() }
+    (move alpha, Place { root: std.path.join(dir, "beta"), name: "beta", remote: move remote })
+}
+
+priv fn all_of(beta: Place, reports: Vec<Report>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Error } {
+    let out = ""
+    for name in beta.files()? { out.push(beta.read(name)) }
+    for report in reports {
+        for replaced in report.replaced { out.push(blob(beta.root, replaced.blob)?.to_str()?) }
+    }
+    out
+}
+
+priv fn done_by(p: Place, options: Options) -> Report needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    sync(p.root, p.remote, options, stop) catch {
+        Failure { done, .. } => done
+    }
+}
+
+priv const TEXTS: [str; 5] = ["five by alpha", "five by beta", "ten by beta", "an idea", "of beta"]
+
+priv fn check_after_fall(dir: str, at: str, move reports: Vec<Report>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Error }
+{
+    let (alpha, beta) = devices_in(dir)
+    reports.push(beta.sync_with(leaving_out(beta, "cache/"))?)
+    let _ = alpha.sync()?
+    let _ = beta.sync_with(leaving_out(beta, "cache/"))?
+    let all = all_of(beta, reports)?
+    assert "$at: ${std.text.join([text.clone() for text in TEXTS if !all.contains(text)], ", ")}" == "$at: "
+    assert alpha.files()? == beta.files()?
+    for name in alpha.files()? {
+        assert "$at: ${alpha.read(name)}" == "$at: ${beta.read(name)}"
+        assert !"$at: ${alpha.read(name)}".contains("<<<<<<<")
+    }
+    assert !std.sys.Fs.exists("${beta.root}/Gone.md")?
+}
+
+priv const STRIDE: u64 = 16
+priv const LAST_STEP: u64 = 80
+
+test "nothing is lost when the machine stops, or a command fails, at any step" (seed: u64) {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        if !std.os.linux() { return }
+        let scene = std.path.join(dir, "scene")
+        std.sys.Fs.make_dir_all(scene)?
+        write_scene(scene)?
+        for turn in 0..LAST_STEP / STRIDE {
+            let step = 1 + seed % STRIDE + turn * STRIDE
+            for fall in [Fall.Forever, Fall.Once] {
+                let copy = "$dir/$step-$fall"
+                run("cp", ["-r", scene.clone(), copy.clone()])?
+                let (_, beta) = devices_in(copy)
+                let script = write_script(copy, step, fall)?
+                let report = provide { ScriptedGit(move script) } { done_by(beta, leaving_out(beta, "cache/")) }
+                let count = std.sys.Fs.read_text(std.path.join(copy, "count"))?.trim().parse_u64()?
+                if count < step { return }
+                let _ = (try std.sys.Fs.remove("${beta.root}/.git/index.lock")).ok()
+                check_after_fall(copy, "step $step $fall", [report])?
+            }
+        }
+    }
+}
+
+test "nothing is lost when git is killed while it writes a file of the merge" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        if !std.os.linux() { return }
+        let scene = std.path.join(dir, "scene")
+        std.sys.Fs.make_dir_all(scene)?
+        write_scene(scene)?
+        for name in ["New.md", "Plan.md", "w.json"] {
+            let copy = "$dir/$name"
+            run("cp", ["-r", scene.clone(), copy.clone()])?
+            let (_, beta) = devices_in(copy)
+            let _ = git(beta.root, ["config", "filter.fall.smudge", "kill -9 $$PPID"])?
+            beta.write(".git/info/attributes", "$name filter=fall\n")?
+            let report = done_by(beta, leaving_out(beta, "cache/"))
+            assert std.sys.Fs.exists("${beta.root}/.git/index.lock")?
+            assert std.sys.Fs.exists("${beta.root}/.git/$ATTEMPT_FILE")?
+            std.sys.Fs.remove("${beta.root}/.git/index.lock")?
+            std.sys.Fs.remove("${beta.root}/.git/info/attributes")?
+            check_after_fall(copy, name, [report])?
+        }
+    }
+}

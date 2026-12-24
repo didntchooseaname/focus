@@ -1,0 +1,213 @@
+namespace focus.sync
+
+priv const REMOTE: str = "origin"
+priv const LISTED_CONFLICTS: u64 = 50
+
+priv struct Interrupted {
+    priv theirs: str
+    priv message: str
+}
+
+priv fn merge_message(options: Options) -> str { "Merge ${options.branch} from $REMOTE on " }
+
+priv fn interrupted_merge(git_dir: str, options: Options) -> Option<Interrupted> needs { std.sys.Fs } {
+    let .Some(theirs) = first_line("$git_dir/MERGE_HEAD") else { return .None }
+    let .Some(message) = first_line("$git_dir/MERGE_MSG") else { return .None }
+    if message.starts_with(merge_message(options)) { .Some(Interrupted { theirs: move theirs, message: move message }) } else { .None }
+}
+
+priv fn finish_merge(git: Git, options: Options, merge: Interrupted, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let unmerged = git.unmerged()?
+    if unmerged.is_empty() {
+        let _ = git.local(["commit", "-q", "--no-edit", "-m", merge.message.clone(), "-m", trailer_of(options)])?
+    } else {
+        git.save_typed(options, unmerged)?
+        resolve(git, options, merge.theirs, unmerged, merge.message, mut report)?
+    }
+    if git.announced()? is .Some(attempt) { report.replaced.append_move(replaced_among(git, attempt.ignored)?) }
+    git.conclude()?
+}
+
+pub fn Git.save_typed(git: Git, options: Options, unmerged: Vec<Unmerged>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let answer = git.run(["diff", "--name-only", "-z", "--no-renames", "AUTO_MERGE"], LOCAL_WITHIN)?
+    let is_old = !answer.success && answer.stderr.contains("unknown revision")
+    if !answer.success && !is_old { fail failure_of("diff", answer) }
+    let typed = sorted(if is_old { [file.path.clone() for file in unmerged] } else { split_z(answer.stdout.view_of()) })
+    for file in unmerged {
+        if !is_among(typed, file.path) { continue }
+        let .Some(bytes) = git.read_file(file.path)? else { continue }
+        let blob = git.blob_of(file.path, bytes.view_of())?
+        if is_version(file.ours, blob) || is_version(file.theirs, blob) { continue }
+        let _ = git.save_copy(file.path, .Some(options.device.clone()), bytes.view_of())?
+    }
+}
+
+pub fn Git.blob_of(git: Git, path: std.path.OsPath, bytes: [u8]) -> BlobId needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    BlobId { hex: without_line_end(git.local_with(["hash-object", "--stdin", "--path", path.to_str_lossy()], bytes)?) }
+}
+
+priv fn is_version(entry: Option<Entry>, blob: BlobId) -> bool { entry is .Some(found) && found.blob == blob }
+
+pub fn Git.unmerged(git: Git) -> Vec<Unmerged> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    unmerged_of(git.local(["ls-files", "-u", "-z"])?.view_of())
+}
+
+@derive(Copy, Eq)
+priv enum Standing {
+    UpToDate
+    Behind
+    Apart
+}
+
+pub fn Git.standing(git: Git, here: Option<str>, theirs: str) -> Standing needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(ours) = here else { return .Behind }
+    if ours == theirs { return .UpToDate }
+    let words = git.text(["rev-list", "--left-right", "--count", "$ours...$theirs"])?.split_whitespace()
+    if words.len() != 2 { fail Error.Git { step: "rev-list", message: "two numbers were expected" } }
+    if words[1] == "0" { .UpToDate } else if words[0] == "0" { .Behind } else { .Apart }
+}
+
+priv fn integrate(git: Git, options: Options, here: Option<str>, theirs: str, standing: Standing, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let attempt = Attempt { theirs: theirs.clone(), ignored: save_ignored(git, here, theirs)? }
+    git.announce(attempt)?
+    try { if standing is .Behind { git.fast_forward(theirs)? } else { git.merge_with(options, theirs, mut report)? } } catch {
+        error => {
+            let _ = (try git.withdraw(options, attempt, error, mut report)).ok()
+            fail error
+        }
+    }
+    report.replaced.append_move(replaced_among(git, attempt.ignored)?)
+    git.conclude()?
+    let .Some(ours) = here else {
+        report.received.append_move(git.files_of("HEAD")?)
+        return
+    }
+    let changes = git.local(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", ours.clone(), "HEAD"])?
+    for change in move differences_of(changes.view_of()) {
+        let Difference { path, before, .. } = move change
+        if move before is .Some(blob) { report.replaced.push(Replaced { path: path.clone(), blob: move blob }) }
+        report.received.push(move path)
+    }
+}
+
+pub fn Git.fast_forward(git: Git, theirs: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let answer = git.run(["merge", "-q", "--ff-only", theirs.clone()], LOCAL_WITHIN)?
+    if !answer.success { fail merge_failure(answer) }
+}
+
+pub fn Git.merge_with(git: Git, options: Options, theirs: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let message = "${merge_message(options)}${options.device}"
+    let answer = git.run(["merge", "-q", "--no-ff", "--no-edit", "--allow-unrelated-histories", "-m", message.clone(), theirs.clone()], LOCAL_WITHIN)?
+    if answer.success { return }
+    let unmerged = git.unmerged()?
+    if unmerged.is_empty() { fail merge_failure(answer) }
+    git.save_typed(options, unmerged)?
+    resolve(git, options, theirs, unmerged, message, mut report)?
+}
+
+priv fn merge_failure(answer: Answer) -> Error {
+    let said = "${answer.stderr}${answer.text()}"
+    if said.contains("would be overwritten") || said.contains("untracked working tree files") { .Changed } else { failure_of("merge", answer) }
+}
+
+pub fn Git.is_merging(git: Git) -> bool needs { std.sys.Fs } { unfinished(git.folder) is .Some(.Merge) }
+
+@derive(Copy, Eq)
+priv enum Decision { Both, Ours, Theirs, Remove }
+
+@derive(Copy, Eq)
+priv enum Fate { Changed, Deleted }
+
+priv fn fate_of(entry: Option<Entry>) -> Fate { if entry is .Some(_) { .Changed } else { .Deleted } }
+
+priv fn decide(ours: Fate, theirs: Fate, resolution: Resolution) -> Decision {
+    match (ours, theirs) {
+        (.Deleted, .Deleted) => .Remove
+        (.Deleted, .Changed) => .Theirs
+        (.Changed, .Deleted) => .Ours
+        (.Changed, .Changed) => match resolution {
+            .KeepBoth => .Both
+            .KeepLocal => .Ours
+            .KeepRemote => .Theirs
+        }
+    }
+}
+
+priv fn resolve(git: Git, options: Options, theirs: str, unmerged: Vec<Unmerged>, message: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let add: Vec<std.path.OsPath> = []
+    let remove: Vec<std.path.OsPath> = []
+    let conflicts: Vec<Conflict> = []
+    for file in unmerged {
+        if file.has_repository() {
+            fail Error.Git { step: "merge", message: "${file.path.display_safe()} is a submodule changed on both sides" }
+        }
+        let decision = decide(fate_of(file.ours), fate_of(file.theirs), options.resolution)
+        if decision is .Remove {
+            remove.push(file.path.clone())
+            continue
+        }
+        git.on_paths(["checkout", if decision is .Theirs { "--theirs" } else { "--ours" }], [file.path.clone()])?
+        add.push(file.path.clone())
+        let conflict = Conflict { path: file.path.clone(), copy: .None, kept: if decision is .Theirs { .Remote } else { .Local } }
+        if !(decision is .Theirs) && file.theirs is .Some(entry) && entry.mode != SYMLINK {
+            if decision is .Both {
+                conflict.copy = .Some(git.save_copy(file.path, git.device_of(theirs, file.path), git.read_blob(entry.blob)?.view_of())?)
+                conflict.kept = .Both
+            } else {
+                report.replaced.push(Replaced { path: file.path.clone(), blob: entry.blob.clone() })
+            }
+        }
+        conflicts.push(move conflict)
+    }
+    git.forget(remove)?
+    for path in remove {
+        if git.holds(path) { remove_file(git.on_disk(path))? }
+    }
+    git.on_paths(["add", "-f"], add)?
+    if !git.unmerged()?.is_empty() { fail Error.Git { step: "merge", message: "some files are still unmerged" } }
+    let details = listed(conflicts)
+    if details.is_empty() {
+        let _ = git.local(["commit", "-q", "--no-edit", "-m", message.clone(), "-m", trailer_of(options)])?
+    } else {
+        let _ = git.local(["commit", "-q", "--no-edit", "-m", message.clone(), "-m", details, "-m", trailer_of(options)])?
+    }
+    report.conflicts.append_move(move conflicts)
+}
+
+pub fn Unmerged.has_repository(file: Unmerged) -> bool {
+    [file.base.clone(), file.ours.clone(), file.theirs.clone()].any { entry => entry is .Some(entry) && entry.mode == GITLINK }
+}
+
+pub fn Git.forget(git: Git, paths: [std.path.OsPath]) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !paths.is_empty() { let _ = git.local_with(["update-index", "--force-remove", "-z", "--stdin"], joined_z(paths))? }
+}
+
+pub fn Git.device_of(git: Git, commit: str, path: std.path.OsPath) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if std.bytes.find_byte_opt(path.view_of(), '\n') is .Some(_) { return .None }
+    let input = std.bytes.Bytes.new()
+    input.push_str("--\n")
+    input.push_bytes(path.view_of())
+    input.push_str("\n")
+    git.device_in([commit.clone(), "--stdin"], input.view_of())
+}
+
+priv fn listed(conflicts: Vec<Conflict>) -> str {
+    if conflicts.is_empty() { return "" }
+    let out = "Changed on both sides:"
+    for i in 0..std.num.min<u64>(conflicts.len(), LISTED_CONFLICTS) {
+        out.push("\n- ${conflicts[i].path.display_safe()}")
+        if conflicts[i].copy is .Some(copy) { out.push(" (other version in ${copy.display_safe()})") }
+    }
+    if conflicts.len() > LISTED_CONFLICTS { out.push("\n- and ${conflicts.len() - LISTED_CONFLICTS} more") }
+    out
+}

@@ -1,0 +1,473 @@
+namespace focus.sync
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Folder {
+    priv plan: Option<u8>
+    priv idea: Option<u8>
+    priv copies: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Note { Plan, Idea }
+
+priv fn Folder.at(f: Folder, note: Note) -> Option<u8> { if note is .Plan { f.plan } else { f.idea } }
+
+priv fn Folder.set(mut f: Folder, note: Note, text: Option<u8>) { if note is .Plan { f.plan = text } else { f.idea = text } }
+
+priv fn Folder.words(f: Folder) -> u8 { (f.plan ?? 0) | (f.idea ?? 0) | f.copies }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Commit {
+    priv folder: Folder
+    priv number: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Stage {
+    Idle
+    Committed
+    Fetched { theirs: Commit }
+    Merging { theirs: Commit }
+    Merged { theirs: Commit }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Device {
+    priv disk: Folder
+    priv head: Folder
+    priv base: Commit
+    priv stage: Stage
+    priv left: Left
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Left {
+    Nothing
+    Undecided { theirs: Commit }
+    HalfWritten { theirs: Commit, merge: Merge }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Written {
+    priv plan: End
+    priv idea: End
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum End { No, Cut, Yes }
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    priv server: Commit
+    priv first: Device
+    priv second: Device
+    priv owed: u8
+    priv reported: u8
+    priv typed: u8
+    priv moves_left: u8
+    priv crashes_left: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Who { First, Second }
+
+priv fn World.device(w: World, who: Who) -> Device { if who is .First { w.first } else { w.second } }
+
+priv fn World.put(mut w: World, who: Who, device: Device) { if who is .First { w.first = device } else { w.second = device } }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Merge { Clean, Conflict }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Type { who: Who, note: Note }
+    Delete { who: Who, note: Note }
+    Rename { who: Who, note: Note }
+    Go { who: Who, merge: Merge }
+    Crash { who: Who }
+    CrashWriting { who: Who, merge: Merge, written: Written }
+    CrashDeciding { who: Who }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Mistake {
+    None
+    DeletionWins
+    ServerVersionDropped
+    WritesOverTyped
+    SendsByForce
+    TypedNotSaved
+    LeftMergeDropped
+    HalfMergeCommitted
+}
+
+@derive(Copy)
+priv struct Protocol {
+    priv resolution: Resolution = .KeepBoth
+    priv mistake: Mistake = .None
+    priv words: u8 = 2
+    priv moves: u8 = 1
+    priv crashes: u8 = 1
+}
+
+priv const NOTES: [Note; 2] = [.Plan, .Idea]
+priv const DEVICES: [Who; 2] = [.First, .Second]
+priv const ENDS: [End; 3] = [.No, .Cut, .Yes]
+
+@derive(Copy, Eq)
+priv enum Outcome {
+    Text { text: Option<u8> }
+    Undecided { ours: Option<u8>, theirs: Option<u8> }
+}
+
+priv fn other(note: Note) -> Note { if note is .Plan { .Idea } else { .Plan } }
+
+priv fn meet(base: Folder, ours: Folder, theirs: Folder, note: Note, merge: Merge) -> Outcome {
+    let (b, o, t) = (base.at(note), ours.at(note), theirs.at(note))
+    if merge is .Clean {
+        if followed(base, ours, theirs, note) is .Some(text) { return .Text { text: .Some(text) } }
+        if followed(base, theirs, ours, note) is .Some(text) { return .Text { text: .Some(text) } }
+        if followed(base, ours, theirs, other(note)) is .Some(_) || followed(base, theirs, ours, other(note)) is .Some(_) {
+            return .Text { text: .None }
+        }
+    }
+    if o == t || t == b { return .Text { text: o } }
+    if o == b { return .Text { text: t } }
+    if merge is .Clean && o is .Some(o) && t is .Some(t) { return .Text { text: .Some(o | t) } }
+    .Undecided { ours: o, theirs: t }
+}
+
+priv fn followed(base: Folder, renamed: Folder, edited: Folder, note: Note) -> Option<u8> {
+    let old = other(note)
+    let moved = base.at(old) is .Some(_) && base.at(note) is .None && renamed.at(old) is .None
+    if !moved || edited.at(note) is .Some(_) || edited.at(old) == base.at(old) { return .None }
+    if renamed.at(note) is .Some(ours) && edited.at(old) is .Some(theirs) { .Some(ours | theirs) } else { .None }
+}
+
+priv fn with_marks(ours: Option<u8>, theirs: Option<u8>) -> Option<u8> {
+    if ours is .None && theirs is .None { .None } else { .Some((ours ?? 0) | (theirs ?? 0)) }
+}
+
+priv fn fate(text: Option<u8>) -> Fate { if text is .Some(_) { .Changed } else { .Deleted } }
+
+priv fn Protocol.merge(p: Protocol, mut d: Device, theirs: Commit, merge: Merge) {
+    let next = d.head
+    let undecided = false
+    for note in NOTES {
+        let outcome = meet(d.base.folder, d.head, theirs.folder, note, merge)
+        let after = match outcome {
+            .Text { text } => text
+            .Undecided { ours: mine, theirs: other } => with_marks(mine, other)
+        }
+        if outcome is .Undecided { .. } { undecided = true }
+        let writes = outcome is .Undecided { .. } || after != d.head.at(note)
+        if writes && d.disk.at(note) != d.head.at(note) && !(p.mistake is .WritesOverTyped) {
+            d.stage = .Idle
+            return
+        }
+        next.set(note, after)
+    }
+    for note in NOTES {
+        if next.at(note) != d.head.at(note) { d.disk.set(note, next.at(note)) }
+    }
+    d.disk.copies |= theirs.folder.copies
+    if undecided {
+        d.stage = .Merging { theirs }
+        return
+    }
+    next.copies |= theirs.folder.copies
+    d.head = next
+    d.base = theirs
+    d.stage = .Merged { theirs }
+}
+
+priv const CUT: u8 = 128
+
+priv fn written_for(d: Device, theirs: Commit, note: Note, merge: Merge) -> Option<u8> {
+    match meet(d.base.folder, d.head, theirs.folder, note, merge) {
+        .Text { text } => text
+        .Undecided { ours: mine, theirs: other } => with_marks(mine, other)
+    }
+}
+
+priv fn write_part(mut d: Device, theirs: Commit, merge: Merge, written: Written) {
+    for note in NOTES {
+        let end = if note is .Plan { written.plan } else { written.idea }
+        let after = written_for(d, theirs, note, merge)
+        if end is .No || after == d.head.at(note) || d.disk.at(note) != d.head.at(note) { continue }
+        d.disk.set(note, if end is .Yes { after } else if after is .None { .None } else { .Some(CUT) })
+    }
+}
+
+priv fn undo(mut d: Device, theirs: Commit, merge: Merge) {
+    for note in NOTES {
+        let after = written_for(d, theirs, note, merge)
+        let found = d.disk.at(note)
+        if found is .None { d.disk.set(note, d.head.at(note)) }
+        if after == d.head.at(note) { continue }
+        if found != after && found != d.head.at(note) && found is .Some(text) && text != CUT { d.disk.copies |= text }
+        d.disk.set(note, d.head.at(note))
+    }
+}
+
+priv fn Protocol.write_decisions(p: Protocol, mut w: World, mut d: Device, theirs: Commit) -> Folder {
+    let next = d.head
+    for note in NOTES {
+        match meet(d.base.folder, d.head, theirs.folder, note, .Conflict) {
+            .Text { text } => next.set(note, text)
+            .Undecided { ours: mine, theirs: other } => {
+                let found = d.disk.at(note)
+                let typed = found is .Some(_) && found != with_marks(mine, other) && found != mine && found != other
+                if typed && !(p.mistake is .TypedNotSaved) { d.disk.copies |= found ?? 0 }
+                let decision = decide(fate(mine), fate(other), p.resolution)
+                if p.mistake is .DeletionWins && (mine is .None || other is .None) { decision = .Remove }
+                let text: Option<u8> = match decision {
+                    .Both => {
+                        if !(p.mistake is .ServerVersionDropped) { d.disk.copies |= other ?? 0 }
+                        mine
+                    }
+                    .Ours => {
+                        w.reported |= other ?? 0
+                        mine
+                    }
+                    .Theirs => {
+                        w.reported |= mine ?? 0
+                        other
+                    }
+                    .Remove => .None
+                }
+                next.set(note, text)
+                d.disk.set(note, text)
+            }
+        }
+    }
+    next.copies = d.disk.copies
+    next
+}
+
+priv fn Protocol.go(p: Protocol, mut w: World, who: Who, merge: Merge) {
+    let d = w.device(who)
+    match d.stage {
+        .Idle => {
+            let left = d.left
+            d.left = .Nothing
+            match left {
+                .Undecided { theirs } => {
+                    if p.mistake is .LeftMergeDropped { d.disk = d.head } else { d.stage = .Merging { theirs } }
+                    w.put(who, d)
+                    return
+                }
+                .HalfWritten { theirs, merge: before } => if !(p.mistake is .HalfMergeCommitted) { undo(mut d, theirs, before) }
+                .Nothing => ()
+            }
+            d.head = d.disk
+            d.stage = .Committed
+        }
+        .Committed => d.stage = .Fetched { theirs: w.server }
+        .Fetched { theirs } => if theirs.number == d.base.number { d.stage = .Merged { theirs } } else { p.merge(mut d, theirs, merge) }
+        .Merging { theirs } => {
+            d.head = p.write_decisions(mut w, mut d, theirs)
+            d.base = theirs
+            d.stage = .Merged { theirs }
+        }
+        .Merged { theirs } => {
+            if d.head == theirs.folder {
+                d.stage = .Idle
+            } else if w.server.number == theirs.number || p.mistake is .SendsByForce {
+                w.server = Commit { folder: d.head, number: w.server.number + 1 }
+                d.base = w.server
+                d.stage = .Idle
+            } else {
+                d.stage = .Committed
+            }
+        }
+    }
+    w.put(who, d)
+}
+
+priv fn is_open(d: Device) -> bool {
+    let .Fetched { theirs } = d.stage else { return false }
+    if theirs.number == d.base.number { return false }
+    let (base, ours) = (d.base.folder, d.head)
+    NOTES.any { note => meet(base, ours, theirs.folder, note, .Clean) != meet(base, ours, theirs.folder, note, .Conflict) }
+}
+
+impl verify.Model<World, Act> for Protocol {
+    fn init(p: Self, mut out: Vec<World>) {
+        let start = Commit { folder: Folder { plan: .Some(0), idea: .None, copies: 0 }, number: 0 }
+        let device = Device { disk: start.folder, head: start.folder, base: start, stage: .Idle, left: .Nothing }
+        out.push(World {
+            server: start, first: device, second: device, owed: 0, reported: 0, typed: 0, moves_left: p.moves, crashes_left: p.crashes,
+        })
+    }
+
+    fn actions(p: Self, w: World, mut out: Vec<Act>) {
+        for who in DEVICES {
+            let d = w.device(who)
+            for note in NOTES {
+                if w.typed < p.words { out.push(.Type { who, note }) }
+                if w.moves_left > 0 && d.disk.at(note) is .Some(_) {
+                    out.push(.Delete { who, note })
+                    if d.disk.at(other(note)) is .None { out.push(.Rename { who, note }) }
+                }
+            }
+            out.push(.Go { who, merge: .Conflict })
+            if is_open(d) { out.push(.Go { who, merge: .Clean }) }
+            if w.crashes_left > 0 && !(d.stage is .Idle) {
+                out.push(.Crash { who })
+                if d.stage is .Merging { .. } { out.push(.CrashDeciding { who }) }
+                if d.stage is .Fetched { theirs } && theirs.number != d.base.number {
+                    for plan in ENDS {
+                        for idea in ENDS {
+                            out.push(.CrashWriting { who, merge: .Conflict, written: Written { plan, idea } })
+                            if is_open(d) { out.push(.CrashWriting { who, merge: .Clean, written: Written { plan, idea } }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(p: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Type { who, note } => {
+                let word = 1 << w.typed
+                let d = w.device(who)
+                d.disk.set(note, .Some((d.disk.at(note) ?? 0) | word))
+                next.put(who, d)
+                next.owed |= word
+                next.typed += 1
+            }
+            .Delete { who, note } => {
+                let d = w.device(who)
+                next.owed = w.owed & (255 ^ (d.disk.at(note) ?? 0))
+                d.disk.set(note, .None)
+                next.put(who, d)
+                next.moves_left -= 1
+            }
+            .Rename { who, note } => {
+                let d = w.device(who)
+                d.disk.set(other(note), d.disk.at(note))
+                d.disk.set(note, .None)
+                next.put(who, d)
+                next.moves_left -= 1
+            }
+            .Go { who, merge } => p.go(mut next, who, merge)
+            .Crash { who } => {
+                let d = w.device(who)
+                if d.stage is .Merging { theirs } { d.left = .Undecided { theirs } }
+                d.stage = .Idle
+                next.put(who, d)
+                next.crashes_left -= 1
+            }
+            .CrashWriting { who, merge, written } => {
+                let d = w.device(who)
+                if d.stage is .Fetched { theirs } {
+                    write_part(mut d, theirs, merge, written)
+                    d.left = .HalfWritten { theirs, merge }
+                }
+                d.stage = .Idle
+                next.put(who, d)
+                next.crashes_left -= 1
+            }
+            .CrashDeciding { who } => {
+                let d = w.device(who)
+                if d.stage is .Merging { theirs } {
+                    let _ = p.write_decisions(mut next, mut d, theirs)
+                    d.left = .Undecided { theirs }
+                }
+                d.stage = .Idle
+                next.put(who, d)
+                next.crashes_left -= 1
+            }
+        }
+        .Some(move next)
+    }
+
+    fn check(_p: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let seen = w.reported
+        for who in DEVICES {
+            let d = w.device(who)
+            seen |= d.disk.words()
+            if d.left is .HalfWritten { .. } { seen |= d.head.words() }
+        }
+        if (w.owed & seen) != w.owed { broken.push(verify.FailureId.invariant("word", .Custom("lost"))) }
+    }
+}
+
+impl verify.Named<Act> for Protocol {
+    fn action_name(_p: Self, a: Act) -> str {
+        match a {
+            .Type { who, note } => "${number_of(who)} types ${letter_of(note)}"
+            .Delete { who, note } => "${number_of(who)} deletes ${letter_of(note)}"
+            .Rename { who, note } => "${number_of(who)} renames ${letter_of(note)}"
+            .Go { who, merge } => "${number_of(who)}${if merge is .Clean { " merges" } else { "" }}"
+            .Crash { who } => "${number_of(who)} stops"
+            .CrashWriting { who, merge, written } => "${number_of(who)} stops in ${name_of(merge)} ${mark_of(written.plan)}${mark_of(written.idea)}"
+            .CrashDeciding { who } => "${number_of(who)} stops deciding"
+        }
+    }
+}
+
+priv fn number_of(who: Who) -> u64 { if who is .First { 1 } else { 2 } }
+
+priv fn letter_of(note: Note) -> str { if note is .Plan { "P" } else { "I" } }
+
+priv fn name_of(merge: Merge) -> str { if merge is .Clean { "a merge" } else { "a conflict" } }
+
+priv fn mark_of(end: End) -> str {
+    match end {
+        .No => "-"
+        .Cut => "~"
+        .Yes => "+"
+    }
+}
+
+priv fn story(p: Protocol, proof: verify.Proof<Act>) -> str {
+    let .Violated { witness: verify.Witness.Trace { steps, .. }, .. } = proof else { return "" }
+    std.text.join([p.action_name(step) for step in steps], ", ")
+}
+
+@derive(Copy, Eq)
+priv enum Fact { AllEqual }
+
+impl verify.Temporal<World, Act, Fact, Who> for Protocol {
+    fn holds(_p: Self, _fact: Fact, w: World) -> bool {
+        w.first.disk == w.second.disk && w.first.disk == w.server.folder
+    }
+    fn law(_p: Self, a: Act) -> Option<Who> { if a is .Go { who, .. } { .Some(who) } else { .None } }
+    fn law_bit(_p: Self, who: Who) -> u8 { if who is .First { 0 } else { 1 } }
+    fn properties(_p: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Who>>) {
+        props.push(.EventuallyAlways { pred: .AllEqual })
+        for who in DEVICES { fair.push(.Weak { law: who }) }
+    }
+}
+
+priv fn prove(protocol: Protocol) needs { std.test.Asserts } {
+    let walk = verify.spec<Protocol, World, Act>(protocol)
+    let found = walk.try_explore(.{ name: "sync" })
+    assert story(protocol, found.verdict) == ""
+    found.verdict.assert_proved()
+    walk.liveness(found.space, .{ name: "sync" })
+}
+
+test "no word is lost and all devices end up equal" { prove(Protocol {}) }
+
+test "no word is lost when a note changes its name again and again and two machines stop" {
+    prove(Protocol { words: 1, moves: 2, crashes: 2 })
+}
+
+test "the version that was not chosen is in the report" {
+    for resolution in [Resolution.KeepLocal, Resolution.KeepRemote] { prove(Protocol { resolution, moves: 0 }) }
+}
+
+test "the walk finds each mistake that a protocol can make" {
+    let mistakes: Vec<Mistake> = [
+        .DeletionWins, .ServerVersionDropped, .WritesOverTyped, .SendsByForce, .TypedNotSaved, .LeftMergeDropped, .HalfMergeCommitted,
+    ]
+    verify.assert_all_break([
+        verify.breaks("$mistake", verify.spec<Protocol, World, Act>(Protocol { mistake }).try_explore(.{ name: "sync" }).verdict, op: .Some("word"), kind: .Some(.Custom("lost")))
+        for mistake in mistakes
+    ])
+}

@@ -1,0 +1,158 @@
+namespace focus.update
+
+priv const TREE: str = "/opt/focus"
+priv const OLD: str = "1.0.0"
+priv const NEW: str = "1.2.0"
+
+priv fn beside() -> Beside { Beside.of(TREE) }
+priv fn tree() -> Installation { .Tree(TREE) }
+priv fn version(text: str) -> semver.Version { semver.Version.parse(text) ?? semver.Version.new(0, 0, 0) }
+
+priv fn installed() -> Option<str> needs { std.sys.Fs } {
+    for version in [OLD, NEW] {
+        let same = true
+        for (path, body) in tree_files(version, version) {
+            if (try std.sys.Fs.read_text(std.path.join(TREE, path))).ok() != .Some(body.clone()) { same = false }
+        }
+        if same && (try stranger_in(TREE)).ok() == .Some(.None) { return .Some(version.clone()) }
+    }
+    .None
+}
+
+priv fn put_in_place() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = beside()
+    let lock = b.take()?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.write(b.archive(), archive_of(NEW, tree_files(NEW, NEW)) ?? [])?
+    unpack(b.archive(), b.tree(), version(NEW))?
+    std.sys.Fs.remove(b.archive())?
+    b.exchange()?
+}
+
+test "the new version takes the place of the old one, which waits until the new one shows its window" {
+    provide { std.sys.MemFs } {
+        plant(TREE, OLD)?
+        put_in_place()?
+        assert installed() == .Some(NEW)
+        assert version_at(beside().tree()) == .Some(version(OLD))
+        assert tree().begin(version(NEW), 12) is .Go
+        assert tree().look_back(version(NEW)) is .None
+        assert version_at(beside().tree()) == .Some(version(OLD))
+        tree().started(version(NEW))
+        assert !(std.sys.Fs.exists(beside().folder)?)
+        assert installed() == .Some(NEW)
+        assert tree().begin(version(NEW), 13) is .Go
+        assert installed() == .Some(NEW)
+    }
+}
+
+test "a new version that did not get to its window gives its place back at the next start" {
+    provide { std.sys.MemFs } {
+        plant(TREE, OLD)?
+        put_in_place()?
+        assert tree().begin(version(NEW), 12) is .Go
+        assert tree().begin(version(NEW), 13) is .PutBack
+        assert installed() == .Some(OLD)
+        assert tree().begin(version(OLD), 14) is .Go
+        assert tree().look_back(version(OLD)) == .Some(version(NEW))
+        assert tree().look_back(version(OLD)) is .None
+        assert installed() == .Some(OLD)
+        assert !(std.sys.Fs.exists(beside().folder)?)
+    }
+}
+
+test "a second start while the first one is not at its window yet changes nothing" {
+    provide { std.sys.MemFs } {
+        plant(TREE, OLD)?
+        put_in_place()?
+        assert tree().begin(version(NEW), 12) is .Go
+        std.sys.Fs.make_dir_all("/proc/12")?
+        std.sys.Fs.symlink("$TREE/bin/focus", "/proc/12/exe")?
+        assert tree().begin(version(NEW), 13) is .Go
+        assert installed() == .Some(NEW)
+        std.sys.Fs.remove("/proc/12/exe")?
+        std.sys.Fs.symlink("/usr/bin/other", "/proc/12/exe")?
+        assert tree().begin(version(NEW), 14) is .PutBack
+    }
+}
+
+test "a version that was made ready and never put in place goes away without a word" {
+    provide { std.sys.MemFs } {
+        plant(TREE, OLD)?
+        plant(beside().tree(), NEW)?
+        assert tree().begin(version(OLD), 12) is .Go
+        assert tree().look_back(version(OLD)) is .None
+        assert !(std.sys.Fs.exists(beside().folder)?)
+        std.sys.Fs.make_dir_all("${beside().tree()}/bin")?
+        assert tree().begin(version(OLD), 12) is .Go
+        assert tree().look_back(version(OLD)) is .None
+        assert !(std.sys.Fs.exists(beside().folder)?)
+        assert installed() == .Some(OLD)
+    }
+}
+
+test "what another Focus is installing is left to it" {
+    provide { std.sys.MemFs } {
+        plant(TREE, OLD)?
+        let b = beside()
+        let lock = b.take()?
+        defer std.sys.Fs.close_quiet(move lock)
+        plant(beside().tree(), NEW)?
+        let is_busy = try {
+            put_in_place()?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock, failure => fail failure }
+        assert is_busy
+        assert tree().look_back(version(OLD)) is .None
+        assert version_at(beside().tree()) == .Some(version(NEW))
+    }
+}
+
+priv fn plain(error: Error) -> std.sys.IoError { if error is .Disk(refusal) { refusal.clone() } else { std.sys.io(.Invalid, error.message()) } }
+
+priv layer Installing: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { plant(TREE, OLD)? }
+    fn run() fails { std.sys.IoError } {
+        put_in_place() catch { std.sys.IoError { kind, path } => fail std.sys.io(kind, path), failure => fail plain(failure) }
+        let _ = tree().begin(version(NEW), 12)
+        tree().started(version(NEW))
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let .Some(first) = installed() else { return false }
+        let start = tree().begin(version(first), 13)
+        let .Some(second) = installed() else { return false }
+        if start is .PutBack && second != OLD || start is .Go && second != first { return false }
+        let _ = tree().look_back(version(second))
+        tree().started(version(second))
+        installed() == .Some(second) && !(std.sys.Fs.exists(beside().folder)?)
+    }
+}
+
+test "a cut of the power at any moment leaves one whole version, and nothing beside it after the next start" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Installing } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() >= 20
+    assert sweep.passed()
+}
+
+priv layer TakingBack: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        plant(TREE, NEW)?
+        plant(beside().tree(), OLD)?
+        std.sys.Fs.write_durable(beside().start(), "12\n", .Stable)?
+    }
+    fn run() fails { std.sys.IoError } {
+        if tree().begin(version(NEW), 13) is .PutBack { let _ = tree().look_back(version(OLD)) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let .Some(first) = installed() else { return false }
+        let _ = tree().begin(version(first), 14)
+        installed() == .Some(OLD)
+    }
+}
+
+test "a cut of the power while a version is taken back leaves one whole version, and the next start ends it" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, TakingBack } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.passed()
+}

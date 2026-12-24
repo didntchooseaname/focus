@@ -1,0 +1,133 @@
+namespace focus.update
+
+priv const READ_CHUNK: u64 = 256 * 1024
+priv const UNPACK_STEP: u64 = 1024 * 1024
+priv const MAX_UNPACKED: u64 = 1024 * 1024 * 1024
+priv const MAX_ENTRY: u64 = 256 * 1024 * 1024
+priv const MAX_FILES: u64 = 4096
+
+priv const FOLDER_MODE: u32 = 0o755
+priv const FILE_MODE: u32 = 0o644
+priv const PROGRAM_MODE: u32 = 0o755
+priv const RUN_BITS: u32 = 0o111
+
+priv struct Unpacking {
+    priv root: str
+    priv top: str
+    priv files: Vec<str> = []
+    priv folders: Vec<str> = []
+}
+
+priv fn unpack(path: str, root: str, version: semver.Version) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let top = folder_of(version)
+    let name = "$top.tar.gz"
+    let u = Unpacking { root: root.clone(), top }
+    std.sys.Fs.create_dir_mode(root, FOLDER_MODE)?
+    if !u.read(path)? { fail Error.Damaged(name) }
+    if !u.is_whole(version)? { fail Error.Incomplete(name) }
+    while (try u.folders.pop()).ok() is .Some(folder) { sync_folder(std.path.join(root, folder))? }
+    sync_folder(root)?
+}
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+priv fn Unpacking.read(mut u: Unpacking, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let gunzip = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED })
+    let entries = tar.Reader.with_options(tar.Options { max_entry_bytes: MAX_ENTRY, max_tracked_paths: MAX_FILES, ..tar.Options.extract() })
+    let open = Entry {}
+    let packed = std.bytes.Bytes.new()
+    let plain: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        packed.clear()
+        let count = std.sys.Fs.read_at(file, at, READ_CHUNK, mut packed)?
+        at += count
+        let ended = count == 0
+        let input = packed.view_of()
+        loop {
+            plain.clear()
+            let (taken, made) = if ended {
+                (0u64, (try gunzip.finish_bounded(UNPACK_STEP, mut plain)).ok() ?? return false)
+            } else {
+                (try gunzip.push_bounded(input, UNPACK_STEP, mut plain)).ok() ?? return false
+            }
+            input = input[taken..]
+            entries.push(plain)
+            if !u.take(mut entries, mut open)? { return false }
+            if made == 0 && input.is_empty() { break }
+        }
+        if ended { break }
+    }
+    (try entries.expect_end()) is .Ok(_)
+}
+
+priv struct Entry {
+    priv path: Option<str> = .None
+    priv mode: u32 = 0
+    priv body: Vec<u8> = []
+}
+
+priv fn Unpacking.take(mut u: Unpacking, mut entries: tar.Reader, mut open: Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        match (try entries.next()).ok() ?? return false {
+            .Entry(header) => {
+                let place = place_in(header.path, u.top) ?? return false
+                match header.kind {
+                    .Directory => u.make_folder(place)?
+                    .Regular if place != "" => {
+                        if u.files.len() == MAX_FILES { return false }
+                        open.path = .Some(place)
+                        open.mode = header.mode
+                    }
+                    .Regular | .Symlink | .Hardlink => return false
+                }
+            }
+            .Data { at, len } => if open.path is .Some(_) { open.body.push_bytes(entries.buffer()[at..at + len]) }
+            .EntryEnd => if open.path is .Some(path) {
+                u.write(path, open.body, open.mode)?
+                open = Entry {}
+            }
+            .NeedMore | .End => return true
+        }
+    }
+}
+
+priv fn place_in(path: str, top: str) -> Option<str> {
+    let names = path.split("/")
+    if names.len() > 1 && names[names.len() - 1] == "" { let _ = (try names.pop()).ok() }
+    if names[0] != top { return .None }
+    for name in names { if name == "" || name == "." || name == ".." || name.contains("\\") || has_controls(name) { return .None } }
+    .Some(std.text.join([name.clone() for name in names[1..]], "/"))
+}
+
+priv fn has_controls(name: str) -> bool {
+    let bytes: [u8] = name
+    bytes.any { b => b < 0x20 || b == 0x7f }
+}
+
+priv fn Unpacking.make_folder(mut u: Unpacking, place: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if place == "" || u.folders.contains(place) { return }
+    u.make_folder(std.path.parent(place) ?? "")?
+    std.sys.Fs.create_dir_mode(std.path.join(u.root, place), FOLDER_MODE)?
+    u.folders.push(place.clone())
+}
+
+priv fn Unpacking.write(mut u: Unpacking, place: str, body: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    u.make_folder(std.path.parent(place) ?? "")?
+    let rights = if mode & RUN_BITS == 0 { FILE_MODE } else { PROGRAM_MODE }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(u.root, place)), .CreateNew, rights)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, body)?
+    std.sys.Fs.sync(file, .Stable)?
+    u.files.push(place.clone())
+}
+
+priv fn Unpacking.is_whole(mut u: Unpacking, version: semver.Version) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !u.files.contains(PROGRAM) || !u.files.contains(FILES_LIST) || version_at(u.root) != .Some(version.clone()) { return false }
+    let listed = listed_files(u.root)?
+    listed.sort()
+    u.files.sort()
+    listed == u.files
+}

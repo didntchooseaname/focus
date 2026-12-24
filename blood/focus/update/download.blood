@@ -1,0 +1,55 @@
+namespace focus.update
+
+priv const SILENCE: std.time.Duration = std.time.seconds(30)
+priv const MAX_REDIRECTS: u32 = 5
+
+pub linear struct Download {
+    priv url: str
+    priv answer: focus.http.Answer
+    priv total: Option<u64>
+    priv received: u64 = 0
+}
+
+pub fn Download.start(url: str, limit: u64, stop: std.tasks.CancelSource) -> Option<Download>
+    needs { focus.http.Http } fails { Error }
+{
+    let request = focus.http.Request { url: url.clone(), schemes: [.Https, .LocalHttp], redirects: .Followed(MAX_REDIRECTS), silence: SILENCE, limit }
+    let answer = request.send(stop) catch { failure => fail download_error(url, failure) }
+    let length = answer.field("content-length") ?? ""
+    let download = Download { url: url.clone(), answer: move answer, total: (try length.parse_u64()).ok() }
+    errdefer Download.close(move download)
+    match download.answer.status {
+        200 => .Some(download)
+        404 => {
+            download.close()
+            .None
+        }
+        status => fail Error.Network { url: url.clone(), detail: "the server answers $status" }
+    }
+}
+
+priv fn download_error(url: str, failure: focus.http.Failure) -> Error {
+    if failure is .Stopped { .Cancelled } else { .Network { url: url.clone(), detail: failure.message() } }
+}
+
+pub fn Download.close(move d: Download) needs { focus.http.Http } {
+    let Download { answer, .. } = move d
+    answer.close()
+}
+
+pub fn Download.next(mut d: Download, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> needs { focus.http.Http } fails { Error } {
+    let piece = d.answer.next(stop) catch { failure => fail download_error(d.url, failure) }
+    if piece is .Some(bytes) { d.received += bytes.len() }
+    piece
+}
+
+pub fn Download.progress(d: Download) -> Progress { Progress { received: d.received, total: d.total } }
+
+priv fn download_text(url: str, limit: u64, stop: std.tasks.CancelSource) -> Option<str> needs { focus.http.Http } fails { Error } {
+    let download = (Download.start(url, limit, stop)?)?
+    defer Download.close(move download)
+    let body = std.bytes.Bytes.new()
+    while download.next(stop)? is .Some(piece) { body.push_bytes(piece) }
+    let text = (try std.bytes.Bytes.into_str(move body)).ok() ?? fail Error.Network { url: url.clone(), detail: "the answer is not a text" }
+    .Some(text)
+}

@@ -1,0 +1,204 @@
+namespace focus.sync
+
+priv fn held(outcome: Result<Report, Error>) -> Deletions fails { NotFound } {
+    if outcome is .Err(Error.Held(deletions)) { deletions.clone() } else { fail NotFound {} }
+}
+
+test "many deletions here wait for a confirmation or come back" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let notes = alpha.write_many("Projects", 12)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        std.sys.Fs.remove_tree("${alpha.root}/Projects")?
+        alpha.write("Plan.md", NOTE.replace("one\n", "one, edited\n"))?
+        let before = git(remote.url, ["rev-parse", "main"])?
+        let deletions = held(try alpha.sync())?
+        assert deletions.side == .Here
+        deletions.paths.sort()
+        assert deletions.paths == notes
+        assert git(remote.url, ["rev-parse", "main"])? == before
+        assert restore(alpha.root, deletions.paths)?.len() == 12
+        assert alpha.read("Projects/Note 3.md") == "note 3\n"
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        assert beta.files()?.len() == 13
+        assert beta.read("Plan.md").contains("one, edited")
+        std.sys.Fs.remove_tree("${alpha.root}/Projects")?
+        let confirmed = alpha.options()
+        confirmed.confirmed.send = held(try alpha.sync())?.paths.clone()
+        let _ = alpha.sync_with(confirmed)?
+        let applied = beta.options()
+        applied.confirmed.apply = notes.clone()
+        let _ = beta.sync_with(applied)?
+        assert beta.files()? == ["Plan.md"]
+    }
+}
+
+test "a renamed folder is not a deletion" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let _ = alpha.write_many("Projects", 15)?
+        let _ = alpha.sync()?
+        std.sys.Fs.rename("${alpha.root}/Projects", "${alpha.root}/Archive")?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        let files = beta.files()?
+        assert files.len() == 15
+        for file in files { assert file.starts_with("Archive/") }
+    }
+}
+
+test "many deletions from the server wait and can be kept" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let notes = alpha.write_many("Projects", 12)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        std.sys.Fs.remove_tree("${alpha.root}/Projects")?
+        let confirmed = alpha.options()
+        confirmed.confirmed.send = notes.clone()
+        let _ = alpha.sync_with(confirmed)?
+        beta.write("Projects/Note 0.md", "note 0, edited on beta\n")?
+        beta.write("Idea.md", "idea\n")?
+        let deletions = held(try beta.sync())?
+        assert deletions.side == .Server
+        assert deletions.device == .Some("alpha")
+        assert deletions.paths.len() == 11
+        assert !texts(deletions.paths).contains("Projects/Note 0.md")
+        assert beta.files()?.len() == 13
+        let keep = beta.options()
+        keep.confirmed.keep = deletions.paths.clone()
+        let report = beta.sync_with(keep)?
+        assert report.kept.len() == 11
+        assert beta.files()?.len() == 13
+        assert beta.read("Projects/Note 0.md") == "note 0, edited on beta\n"
+        let _ = alpha.sync()?
+        assert alpha.files()?.len() == 13
+        assert alpha.read("Idea.md") == "idea\n"
+    }
+}
+
+test "a few deletions pass and the limit can be lifted" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let _ = alpha.write_many("Projects", 12)?
+        let _ = alpha.sync()?
+        for n in 0..3u64 { alpha.remove("Projects/Note $n.md")? }
+        let _ = alpha.sync()?
+        for n in 3..12u64 { alpha.remove("Projects/Note $n.md")? }
+        let unguarded = alpha.options()
+        unguarded.deletion_limit = .None
+        let _ = alpha.sync_with(unguarded)?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        assert beta.files()?.is_empty()
+    }
+}
+
+test "a note written again since its deletion is not replaced by the old one" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let notes = alpha.write_many("Projects", 12)?
+        let _ = alpha.sync()?
+        std.sys.Fs.remove_tree("${alpha.root}/Projects")?
+        let _ = held(try alpha.sync())?
+        alpha.write("Projects/Note 3.md", "written since\n")?
+        assert restore(alpha.root, notes)?.len() == 11
+        assert alpha.read("Projects/Note 3.md") == "written since\n"
+    }
+}
+
+test "a name that looks like a pattern stands for itself" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("note[1].md", "a\n")?
+        alpha.write("note1.md", "a\n")?
+        alpha.write("*.md", "a\n")?
+        let _ = alpha.sync()?
+        alpha.write("note1.md", "typed and not sent\n")?
+        alpha.remove("note[1].md")?
+        alpha.remove("*.md")?
+        let back = restore(alpha.root, [std.path.OsPath.from_str("note[1].md"), std.path.OsPath.from_str("*.md")])?
+        assert back.len() == 2
+        assert alpha.files()? == ["*.md", "note1.md", "note[1].md"]
+        assert alpha.read("note1.md") == "typed and not sent\n"
+    }
+}
+
+test "names that are not text are sent, restored and kept" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let name = std.path.OsPath.from_bytes(b"caf\xE9 \n[1].md")
+        let file = std.path.OsPath.from_str(alpha.root).join_path(name)
+        std.sys.Fs.write_os(file, b"latin\n".to_vec())?
+        let report = alpha.sync()?
+        assert report.sent == [name.clone()]
+        let beta = new_device(dir, "beta", remote)?
+        assert beta.sync()?.received == [name.clone()]
+        std.sys.Fs.write_os(std.path.OsPath.from_str(beta.root).join_path(name), b"by beta\n".to_vec())?
+        std.sys.Fs.write_os(file, b"by alpha\n".to_vec())?
+        let _ = alpha.sync()?
+        let merged = beta.sync()?
+        assert merged.conflicts.len() == 1
+        assert merged.conflicts[0].path == name
+        let .Some(copy) = merged.conflicts[0].copy else { fail NotFound {} }
+        let bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into_os(std.path.OsPath.from_str(beta.root).join_path(copy), mut bytes)?
+        assert bytes.view_of() == b"by alpha\n"
+        std.sys.Fs.remove_os(file)?
+        assert restore(alpha.root, [name.clone()])? == [name.clone()]
+        assert alpha.sync()?.conflicts.is_empty()
+    }
+}
+
+test "a file too large keeps the version that was sent before" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("log.txt", "short\n")?
+        let _ = alpha.sync()?
+        alpha.write("log.txt", "x".repeat(2000))?
+        let options = alpha.options()
+        options.max_file_bytes = 1000
+        let report = alpha.sync_with(options)?
+        assert report.too_large.len() == 1
+        assert report.sent.is_empty()
+        assert git(remote.url, ["show", "main:log.txt"])? == "short"
+        assert alpha.read("log.txt").len() == 2000
+    }
+}

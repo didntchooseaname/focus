@@ -1,0 +1,72 @@
+namespace focus.sync
+
+pub fn Git.on_disk(git: Git, path: std.path.OsPath) -> std.path.OsPath { std.path.OsPath.from_str(git.root).join_path(path) }
+
+pub fn Git.holds(git: Git, path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_os(git.on_disk(path))) {
+        .Ok(_) => true
+        .Err(error) => !(error.kind is .NotFound | .NotDir)
+    }
+}
+
+pub fn Git.read_file(git: Git, path: std.path.OsPath) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } { bytes_of(git.on_disk(path))? }
+
+priv fn bytes_of(file: std.path.OsPath) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        if !(std.sys.Fs.stat_os(file)?.kind is .File) { return .None }
+        let _ = std.sys.Fs.read_into_os(file, mut bytes)?
+    } catch {
+        error => {
+            if error.kind is .NotFound | .NotDir { return .None }
+            fail Error.Io(error)
+        }
+    }
+    .Some(move bytes)
+}
+
+priv fn write_file(path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_durable_os(path, bytes, .Ordered) catch {
+        error => fail Error.Io(error)
+    }
+}
+
+priv fn remove_file(path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove_os(path) catch {
+        error => fail Error.Io(error)
+    }
+}
+
+priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let line = text[..text.find_byte_in(0, text.len(), '\n')].trim()
+    if line.is_empty() { .None } else { .Some(move line) }
+}
+
+priv fn local_time(format: str) -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let local = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    std.time.format_civil(local, format)
+}
+
+pub fn Git.save_copy(git: Git, path: std.path.OsPath, device: Option<str>, bytes: [u8]) -> std.path.OsPath
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let copy = git.free_copy(path, device)
+    write_file(git.on_disk(copy), bytes)?
+    git.on_paths(["add", "-f"], [copy.clone()])?
+    copy
+}
+
+pub fn Git.free_copy(git: Git, path: std.path.OsPath, device: Option<str>) -> std.path.OsPath needs { std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.OsPath.from_bytes(path.parent() ?? b"")
+    let name = std.text.from_utf8_lossy(path.file_name() ?? b"")
+    let number = local_time("%Y%m%d%H%M%S").parse_u64() ?? 0
+    loop {
+        let stamp = ""
+        stamp.push_u64_pad_start(number, 14, std.text.Char('0'))
+        let candidate = folder.join_str(copy_name(name, device, stamp))
+        if !git.holds(candidate) { return candidate }
+        number += 1
+    }
+}

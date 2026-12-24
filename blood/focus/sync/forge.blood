@@ -1,0 +1,169 @@
+namespace focus.sync
+
+priv const GITHUB_API: str = "https://api.github.com"
+priv const GITHUB_WEB: str = "https://github.com"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Forge {
+    GitHub
+    Forgejo
+    Gitea
+    Other
+}
+
+pub const FORGES: [Forge; 4] = [.GitHub, .Forgejo, .Gitea, .Other]
+
+pub fn Forge.id(f: Forge) -> str {
+    match f {
+        .GitHub => "github"
+        .Forgejo => "forgejo"
+        .Gitea => "gitea"
+        .Other => "other"
+    }
+}
+
+pub fn Forge.from_id(id: str) -> Option<Forge> {
+    for forge in FORGES {
+        if forge.id() == id { return .Some(forge) }
+    }
+    .None
+}
+
+pub fn Forge.has_api(f: Forge) -> bool { !(f is .Other) }
+
+pub fn Forge.needs_server(f: Forge) -> bool { f is .Forgejo | .Gitea }
+
+priv fn Forge.web(f: Forge, server: str) -> Option<str> {
+    match f {
+        .GitHub => .Some(GITHUB_WEB)
+        .Forgejo | .Gitea => server_address(server)
+        .Other => .None
+    }
+}
+
+pub fn Forge.api(f: Forge, server: str) -> Option<str> {
+    match f {
+        .GitHub => .Some(GITHUB_API)
+        .Forgejo | .Gitea => .Some("${server_address(server)?}/api/v1")
+        .Other => .None
+    }
+}
+
+pub fn Forge.clone_url(f: Forge, server: str, repository: str) -> Option<str> {
+    if f is .Other {
+        let url = repository.trim()
+        return if url.is_empty() || has_space(url) { .None } else { .Some(move url) }
+    }
+    let name = RepositoryName.parse(repository)?
+    .Some("${f.web(server)?}/$name.git")
+}
+
+pub fn Forge.repository_page(f: Forge, server: str, repository: str) -> Option<str> {
+    let name = RepositoryName.parse(repository)?
+    .Some("${f.web(server)?}/$name")
+}
+
+pub fn Forge.token_page(f: Forge, server: str) -> Option<str> {
+    match f {
+        .GitHub => .Some("$GITHUB_WEB/settings/personal-access-tokens/new")
+        .Forgejo | .Gitea => .Some("${server_address(server)?}/user/settings/applications")
+        .Other => .None
+    }
+}
+
+pub fn Forge.git_user(f: Forge, login: Option<str>) -> str {
+    if f is .GitHub { return "x-access-token" }
+    if login is .Some(name) && !name.is_empty() { name.clone() } else { "oauth2" }
+}
+
+priv fn has_space(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+pub fn server_address(text: str) -> Option<str> {
+    let given = text.trim()
+    let address = given[..given.rskip_bytes(given.len()) { b => b == '/' }]
+    let secure = address.starts_with("https://")
+    if !secure && !address.starts_with("http://") { return .None }
+    let rest = address[(if secure { 8u64 } else { 7 })..]
+    let host = rest[..rest.find_byte_in(0, rest.len(), '/')]
+    let odd = host.is_empty() || host.contains("@") || rest.contains("?") || rest.contains("#") || has_space(rest)
+    if odd || (!secure && !focus.http.is_loopback(address)) { .None } else { .Some(address.clone()) }
+}
+
+@derive(Eq)
+pub struct RepositoryName {
+    priv owner: str
+    priv name: str
+}
+
+impl Show for RepositoryName {
+    fn show(r: RepositoryName, mut s: str) { s.push("${r.owner}/${r.name}") }
+}
+
+pub fn RepositoryName.parse(text: str) -> Option<RepositoryName> {
+    let given = text.trim()
+    let path = given[..given.rskip_bytes(given.len()) { b => b == '/' }]
+    let end = if path.ends_with(".git") { path.len() - 4 } else { path.len() }
+    let name_at = 1 + std.bytes.rfind_byte(path[..end], '/')?
+    let owner_at = match std.bytes.rfind_byte(path[..name_at - 1], '/') {
+        .Some(at) => at + 1
+        .None => 0
+    }
+    let owner = path[owner_at..name_at - 1].trim()
+    let name = path[name_at..end].trim()
+    if is_plain(owner) && is_plain(name) { .Some(RepositoryName { owner: move owner, name: move name }) } else { .None }
+}
+
+priv fn is_plain(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." { return false }
+    part.skip_bytes(0, { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }) == part.len()
+}
+
+@derive(Eq, Show)
+pub struct Detected {
+    pub forge: Option<Forge>
+    pub server: str
+    pub repository: RepositoryName
+}
+
+pub fn detect(address: str) -> Option<Detected> {
+    let url = address.trim()
+    let on_web = url.starts_with("https://") || url.starts_with("http://")
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else if url.starts_with("ssh://") { 6 } else { 0 }
+    let rest = url[start..]
+    let cut = rest.find_byte_in(0, rest.len(), if start > 0 { '/' } else { ':' })
+    if cut == rest.len() || rest[..cut].contains("/") { return .None }
+    let user_end = match std.bytes.rfind_byte(rest[..cut], '@') {
+        .Some(at) => at + 1
+        .None => 0
+    }
+    let host = rest[user_end..cut]
+    let bare = host[..host.find_byte_in(0, host.len(), ':')]
+    let path = rest[cut + 1..]
+    let repository = RepositoryName.parse(path)?
+    if bare.eq_ignore_ascii_case("github.com") {
+        return .Some(Detected { forge: .Some(.GitHub), server: "", repository: move repository })
+    }
+    let forge: Option<Forge> = if bare.eq_ignore_ascii_case("codeberg.org") {
+        .Some(.Forgejo)
+    } else if bare.eq_ignore_ascii_case("gitea.com") {
+        .Some(.Gitea)
+    } else {
+        .None
+    }
+    let server = if on_web { "${url[..start]}$host${folder_before(path, repository)}" } else { "https://$bare" }
+    .Some(Detected { forge, server: move server, repository: move repository })
+}
+
+priv fn folder_before(path: str, repository: RepositoryName) -> str {
+    let trimmed: view str = path[..path.rskip_bytes(path.len()) { b => b == '/' }]
+    let end = if trimmed.ends_with("$repository.git") { trimmed.len() - 4 } else { trimmed.len() }
+    if !trimmed[..end].ends_with("$repository") { return "" }
+    let before: view str = trimmed[..end - "$repository".len()]
+    let folder: view str = before[..before.rskip_bytes(before.len()) { b => b == '/' }]
+    if folder.is_empty() { "" } else { "/$folder" }
+}

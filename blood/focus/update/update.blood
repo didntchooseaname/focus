@@ -1,0 +1,81 @@
+namespace focus.update
+
+priv const LIST: str = "SHA256SUMS.txt"
+priv const MAX_LIST: u64 = 64 * 1024
+priv const MAX_SIGNATURE: u64 = 4 * 1024
+priv const MAX_FILE: u64 = 512 * 1024 * 1024
+
+pub fn check(source: Source, current: semver.Version, stop: std.tasks.CancelSource) -> Option<Release>
+    needs { focus.http.Http } fails { Error }
+{
+    let release = (latest(source, stop)?)?
+    if release.version.cmp_precedence(current) is .Greater { .Some(release) } else { .None }
+}
+
+priv fn latest(source: Source, stop: std.tasks.CancelSource) -> Option<Release> needs { focus.http.Http } fails { Error } {
+    let address = "${source.releases}/latest/download/$LIST"
+    let list = (download_text(address, MAX_LIST, stop)?)?
+    let signature = download_text("$address.minisig", MAX_SIGNATURE, stop)? ?? fail Error.Unsigned
+    .Some(read_list(source.key.open(move list, signature)?, source)?)
+}
+
+pub fn install(release: Release, installation: Installation, stop: std.tasks.CancelSource, report: Progress -> ())
+    needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let name = installation.file(release.version)
+    let digest = release.digest(name) ?? fail Error.Missing(name.clone())
+    let url = "${release.source.releases}/download/v${release.version}/$name"
+    installation.tidy()
+    try {
+        match installation {
+            .AppImage(image) => Staged.start(image.clone())?.fill(url, digest, name, stop, report)?.into_file().publish()?
+            .Tree(root) => {
+                if stranger_in(root)? is .Some(path) { fail Error.Foreign(std.path.join(root, path)) }
+                let beside = Beside.of(root)
+                let lock = beside.take()?
+                defer std.sys.Fs.close_quiet(move lock)
+                errdefer beside.give_up()
+                beside.fill(Staged.start_private(beside.archive())?.fill(url, digest, name, stop, report)?, release.version)?
+                try_out(std.path.join(beside.tree(), PROGRAM), release.version)?
+                beside.exchange()?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Disk(std.sys.io(kind, path))
+        failure => fail failure
+    }
+}
+
+pub fn Beside.give_up(b: Beside) needs { std.sys.Fs } {
+    if (try b.empty()) is .Ok(_) { let _ = (try std.sys.Fs.remove_tree(b.folder)).ok() }
+}
+
+pub fn Beside.fill(b: Beside, move archive: Checked, version: semver.Version) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = archive.into_file()
+    defer Staged.abort(move file)
+    unpack(file.path(), b.tree(), version)?
+}
+
+pub linear struct Checked { priv file: Staged }
+
+pub fn Staged.fill(move s: Staged, url: str, digest: [u8; 32], name: str, stop: std.tasks.CancelSource, report: Progress -> ()) -> Checked
+    needs { focus.http.Http, std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    errdefer Staged.abort(move s)
+    let download = Download.start(url, MAX_FILE, stop)? ?? fail Error.Missing(name.clone())
+    defer Download.close(move download)
+    let hash = std.crypto.Sha256.new()
+    report(download.progress())
+    while download.next(stop)? is .Some(chunk) {
+        hash.update(chunk)
+        s.write(chunk)?
+        report(download.progress())
+    }
+    if hash.finish() != digest { fail Error.Checksum(name.clone()) }
+    Checked { file: move s }
+}
+
+pub fn Checked.into_file(move c: Checked) -> Staged {
+    let Checked { file } = move c
+    file
+}

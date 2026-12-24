@@ -1,0 +1,149 @@
+namespace focus.update
+
+priv const SEED: [u8; 32] = [7; 32]
+priv const OTHER_SEED: [u8; 32] = [8; 32]
+priv const KEY_ID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+priv const LIST_PATH: str = "/latest/download/SHA256SUMS.txt"
+priv const STOP_PATH: str = "/stop"
+
+priv struct Published { priv path: str, priv body: Vec<u8> }
+
+priv fn published(path: str, body: str) -> Published { Published { path: path.clone(), body: std.bytes.of_str(body) } }
+
+priv fn key_of(seed: [u8; 32]) -> ReleaseKey { ReleaseKey { id: KEY_ID, point: std.crypto.ed25519_public(seed) } }
+
+priv fn sign(text: str, seed: [u8; 32]) -> str {
+    let comment = "timestamp:1700000000\tfile:SHA256SUMS.txt"
+    let own = std.crypto.ed25519_sign_bytes(seed, std.crypto.blake2b_512(text))
+    let packed = std.bytes.Bytes.new()
+    packed.push_bytes(SIGNATURE_KIND[..])
+    packed.push_bytes(KEY_ID[..])
+    packed.push_bytes(own[..])
+    let commented = std.bytes.Bytes.new()
+    commented.push_bytes(own[..])
+    commented.push_str(comment)
+    let whole = std.crypto.ed25519_sign_bytes(seed, commented)
+    let first = std.enc.base64_str(packed, .Standard)
+    let second = std.enc.base64_str(whole[..], .Standard)
+    "${COMMENT}signature of a test\n$first\n$TRUSTED_COMMENT$comment\n$second\n"
+}
+
+priv fn release_of(version: str, move files: Vec<Published>) -> Vec<Published> {
+    let list = ""
+    let all: Vec<Published> = []
+    for file in move files {
+        list.push("${std.enc.hex_str(std.crypto.sha256(file.body)[..])}  ${file.path}\n")
+        all.push(Published { path: "/download/v$version/${file.path}", body: file.body })
+    }
+    all.push(published("$LIST_PATH.minisig", sign(list, SEED)))
+    all.push(published(LIST_PATH, list))
+    all
+}
+
+pub struct Feed {
+    pub url: str
+    pub address: std.sys.SocketAddr
+    pub listener: std.os.Fd
+    pub files: Vec<Published>
+    pub asked: Mutex<Vec<str>>
+}
+
+priv fn with_feed<T>(move files: Vec<Published>, use_feed: Source -> T) -> (T, Vec<str>)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let feed = Feed {
+        url: "http://127.0.0.1:$port"
+        address: std.sys.SocketAddr.localhost(port)
+        listener: move listener
+        files: move files
+        asked: Mutex.new([])
+    }
+    defer Feed.close(move feed)
+    let source = Source.new(feed.url, key_of(SEED))
+    scope {
+        let serving = fork { feed.serve() }
+        let answer = use_feed(source)
+        feed.stop()
+        std.tasks.Task.join_ok(move serving)
+        (move answer, feed.asked.with { mut asked => asked.clone() })
+    }
+}
+
+pub fn Feed.close(move f: Feed) needs { std.sys.Net } {
+    let Feed { listener, asked, .. } = move f
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move asked)
+}
+
+pub fn Feed.stop(f: Feed) needs { std.sys.Net } {
+    let .Ok(fd) = (try std.sys.Net.connect(f.address, .None)) else { return }
+    let _ = (try std.sys.Net.send(fd, "GET $STOP_PATH HTTP/1.1\r\n\r\n")).ok()
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Feed.serve(f: Feed) needs { std.sys.Net } {
+    loop {
+        let .Ok(fd) = (try std.sys.Net.accept(f.listener)) else { return }
+        let path = (try f.reply_to(fd)).ok() ?? ""
+        std.sys.Net.close_quiet(move fd)
+        if path == STOP_PATH { return }
+        f.asked.with { mut asked => asked.push(path.clone()) }
+    }
+}
+
+priv fn head_end(bytes: [u8]) -> u64 { std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n") }
+
+pub fn Feed.reply_to(f: Feed, fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while head_end(data) == data.len() {
+        if std.sys.Net.recv(fd, mut data)? == 0 { break }
+    }
+    let words = std.text.from_utf8_lossy(data).split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    let answer = std.bytes.Bytes.new()
+    match f.files.find_index({ file => file.path == path }) {
+        .Some(at) => {
+            let body = f.files[at].body[..]
+            if !body.starts_with(b"HTTP/1.1 ") { answer.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n") }
+            answer.push_bytes(body)
+        }
+        .None => answer.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    std.sys.Net.send(fd, answer)?
+    path
+}
+
+priv fn tree_files(version: str, words: str) -> Vec<(str, str)> {
+    [
+        ("bin/focus", "#!/bin/sh\necho $words\n"), ("bin/focus-mcp", "server $version"), ("lib/libwgpu_native.so", "library $version")
+        ("share/focus/assets/fonts/Inter.ttf", "font $version"), ("share/focus/version", "$version\n")
+    ]
+}
+
+priv fn archive_of(version: str, files: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    let top = "focus-$version-linux-x86_64"
+    let list = std.text.join([path.clone() for (path, _) in files], "\n")
+    let plain: Vec<u8> = []
+    let packed = tar.Writer.new()
+    packed.write_entry(tar.Header.dir("$top/"), b"", mut plain)?
+    for (path, body) in files {
+        packed.write_entry(tar.Header { mode: if path.starts_with("bin/") { 0o755 } else { 0o600 }, ..tar.Header.file("$top/$path", body.len()) }, body, mut plain)?
+    }
+    let list = "$list\nshare/focus/files\n"
+    packed.write_entry(tar.Header.file("$top/share/focus/files", list.len()), list, mut plain)?
+    packed.finish(mut plain)?
+    std.compress.gzip.compress(plain)
+}
+
+priv fn plant(root: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = tree_files(version, version)
+    let list = "${std.text.join([path.clone() for (path, _) in files], "\n")}\nshare/focus/files\n"
+    files.push(("share/focus/files", list))
+    for (path, body) in files {
+        let place = std.path.join(root, path)
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? "")?
+        std.sys.Fs.write_durable(place, body, .Stable)?
+    }
+}

@@ -1,0 +1,342 @@
+namespace focus.sync
+
+priv const PUSH_ATTEMPTS: u64 = 3
+priv const STALE_LOCK: std.time.Duration = std.time.seconds(660)
+priv const EXCLUDE_BEGIN: str = "# focus sync: begin"
+priv const EXCLUDE_END: str = "# focus sync: end"
+
+pub fn sync(root: str, remote: Remote, options: Options, stop: std.tasks.CancelSource) -> Report
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Failure }
+{
+    let git = Git.new(root)
+    git.configure(settings_of(remote) catch { why => fail Failure { cause: why, done: Report {} } })
+    let report = Report {}
+    let outcome = try git.sync(remote, options, stop, mut report)
+    sort_once(mut report.sent)
+    sort_once(mut report.received)
+    sort_once(mut report.kept)
+    if move outcome is .Err(cause) { fail Failure { cause: move cause, done: move report } }
+    report
+}
+
+pub fn Git.sync(mut git: Git, remote: Remote, options: Options, stop: std.tasks.CancelSource, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    report.started_repository = git.prepare(remote, options)?
+    let leftover = git.check_state(options)?
+    git.sign_as(options)?
+    match leftover {
+        .Nothing => ()
+        .Undecided(merge) => finish_merge(git, options, merge, mut report)?
+        .HalfWritten(attempt) => git.undo(options, attempt, mut report)?
+    }
+    report.recovered = !(leftover is .Nothing)
+    commit_local(git, options, mut report)?
+    exchange(git, options, stop, mut report)?
+}
+
+priv fn sort_once(mut paths: Vec<std.path.OsPath>) {
+    paths.sort()
+    paths.dedup()
+}
+
+priv fn exchange(git: Git, options: Options, stop: std.tasks.CancelSource, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    for _ in 0..PUSH_ATTEMPTS {
+        let theirs = git.fetch(options.branch, stop)?
+        if stop.is_cancelled() { fail Error.Stopped }
+        if theirs is .Some(theirs) { receive(git, options, theirs, mut report)? }
+        report.head = git.head()?
+        if options.direction is .ReceiveOnly { return }
+        match git.push(options.branch, report.head, theirs, stop)? {
+            .Done => {
+                report.pushed = true
+                return
+            }
+            .Nothing => return
+            .Rejected => ()
+        }
+    }
+    fail Error.PushRefused("the repository kept changing during the sync")
+}
+
+priv fn receive(git: Git, options: Options, theirs: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let here = git.head()?
+    let standing = git.standing(here, theirs)?
+    if standing is .UpToDate { return }
+    if options.direction is .SendOnly { fail Error.RemoteAhead }
+    if here is .Some(ours) { guard_incoming(git, options, ours, theirs)? }
+    integrate(git, options, here, theirs, standing, mut report)?
+    if here is .Some(ours) { keep_deleted(git, options, ours, mut report)? }
+}
+
+priv fn settings_of(remote: Remote) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = [("core.askPass", ""), ("http.lowSpeedLimit", "1000"), ("http.lowSpeedTime", "60")]
+    if remote.token is .Some(token) && server_of(remote.url) is .Some(server) {
+        if !is_token(token.secret.expose().to_owned()) { fail Error.NotAToken }
+        let secret = "${token.user}:${token.secret.expose()}"
+        out.push(("http.$server.extraHeader", "Authorization: Basic ${std.enc.base64_str(secret, .Standard)}"))
+        out.push(("credential.$server.helper", ""))
+    }
+    out
+}
+
+priv fn server_of(url: str) -> Option<str> {
+    let scheme = if url.starts_with("https://") { "https://" } else if url.starts_with("http://") { "http://" } else { return .None }
+    let rest: view str = url[scheme.len()..]
+    let host: view str = rest[..rest.find_byte_in(0, rest.len(), '/')]
+    let from = match std.bytes.rfind_byte(host, '@') {
+        .Some(at) => at + 1
+        .None => 0
+    }
+    if from == host.len() { .None } else { .Some("$scheme${host[from..]}/") }
+}
+
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    ((try std.sys.Fs.resolve(a)).ok() ?? a.clone()) == ((try std.sys.Fs.resolve(b)).ok() ?? b.clone())
+}
+
+pub fn Git.prepare(mut git: Git, remote: Remote, options: Options) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let started = !git.locate()?
+    if started {
+        let _ = git.local(["init", "-q"])?
+        git.name_branch(options.branch)?
+        let _ = git.locate()?
+    }
+    match git.try_text(["remote", "get-url", REMOTE])? {
+        .Some(url) => if url != remote.url { let _ = git.local(["remote", "set-url", "--", REMOTE, remote.url.clone()])? }
+        .None => { let _ = git.local(["remote", "add", "--", REMOTE, remote.url.clone()])? }
+    }
+    git.write_excludes(options.leave_out)?
+    started
+}
+
+pub fn Git.locate(mut git: Git) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(said) = git.try_text(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-path", "info/exclude"])? else { return false }
+    let lines = said.lines()
+    if lines.len() != 3 { fail Error.Git { step: "rev-parse", message: "three paths were expected" } }
+    if !is_same_folder(lines[0], git.root) { fail Error.InsideRepository(lines[0].clone()) }
+    git.folder = lines[1].clone()
+    git.excludes = std.path.join(git.root, lines[2])
+    true
+}
+
+pub fn Git.name_branch(git: Git, branch: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let _ = git.local(["symbolic-ref", "HEAD", "refs/heads/$branch"])?
+}
+
+pub fn Git.write_excludes(git: Git, patterns: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let path: view str = git.excludes
+    let current = std.bytes.Bytes.new()
+    match (try std.sys.Fs.read_into(path, mut current)) {
+        .Ok(_) => ()
+        .Err(error) if error.kind is .NotFound => ()
+        .Err(error) => fail Error.Io(error)
+    }
+    let next = with_excludes(current.view_of(), patterns)
+    if std.bytes.eq(next.view_of(), current.view_of()) { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? git.root)?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move next))?
+    } catch {
+        error => fail Error.Io(error)
+    }
+}
+
+priv fn with_excludes(current: [u8], patterns: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let at: u64 = 0
+    while at < current.len() {
+        let end = std.bytes.find_byte(current, at, current.len(), '\n')
+        let line = std.bytes.trim_ascii(current[at..end])
+        if std.bytes.eq(line, EXCLUDE_BEGIN) {
+            inside = true
+        } else if std.bytes.eq(line, EXCLUDE_END) {
+            inside = false
+        } else if !inside {
+            out.push_bytes(current[at..end])
+            out.push_byte('\n')
+        }
+        at = end + 1
+    }
+    let block = ""
+    for pattern in patterns {
+        if !pattern.trim_view().is_empty() { block.push("${pattern.trim_view()}\n") }
+    }
+    if !block.is_empty() { out.push_str("$EXCLUDE_BEGIN\n$block$EXCLUDE_END\n") }
+    out
+}
+
+priv enum Leftover {
+    Nothing
+    Undecided { merge: Interrupted }
+    HalfWritten { attempt: Attempt }
+}
+
+pub fn Git.check_state(git: Git, options: Options) -> Leftover needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    clear_stale_lock(std.path.join(git.folder, "index.lock"))?
+    let leftover: Leftover = .Nothing
+    if unfinished(git.folder) is .Some(operation) {
+        let merge: Option<Interrupted> = if operation is .Merge { interrupted_merge(git.folder, options) } else { .None }
+        let .Some(merge) = move merge else { fail Error.Unfinished(operation) }
+        leftover = .Undecided { merge: move merge }
+    } else if git.announced()? is .Some(attempt) {
+        leftover = .HalfWritten { attempt: attempt.clone() }
+    }
+    let .Some(branch) = git.branch()? else { fail Error.Detached }
+    if branch != options.branch {
+        if git.head()? is .Some(_) { fail Error.OtherBranch { current: move branch, wanted: options.branch.clone() } }
+        git.name_branch(options.branch)?
+    }
+    leftover
+}
+
+priv fn clear_stale_lock(lock: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Ok(stat) = (try std.sys.Fs.stat(lock)) else { return }
+    let age = std.time.between(stat.modified, std.time.Timestamp { ns: std.time.wall_ns() })
+    if age <= STALE_LOCK { fail Error.Busy }
+    remove_file(std.path.OsPath.from_str(lock))?
+}
+
+priv fn unfinished(folder: str) -> Option<Operation> needs { std.sys.Fs } {
+    let marks: [(str, Operation); 5] = [
+        ("MERGE_HEAD", .Merge), ("rebase-merge", .Rebase), ("rebase-apply", .Rebase), ("CHERRY_PICK_HEAD", .CherryPick),
+        ("REVERT_HEAD", .Revert),
+    ]
+    for (name, operation) in marks {
+        if (try std.sys.Fs.exists(std.path.join(folder, name))).ok() ?? false { return .Some(operation) }
+    }
+    .None
+}
+
+pub fn Git.branch(git: Git) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    git.try_text(["symbolic-ref", "-q", "--short", "HEAD"])?
+}
+
+pub fn Git.head(git: Git) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    git.try_text(["rev-parse", "-q", "--verify", "HEAD^{commit}"])?
+}
+
+pub fn Git.sign_as(mut git: Git, options: Options) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let identity = match options.identity {
+        .Some(identity) => identity.clone()
+        .None => {
+            let known = Identity { name: git.setting("user.name")?, email: git.setting("user.email")? }
+            if !known.name.is_empty() && !known.email.is_empty() { return }
+            if known.name.is_empty() { known.name = options.device.clone() }
+            if known.email.is_empty() { known.email = "focus@${host_label(options.device)}.invalid" }
+            move known
+        }
+    }
+    for role in ["AUTHOR", "COMMITTER"] {
+        git.set_env("GIT_${role}_NAME", identity.name)
+        git.set_env("GIT_${role}_EMAIL", identity.email)
+    }
+}
+
+pub fn Git.setting(git: Git, name: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    (git.try_text(["config", name.clone()])? ?? "").trim()
+}
+
+priv fn host_label(device: str) -> str {
+    let out = ""
+    for c in device.lower().chars() {
+        let stays = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        out.push_scalar(if stays { c } else { '-' })
+    }
+    out
+}
+
+priv fn render(options: Options, count: u64) -> str needs { std.sys.Clock } {
+    let text = options.message.replace("{device}", options.device).replace("{date}", local_time("%Y-%m-%d %H:%M")).replace("{count}", "$count").trim()
+    if text.is_empty() { "Sync from ${options.device}" } else { move text }
+}
+
+priv fn commit_local(git: Git, options: Options, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let _ = git.local(["add", "--all"])?
+    let staged = differences_of(git.local(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev"])?.view_of())
+    let changed: Vec<std.path.OsPath> = []
+    let large: Vec<std.path.OsPath> = []
+    let deleted: u64 = 0
+    for change in move staged {
+        if change.after is .None { deleted += 1 }
+        let bytes = if change.after is .None { 0 } else { git.length_of(change.path) }
+        if bytes > options.max_file_bytes {
+            report.too_large.push(TooLarge { path: change.path.clone(), bytes })
+            large.push(change.path.clone())
+        } else {
+            changed.push(change.path.clone())
+        }
+    }
+    git.unstage(large)?
+    guard_outgoing(git, options, deleted)?
+    if changed.is_empty() { return }
+    let _ = git.local(["commit", "-q", "-m", render(options, changed.len()), "-m", trailer_of(options)])?
+    report.sent = move changed
+}
+
+pub fn Git.length_of(git: Git, path: std.path.OsPath) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_os(git.on_disk(path))) {
+        .Ok(stat) => stat.len
+        .Err(_) => 0
+    }
+}
+
+pub fn Git.unstage(git: Git, paths: Vec<std.path.OsPath>) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if paths.is_empty() { return }
+    if git.head()? is .Some(_) { git.on_paths(["reset", "-q"], paths)? } else { git.forget(paths)? }
+}
+
+pub fn Git.fetch(git: Git, branch: str, stop: std.tasks.CancelSource) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let tracking = "refs/remotes/$REMOTE/$branch"
+    let answer = git.network(["fetch", "--no-tags", REMOTE, "+refs/heads/$branch:$tracking"], stop)?
+    if answer.success { return git.try_text(["rev-parse", "-q", "--verify", "$tracking^{commit}"])? }
+    if !answer.stderr.contains("couldn't find remote ref") { fail failure_of("fetch", answer) }
+    let _ = git.try_text(["update-ref", "-d", tracking])?
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Pushed {
+    Done
+    Nothing
+    Rejected
+}
+
+pub fn Git.push(git: Git, branch: str, here: Option<str>, theirs: Option<str>, stop: std.tasks.CancelSource) -> Pushed
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let .Some(ours) = here else { return .Nothing }
+    if theirs is .Some(last) && last == ours { return .Nothing }
+    let answer = git.network(["push", "--porcelain", "--set-upstream", REMOTE, "HEAD:refs/heads/$branch"], stop)?
+    if answer.success { return .Done }
+    let said = "${answer.text()}\n${answer.stderr}"
+    if said.contains("[rejected]") && (said.contains("fetch first") || said.contains("non-fast-forward")) { return .Rejected }
+    if refusal(said) is .Some(message) { fail Error.PushRefused(move message) }
+    let error = failure_of("push", answer)
+    fail if error is .Git { .. } { Error.PushRefused(answer.last_words()) } else { move error }
+}
+
+priv fn refusal(said: str) -> Option<str> {
+    let lines = said.lines()
+    let .Some(reason) = lines.find_index({ line => line.contains("[remote rejected]") || line.contains("pre-receive hook declined") }) else { return .None }
+    let words: Vec<str> = []
+    for line in lines {
+        let line = line.trim_view()
+        if !line.starts_with("remote:") || words.len() == 3 { continue }
+        let rest = line["remote:".len()..].trim()
+        if !rest.is_empty() { words.push(move rest) }
+    }
+    words.push(lines[reason].trim())
+    .Some(std.text.join(words, " "))
+}

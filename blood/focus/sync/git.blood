@@ -1,0 +1,169 @@
+namespace focus.sync
+
+priv const LOCAL_WITHIN: std.time.Duration = std.time.seconds(600)
+priv const NETWORK_WITHIN: std.time.Duration = std.time.seconds(1800)
+priv const REMOVED_ENV: [str; 6] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EDITOR"]
+priv const FIXED_ENV: [(str, str); 6] = [
+    ("LC_ALL", "C"), ("LANGUAGE", "C"), ("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never"),
+    ("SSH_ASKPASS_REQUIRE", "never"), ("GIT_MERGE_AUTOEDIT", "no"),
+]
+
+pub struct Git {
+    pub root: str
+    pub program: str
+    pub env: Vec<(str, str)>
+    pub folder: str = ""
+    pub excludes: str = ""
+}
+
+pub fn Git.new(root: str) -> Git needs { std.sys.Env } {
+    let env = std.sys.Env.vars()
+    env.retain { entry => !(REMOVED_ENV.any { removed => removed == entry.0 }) }
+    let git = Git { root: root.clone(), program: std.sys.Env.var("FOCUS_GIT") ?? "git", env: move env }
+    for (name, value) in FIXED_ENV { git.set_env(name, value) }
+    git
+}
+
+pub fn Git.set_env(mut git: Git, name: str, value: str) {
+    for entry in mut git.env {
+        if entry.0 == name {
+            entry.1 = value.clone()
+            return
+        }
+    }
+    git.env.push((name.clone(), value.clone()))
+}
+
+pub fn Git.configure(mut git: Git, settings: Vec<(str, str)>) {
+    let first: u64 = 0
+    for entry in git.env {
+        if entry.0 == "GIT_CONFIG_COUNT" { first = (try entry.1.trim().parse_u64()).ok() ?? 0 }
+    }
+    for i in 0..settings.len() {
+        git.set_env("GIT_CONFIG_KEY_${first + i}", settings[i].0)
+        git.set_env("GIT_CONFIG_VALUE_${first + i}", settings[i].1)
+    }
+    git.set_env("GIT_CONFIG_COUNT", "${first + settings.len()}")
+}
+
+pub fn Git.network(git: Git, args: [str], stop: std.tasks.CancelSource) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    git.network_within(args, NETWORK_WITHIN, stop)?
+}
+
+pub fn Git.network_within(git: Git, args: [str], within: std.time.Duration, stop: std.tasks.CancelSource) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    if stop.is_cancelled() { fail Error.Stopped }
+    git.start(args, b"", within, .Some(stop))?
+}
+
+pub fn Git.run(git: Git, args: [str], within: std.time.Duration) -> Answer needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    git.start(args, b"", within, .None)?
+}
+
+pub fn Git.local(git: Git, args: [str]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    git.local_with(args, b"")?
+}
+
+pub fn Git.local_with(git: Git, args: [str], input: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let answer = git.start(args, input, LOCAL_WITHIN, .None)?
+    if !answer.success { fail failure_of(step_of(args), answer) }
+    let Answer { stdout, .. } = move answer
+    stdout
+}
+
+pub fn Git.text(git: Git, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    without_line_end(git.local(args)?)
+}
+
+pub fn Git.try_text(git: Git, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let answer = git.run(args, LOCAL_WITHIN)?
+    if answer.success { .Some(without_line_end(answer.stdout)) } else { .None }
+}
+
+pub fn Git.on_paths(git: Git, args: [str], paths: [std.path.OsPath]) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if paths.is_empty() { return }
+    let all: Vec<str> = ["--literal-pathspecs"]
+    for arg in args { all.push(arg.clone()) }
+    all.push("--pathspec-from-file=-")
+    all.push("--pathspec-file-nul")
+    let _ = git.local_with(all, joined_z(paths))?
+}
+
+priv fn joined_z(paths: [std.path.OsPath]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for path in paths {
+        out.push_bytes(path.view_of())
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn without_line_end(bytes: std.bytes.Bytes) -> str {
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    text[..text.rskip_bytes(text.len()) { b => b == '\n' || b == '\r' }].clone()
+}
+
+priv fn Git.start(git: Git, args: [str], input: [u8], within: std.time.Duration, stop: Option<view std.tasks.CancelSource>) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let command = std.sys.command(git.program)
+    command.args = [arg.clone() for arg in args]
+    command.cwd = git.root.clone()
+    command.env = .Some(["${entry.0}=${entry.1}" for entry in git.env])
+    run_command(command, input, within, stop) catch {
+        std.sys.IoError { kind, path } => fail if kind is .NotFound { Error.GitMissing } else { Error.Io(std.sys.io(kind, path)) }
+        Cut.Stopped => fail Error.Stopped
+        Cut.TooLong => fail Error.Git { step: step_of(args), message: "no answer after ${seconds_of(within)} s" }
+    }
+}
+
+priv fn seconds_of(duration: std.time.Duration) -> i64 { duration.ns / 1_000_000_000 }
+
+priv fn step_of(args: [str]) -> str {
+    for arg in args {
+        if !arg.starts_with("-") { return arg.clone() }
+    }
+    ""
+}
+
+pub fn Answer.last_words(a: Answer) -> str {
+    let said: Vec<str> = []
+    for line in "${a.stderr}\n${a.text()}".lines() {
+        let line = line.trim()
+        if !line.is_empty() && !line.starts_with("hint:") { said.push(move line) }
+    }
+    std.text.join([said[i].clone() for i in said.len().saturating_sub(4)..said.len()], " ")
+}
+
+priv const BUSY_SIGNS: [str; 2] = ["index.lock", "another git process"]
+priv const AUTH_SIGNS: [str; 11] = [
+    "authentication failed", "could not read username", "could not read password", "terminal prompts disabled",
+    "permission denied (publickey", "invalid username or password", "http basic: access denied",
+    "returned error: 401", "returned error: 403", "write access to repository not granted", "permission to ",
+]
+priv const MISSING_SIGNS: [str; 4] = [
+    "repository not found", "returned error: 404", "does not appear to be a git repository", "not found",
+]
+priv const NETWORK_SIGNS: [str; 13] = [
+    "could not resolve host", "failed to connect", "connection timed out", "connection refused",
+    "network is unreachable", "operation timed out", "unable to access", "ssl", "tls", "rpc failed", "early eof",
+    "the remote end hung up", "could not read from remote repository",
+]
+
+priv fn failure_of(step: str, answer: Answer) -> Error {
+    let message = answer.last_words()
+    let said = answer.stderr.lower()
+    let on_server = step == "fetch" || step == "push" || step == "ls-remote"
+    if shows(said, BUSY_SIGNS) { return .Busy }
+    if shows(said, AUTH_SIGNS) { return .Auth(move message) }
+    if on_server && shows(said, MISSING_SIGNS) { return .NotFound(move message) }
+    if shows(said, NETWORK_SIGNS) { return .Network(move message) }
+    .Git { step: step.clone(), message: move message }
+}
+
+priv fn shows(said: str, signs: [str]) -> bool { signs.any { sign => said.contains(sign) } }

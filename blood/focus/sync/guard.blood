@@ -1,0 +1,73 @@
+namespace focus.sync
+
+pub fn Git.files_of(git: Git, commit: str) -> Vec<std.path.OsPath> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let files = split_z(git.local(["ls-tree", "-r", "-z", "--name-only", commit.clone()])?.view_of())
+    files.sort()
+    files
+}
+
+priv fn sorted(move paths: Vec<std.path.OsPath>) -> Vec<std.path.OsPath> {
+    paths.sort()
+    paths
+}
+
+priv fn is_among(files: Vec<std.path.OsPath>, path: std.path.OsPath) -> bool { (try files.binary_search(path)) is .Ok(_) }
+
+priv fn guard_outgoing(git: Git, options: Options, count: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(limit) = options.deletion_limit else { return }
+    if count <= limit { return }
+    let deleted = deletions_of(git.local(["diff", "--cached", "--name-status", "-z", "-M"])?.view_of())
+    let confirmed = sorted(options.confirmed.send.clone())
+    let waiting = deleted.count { path => !is_among(confirmed, path) }
+    if waiting > limit { fail Error.Held(Deletions { side: .Here, paths: move deleted, device: .None }) }
+}
+
+priv fn guard_incoming(git: Git, options: Options, ours: str, theirs: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(limit) = options.deletion_limit else { return }
+    let .Some(base) = git.try_text(["merge-base", ours.clone(), theirs.clone()])? else { return }
+    if base == theirs { return }
+    let present = git.files_of(ours)?
+    let changed = split_z(git.local(["diff", "--name-only", "-z", "--no-renames", base.clone(), ours.clone()])?.view_of())
+    changed.sort()
+    let deleted = deletions_of(git.local(["diff", "--name-status", "-z", "-M", base.clone(), theirs.clone()])?.view_of())
+    deleted.retain { path => is_among(present, path) && !is_among(changed, path) }
+    let applied = sorted(options.confirmed.apply.clone())
+    let kept = sorted(options.confirmed.keep.clone())
+    let waiting = deleted.count { path => !is_among(applied, path) && !is_among(kept, path) }
+    if waiting <= limit { return }
+    let device = git.device_in(["$base..$theirs", "--diff-filter=D"], b"")
+    fail Error.Held(Deletions { side: .Server, paths: move deleted, device: move device })
+}
+
+priv fn keep_deleted(git: Git, options: Options, ours: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    if options.confirmed.keep.is_empty() { return }
+    let before = git.files_of(ours)?
+    let now = git.files_of("HEAD")?
+    let back: Vec<std.path.OsPath> = []
+    for path in options.confirmed.keep {
+        if is_among(before, path) && !is_among(now, path) && !git.holds(path) { back.push(path.clone()) }
+    }
+    if back.is_empty() { return }
+    git.on_paths(["checkout", ours.clone()], back)?
+    let subject = "Keep ${back.len()} files deleted on another device, on ${options.device}"
+    let _ = git.local(["commit", "-q", "-m", subject, "-m", trailer_of(options)])?
+    back.sort()
+    report.received.retain { path => !is_among(back, path) }
+    report.kept.append_move(move back)
+}
+
+priv const TRAILER: str = "Focus-Device"
+
+priv fn trailer_of(options: Options) -> str { "$TRAILER: ${options.device}" }
+
+pub fn Git.device_in(git: Git, args: [str], input: [u8]) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let all: Vec<str> = ["--literal-pathspecs", "log", "-1", "--format=%(trailers:key=$TRAILER,valueonly,separator=%x20)%x00%an"]
+    for arg in args { all.push(arg.clone()) }
+    let .Ok(answer) = (try git.local_with(all, input)) else { return .None }
+    for field in split_z(answer.view_of()) {
+        if clean_device(field.to_str_lossy()) is .Some(device) { return .Some(move device) }
+    }
+    .None
+}

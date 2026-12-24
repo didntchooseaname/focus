@@ -1,0 +1,99 @@
+namespace focus.sync
+
+priv const NAMES: [str; 3] = ["Plan.md", "Idea.md", "log/Day.md"]
+priv const STEPS: u64 = 12
+priv const LAST_FALL: u64 = 60
+
+priv const NEVER: u64 = 1_000_000
+
+priv struct Walk {
+    priv dir: str
+    priv devices: [Place; 2]
+    priv owed: Vec<str>
+    priv reports: Vec<Report>
+    priv typed: u64
+    priv story: str
+}
+
+priv fn Walk.type_word(mut w: Walk, who: u64, name: str, on_top: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let word = "word-${w.typed}."
+    w.typed += 1
+    let p: view Place = w.devices[who]
+    let before = if p.has(name)? { p.read(name) } else { "" }
+    p.write(name, if on_top { "$word\n$before" } else { "$before$word\n" })?
+    w.story.push("\n${p.name} types $word in $name")
+    w.owed.push(move word)
+}
+
+priv fn Walk.delete(mut w: Walk, who: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: view Place = w.devices[who]
+    if !p.has(name)? { return }
+    let text = p.read(name)
+    w.owed.retain { word => !text.contains(word) }
+    p.remove(name)?
+    w.story.push("\n${p.name} deletes $name")
+}
+
+priv fn Walk.rename(mut w: Walk, who: u64, name: str, next: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: view Place = w.devices[who]
+    if !p.has(name)? || p.has(next)? { return }
+    std.sys.Fs.make_dir_all(std.path.join(p.root, "log"))?
+    std.sys.Fs.rename(std.path.join(p.root, name), std.path.join(p.root, next))?
+    w.story.push("\n${p.name} renames $name to $next")
+}
+
+priv fn Walk.sync(mut w: Walk, who: u64, at: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let p: view Place = w.devices[who]
+    let script = write_script(w.dir, at, .Forever)?
+    let report = provide { ScriptedGit(move script) } { done_by(p, p.options()) }
+    let _ = (try std.sys.Fs.remove(std.path.join(p.root, ".git/index.lock"))).ok()
+    w.story.push("\n${p.name} synchronizes, off at $at: $report")
+    w.reports.push(move report)
+}
+
+priv fn Walk.lost(w: Walk) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let all = ""
+    for p in w.devices {
+        for name in p.files()? { all.push(p.read(name)) }
+        for report in w.reports {
+            for replaced in report.replaced {
+                if (try blob(p.root, replaced.blob)) is .Ok(bytes) { all.push(bytes.to_str()?) }
+            }
+        }
+    }
+    std.text.join([word.clone() for word in w.owed if !all.contains(word)], ", ")
+}
+
+priv fn Walk.fault(w: Walk, lost: str) -> str { if lost.is_empty() { "" } else { "$lost lost after${w.story}" } }
+
+test "no word is lost on any walk of two devices that stop anywhere" (seed: u64) {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        if !std.os.linux() { return }
+        let rng = std.rand.seeded(seed)
+        let remote = new_server(dir)?
+        let walk = Walk {
+            dir: dir.clone(), devices: [new_device(dir, "alpha", remote)?, new_device(dir, "beta", remote)?]
+            owed: [], reports: [], typed: 0, story: ""
+        }
+        for _ in 0..STEPS {
+            let who = rng.below(2)
+            let name = NAMES[rng.below(NAMES.len())]
+            match rng.below(8) {
+                0 | 1 | 2 => walk.type_word(who, name, rng.below(2) == 0)?
+                3 => walk.delete(who, name)?
+                4 => walk.rename(who, name, NAMES[rng.below(NAMES.len())])?
+                5 => walk.sync(who, 1 + rng.below(LAST_FALL))?
+                _ => walk.sync(who, NEVER)?
+            }
+            assert walk.fault(walk.lost()?) == ""
+        }
+        for who in [0u64, 1, 0, 1] { walk.sync(who, NEVER)? }
+        assert walk.fault(walk.lost()?) == ""
+        let (alpha, beta): (view Place, view Place) = (walk.devices[0], walk.devices[1])
+        assert alpha.files()? == beta.files()?
+        for name in alpha.files()? { assert alpha.read(name) == beta.read(name) }
+    }
+}

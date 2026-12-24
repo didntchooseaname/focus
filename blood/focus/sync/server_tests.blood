@@ -1,0 +1,54 @@
+namespace focus.sync
+
+priv struct Canned { priv status: u16, priv body: str }
+
+priv struct Asked { priv head: str, priv body: str }
+
+pub struct Server {
+    pub url: str
+    pub listener: std.os.Fd
+    pub replies: Vec<Canned>
+    pub asked: Mutex<Vec<Asked>>
+}
+
+pub fn Server.new(move replies: Vec<Canned>) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Server { url: "http://127.0.0.1:$port", listener: move listener, replies: move replies, asked: Mutex.new([]) }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, asked, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move asked)
+}
+
+pub fn Server.requests(s: Server) -> Vec<Asked> { s.asked.with { mut l => l.clone() } }
+
+pub fn Server.serve(s: Server) needs { std.sys.Net } {
+    for reply in s.replies {
+        let .Ok(fd) = (try std.sys.Net.accept(s.listener)) else { return }
+        let _ = try s.reply_to(fd, reply)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn Server.reply_to(s: Server, fd: std.os.Fd, reply: Canned) needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let end = data.len()
+    while end == data.len() {
+        if std.sys.Net.recv(fd, mut data)? == 0 { return }
+        end = std.bytes.find(data, 0, data.len(), b"\r\n\r\n")
+    }
+    let head = std.text.from_utf8_lossy(data.view_range(0, end))
+    let length: u64 = 0
+    for line in head.lines() {
+        if line.ascii_lower_str().starts_with("content-length:") { length = line[15..].trim().parse_u64() ?? 0 }
+    }
+    while data.len() < end + 4 + length {
+        if std.sys.Net.recv(fd, mut data)? == 0 { break }
+    }
+    s.asked.with { mut l => l.push(Asked { head: head.clone(), body: std.text.from_utf8_lossy(data.view_range(end + 4, data.len())) }) }
+    std.sys.Net.send(fd, "HTTP/1.1 ${reply.status} X\r\nContent-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\nConnection: close\r\n\r\n${reply.body}")?
+}

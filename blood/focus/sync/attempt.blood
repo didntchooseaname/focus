@@ -1,0 +1,130 @@
+namespace focus.sync
+
+priv const ATTEMPT_FILE: str = "focus-merge"
+
+priv struct Attempt {
+    priv theirs: str
+    priv ignored: Vec<Replaced>
+}
+
+priv fn Attempt.encode(a: Attempt) -> std.bytes.Bytes {
+    let fields: Vec<std.path.OsPath> = [std.path.OsPath.from_str(a.theirs)]
+    for one in a.ignored {
+        fields.push(std.path.OsPath.from_str(one.blob.hex))
+        fields.push(one.path.clone())
+    }
+    joined_z(fields)
+}
+
+priv fn attempt_of(bytes: [u8]) -> Option<Attempt> {
+    if bytes.is_empty() || bytes[bytes.len() - 1] != 0 { return .None }
+    let fields = split_z(bytes)
+    if fields.len() % 2 == 0 { return .None }
+    let ignored = [Replaced { blob: BlobId { hex: fields[2 * i + 1].to_str_lossy() }, path: fields[2 * i + 2].clone() } for i in 0..fields.len() / 2]
+    .Some(Attempt { theirs: fields[0].to_str_lossy(), ignored: move ignored })
+}
+
+pub fn Git.announce(git: Git, attempt: Attempt) needs { std.sys.Fs } fails { Error } {
+    write_file(git.attempt_file(), attempt.encode().view_of())?
+}
+
+pub fn Git.announced(git: Git) -> Option<Attempt> needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = bytes_of(git.attempt_file())? else { return .None }
+    attempt_of(bytes.view_of())
+}
+
+pub fn Git.conclude(git: Git) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove_os(git.attempt_file()) catch {
+        error => if !(error.kind is .NotFound) { fail Error.Io(error) }
+    }
+}
+
+pub fn Git.attempt_file(git: Git) -> std.path.OsPath {
+    std.path.OsPath.from_str(git.folder).join_str(ATTEMPT_FILE)
+}
+
+pub fn Git.withdraw(git: Git, options: Options, attempt: Attempt, why: Error, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    if why is .Changed { return git.conclude()? }
+    if !git.is_merging() { return git.undo(options, attempt, mut report)? }
+    let _ = git.local(["merge", "--abort"])?
+    git.bring_back(attempt.ignored)?
+    git.conclude()?
+}
+
+pub fn Git.undo(git: Git, options: Options, attempt: Attempt, mut report: Report)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let here = git.head()?
+    if git.standing(here, attempt.theirs)? is .UpToDate {
+        report.replaced.append_move(replaced_among(git, attempt.ignored)?)
+        return git.conclude()?
+    }
+    let _ = git.local(["reset", "-q"])?
+    let (before, after) = match here {
+        .Some(ours) => (ours.clone(), git.outcome_of(attempt.theirs)?)
+        .None => (without_line_end(git.local(["hash-object", "-t", "tree", "--stdin"])?), attempt.theirs.clone())
+    }
+    let back: Vec<std.path.OsPath> = []
+    for change in differences_of(git.local(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", before, after])?.view_of()) {
+        if !git.has_ignored(attempt.ignored, change.path)? { git.set_aside(options, change)? }
+        if change.before is .Some(_) { back.push(change.path.clone()) }
+    }
+    if here is .Some(ours) {
+        back.append_move(split_z(git.local(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ours.clone()])?.view_of()))
+        back.sort()
+        back.dedup()
+        git.on_paths(["checkout", ours.clone()], back)?
+    }
+    git.bring_back(attempt.ignored)?
+    git.conclude()?
+}
+
+pub fn Git.has_ignored(git: Git, ignored: Vec<Replaced>, path: std.path.OsPath) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    for one in ignored {
+        if one.path == path { return git.store(path)? == .Some(one.blob.clone()) }
+    }
+    false
+}
+
+pub fn Git.bring_back(git: Git, ignored: Vec<Replaced>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    for one in ignored {
+        if git.holds(one.path) { continue }
+        for folder in folders_above(one.path) {
+            if git.holds(folder) { continue }
+            std.sys.Fs.create_dir_os(git.on_disk(folder)) catch {
+                error => fail Error.Io(error)
+            }
+        }
+        write_file(git.on_disk(one.path), git.read_blob(one.blob)?.view_of())?
+    }
+}
+
+pub fn Git.outcome_of(git: Git, theirs: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let answer = git.run(["merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories", "-z", "HEAD", theirs.clone()], LOCAL_WITHIN)?
+    if answer.stderr.contains("usage:") { return theirs.clone() }
+    let fields = split_z(answer.stdout.view_of())
+    if fields.is_empty() { fail failure_of("merge-tree", answer) }
+    fields[0].to_str_lossy()
+}
+
+pub fn Git.set_aside(git: Git, options: Options, change: Difference) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(found) = git.read_file(change.path)? else { return }
+    let blob = git.blob_of(change.path, found.view_of())?
+    if change.before is .Some(before) && blob == before { return }
+    let written = if change.after is .Some(after) { std.bytes.starts_with(git.read_blob(after)?.view_of(), found.view_of()) } else { false }
+    if !written && change.after != .Some(blob) { let _ = git.save_copy(change.path, .Some(options.device.clone()), found.view_of())? }
+    remove_file(git.on_disk(change.path))?
+    git.remove_empty_folders(change.path)
+}
+
+pub fn Git.remove_empty_folders(git: Git, path: std.path.OsPath) needs { std.sys.Fs } {
+    let folders = folders_above(path)
+    folders.reverse()
+    for folder in folders {
+        if (try std.sys.Fs.remove_os(git.on_disk(folder))) is .Err(_) { return }
+    }
+}

@@ -1,0 +1,256 @@
+namespace focus.update
+
+priv layer Machine = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks }
+
+priv const LINUX: str = "focus-1.2.0-linux-x86_64.tar.gz"
+
+priv fn look(source: Source, major: u64, minor: u64) -> Option<Release> needs { focus.http.Http } fails { Error } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    check(source, semver.Version.new(major, minor, 0), stop)?
+}
+
+priv fn update(source: Source, i: Installation) -> Vec<Progress>
+    needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let release = look(source, 1, 0)? ?? fail Error.Missing("release")
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let steps: Vec<Progress> = []
+    install(release, i, stop) { step => steps.push(step) }?
+    steps
+}
+
+priv fn cancel_soon(source: Source, i: Installation, stop: std.tasks.CancelSource)
+    needs { focus.http.Http, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let release = look(source, 1, 0)? ?? fail Error.Missing("release")
+    install(release, i, stop) { step => if step.received > 0 { stop.cancel() } }?
+}
+
+priv fn old_tree(t: std.test.TempDir) -> Installation needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(std.sys.Fs.resolve(t.path())?, "focus")
+    plant(root, "1.0.0")?
+    .Tree(root)
+}
+
+priv fn is_untouched(t: std.test.TempDir) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    names(t)? == ["focus"] && version_at(t.join("focus")?) == .Some(semver.Version.new(1, 0, 0)) && stranger_in(t.join("focus")?)? is .None
+}
+
+priv fn tree_release(files: [(str, str)]) -> Vec<Published> fails { tar.Error } { release_of("1.2.0", [Published { path: LINUX, body: archive_of("1.2.0", files)? }]) }
+
+priv fn names(t: std.test.TempDir) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(t.path())?]
+    names.sort()
+    names
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+test "a later release that is signed is offered with its page" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let (found, asked) = with_feed(release_of("1.2.0", [published(LINUX, "x")])) { source => (try look(source, 1, 0), source.releases.clone()) }?
+        let (.Ok(.Some(release)), releases) = found else { fail NotFound {} }
+        assert release.version == semver.Version.new(1, 2, 0)
+        assert release.page() == "$releases/tag/v1.2.0"
+        assert asked == ["$LIST_PATH", "$LIST_PATH.minisig"]
+    }
+}
+
+test "the version that runs and those before it are not offered" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let (found, _) = with_feed(release_of("1.2.0", [published(LINUX, "x")])) { source =>
+            [try look(source, major, minor) for (major, minor) in [(1u64, 2u64), (1, 3), (2, 0)]]
+        }?
+        assert found.len() == 3
+        assert found.all { one => one == .Ok(.None) }
+    }
+}
+
+test "a list that is not signed by the key of the releases is refused" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let (found, _) = with_feed(release_of("1.2.0", [published(LINUX, "x")])) { source => try look(Source { key: key_of(OTHER_SEED), ..source.clone() }, 1, 0) }?
+        assert found == .Err(Error.Signature)
+        let forged = release_of("1.2.0", [published(LINUX, "x")])
+        let list = forged.len() - 1
+        forged[list] = published(LIST_PATH, "${"0".repeat(64)}  focus-9.0.0-linux-x86_64.tar.gz\n")
+        let (found, _) = with_feed(move forged) { source => try look(source, 1, 0) }?
+        assert found == .Err(Error.Signature)
+        let (found, _) = with_feed([published(LIST_PATH, "${"0".repeat(64)}  $LINUX\n")]) { source => try look(source, 1, 0) }?
+        assert found == .Err(Error.Unsigned)
+    }
+}
+
+test "a repository without a release offers nothing" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let (found, _) = with_feed([]) { source => try look(source, 1, 0) }?
+        assert found == .Ok(.None)
+    }
+}
+
+test "a server that does not answer, or not as it should, is a failure of the network" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let closed = with_feed([]) { source => source.clone() }?.0
+        assert (try look(closed, 1, 0)) is .Err(Error.Network { .. })
+        for answer in ["HTTP/1.1 500 Broken\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", "HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n${"x".repeat(70000)}"] {
+            let (found, _) = with_feed([published(LIST_PATH, answer)]) { source => try look(source, 1, 0) }?
+            assert found is .Err(Error.Network { .. })
+        }
+        assert (try look(Source.new("http://example.org", RELEASE_KEY), 1, 0)) is .Err(Error.Network { .. })
+    }
+}
+
+test "a redirection is followed, and not without an end" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let files = release_of("1.2.0", [published(LINUX, "x")])
+        let list = files.len() - 1
+        files.push(Published { path: "/elsewhere", body: files[list].body.clone() })
+        files[list] = published(LIST_PATH, "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        let (found, asked) = with_feed(move files) { source => try look(source, 1, 0) }?
+        assert found is .Ok(.Some(_))
+        assert asked[1] == "/elsewhere"
+        let round = published(LIST_PATH, "HTTP/1.1 302 Found\r\nLocation: $LIST_PATH\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        let (lost, asked) = with_feed([move round]) { source => try look(source, 1, 0) }?
+        assert lost is .Err(Error.Network { .. })
+        assert asked.len() == 6
+    }
+}
+
+test "the whole tree of the archive takes the place of the one that is there, which waits beside it" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        let files = tree_release(tree_files("1.2.0", "1.2.0"))?
+        let size = files[0].body.len()
+        let (steps, _) = with_feed(move files) { source => try update(source, i) }?
+        let .Ok(steps) = steps else { fail NotFound {} }
+        assert steps[0] == Progress { received: 0, total: .Some(size) }
+        assert steps[steps.len() - 1] == Progress { received: size, total: .Some(size) }
+        assert version_at(t.join("focus")?) == .Some(semver.Version.new(1, 2, 0))
+        assert stranger_in(t.join("focus")?)? is .None
+        assert std.sys.Fs.read_text(t.join("focus/share/focus/assets/fonts/Inter.ttf")?)? == "font 1.2.0"
+        assert mode(t.join("focus/bin/focus")?)? & 0o500 == 0o500
+        assert names(t)? == [".focus-update", "focus"]
+        assert mode(t.join(".focus-update")?)? == 0o700
+        i.started(semver.Version.new(1, 2, 0))
+        assert names(t)? == ["focus"]
+    }
+}
+
+test "a version that does not start on this machine changes nothing, and what it said is told" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        for (words, detail) in [("GLIBC_2.99 is missing >&2; exit 1", "GLIBC_2.99 is missing"), ("1.1.0", "1.1.0")] {
+            let (outcome, _) = with_feed(tree_release(tree_files("1.2.0", words))?) { source => try update(source, i) }?
+            assert outcome == .Err(Error.Unfit(detail.clone()))
+            assert is_untouched(t)?
+        }
+    }
+}
+
+test "a folder that has a file of someone else is not replaced, and nothing is downloaded" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        std.sys.write_text(t.join("focus/Notes.md")?, "mine")?
+        let (outcome, asked) = with_feed(tree_release(tree_files("1.2.0", "1.2.0"))?) { source => try update(source, i) }?
+        assert outcome is .Err(Error.Foreign(path)) && path.ends_with("/focus/Notes.md")
+        assert !(asked.any { path => path.starts_with("/download/v1.2.0/") })
+        assert names(t)? == ["focus"]
+    }
+}
+
+test "an image is replaced where it is" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let image = t.join("Focus-1.0.0-x86_64.AppImage")?
+        std.sys.write_text(image, "old image")?
+        set_mode(image, 0o700)?
+        let files = release_of("1.2.0", [published("Focus-1.2.0-x86_64.AppImage", "new image")])
+        let (steps, _) = with_feed(move files) { source => try update(source, .AppImage(image.clone())) }?
+        assert steps is .Ok(_)
+        assert std.sys.Fs.read_text(image)? == "new image"
+        assert mode(image)? == 0o700
+        assert names(t)? == ["Focus-1.0.0-x86_64.AppImage"]
+    }
+}
+
+test "a file that is not the one of the list is not installed" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        let files = tree_release(tree_files("1.2.0", "1.2.0"))?
+        files[0].body = archive_of("1.2.0", tree_files("1.2.0", "another program"))?
+        let (outcome, _) = with_feed(move files) { source => try update(source, i) }?
+        assert outcome == .Err(Error.Checksum(LINUX))
+        assert is_untouched(t)?
+    }
+}
+
+test "an archive that is not one, or has no program, changes nothing" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        let (outcome, _) = with_feed(release_of("1.2.0", [published(LINUX, "not an archive")])) { source => try update(source, i) }?
+        assert outcome == .Err(Error.Damaged(LINUX))
+        assert is_untouched(t)?
+        let (outcome, _) = with_feed(tree_release(tree_files("1.2.0", "1.2.0")[1..])?) { source => try update(source, i) }?
+        assert outcome == .Err(Error.Incomplete(LINUX))
+        assert is_untouched(t)?
+    }
+}
+
+test "a release without the file of this installation is refused before anything is asked" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        let (outcome, asked) = with_feed(release_of("1.2.0", [published("focus-1.2.0-other-system.tar.gz", "x")])) { source => try update(source, i) }?
+        assert outcome == .Err(Error.Missing(LINUX))
+        assert is_untouched(t)?
+        assert !(asked.any { path => path.starts_with("/download/v1.2.0/") })
+    }
+}
+
+test "a download that is cancelled leaves the program as it was" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let (outcome, _) = with_feed(release_of("1.2.0", [published(LINUX, "x".repeat(4_000_000))])) { source => try cancel_soon(source, i, stop) }?
+        assert outcome is .Err(Error.Cancelled)
+        assert is_untouched(t)?
+    }
+}
+
+test "a place that cannot be written is told before anything is downloaded" {
+    provide { Machine, focus.http.Http.Curl([]) } {
+        let t = std.test.TempDir.with_prefix("focus-update")?
+        defer std.test.TempDir.close_quiet(move t)
+        let i = old_tree(t)?
+        set_mode(t.path(), 0o555)?
+        let refused = (try std.sys.write_text(t.join("probe")?, "")) is .Err(_)
+        let (outcome, asked) = with_feed(tree_release(tree_files("1.2.0", "1.2.0"))?) { source => try update(source, i) }?
+        set_mode(t.path(), 0o755)?
+        if !refused { return }
+        assert outcome is .Err(Error.Disk(error)) && error.path.contains("focus-update")
+        assert !(asked.any { path => path.starts_with("/download/v1.2.0/") })
+        assert is_untouched(t)?
+    }
+}

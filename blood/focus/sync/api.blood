@@ -1,0 +1,147 @@
+namespace focus.sync
+
+priv const SILENCE: std.time.Duration = std.time.seconds(20)
+priv const ASK_WITHIN: std.time.Duration = std.time.seconds(120)
+priv const ANSWER_LIMIT: u64 = 1024 * 1024
+
+@derive(Eq, Show)
+pub struct RepositoryInfo {
+    pub full_name: str
+    pub private: bool
+    pub default_branch: Option<str>
+    pub empty: Option<bool>
+    pub can_push: Option<bool>
+}
+
+@derive(Eq, Show)
+pub struct Access {
+    pub login: Option<str>
+    pub repository: Option<RepositoryInfo>
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    NotAToken
+    Unauthorized
+    Forbidden { message: str }
+    Refused { status: u16, message: str }
+    Network { message: str }
+    BadServer
+}
+
+pub fn ApiError.message(error: ApiError) -> str {
+    match error {
+        .NotAToken => "what is kept as the token is none"
+        .Unauthorized => "the token was refused"
+        .Forbidden(message) => "refused: $message"
+        .Refused { status, message } => "answer $status: $message"
+        .Network(message) => message.clone()
+        .BadServer => "the address of the server is not valid"
+    }
+}
+
+pub struct Account {
+    priv forge: Forge
+    priv base: str
+    priv token: std.Redacted<str>
+}
+
+pub fn Account.new(forge: Forge, server: str, token: str) -> Account fails { ApiError } {
+    let .Some(base) = forge.api(server) else { fail ApiError.BadServer }
+    let secret = token.trim()
+    if !is_token(secret) { fail ApiError.NotAToken }
+    Account { forge, base: move base, token: std.Redacted.new(move secret) }
+}
+
+priv fn is_token(text: str) -> bool { !text.is_empty() && text.find_byte_from(0) { b => b <= ' ' || b >= 0x7F } is .None }
+
+priv struct Reply {
+    priv status: u16
+    priv body: std.json.Value
+}
+
+pub fn Account.check(account: Account, repository: RepositoryName) -> Access needs { focus.http.Http } fails { ApiError } {
+    let user = account.get("/user")?
+    if user.status == 401 { fail ApiError.Unauthorized }
+    let login: Option<str> = if user.status == 200 { text_of(user.body, "login") } else { .None }
+    let found = account.get("/repos/$repository")?
+    match found.status {
+        200 => Access { login: move login, repository: .Some(info_of(found.body)) }
+        404 => Access { login: move login, repository: .None }
+        _ => fail found.refusal()
+    }
+}
+
+pub fn Account.create(account: Account, repository: RepositoryName, login: Option<str>) -> RepositoryInfo
+    needs { focus.http.Http } fails { ApiError }
+{
+    let own = if login is .Some(user) { user.eq_ignore_ascii_case(repository.owner) } else { true }
+    let body = std.json.object()
+    body.push("name", .Str(repository.name.clone()))
+    body.push("private", .Bool(true))
+    body.push("auto_init", .Bool(false))
+    let made = account.post(if own { "/user/repos" } else { "/orgs/${repository.owner}/repos" }, body.finish().encode())?
+    if made.status != 200 && made.status != 201 { fail made.refusal() }
+    info_of(made.body)
+}
+
+priv fn text_of(body: std.json.Value, field: str) -> Option<str> { if body.get_view(field) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn flag_of(body: std.json.Value, field: str) -> Option<bool> { if body.get_view(field) is .Some(value) { value.as_bool() } else { .None } }
+
+priv fn info_of(body: std.json.Value) -> RepositoryInfo {
+    let branch = text_of(body, "default_branch") ?? ""
+    RepositoryInfo {
+        full_name: text_of(body, "full_name") ?? ""
+        private: flag_of(body, "private") ?? false
+        default_branch: if branch.is_empty() { .None } else { .Some(move branch) }
+        empty: flag_of(body, "empty")
+        can_push: if body.get_view("permissions") is .Some(rights) { flag_of(rights, "push") } else { .None }
+    }
+}
+
+priv fn Reply.refusal(r: Reply) -> ApiError {
+    let message = text_of(r.body, "message") ?? "HTTP ${r.status}"
+    match r.status {
+        401 => .Unauthorized
+        403 => .Forbidden(move message)
+        status => .Refused { status, message: move message }
+    }
+}
+
+priv fn Account.get(account: Account, path: str) -> Reply needs { focus.http.Http } fails { ApiError } {
+    account.ask(account.request(path))?
+}
+
+priv fn Account.post(account: Account, path: str, body: str) -> Reply needs { focus.http.Http } fails { ApiError } {
+    account.ask(focus.http.Request { json: .Some(body.clone()), ..account.request(path) })?
+}
+
+priv fn Account.request(account: Account, path: str) -> focus.http.Request {
+    let on_github = account.forge is .GitHub
+    let scheme = if on_github { "Bearer" } else { "token" }
+    let headers: Vec<focus.http.Header> = [focus.http.Header.new("Accept", if on_github { "application/vnd.github+json" } else { "application/json" })]
+    if on_github { headers.push(focus.http.Header.new("X-GitHub-Api-Version", "2022-11-28")) }
+    focus.http.Request {
+        url: "${account.base}$path"
+        schemes: [.Https, .LocalHttp]
+        redirects: .Refused([focus.http.Header.new("Authorization", "$scheme ${account.token.expose()}")])
+        headers
+        silence: SILENCE
+        whole: .Some(ASK_WITHIN)
+        limit: ANSWER_LIMIT
+    }
+}
+
+priv fn Account.ask(account: Account, request: focus.http.Request) -> Reply needs { focus.http.Http } fails { ApiError } {
+    reply_to(request) catch { failure => fail ApiError.Network(failure.message().replace(account.token.expose(), "[token]")) }
+}
+
+priv fn reply_to(request: focus.http.Request) -> Reply needs { focus.http.Http } fails { focus.http.Failure } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let answer = request.send(stop)?
+    defer focus.http.Answer.close(move answer)
+    let text = std.text.from_utf8_lossy(answer.read_all(stop)?)
+    Reply { status: answer.status, body: std.json.Value.parse(text) ?? .Null }
+}

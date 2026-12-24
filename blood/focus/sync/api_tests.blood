@@ -1,0 +1,104 @@
+namespace focus.sync
+
+priv fn with_server<T>(move replies: Vec<Canned>, ask: str -> T) -> (T, Vec<Asked>)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let server = Server.new(move replies)?
+    defer Server.close(move server)
+    scope {
+        let serving = fork { server.serve() }
+        let answer = ask(server.url)
+        std.tasks.Task.join_ok(move serving)
+        (move answer, server.requests())
+    }
+}
+
+priv fn check(forge: Forge, url: str, token: str) -> Access needs { focus.http.Http } fails { ApiError } {
+    Account.new(forge, url, token)?.check(RepositoryName.parse("me/notes") ?? fail ApiError.BadServer)?
+}
+
+priv fn check_then_create(url: str) -> (Access, RepositoryInfo) needs { focus.http.Http } fails { ApiError } {
+    let account = Account.new(.Gitea, url, "abc")?
+    let name = RepositoryName.parse("team/notes") ?? fail ApiError.BadServer
+    (account.check(name)?, account.create(name, .Some("me"))?)
+}
+
+test "a Forgejo token and its repository are checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let (checked, asked) = with_server([
+            Canned { status: 200, body: r#"{"login":"me"}"# }
+            Canned { status: 200, body: r#"{"full_name":"me/notes","private":true,"default_branch":"main","empty":false,"permissions":{"push":true}}"# }
+        ]) { url => try check(.Forgejo, url, "abc") }?
+        let .Ok(access) = move checked else { fail NotFound {} }
+        assert access.login == .Some("me")
+        let .Some(repository) = access.repository else { fail NotFound {} }
+        assert repository.private
+        assert repository.full_name == "me/notes"
+        assert repository.default_branch == .Some("main")
+        assert repository.empty == .Some(false)
+        assert repository.can_push == .Some(true)
+        assert asked[0].head.starts_with("GET /api/v1/user HTTP/1.1\r\n")
+        assert asked[1].head.starts_with("GET /api/v1/repos/me/notes HTTP/1.1\r\n")
+        assert asked[0].head.contains("Authorization: token abc\r\n")
+        assert asked[0].head.contains("User-Agent: focus\r\n")
+    }
+}
+
+test "a repository that does not exist is created private for an organization" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let (results, asked) = with_server([
+            Canned { status: 403, body: r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"# }
+            Canned { status: 404, body: r#"{"message":"not found"}"# }
+            Canned { status: 201, body: r#"{"full_name":"team/notes","private":true}"# }
+        ]) { url =>
+            try check_then_create(url)
+        }?
+        let .Ok((access, created)) = move results else { fail NotFound {} }
+        assert access == Access { login: .None, repository: .None }
+        assert created.full_name == "team/notes"
+        assert created.private
+        assert asked[2].head.starts_with("POST /api/v1/orgs/team/repos HTTP/1.1\r\n")
+        assert asked[2].head.contains("Content-Type: application/json\r\n")
+        let body = std.json.Value.parse(asked[2].body)?
+        assert body.get("name")? == .Str("notes")
+        assert body.get("private")? == .Bool(true)
+    }
+}
+
+test "a refused token is told apart from a missing server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let (refused, _) = with_server([Canned { status: 401, body: r#"{"message":"bad credentials"}"# }]) { url =>
+            try check(.Forgejo, url, "bad")
+        }?
+        assert refused == .Err(ApiError.Unauthorized)
+        assert (try check(.Forgejo, "http://example.org", "x")) == .Err(ApiError.BadServer)
+        let closed = Server.new([])?
+        let url = closed.url.clone()
+        Server.close(move closed)
+        let missing = try check(.Forgejo, url, "x")
+        assert missing is .Err(ApiError.Network(_))
+    }
+}
+
+test "a service that refuses says why, and a redirection is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        let (refused, _) = with_server([
+            Canned { status: 200, body: "not json \"" }
+            Canned { status: 403, body: r#"{"message":"quota \"full\""}"# }
+        ]) { url => try check(.Forgejo, url, "x") }?
+        assert refused == .Err(ApiError.Forbidden("quota \"full\""))
+        let (moved, asked) = with_server([
+            Canned { status: 200, body: "{}" }
+            Canned { status: 301, body: "" }
+        ]) { url => try check(.Forgejo, url, "x") }?
+        assert moved == .Err(ApiError.Refused { status: 301, message: "HTTP 301" })
+        assert asked.len() == 2
+    }
+}
+
+test "a token that would start another header is never sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, focus.http.Http.Curl([]) } {
+        assert (try check(.Forgejo, "http://127.0.0.1:9", "x\r\nHost: evil")) == .Err(ApiError.NotAToken)
+        assert (try check(.Forgejo, "http://127.0.0.1:9", "x\"\nurl = \"http://evil")) == .Err(ApiError.NotAToken)
+    }
+}

@@ -1,0 +1,536 @@
+namespace focus.sync
+
+test "a vault without git is sent to an empty repository" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        alpha.write("Folder/Ideas.md", "ideas\n")?
+        let report = alpha.sync()?
+        assert report.started_repository
+        assert report.pushed
+        assert texts(report.sent) == ["Folder/Ideas.md", "Plan.md"]
+        assert git(remote.url, ["ls-tree", "-r", "--name-only", "main"])? == "Folder/Ideas.md\nPlan.md"
+        let message = git(remote.url, ["log", "-1", "--format=%s%n%b", "main"])?
+        assert message.starts_with("Sync from alpha")
+        assert message.contains("Focus-Device: alpha")
+        let again = alpha.sync()?
+        assert !again.pushed
+        assert again.sent.is_empty()
+        assert again.received.is_empty()
+        assert again.head == .Some(git(alpha.root, ["rev-parse", "HEAD"])?)
+        assert git(alpha.root, ["rev-parse", "--abbrev-ref", "main@{upstream}"])? == "origin/main"
+    }
+}
+
+test "an empty folder receives the notes of the repository" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let report = beta.sync()?
+        assert texts(report.received) == ["Plan.md"]
+        assert !report.pushed
+        assert beta.read("Plan.md") == NOTE
+        assert git(beta.root, ["rev-parse", "HEAD"])? == git(alpha.root, ["rev-parse", "HEAD"])?
+    }
+}
+
+test "changes in different places merge without a copy" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        alpha.write("Plan.md", NOTE.replace("one\n", "one, from alpha\n"))?
+        alpha.write("Alpha.md", "a\n")?
+        beta.write("Plan.md", NOTE.replace("ten\n", "ten, from beta\n"))?
+        beta.write("Beta.md", "b\n")?
+        let _ = alpha.sync()?
+        let report = beta.sync()?
+        assert report.conflicts.is_empty()
+        assert report.pushed
+        assert texts(report.received) == ["Alpha.md", "Plan.md"]
+        let _ = alpha.sync()?
+        let both = NOTE.replace("one\n", "one, from alpha\n").replace("ten\n", "ten, from beta\n")
+        assert alpha.read("Plan.md") == both
+        assert beta.read("Plan.md") == both
+        assert alpha.files()? == ["Alpha.md", "Beta.md", "Plan.md"]
+        assert alpha.files()? == beta.files()?
+    }
+}
+
+test "the same lines changed on two devices keep both texts" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Notes/Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        alpha.write("Notes/Plan.md", NOTE.replace("five\n", "five by alpha\n"))?
+        beta.write("Notes/Plan.md", NOTE.replace("five\n", "five by beta\n"))?
+        let _ = alpha.sync()?
+        let report = beta.sync()?
+        assert report.conflicts.len() == 1
+        assert report.conflicts[0].path.to_str()? == "Notes/Plan.md"
+        assert report.conflicts[0].kept == .Both
+        let copy = text(report.conflicts[0].copy)
+        assert copy.starts_with("Notes/")
+        let .Some(parsed) = focus.history.conflict_copy(copy["Notes/".len()..]) else { fail NotFound {} }
+        assert parsed.original == "Plan.md"
+        assert parsed.origin == .FocusSync
+        assert parsed.device == .Some("alpha")
+        assert beta.read("Notes/Plan.md") == NOTE.replace("five\n", "five by beta\n")
+        assert beta.read(copy) == NOTE.replace("five\n", "five by alpha\n")
+        assert report.pushed
+        assert git(beta.root, ["log", "-1", "--format=%B"])?.contains("Changed on both sides:\n- Notes/Plan.md (other version in $copy)")
+        let after = alpha.sync()?
+        assert after.conflicts.is_empty()
+        assert alpha.files()? == beta.files()?
+        assert alpha.read("Notes/Plan.md") == beta.read("Notes/Plan.md")
+        assert git(alpha.root, ["status", "--porcelain"])? == ""
+    }
+}
+
+test "a note changed on one side and deleted on the other stays" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        alpha.write("Other.md", "other\n")?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        alpha.remove("Plan.md")?
+        beta.write("Plan.md", NOTE.replace("two\n", "two, kept\n"))?
+        beta.remove("Other.md")?
+        alpha.write("Other.md", "other, changed\n")?
+        let _ = alpha.sync()?
+        let report = beta.sync()?
+        assert [(c.path.to_str_lossy(), c.kept) for c in report.conflicts] == [("Other.md", .Remote), ("Plan.md", .Local)]
+        assert beta.read("Other.md") == "other, changed\n"
+        assert beta.read("Plan.md").contains("two, kept")
+        let _ = alpha.sync()?
+        assert alpha.files()? == ["Other.md", "Plan.md"]
+    }
+}
+
+test "a chosen side wins without a copy" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let cases: [(Resolution, str); 2] = [(.KeepLocal, "five by beta\n"), (.KeepRemote, "five by alpha\n")]
+        for (resolution, expected) in cases {
+            let place = "$dir/$resolution"
+            std.sys.Fs.make_dir_all(place)?
+            let remote = new_server(place)?
+            let alpha = new_device(place, "alpha", remote)?
+            alpha.write("Plan.md", NOTE)?
+            let _ = alpha.sync()?
+            let beta = new_device(place, "beta", remote)?
+            let _ = beta.sync()?
+            alpha.write("Plan.md", NOTE.replace("five\n", "five by alpha\n"))?
+            beta.write("Plan.md", NOTE.replace("five\n", "five by beta\n"))?
+            let _ = alpha.sync()?
+            let options = beta.options()
+            options.resolution = resolution
+            let report = beta.sync_with(options)?
+            assert report.conflicts.len() == 1
+            assert report.conflicts[0].copy is .None
+            assert beta.files()? == ["Plan.md"]
+            assert beta.read("Plan.md").contains(expected)
+        }
+    }
+}
+
+test "unrelated folders merge and keep both versions of a shared name" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", "alpha plan\n")?
+        alpha.write("Alpha.md", "a\n")?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        beta.write("Plan.md", "beta plan\n")?
+        beta.write("Beta.md", "b\n")?
+        let report = beta.sync()?
+        assert report.conflicts.len() == 1
+        assert beta.read("Plan.md") == "beta plan\n"
+        assert beta.read(text(report.conflicts[0].copy)) == "alpha plan\n"
+        let _ = alpha.sync()?
+        assert alpha.files()? == beta.files()?
+        assert alpha.files()?.len() == 4
+    }
+}
+
+test "files over the limit stay on the device" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        alpha.write("assets/video.bin", "x".repeat(2000))?
+        let options = alpha.options()
+        options.max_file_bytes = 1000
+        let report = alpha.sync_with(options)?
+        assert report.too_large == [TooLarge { path: std.path.OsPath.from_str("assets/video.bin"), bytes: 2000 }]
+        assert texts(report.sent) == ["Plan.md"]
+        assert git(remote.url, ["ls-tree", "-r", "--name-only", "main"])? == "Plan.md"
+        alpha.write("Plan.md", "changed\n")?
+        let next = alpha.sync_with(options)?
+        assert next.too_large.len() == 1
+        assert texts(next.sent) == ["Plan.md"]
+        assert alpha.read("assets/video.bin").len() == 2000
+    }
+}
+
+test "a receiving device never sends and a sending one stops on news" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        beta.write("Local.md", "local\n")?
+        let receiving = beta.options()
+        receiving.direction = .ReceiveOnly
+        let report = beta.sync_with(receiving)?
+        assert !report.pushed
+        assert beta.read("Plan.md") == NOTE
+        assert git(remote.url, ["ls-tree", "-r", "--name-only", "main"])? == "Plan.md"
+        alpha.write("Plan.md", "changed\n")?
+        let _ = alpha.sync()?
+        let gamma = new_device(dir, "gamma", remote)?
+        let _ = gamma.sync()?
+        alpha.write("Plan.md", "changed again\n")?
+        let _ = alpha.sync()?
+        gamma.write("Gamma.md", "g\n")?
+        let sending = gamma.options()
+        sending.direction = .SendOnly
+        assert (try gamma.sync_with(sending)) is .Err(Error.RemoteAhead)
+    }
+}
+
+test "an unfinished merge, another branch and an outer repository stop the sync" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let head = git(alpha.root, ["rev-parse", "HEAD"])?
+        alpha.write(".git/MERGE_HEAD", "$head\n")?
+        assert (try alpha.sync()) is .Err(Error.Unfinished(.Merge))
+        alpha.write(".git/MERGE_MSG", "Merge main from origin by hand\n")?
+        assert (try alpha.sync()) is .Err(Error.Unfinished(.Merge))
+        alpha.remove(".git/MERGE_HEAD")?
+        alpha.remove(".git/MERGE_MSG")?
+        let _ = git(alpha.root, ["checkout", "-q", "-b", "draft"])?
+        assert (try alpha.sync()) is .Err(Error.OtherBranch { current, wanted }) && current == "draft" && wanted == "main"
+        let _ = git(alpha.root, ["checkout", "-q", "--detach"])?
+        assert (try alpha.sync()) is .Err(Error.Detached)
+        let inner = new_device(alpha.root, "inner", remote)?
+        inner.write("Note.md", "x\n")?
+        assert (try inner.sync()) is .Err(Error.InsideRepository(_))
+    }
+}
+
+test "a missing repository is named" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let alpha = new_device(dir, "alpha", Remote { url: "$dir/nowhere.git", token: .None })?
+        alpha.write("Plan.md", NOTE)?
+        assert (try alpha.sync()) is .Err(Error.NotFound(_))
+    }
+}
+
+test "patterns left out are one block replaced in place" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write(".obsidian/workspace.json", "{}")?
+        alpha.write(".obsidian/app.json", "{}")?
+        alpha.write("Plan.md", NOTE)?
+        let options = alpha.options()
+        options.leave_out = [".obsidian/workspace.json"]
+        let report = alpha.sync_with(options)?
+        assert texts(report.sent) == [".obsidian/app.json", "Plan.md"]
+        alpha.write(".git/info/exclude", "${alpha.read(".git/info/exclude")}mine\n")?
+        options.leave_out = ["*.tmp", "  ", "cache/"]
+        let _ = alpha.sync_with(options)?
+        let exclude = alpha.read(".git/info/exclude")
+        assert exclude.count("# focus sync: begin") == 1
+        assert exclude.contains("*.tmp\ncache/\n")
+        assert !exclude.contains("workspace.json")
+        assert exclude.contains("mine\n")
+        options.leave_out = []
+        let _ = alpha.sync_with(options)?
+        assert !alpha.read(".git/info/exclude").contains("focus sync")
+    }
+}
+
+test "the token is sent as a header for its own server only" {
+    let remote = Remote { url: "https://forge.example.org/me/notes.git", token: .Some(Token { user: "me", secret: std.Redacted.new("s3cret") }) }
+    let settings = settings_of(remote)?
+    assert settings.contains(("http.https://forge.example.org/.extraHeader", "Authorization: Basic bWU6czNjcmV0"))
+    assert settings.contains(("credential.https://forge.example.org/.helper", ""))
+    assert !"$remote".contains("s3cret")
+    let ssh = Remote { url: "git@forge.example.org:me/notes.git", token: remote.token.clone() }
+    for setting in settings_of(ssh)? { assert !setting.1.contains("Basic") }
+    let named = Remote { url: "https://someone@forge.example.org:8443/me/notes.git", token: remote.token.clone() }
+    assert settings_of(named)?.contains(("credential.https://forge.example.org:8443/.helper", ""))
+}
+
+test "what is no token goes to no server" {
+    for secret in ["correct horse battery", "clé", "a\nb", ""] {
+        let remote = Remote { url: "https://forge.example.org/me/notes.git", token: .Some(Token { user: "me", secret: std.Redacted.new(secret.clone()) }) }
+        assert (try settings_of(remote)) == .Err(.NotAToken)
+    }
+}
+
+test "inspection describes the repository of a vault" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        let before = inspect(alpha.root)
+        assert before.git is .Some(version) && version.starts_with("2.")
+        assert before.repository is .None
+        assert pending_changes(alpha.root) is .None
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        alpha.write("New.md", "new\n")?
+        let .Some(found) = inspect(alpha.root).repository else { fail NotFound {} }
+        assert !found.inside
+        assert found.branch == .Some("main")
+        assert found.origin == .Some(remote.url.clone())
+        assert found.changes == 1
+        assert !found.unborn
+        assert found.unfinished is .None
+        std.sys.Fs.make_dir_all("${alpha.root}/folder")?
+        assert inspect("${alpha.root}/folder").repository is .Some(inner) && inner.inside
+    }
+}
+
+test "a probe lists the branches or names the failure" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        assert probe(remote, stop)?.is_empty()
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        assert probe(remote, stop)? == ["main"]
+        assert (try probe(Remote { url: "$dir/nowhere.git", token: .None }, stop)) is .Err(Error.NotFound(_))
+    }
+}
+
+priv fn stop_once_connected(listener: std.os.Fd, stop: std.tasks.CancelSource) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    stop.cancel()
+    connection
+}
+
+test "a stop ends a probe that waits for its server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let remote = Remote { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/notes.git", token: .None }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let began = std.sys.Clock.now()
+        let (ended, connection) = scope {
+            let stopping = fork { stop_once_connected(listener, stop)? }
+            let ended = try probe(remote, stop)
+            (ended, stopping.join())
+        }
+        std.sys.Net.close(move connection?)?
+        assert ended is .Err(Error.Stopped)
+        assert std.sys.Clock.now() - began < 10_000_000_000
+        assert (try probe(remote, stop)) is .Err(Error.Stopped)
+    }
+}
+
+test "a change wins over a deletion whatever side is chosen" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let resolutions: [Resolution; 3] = [.KeepBoth, .KeepLocal, .KeepRemote]
+        for resolution in resolutions {
+            let place = "$dir/$resolution"
+            std.sys.Fs.make_dir_all(place)?
+            let remote = new_server(place)?
+            let alpha = new_device(place, "alpha", remote)?
+            alpha.write("Plan.md", NOTE)?
+            alpha.write("Other.md", "other\n")?
+            let _ = alpha.sync()?
+            let beta = new_device(place, "beta", remote)?
+            let _ = beta.sync()?
+            alpha.remove("Plan.md")?
+            alpha.write("Other.md", "other, changed\n")?
+            beta.write("Plan.md", NOTE.replace("two\n", "two, kept\n"))?
+            beta.remove("Other.md")?
+            let _ = alpha.sync()?
+            let options = beta.options()
+            options.resolution = resolution
+            let _ = beta.sync_with(options)?
+            assert beta.read("Plan.md").contains("two, kept")
+            assert beta.read("Other.md") == "other, changed\n"
+        }
+    }
+}
+
+test "local versions that the sync replaces are reported with their content" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        alpha.write("Old.md", "old\n")?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        alpha.write("Plan.md", NOTE.replace("ten\n", "ten, by alpha\n"))?
+        alpha.remove("Old.md")?
+        alpha.write("New.md", "new\n")?
+        let _ = alpha.sync()?
+        let report = beta.sync()?
+        assert report.replaced.len() == 2
+        let contents: Vec<(str, str)> = []
+        for replaced in report.replaced { contents.push((replaced.path.to_str()?, blob(beta.root, replaced.blob)?.to_str()?)) }
+        assert contents == [("Old.md", "old\n"), ("Plan.md", NOTE)]
+        beta.write("Plan.md", NOTE.replace("one\n", "one, by beta\n"))?
+        alpha.write("Plan.md", NOTE.replace("one\n", "one, by alpha\n"))?
+        let _ = alpha.sync()?
+        let options = beta.options()
+        options.resolution = .KeepLocal
+        let next = beta.sync_with(options)?
+        let dropped = [r.blob.clone() for r in next.replaced if r.path.to_str_lossy() == "Plan.md"]
+        let found = false
+        for id in dropped { found = found || blob(beta.root, id)?.to_str()?.contains("one, by alpha") }
+        assert found
+    }
+}
+
+test "a merge of Focus left unfinished is finished without loss" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        alpha.write("Plan.md", NOTE.replace("five\n", "five by alpha\n"))?
+        let _ = alpha.sync()?
+        beta.write("Plan.md", NOTE.replace("five\n", "five by beta\n"))?
+        let _ = git(beta.root, ["add", "-A"])?
+        let _ = git(beta.root, ["commit", "-q", "-m", "local"])?
+        let _ = git(beta.root, ["fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"])?
+        let merged: Option<str> = try git(beta.root, ["merge", "-q", "--no-ff", "-m", "Merge main from origin on beta", "origin/main"])
+        assert merged is .None
+        let marked = beta.read("Plan.md")
+        assert marked.contains("<<<<<<<")
+        beta.write("Plan.md", "${marked}typed after the crash\n")?
+        let report = beta.sync()?
+        assert report.recovered
+        let note = beta.read("Plan.md")
+        assert note.contains("five by beta")
+        assert !note.contains("<<<<<<<")
+        let copies = [beta.read(name) for name in beta.files()? if name.contains(COPY_MARK)]
+        assert copies.len() == 2
+        assert copies.any { copy => copy.contains("five by alpha") && !copy.contains("<<<<<<<") }
+        assert copies.any { copy => copy.contains("typed after the crash") }
+        assert !std.sys.Fs.exists("${beta.root}/.git/MERGE_HEAD")?
+    }
+}
+
+test "an old index lock is cleared and a fresh one waits" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        let lock = "${alpha.root}/.git/index.lock"
+        alpha.write(".git/index.lock", "")?
+        assert (try alpha.sync()) is .Err(Error.Busy)
+        let old: std.sys.FileTime = .At(std.time.Timestamp { ns: std.time.wall_ns() - 3600 * 1_000_000_000 })
+        std.sys.Fs.set_times(lock, old, old)?
+        alpha.write("Plan.md", NOTE.replace("one\n", "one, after the lock\n"))?
+        let _ = alpha.sync()?
+        assert !std.sys.Fs.exists(lock)?
+    }
+}
+
+test "a stop never cuts a local step and leaves no lock" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("focus-sync")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let remote = new_server(dir)?
+        let alpha = new_device(dir, "alpha", remote)?
+        alpha.write("Plan.md", NOTE)?
+        let _ = alpha.sync()?
+        alpha.write("Plan.md", NOTE.replace("one\n", "one, before the stop\n"))?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        assert (try sync(alpha.root, alpha.remote, alpha.options(), stop)) is .Err(Failure { cause: Error.Stopped, .. })
+        assert !std.sys.Fs.exists("${alpha.root}/.git/index.lock")?
+        assert pending_changes(alpha.root) == .Some(0)
+        let _ = alpha.sync()?
+        let beta = new_device(dir, "beta", remote)?
+        let _ = beta.sync()?
+        assert beta.read("Plan.md").contains("one, before the stop")
+    }
+}
