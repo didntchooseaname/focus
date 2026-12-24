@@ -1,0 +1,117 @@
+namespace focus.dbus
+
+priv const SOON: std.time.Duration = std.time.seconds(5)
+
+priv fn of_bus(member: str, body: Vec<Value>) -> Call {
+    Call { to: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: member.clone(), body: body.clone() }
+}
+
+test "the bus gives a name, answers, and says what it does not know" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let bus = Bus.open(socket)?
+            defer Bus.close(move bus)
+            let names = bus.ask(of_bus("ListNames", []), SOON)?
+            let own = bus.name() ?? fail NotFound {}
+            assert own.starts_with(":1.")
+            assert names[0].as_strs().contains(own)
+            assert names[0].as_strs().contains(BUS)
+            let absent = Call { to: "org.focus.Nobody", path: "/", interface: "org.x", member: "M" }
+            assert (try bus.ask(absent, SOON)) is .Err(why) && why.is_absent()
+            assert (try bus.ask(of_bus("RequestName", [.Text("no dot"), .U32(0)]), SOON)) is .Err(why) && !why.is_absent() && !why.message().is_empty()
+        }?
+    }
+}
+
+test "two programs call each other through the bus, and hear the signals they ask for" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let server = Bus.open(socket)?
+            defer Bus.close(move server)
+            assert server.ask(of_bus("RequestName", [.Text("org.focus.Echo"), .U32(4)]), SOON)? == [Value.U32(1)]
+            let client = Bus.open(socket)?
+            defer Bus.close(move client)
+            let _ = client.listen("type='signal',interface='org.focus.Echo'")?
+            let said: Vec<Value> = [Value.options([("é", .Bytes([1, 2])), ("n", .I64(-7))]), Value.Text("x".repeat(100_000))]
+            let serial = client.call(Call { to: "org.focus.Echo", path: "/e", interface: "org.focus.Echo", member: "Say", body: said.clone() })?
+            let asked = server.await(SOON) { m => m.purpose is .Call { .. } }?
+            assert asked.purpose is .Call { member, path, .. } && member == "Say" && path == "/e"
+            assert asked.body == said
+            let _ = server.send(.Signal { path: "/e", interface: "org.focus.Echo", member: "Heard" }, .None, [.U32(1)])?
+            server.reply(asked, asked.body)?
+            let signal = client.await(SOON) { m => m.purpose is .Signal { member, .. } && member == "Heard" }?
+            assert signal.body == [Value.U32(1)]
+            assert signal.sender == server.name()
+            let answer = client.await(SOON) { m => m.answers(serial) }?
+            assert answer.body == said
+            assert asked.sender == client.name()
+        }?
+    }
+}
+
+test "an answer that does not come is late" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            let bus = Bus.open(socket)?
+            defer Bus.close(move bus)
+            let _ = bus.ask(of_bus("GetId", []), SOON)?
+            let silent = Call { to: bus.name() ?? "", path: "/", interface: "org.x", member: "M" }
+            assert (try bus.ask(silent, std.time.millis(50))) is .Err(.Late)
+        }?
+    }
+}
+
+test "a bus that ends is lost once all it said was taken" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (here, there) = Bus.pair()?
+        defer Bus.close(move here)
+        let sent = try there.send(.Signal { path: "/", interface: "org.x", member: "Last" }, .None, [])
+        Bus.close(move there)
+        assert sent is .Ok(_)
+        assert here.receive()?.len() == 1
+        assert (try here.receive()) is .Err(.Lost)
+        assert (try here.ask(of_bus("Ping", []), SOON)) is .Err(.Lost)
+    }
+}
+
+test "a bus that reads nothing is lost, and gets no part of a later message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (here, there) = Bus.pair()?
+        defer Bus.close(move here)
+        defer Bus.close(move there)
+        let long = of_bus("Ping", [.Text("x".repeat(MAX_MESSAGE / 2))])
+        assert (try here.call(long)) is .Err(.Lost)
+        assert (try here.call(of_bus("Ping", []))) is .Err(.Lost)
+        assert (try there.receive()) is .Err(_)
+    }
+}
+
+test "without a bus there is none, and nothing waits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let place = std.r#test.TempDir.with_prefix("focus-dbus")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let missing = try Bus.open(std.path.join(place.path(), "bus"))
+        match move missing {
+            .Ok(bus) => {
+                Bus.close(move bus)
+                fail NotFound {}
+            }
+            .Err(why) => assert why == .NoBus
+        }
+    }
+}
+
+test "two ends joined without a bus talk as through one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (here, there) = Bus.pair()?
+        defer Bus.close(move here)
+        defer Bus.close(move there)
+        assert here.receive()?.is_empty()
+        let serial = here.call(of_bus("Ping", [.Bool(true)]))?
+        let asked = there.receive()?
+        assert asked.len() == 1
+        assert asked[0].body == [Value.Bool(true)]
+        there.reply(asked[0], [])?
+        assert here.receive()?[0].answers(serial)
+    }
+}

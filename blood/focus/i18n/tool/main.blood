@@ -1,0 +1,184 @@
+namespace focus.i18n.tool
+
+@derive(cli.Command)
+@cli.Command(name: "i18n")
+pub enum Command {
+    @cli.Command(help: "Write the files of LOCALES as Blood sources in OUT")
+    Embed {
+        @cli.Command(positional: true, help: "The folder of the languages")
+        locales: str
+        @cli.Command(positional: true, help: "The folder of the sources")
+        out: str
+    }
+    @cli.Command(help: "Write the names of the messages as Blood enums in OUT, once the texts are embedded")
+    Name {
+        @cli.Command(positional: true, help: "The folder of the sources")
+        out: str
+    }
+    @cli.Command(help: "Say what each language lacks, against English")
+    Check
+    @cli.Command(help: "List the texts of buttons and settings much longer than in English")
+    Lengths
+    @cli.Command(help: "List the keys that no source of the folders cites")
+    Unused {
+        @cli.Command(positional: true, help: "Where to look for sources")
+        folders: Vec<str>
+    }
+    @cli.Command(help: "Write every text in every language")
+    Dump {
+        @cli.Command(positional: true, help: "The language folder of the user")
+        folder: str
+        @cli.Command(positional: true, help: "A file of lines: a key, then its variables")
+        keys: str
+    }
+    @cli.Command(help: "Time the reading of the texts, and the asking for one")
+    Bench
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try {
+        match cli.parse<Command>(std.os.args())? {
+            .Embed { locales, out } => embed(locales, out)?
+            .Name(out) => return name(out)?
+            .Check => return check()?
+            .Lengths => lengths()?
+            .Unused(folders) => unused(folders)?
+            .Dump { folder, keys } => dump(folder, std.sys.Fs.read_text(keys)?)?
+            .Bench => bench()?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => refuse("$path: $kind")
+        std.Malformed { .. } => refuse("a file is not UTF-8 text")
+        focus.i18n.UnknownLanguage { code } => refuse("no language $code")
+        usage => cli.report(usage)
+    }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn embed(locales: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        let folder = std.path.join(locales, code)
+        let name = code.replace("-", "_").lower()
+        let source = "namespace focus.i18n\n\npriv fn ${name}_texts() -> Embedded {\n    Embedded {\n        code: \"$code\"\n        files: [\n"
+        push_files(mut source, folder, "", ".ftl")?
+        source.push("        ]\n        templates: [\n")
+        push_files(mut source, std.path.join(folder, "templates"), "", ".md")?
+        source.push("        ]\n    }\n}\n")
+        std.sys.write_text(std.path.join(out, "$name.blood"), source)?
+    }
+}
+
+priv fn push_files(mut source: str, folder: str, prefix: str, extension: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = std.sys.Fs.list(folder)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind is .Dir {
+            if extension == ".md" { push_files(mut source, path, "$prefix${entry.name}/", extension)? }
+        } else if entry.name.ends_with(extension) {
+            let text = std.sys.Fs.read_text(path)?
+            let marks = "#".repeat(marks_for(text))
+            source.push("            (\"$prefix${entry.name[..entry.name.len() - extension.len()]}\", r$marks\"$text\"$marks),\n")
+        }
+    }
+}
+
+priv fn marks_for(text: str) -> u64 {
+    let longest: u64 = 0
+    let run: Option<u64> = .None
+    for c in text.chars() {
+        run = if c == '"' { .Some(0) } else if c == '#' && run is .Some(n) { .Some(n + 1) } else { .None }
+        longest = std.num.max(longest, (run ?? 0) + 1)
+    }
+    std.num.max(longest, 1)
+}
+
+priv fn catalogs() -> Vec<(str, focus.i18n.Catalog)> {
+    [(texts.code.clone(), focus.i18n.Catalog.read(texts)) for texts in focus.i18n.embedded()]
+}
+
+priv fn check() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = catalogs()
+    let found: u64 = 0
+    for (code, catalog) in all {
+        for problem in catalog.problems { say(problem)? }
+        let departures = catalog.departures(all[0].1)
+        for departure in departures { say("$code: $departure")? }
+        say("$code: ${catalog.messages.len()} keys, ${departures.len()} departures, ${catalog.problems.len()} problems")?
+        found += departures.len() + catalog.problems.len()
+    }
+    if found == 0 { 0 } else { 1 }
+}
+
+priv fn lengths() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = catalogs()
+    let english = all[0].1
+    for (code, catalog) in all[1..3] {
+        let longer: u64 = 0
+        for key in english.messages.keys_view() {
+            let .Some(en) = english.messages.get_view(key) else { continue }
+            let .Some(other) = catalog.messages.get_view(key) else { continue }
+            if !(en.domain == "ui" || en.domain == "settings") || key.ends_with("-keywords") { continue }
+            let (en_len, len) = (en.text.char_count(), other.text.char_count())
+            if en_len >= 6 && len * 2 > en_len * 3 {
+                say("$code $key: $len characters against $en_len in en")?
+                longer += 1
+            }
+        }
+        say("$code: $longer keys longer than 1.5 times en")?
+    }
+}
+
+priv fn unused(folders: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let sources = ""
+    for folder in folders { collect(folder, mut sources)? }
+    let catalog = focus.i18n.Catalog.read(focus.i18n.embedded()[0])
+    let count: u64 = 0
+    for key in catalog.messages.keys_view() {
+        if key.starts_with("-") || sources.contains(".${variant_name(key)}") || sources.contains("\"$key\"") { continue }
+        say(key)?
+        count += 1
+    }
+    say("$count of ${catalog.messages.len()} keys are not cited")?
+}
+
+priv fn collect(folder: str, mut sources: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(folder)? {
+        let path = std.path.join(folder, entry.name)
+        let is_text_of_focus = path.ends_with("i18n/embedded")
+        if entry.kind is .Dir {
+            if !entry.name.starts_with(".") && entry.name != "target" && !is_text_of_focus { collect(path, mut sources)? }
+        } else if entry.name.ends_with(".blood") {
+            sources.push(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+            sources.push("\n")
+        }
+    }
+}
+
+priv const ROUNDS: u64 = 2_000_000
+
+priv fn bench() needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, focus.i18n.UnknownLanguage } {
+    let start = std.sys.Clock.now()
+    let loaded = focus.i18n.Messages.load(.None)?
+    say("load: ${(std.sys.Clock.now() - start) / 1000} us")?
+    let m = move loaded.messages
+    for code in ["en", "fr", "ar", "zh-CN"] {
+        m.set_language(code)?
+        let begin = std.sys.Clock.now()
+        let bytes: u64 = 0
+        for i in 0..ROUNDS { bytes += m.text(if i % 2 == 0 { .UiCmdOpenNote } else { .SettingsTitle }).len() }
+        let middle = std.sys.Clock.now()
+        for i in 0..ROUNDS {
+            bytes += m.format(.UiStatusWords { count: (i % 50).to_i64(), shown: "42" }).len()
+        }
+        let end = std.sys.Clock.now()
+        say("$code: text ${(middle - begin) / (ROUNDS / 100)} hundredths of ns, format with plural ${(end - middle) / ROUNDS} ns, $bytes bytes")?
+    }
+}

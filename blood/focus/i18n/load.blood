@@ -1,0 +1,120 @@
+namespace focus.i18n
+
+priv fn read_locales(user_folder: Option<view str>, mut issues: Vec<Issue>) -> Vec<Locale> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let locales: Vec<Locale> = []
+    for texts in move embedded() { locales.push(embedded_locale(move texts, mut issues)?) }
+    if user_folder is .Some(given) && is_folder(given) {
+        let folder = given.to_owned()
+        for code in user_languages(folder) {
+            let index = position(locales, code) ?? locales.len()
+            if index == locales.len() { locales.push(new_locale(code)?) }
+            read_user_language(std.path.join(folder, code), mut locales[index], mut issues)
+        }
+    }
+    for locale in mut locales {
+        locale.bundle.settle()
+        let name = locale.bundle.text("meta-native-name") ?? ""
+        if !name.is_empty() { locale.info.native_name = name.to_owned() }
+        if locale.bundle.text("meta-direction") is .Some(direction) && direction == "rtl" { locale.info.direction = .Rtl }
+    }
+    move locales
+}
+
+priv fn new_locale(code: str) -> Locale needs { std.sys.Random } fails { std.sys.IoError } {
+    Locale {
+        info: LanguageInfo { code: code.clone(), native_name: code.clone(), direction: .Ltr }
+        bundle: Bundle.new(code)?
+        templates: std.SecureMap.new()?
+    }
+}
+
+priv fn embedded_locale(move texts: Embedded, mut issues: Vec<Issue>) -> Locale needs { std.sys.Random } fails { std.sys.IoError } {
+    let locale = new_locale(texts.code)?
+    for file in texts.files {
+        let label = "locales/${texts.code}/${file.0}.ftl"
+        if read_entries(label, file.1, mut issues) is .Some(entries) {
+            for taken in locale.bundle.add(entries.into_entries(), .First) {
+                let kind = if taken.kind is .Message { "message" } else { "term" }
+                issues.push(Issue { file: label.clone(), message: "Attempt to override an existing $kind: \"${taken.id}\"." })
+            }
+        }
+    }
+    for template in move texts.templates {
+        let (name, text) = move template
+        locale.templates.insert(move name, move text)
+    }
+    move locale
+}
+
+priv fn read_entries(label: str, text: str, mut issues: Vec<Issue>) -> Option<Resource> {
+    let resource = Resource.parse(text, .Lenient)
+    if resource.errors.is_empty() { return .Some(move resource) }
+    let details = std.text.join([error.problem.message() for error in resource.errors], "; ")
+    issues.push(Issue { file: label.clone(), message: "invalid Fluent syntax, file ignored: $details" })
+    .None
+}
+
+priv fn Resource.into_entries(move r: Resource) -> Vec<Entry> {
+    let Resource { entries, .. } = move r
+    move entries
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some(stat.kind)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+priv fn sorted_names(folder: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? return .None
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    .Some(move names)
+}
+
+priv fn user_languages(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = sorted_names(folder) ?? []
+    names.retain { name => is_folder(std.path.join(folder, name)) }
+    move names
+}
+
+priv fn has_extension(name: str, extension: str) -> bool { name.len() > extension.len() && name.ends_with(extension) }
+
+priv fn read_user_language(folder: str, mut locale: Locale, mut issues: Vec<Issue>) needs { std.sys.Fs } {
+    let .Some(names) = sorted_names(folder) else {
+        issues.push(Issue { file: folder.clone(), message: "cannot read directory" })
+        return
+    }
+    for name in names {
+        let path = std.path.join(folder, name)
+        if !has_extension(name, ".ftl") || !(kind_of(path) is .Some(.File)) { continue }
+        if read_user_file(path, mut issues) is .Some(text) && read_entries(path, text, mut issues) is .Some(resource) {
+            let _ = locale.bundle.add(resource.into_entries(), .Last)
+        }
+    }
+    read_templates(std.path.join(folder, "templates"), "", 0, mut locale.templates, mut issues)
+}
+
+priv fn read_user_file(path: str, mut issues: Vec<Issue>) -> Option<str> needs { std.sys.Fs } {
+    let why = try { return .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => std.text.show(kind)
+        std.Malformed { .. } => "not UTF-8 text"
+    }
+    issues.push(Issue { file: path.clone(), message: "cannot read file: $why" })
+    .None
+}
+
+priv const MAX_TEMPLATE_DEPTH: u64 = 8
+
+priv fn read_templates(folder: str, prefix: str, depth: u64, mut templates: std.SecureMap<str, str>, mut issues: Vec<Issue>) needs { std.sys.Fs } {
+    if depth > MAX_TEMPLATE_DEPTH { return }
+    for name in sorted_names(folder) ?? [] {
+        let path = std.path.join(folder, name)
+        if is_folder(path) {
+            read_templates(path, "$prefix$name/", depth + 1, mut templates, mut issues)
+        } else if has_extension(name, ".md") && read_user_file(path, mut issues) is .Some(text) {
+            templates.insert("$prefix${name[..name.len() - 3]}", move text)
+        }
+    }
+}

@@ -1,0 +1,147 @@
+namespace focus.desktop_keyring
+
+@derive(Copy, Eq)
+priv enum Reader { Agrees, Declines }
+
+priv struct FakeItem {
+    priv path: str
+    priv attributes: Vec<(str, str)>
+    priv secret: focus.dbus.Value
+    priv locked: bool
+}
+
+priv struct Fake {
+    priv items: Vec<FakeItem> = []
+    priv has_default: bool = true
+    priv asks: bool = false
+    priv reader: Reader = .Agrees
+    priv made: u64 = 0
+    priv heard: Vec<str> = []
+}
+
+priv fn item(name: str, attributes: Vec<(str, str)>, secret: str, locked: bool) -> FakeItem {
+    FakeItem { path: "/item/$name", attributes: attributes.clone(), secret: .Bytes(std.bytes.of_str(secret)), locked }
+}
+
+priv const FOREVER: std.time.Duration = std.time.seconds(60)
+priv const DEFAULT: str = "/collection/login"
+
+priv fn serve(kept: Mutex<Fake>, socket: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let bus = focus.dbus.Bus.open(socket)?
+    defer focus.dbus.Bus.close(move bus)
+    let _ = bus.ask(focus.dbus.Call {
+        to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "RequestName", body: [.Text(SECRETS.clone()), .U32(4)]
+    }, FOREVER)?
+    loop {
+        let m = bus.await(FOREVER) { m => m.purpose is .Call { .. } }?
+        let .Call { path, member, .. } = m.purpose else { continue }
+        if member == "Stop" {
+            bus.reply(m, [])?
+            return
+        }
+        let answer = kept.with { mut f => f.answer(path, member, m.body) }
+        if answer is .Some(answer) { bus.reply(m, answer)? } else {
+            let _ = bus.send(.Refusal { to: m.serial, name: "org.freedesktop.Secret.Error.IsLocked" }, m.sender.clone(), [])?
+        }
+        if member == "Prompt" {
+            let ending = kept.with { mut f => f.end_of(path) }
+            let _ = bus.send(.Signal { path: path.clone(), interface: "org.freedesktop.Secret.Prompt", member: "Completed" }, .None, ending)?
+        }
+    }
+}
+
+priv fn Fake.end_of(f: Fake, prompt: str) -> Vec<focus.dbus.Value> {
+    let result: focus.dbus.Value = match prompt {
+        "/prompt/made" => .Path("/item/new${f.made}")
+        "/prompt/default" => .Path(DEFAULT.clone())
+        _ => .Text("")
+    }
+    [.Bool(f.reader is .Declines), .Variant(result)]
+}
+
+priv fn Fake.answer(mut f: Fake, path: str, member: str, body: Vec<focus.dbus.Value>) -> Option<Vec<focus.dbus.Value>> {
+    f.heard.push(member.clone())
+    match member {
+        "SearchItems" => {
+            let wanted = pairs_in(body[0])
+            let found = [i.clone() for i in f.items if wanted.all { pair => i.attributes.contains(pair) }]
+            .Some([paths([i.path.clone() for i in found if !i.locked]), paths([i.path.clone() for i in found if i.locked])])
+        }
+        "Unlock" => {
+            let locked = f.items.any { i => i.locked && body[0].as_strs().contains(i.path) }
+            if f.reader is .Agrees { for i in mut f.items { if body[0].as_strs().contains(i.path) { i.locked = false } } }
+            .Some([paths([]), .Path(if locked { "/prompt/unlock" } else { NOTHING }.clone())])
+        }
+        "OpenSession" => .Some([.Variant(.Text("")), .Path("/session/1")])
+        "GetSecret" => {
+            let at = f.items.find_index { i => i.path == path }?
+            if f.items[at].locked { return .None }
+            .Some([.Struct([body[0].clone(), .Bytes([]), f.items[at].secret.clone(), .Text("text/plain")])])
+        }
+        "ReadAlias" => .Some([.Path(if f.has_default { DEFAULT } else { NOTHING }.clone())])
+        "CreateCollection" => {
+            f.has_default = true
+            .Some([.Path(if f.asks { NOTHING } else { DEFAULT }.clone()), .Path(if f.asks { "/prompt/default" } else { NOTHING }.clone())])
+        }
+        "CreateItem" => {
+            let attributes = pairs_in(body[0].option("org.freedesktop.Secret.Item.Attributes")?)
+            let .Struct(parts) = body[1] else { return .None }
+            let same = f.items.find_index { i => i.attributes == attributes }
+            if same is .Some(at) {
+                f.items[at].secret = parts[2].clone()
+                return .Some([.Path(f.items[at].path.clone()), .Path(NOTHING)])
+            }
+            f.made += 1
+            let made = "/item/new${f.made}"
+            f.items.push(FakeItem { path: made.clone(), attributes, secret: parts[2].clone(), locked: false })
+            .Some([.Path(if f.asks { NOTHING.clone() } else { made }), .Path(if f.asks { "/prompt/made" } else { NOTHING }.clone())])
+        }
+        "Delete" => {
+            f.items.retain { i => i.path != path }
+            .Some([.Path(if f.asks { "/prompt/deleted" } else { NOTHING }.clone())])
+        }
+        "Prompt" => .Some([])
+        _ => .None
+    }
+}
+
+priv fn paths(names: Vec<str>) -> focus.dbus.Value { .List { of: "o", items: [focus.dbus.Value.Path(name.clone()) for name in names] } }
+
+priv fn pairs_in(v: focus.dbus.Value) -> Vec<(str, str)> {
+    let .Map { entries, .. } = v else { return [] }
+    [((entry.0.as_str() ?? "").to_owned(), (entry.1.as_str() ?? "").to_owned()) for entry in entries]
+}
+
+priv fn with_keyring<T>(move fake: Fake, work: str -> T) -> (T, Fake)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, focus.dbus.Error }
+{
+    let kept = Mutex.new(move fake)
+    defer { let _ = Mutex.into_inner(move kept) }
+    focus.private_bus.with_bus() { socket =>
+        scope {
+            let serving = fork { serve(kept, socket)? }
+            wait_for_service(socket)
+            let result = work(socket)
+            let stopped = try stop_service(socket)
+            serving.join()?
+            stopped?
+            (move result, kept.with { mut f => f.clone() })
+        }
+    }?
+}
+
+priv fn wait_for_service(socket: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    for _ in 0..500 {
+        if (try reach(.Some(socket.clone()))) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn stop_service(socket: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let bus = focus.dbus.Bus.open(socket)?
+    defer focus.dbus.Bus.close(move bus)
+    let _ = bus.ask(focus.dbus.Call { to: SECRETS, path: "/", interface: "org.x", member: "Stop" }, ANSWER_WITHIN)?
+}

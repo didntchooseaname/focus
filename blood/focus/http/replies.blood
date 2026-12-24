@@ -1,0 +1,50 @@
+namespace focus.http
+
+pub struct Reply {
+    pub status: u16 = 200
+    pub fields: Vec<(str, str)> = []
+    pub pieces: Vec<str> = []
+    pub cut: Option<Failure> = .None
+}
+
+priv enum WrittenPiece { Came(str), Cut(Failure) }
+
+pub shareable service Log {
+    fn sent() -> Vec<Request>
+}
+
+pub layer Http.Written(replies: Vec<Reply>): Http, Log needs { std.sys.Process } {
+    let asked: Shared<Mutex<Vec<Request>>> = Shared.new_mutex<Vec<Request>>([])
+
+    fn open(request: Request, stop: std.tasks.CancelSource) -> Answer fails { Failure } {
+        let _ = stop
+        let turn = Shared.with_mutex(asked) { mut all =>
+            all.push(request.clone())
+            all.len() - 1
+        }
+        if turn >= replies.len() { fail Failure.NoCurl }
+        answer_of(replies[turn], request)
+    }
+    fn receive(mut answer: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> fails { Failure } {
+        let _ = stop
+        answer.take_written()?
+    }
+    fn close(move answer: Answer) { end_program(move answer) }
+    fn sent() -> Vec<Request> { Shared.with_mutex(asked) { mut all => all.clone() } }
+}
+
+priv fn answer_of(reply: Reply, r: Request) -> Answer {
+    let written: Vec<WrittenPiece> = [.Came(piece.clone()) for piece in reply.pieces]
+    if reply.cut is .Some(failure) { written.push(.Cut(failure.clone())) }
+    written.reverse()
+    let head = std.text.join(["${field.0}: ${field.1}" for field in reply.fields], "\r\n")
+    Answer { status: reply.status, silence: r.silence, head, limit: r.limit, program: Vec.new_linear<std.sys.IoChild>(), written: move written }
+}
+
+priv fn Answer.take_written(mut a: Answer) -> Option<std.bytes.Bytes> fails { Failure } {
+    let .Ok(piece) = try a.written.pop() else { return .None }
+    match move piece {
+        .Came(text) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+        .Cut(failure) => fail failure
+    }
+}

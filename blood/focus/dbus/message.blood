@@ -1,0 +1,172 @@
+namespace focus.dbus
+
+priv const MAX_MESSAGE: u64 = 4 << 20
+priv const FIXED: u64 = 16
+priv const VERSION: u8 = 1
+priv const NO_FLAGS: u8 = 0
+priv const NO_START: u8 = 2
+
+pub type Serial = u32 where self > 0
+
+priv fn after(serial: Serial) -> Serial {
+    let number: u32 = serial
+    Serial.check(number.wrapping_add(1)) ?? Serial(1)
+}
+
+pub struct Call {
+    pub to: str
+    pub path: str
+    pub interface: str
+    pub member: str
+    pub body: Vec<Value> = []
+    pub wakes: Wakes = .Service
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wakes { Service, Nobody }
+
+@derive(Eq)
+pub enum Purpose {
+    Call { path: str, interface: Option<str>, member: str }
+    Reply { to: Serial }
+    Refusal { to: Serial, name: str }
+    Signal { path: str, interface: str, member: str }
+}
+
+pub struct Message {
+    pub purpose: Purpose
+    pub serial: Serial
+    pub sender: Option<str> = .None
+    pub destination: Option<str> = .None
+    pub body: Vec<Value> = []
+    pub wakes: Wakes = .Service
+}
+
+priv const PATH: u8 = 1
+priv const INTERFACE: u8 = 2
+priv const MEMBER: u8 = 3
+priv const ERROR_NAME: u8 = 4
+priv const REPLY_SERIAL: u8 = 5
+priv const DESTINATION: u8 = 6
+priv const SENDER: u8 = 7
+priv const SIGNATURE: u8 = 8
+
+pub fn Message.encode(m: Message) -> std.bytes.Writer fails { Error } {
+    let body = std.bytes.Writer.new()
+    for value in m.body { push_value(mut body, value, 0)? }
+    let types = std.text.join([value.signature() for value in m.body], "")
+    let fields: Vec<Value> = []
+    let kind = push_purpose(m.purpose, mut fields)
+    if m.destination is .Some(name) { fields.push(field(DESTINATION, .Text(name.clone()))) }
+    if !types.is_empty() { fields.push(field(SIGNATURE, .Signature(move types))) }
+    let w = std.bytes.Writer.with_capacity(256 + body.len())
+    w.push_u8('l')
+    w.push_u8(kind)
+    w.push_u8(if m.wakes == .Service { NO_FLAGS } else { NO_START })
+    w.push_u8(VERSION)
+    w.push_u32_le(body.len().to_u32())
+    w.push_u32_le(m.serial)
+    push_value(mut w, .List { of: "(yv)", items: move fields }, 0)?
+    align_out(mut w, WORD)
+    w.push_bytes(body.view_of())
+    if w.len() > MAX_MESSAGE { fail .Unwritable }
+    w
+}
+
+priv fn field(number: u8, move value: Value) -> Value { .Struct([.Byte(number), .Variant(move value)]) }
+
+priv fn push_purpose(purpose: Purpose, mut fields: Vec<Value>) -> u8 {
+    match purpose {
+        .Call { path, interface, member } => {
+            fields.push(field(PATH, .Path(path.clone())))
+            if interface is .Some(name) { fields.push(field(INTERFACE, .Text(name.clone()))) }
+            fields.push(field(MEMBER, .Text(member.clone())))
+            1
+        }
+        .Reply(to) => {
+            fields.push(field(REPLY_SERIAL, .U32(to)))
+            2
+        }
+        .Refusal { to, name } => {
+            fields.push(field(ERROR_NAME, .Text(name.clone())))
+            fields.push(field(REPLY_SERIAL, .U32(to)))
+            3
+        }
+        .Signal { path, interface, member } => {
+            fields.push(field(PATH, .Path(path.clone())))
+            fields.push(field(INTERFACE, .Text(interface.clone())))
+            fields.push(field(MEMBER, .Text(member.clone())))
+            4
+        }
+    }
+}
+
+priv fn length_of(bytes: [u8]) -> Option<u64> fails { Error } {
+    if bytes.len() < FIXED { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let order = order_of(bytes[0]) ?? fail Error.Malformed
+    let lengths = (r.skip(4), read_u32(mut r, order), r.skip(4), read_u32(mut r, order))
+    let (_, .Some(body), _, .Some(fields)) = lengths else { fail Error.Malformed }
+    let whole = round_up(FIXED + fields.to_u64()) + body.to_u64()
+    if whole > MAX_MESSAGE { fail Error.Malformed }
+    .Some(whole)
+}
+
+priv fn order_of(first: u8) -> Option<ByteOrder> {
+    match first {
+        'l' => .Some(.Little)
+        'B' => .Some(.Big)
+        _ => .None
+    }
+}
+
+priv fn round_up(length: u64) -> u64 { (length + WORD - 1) / WORD * WORD }
+
+pub fn Message.decode(bytes: [u8]) -> Option<Message> fails { Error } {
+    let read = read_message(bytes) ?? fail Error.Malformed
+    read.known
+}
+
+priv struct ReadMessage { priv known: Option<Message> }
+
+priv fn read_message(bytes: [u8]) -> Option<ReadMessage> {
+    let r = std.bytes.Reader.new(bytes)
+    let order = order_of(r.u8()?)?
+    let kind = r.u8()?
+    r.skip(1)?
+    if r.u8()? != VERSION { return .None }
+    let body_length = read_u32(mut r, order)?.to_u64()
+    let serial = Serial.check(read_u32(mut r, order)?)?
+    let .Some(.List { items: fields, .. }) = read_value(mut r, order, "a(yv)", 0, 0) else { return .None }
+    align_in(mut r, WORD)?
+    if r.remaining() != body_length { return .None }
+    let types = text_field(fields, SIGNATURE) ?? ""
+    let body = read_values(mut r, order, types, 0, 0)?
+    if !r.is_empty() { return .None }
+    let purpose: Purpose = match kind {
+        0 => return .None
+        1 => .Call { path: text_field(fields, PATH)?, interface: text_field(fields, INTERFACE), member: text_field(fields, MEMBER)? }
+        2 => .Reply { to: serial_field(fields, REPLY_SERIAL)? }
+        3 => .Refusal { to: serial_field(fields, REPLY_SERIAL)?, name: text_field(fields, ERROR_NAME)? }
+        4 => .Signal { path: text_field(fields, PATH)?, interface: text_field(fields, INTERFACE)?, member: text_field(fields, MEMBER)? }
+        _ => return .Some(ReadMessage { known: .None })
+    }
+    let message = Message { purpose, serial, sender: text_field(fields, SENDER), destination: text_field(fields, DESTINATION), body }
+    .Some(ReadMessage { known: .Some(message) })
+}
+
+priv fn value_of(fields: [Value], number: u8) -> Option<view Value> from { fields } {
+    for i in 0..fields.len() {
+        if fields[i] is .Struct(parts) && parts.len() == 2 && parts[0] is .Byte(found) && found == number { return .Some(parts[1].inside()) }
+    }
+    .None
+}
+
+priv fn text_field(fields: [Value], number: u8) -> Option<str> {
+    match value_of(fields, number)? {
+        .Text(text) | .Path(text) | .Signature(text) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+priv fn serial_field(fields: [Value], number: u8) -> Option<Serial> { Serial.check(value_of(fields, number)?.as_u32()?) }

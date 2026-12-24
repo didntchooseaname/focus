@@ -1,0 +1,207 @@
+namespace focus.dbus
+
+@derive(Copy, Eq)
+priv enum ByteOrder { Little, Big }
+
+priv const MAX_LIST: u64 = 64 << 20
+priv const WORD: u64 = 8
+
+priv fn align_out(mut w: std.bytes.Writer, to: u64) {
+    while w.len() % to != 0 { w.push_u8(0) }
+}
+
+priv fn push_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error } {
+    if depth > 2 * MAX_DEPTH { fail .Unwritable }
+    match v {
+        .Byte(n) => w.push_u8(n)
+        .Bool(b) => push_u32(mut w, if b { 1 } else { 0 })
+        .I16(n) => push_u16(mut w, n.to_u16())
+        .U16(n) => push_u16(mut w, n)
+        .I32(n) => push_u32(mut w, n.to_u32())
+        .U32(n) | .Handle(n) => push_u32(mut w, n)
+        .I64(n) => push_u64(mut w, n.to_u64())
+        .U64(n) => push_u64(mut w, n)
+        .F64(n) => push_u64(mut w, n.to_bits())
+        .Text(text) => push_text(mut w, text)?
+        .Path(path) => if is_path(path) { push_text(mut w, path)? } else { fail .Unwritable }
+        .Signature(types) => push_signature(mut w, types)?
+        .Bytes(bytes) => {
+            let list = begin_list(mut w, 'y')
+            w.push_bytes(bytes)
+            end_list(mut w, list)?
+        }
+        .List { of, items } => {
+            if of == "y" || !is_one_type(of) { fail .Unwritable }
+            let list = begin_list(mut w, of.byte(0))
+            for item in items {
+                if item.signature() != of { fail .Unwritable }
+                push_value(mut w, item, depth + 1)?
+            }
+            end_list(mut w, list)?
+        }
+        .Map { key, value, entries } => {
+            if !is_one_type("a{$key$value}") { fail .Unwritable }
+            let list = begin_list(mut w, '{')
+            for entry in entries {
+                if entry.0.signature() != key || entry.1.signature() != value { fail .Unwritable }
+                align_out(mut w, WORD)
+                push_value(mut w, entry.0, depth + 1)?
+                push_value(mut w, entry.1, depth + 1)?
+            }
+            end_list(mut w, list)?
+        }
+        .Struct(parts) => {
+            if parts.is_empty() { fail .Unwritable }
+            align_out(mut w, WORD)
+            for part in parts { push_value(mut w, part, depth + 1)? }
+        }
+        .Variant(held) => {
+            push_signature(mut w, held.signature())?
+            push_value(mut w, held, depth + 1)?
+        }
+    }
+}
+
+priv fn push_u16(mut w: std.bytes.Writer, n: u16) {
+    align_out(mut w, 2)
+    w.push_u16_le(n)
+}
+
+priv fn push_u32(mut w: std.bytes.Writer, n: u32) {
+    align_out(mut w, 4)
+    w.push_u32_le(n)
+}
+
+priv fn push_u64(mut w: std.bytes.Writer, n: u64) {
+    align_out(mut w, WORD)
+    w.push_u64_le(n)
+}
+
+priv fn has_zero(text: str) -> bool { text.find_byte_from(0, { b => b == 0 }) is .Some(_) }
+
+priv fn push_text(mut w: std.bytes.Writer, text: str) fails { Error } {
+    if text.len() > MAX_LIST || has_zero(text) { fail .Unwritable }
+    push_u32(mut w, text.len().to_u32())
+    w.push_bytes(text)
+    w.push_u8(0)
+}
+
+priv fn push_signature(mut w: std.bytes.Writer, types: str) fails { Error } {
+    if types_of(types) is .None { fail .Unwritable }
+    w.push_u8(types.len().to_u8())
+    w.push_bytes(types)
+    w.push_u8(0)
+}
+
+@derive(Copy)
+priv struct ListStart { priv length: u64, priv items: u64 }
+
+priv fn begin_list(mut w: std.bytes.Writer, first: u8) -> ListStart {
+    align_out(mut w, 4)
+    let length = w.len()
+    w.push_u32_le(0)
+    align_out(mut w, alignment(first))
+    ListStart { length, items: w.len() }
+}
+
+priv fn end_list(mut w: std.bytes.Writer, list: ListStart) fails { Error } {
+    let length = w.len() - list.items
+    if length > MAX_LIST { fail .Unwritable }
+    w.put_u32_le(list.length, length.to_u32())
+}
+
+priv fn read_value(mut r: std.bytes.Reader, order: ByteOrder, types: str, at: u64, depth: u64) -> Option<Value> {
+    if depth > 2 * MAX_DEPTH || at >= types.len() { return .None }
+    align_in(mut r, alignment(types.byte(at)))?
+    .Some(match types.byte(at) {
+        'y' => .Byte(r.u8()?)
+        'b' => match read_u32(mut r, order)? {
+            0 => .Bool(false)
+            1 => .Bool(true)
+            _ => return .None
+        }
+        'n' => .I16(read_u16(mut r, order)?.to_i16())
+        'q' => .U16(read_u16(mut r, order)?)
+        'i' => .I32(read_u32(mut r, order)?.to_i32())
+        'u' => .U32(read_u32(mut r, order)?)
+        'h' => .Handle(read_u32(mut r, order)?)
+        'x' => .I64(read_u64(mut r, order)?.to_i64())
+        't' => .U64(read_u64(mut r, order)?)
+        'd' => .F64(std.f64.from_bits(read_u64(mut r, order)?))
+        's' => .Text(read_text(mut r, read_u32(mut r, order)?.to_u64())?)
+        'o' => {
+            let path = read_text(mut r, read_u32(mut r, order)?.to_u64())?
+            if !is_path(path) { return .None }
+            .Path(path)
+        }
+        'g' => .Signature(read_signature(mut r)?)
+        'v' => {
+            let held = read_signature(mut r)?
+            if !is_one_type(held) { return .None }
+            .Variant(read_value(mut r, order, held, 0, depth + 1)?)
+        }
+        'a' => read_list(mut r, order, types, at + 1, depth + 1)?
+        '(' => .Struct(read_values(mut r, order, types, at + 1, depth + 1)?)
+        _ => return .None
+    })
+}
+
+priv fn read_values(mut r: std.bytes.Reader, order: ByteOrder, types: str, at: u64, depth: u64) -> Option<Vec<Value>> {
+    let values: Vec<Value> = []
+    let next = at
+    while next < types.len() && types.byte(next) != ')' {
+        values.push(read_value(mut r, order, types, next, depth)?)
+        next = end_of_type(types, next, 0)?
+    }
+    .Some(values)
+}
+
+priv fn read_list(mut r: std.bytes.Reader, order: ByteOrder, types: str, at: u64, depth: u64) -> Option<Value> {
+    let length = read_u32(mut r, order)?.to_u64()
+    align_in(mut r, alignment(types.byte(at)))?
+    if length > MAX_LIST || length > r.remaining() { return .None }
+    let end = r.pos() + length
+    match types.byte(at) {
+        'y' => return .Some(.Bytes(r.take(length)?.to_vec()))
+        '{' => {
+            let entries: Vec<(Value, Value)> = []
+            while r.pos() < end {
+                align_in(mut r, WORD)?
+                let key = read_value(mut r, order, types, at + 1, depth)?
+                entries.push((move key, read_value(mut r, order, types, at + 2, depth)?))
+            }
+            if r.pos() != end { return .None }
+            let last = end_of_type(types, at + 2, 0)?
+            .Some(.Map { key: types[at + 1..at + 2].clone(), value: types[at + 2..last].clone(), entries })
+        }
+        _ => {
+            let items: Vec<Value> = []
+            while r.pos() < end { items.push(read_value(mut r, order, types, at, depth)?) }
+            if r.pos() != end { return .None }
+            .Some(.List { of: types[at..end_of_type(types, at, 0)?].clone(), items })
+        }
+    }
+}
+
+priv fn align_in(mut r: std.bytes.Reader, to: u64) -> Option<()> {
+    while r.pos() % to != 0 { if r.u8()? != 0 { return .None } }
+    .Some(())
+}
+
+priv fn read_u16(mut r: std.bytes.Reader, order: ByteOrder) -> Option<u16> { if order == .Big { r.u16_be() } else { r.u16_le() } }
+
+priv fn read_u32(mut r: std.bytes.Reader, order: ByteOrder) -> Option<u32> { if order == .Big { r.u32_be() } else { r.u32_le() } }
+
+priv fn read_u64(mut r: std.bytes.Reader, order: ByteOrder) -> Option<u64> { if order == .Big { r.u64_be() } else { r.u64_le() } }
+
+priv fn read_text(mut r: std.bytes.Reader, length: u64) -> Option<str> {
+    let text = (try std.text.from_utf8_slice(r.take(length)?)).ok()?
+    if r.u8()? != 0 || has_zero(text) { return .None }
+    .Some(text)
+}
+
+priv fn read_signature(mut r: std.bytes.Reader) -> Option<str> {
+    let types = read_text(mut r, r.u8()?.to_u64())?
+    if types_of(types) is .None { return .None }
+    .Some(types)
+}

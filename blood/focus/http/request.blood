@@ -1,0 +1,82 @@
+namespace focus.http
+
+priv const MAX_POSTED: u64 = 10 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum Scheme {
+    Https
+    LocalHttp
+    OpenHttp
+}
+
+@derive(Show)
+pub struct Header {
+    pub name: str
+    priv value: std.Redacted<str>
+}
+
+pub fn Header.new(name: str, value: str) -> Header { Header { name: name.clone(), value: std.Redacted.new(value.clone()) } }
+
+pub fn Header.expose(h: Header) -> view str from { h } { h.value.expose() }
+
+@derive(Show)
+pub enum Redirects {
+    Refused { keys: Vec<Header> }
+    Followed { at_most: u32 }
+}
+
+@derive(Show)
+pub struct Request {
+    pub url: str
+    pub schemes: Vec<Scheme>
+    pub redirects: Redirects
+    pub headers: Vec<Header> = []
+    pub json: Option<str> = .None
+    pub agent: str = "focus"
+    pub silence: std.time.Duration
+    pub whole: Option<std.time.Duration> = .None
+    pub limit: u64
+}
+
+priv fn scheme_of(r: Request) -> str fails { Failure } {
+    let .Ok(parts) = try r.url.split_once("://") else { fail Failure.Address }
+    let scheme = parts.before.ascii_lower_str()
+    let allowed = match scheme {
+        "https" => r.schemes.contains(.Https)
+        "http" => r.schemes.contains(.OpenHttp) || r.schemes.contains(.LocalHttp) && is_loopback(r.url)
+        _ => false
+    }
+    let strange = r.url.find_byte_from(0) { b => b <= ' ' || b == 0x7F }
+    if !allowed || strange is .Some(_) { fail Failure.Address }
+    scheme
+}
+
+priv fn require_sendable(r: Request) fails { Failure } {
+    let _: str = scheme_of(r)?
+    Header.new("User-Agent", r.agent).require_writable()?
+    for header in r.headers { header.require_writable()? }
+    if r.redirects is .Refused(keys) {
+        for key in keys { key.require_writable()? }
+    }
+    if r.json is .Some(text) && text.len() > MAX_POSTED { fail Failure.TooLong }
+}
+
+priv fn Header.require_writable(h: Header) fails { Failure } {
+    let strange = h.expose().find_byte_from(0) { b => b < ' ' && b != '\t' || b >= 0x7F }
+    if strange is .Some(_) { fail Failure.Header(h.name.clone()) }
+}
+
+pub fn is_loopback(url: str) -> bool {
+    let address = url.trim()
+    let .Ok(parts) = try std.url.parse_view(address) else { return false }
+    let web = parts.scheme.eq_ignore_ascii_case("http") || parts.scheme.eq_ignore_ascii_case("https")
+    if !web || !parts.userinfo.is_empty() || parts.port == .Some(0) || address.contains("@") || address.contains("\\") { return false }
+    if parts.host.eq_ignore_ascii_case("localhost") { return true }
+    let bare = if parts.host.starts_with("[") { parts.host[1..parts.host.len() - 1].clone() } else { parts.host.to_owned() }
+    let parsed = try std.sys.IpAddr.parse(bare)
+    match parsed {
+        .Ok(.V4(address)) => address.addr >> 24 == 127
+        .Ok(.V6(address)) => address.hi == 0 && (address.lo == 1 || address.lo >> 24 == 0xFFFF_7F)
+        .Err(_) => false
+    }
+}

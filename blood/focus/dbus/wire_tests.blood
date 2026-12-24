@@ -1,0 +1,101 @@
+namespace focus.dbus
+
+priv fn any_value(mut t: std.Tape, depth: u64) -> Value {
+    match t.pick(if depth == 0 { 14 } else { 18 }) {
+        0 => .Byte(t.pick(256).to_u8())
+        1 => .Bool(t.pick(2) == 1)
+        2 => .I16(t.pick(65_536).to_i16())
+        3 => .U16(t.pick(65_536).to_u16())
+        4 => .I32(t.pick(4_294_967_296).to_i32())
+        5 => .U32(t.pick(4_294_967_296).to_u32())
+        6 => .I64(t.pick(std.i64.MAX.to_u64()).to_i64() - 5)
+        7 => .U64(t.pick(std.i64.MAX.to_u64()))
+        8 => .F64(t.pick(1_000_000).to_f64() / 7.0 - 900.0)
+        9 => .Text(any_text(mut t))
+        10 => .Path(["/", "/a", "/org/x_1/Y"][t.pick(3)].clone())
+        11 => .Signature(["", "s", "a{sv}(ii)", "aas"][t.pick(4)].clone())
+        12 => .Handle(t.pick(9).to_u32())
+        13 => .Bytes(t.vec(9) { mut t => t.pick(256).to_u8() })
+        14 => {
+            let first = any_value(mut t, depth - 1)
+            let of = first.signature()
+            if of == "y" { return .Variant(move first) }
+            .List { of, items: if t.pick(3) == 0 { [] } else { [first.clone(), move first] } }
+        }
+        15 => {
+            let value = any_value(mut t, depth - 1)
+            .Map { key: "s", value: value.signature(), entries: [(Value.Text("$n"), value.clone()) for n in 0..t.pick(3)] }
+        }
+        16 => .Struct([any_value(mut t, depth - 1) for _ in 0..=t.pick(3)])
+        _ => .Variant(any_value(mut t, depth - 1))
+    }
+}
+
+priv fn any_text(mut t: std.Tape) -> str {
+    let text = ""
+    for _ in 0..t.pick(9) { text.push(["a", "é", " ", "\n", "漢", "🎈", "0"][t.pick(7)]) }
+    text
+}
+
+priv fn any_message(mut t: std.Tape) -> Message {
+    Message { purpose: .Signal { path: "/x", interface: "i.i", member: any_text(mut t) }, serial: Serial(t.pick(99).to_u32() + 1), body: t.vec(4) { mut t => any_value(mut t, 3) } }
+}
+
+test "every value is read as it was written, wherever it starts" {
+    verify.property(verify.TrialOptions { trials: 400 }) { mut t =>
+        let m = any_message(mut t)
+        let bytes = m.encode()?.into_vec()
+        let .Some(read) = Message.decode(bytes)? else { return false }
+        length_of(bytes)? == .Some(bytes.len()) && read.body == m.body && read.purpose == m.purpose
+    }
+}
+
+test "changed, cut or random bytes are a message or a failure, and never a trap" {
+    verify.property(verify.TrialOptions { trials: 600 }) { mut t =>
+        let bytes = if t.pick(4) == 0 { t.vec(200) { mut t => t.pick(256).to_u8() } } else { any_message(mut t).encode()?.into_vec() }
+        for _ in 0..t.pick(4) { if !bytes.is_empty() { bytes[t.pick(bytes.len())] = [0u8, 1, 4, 32, 97, 127, 255][t.pick(7)] } }
+        if t.pick(3) == 0 { bytes.truncate(t.pick(bytes.len() + 1)) }
+        let _ = try length_of(bytes)
+        let .Ok(.Some(read)) = try Message.decode(bytes) else { return true }
+        let .Some(again) = Message.decode(read.encode()?.into_vec())? else { return false }
+        again.body.len() == read.body.len()
+    }
+}
+
+test "messages come whole wherever the pieces are cut" {
+    verify.property(verify.TrialOptions { trials: 200 }) { mut t =>
+        let sent = t.vec(5) { mut t => any_message(mut t) }
+        let stream = std.bytes.Bytes.new()
+        stream.push_str("OK 0123456789abcdef\r\n")
+        for m in sent { stream.push_bytes(m.encode()?.view_of()) }
+        let inbox = Inbox {}
+        let came: Vec<Message> = []
+        let at: u64 = 0
+        while at < stream.len() {
+            let end = std.num.min<u64>(at + 1 + t.pick(90), stream.len())
+            inbox.bytes.push_bytes(stream.view_range(at, end))
+            while move take_message(mut inbox)? is .Some(m) { came.push(move m) }
+            at = end
+        }
+        if !inbox.bytes.is_empty() || came.len() != sent.len() { return false }
+        for i in 0..sent.len() { if came[i].body != sent[i].body || came[i].serial != sent[i].serial { return false } }
+        true
+    }
+}
+
+test "a bus that refuses the user, or says something else, is no bus" {
+    for line in ["REJECTED EXTERNAL\r\n", "ERROR\r\n", "HTTP/1.1 400 Bad\r\n"] {
+        let inbox = Inbox {}
+        inbox.bytes.push_str(line)
+        assert (try take_message(mut inbox)) is .Err(.NoBus)
+    }
+    let endless = Inbox {}
+    endless.bytes.push_str("x".repeat(2000))
+    assert (try take_message(mut endless)) is .Err(.Malformed)
+}
+
+test "the socket of the bus is the first one with a path" {
+    assert socket_in("unix:path=/run/user/1000/bus,guid=1f") == .Some("/run/user/1000/bus")
+    assert socket_in("tcp:host=x,port=1;unix:abstract=/tmp/x;unix:guid=1,path=/a%20b") == .Some("/a b")
+    for none in ["", "unix:", "unix:path=", "unix:path=%zz", "tcp:path=/x", ";;", "unix:tmpdir=/tmp"] { assert socket_in(none) is .None }
+}

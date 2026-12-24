@@ -1,0 +1,92 @@
+namespace focus.i18n
+
+priv fn formatted(source: str, key: str, n: Arg) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bundle = Bundle.new("en")?
+    let resource = Resource.parse(source, .Strict)
+    let _ = bundle.add(move resource.entries, .First)
+    bundle.settle()
+    bundle.format(key, [("n", n)]) ?? "none"
+}
+
+priv fn problems(source: str) -> Vec<str> { [e.problem.message() for e in Resource.parse(source, .Strict).errors] }
+
+test "a value on several lines loses its common indent" {
+    provide { std.sys.Random.Fixed } {
+        assert formatted("a =\n    one\n      two\n    three\n\n    four\n", "a", .Int(0))? == "one\n  two\nthree\n\nfour"
+        assert formatted("a = one   \nb = c\n", "a", .Int(0))? == "one"
+        assert formatted("a = x\r\n    y\r\n", "a", .Int(0))? == "x\ny"
+    }
+}
+
+test "a selector takes the exact number, then the category, then the default" {
+    provide { std.sys.Random.Fixed } {
+        let source = "a = { $$n ->\n    [0] none\n    [one] one\n    [x] ex\n   *[other] { $$n } more\n } end\n"
+        assert formatted(source, "a", .Int(0))? == "none end"
+        assert formatted(source, "a", .Int(1))? == "one end"
+        assert formatted(source, "a", .Int(1200))? == "1,200 more end"
+        assert formatted(source, "a", .Text("x"))? == "ex end"
+        assert formatted(source, "a", .Text("one"))? == "one end"
+        assert formatted(source, "a", .Text("y"))? == "y more end"
+    }
+}
+
+test "messages, terms and attributes can be cited" {
+    provide { std.sys.Random.Fixed } {
+        let source = "-brand = Focus { $$n }\n    .kind = app\na = A\n    .title = T\nb = { a } { a.title } { -brand(n: \"x\") } { -brand.kind ->\n    [app] yes\n   *[no] no\n }\n"
+        assert formatted(source, "b", .Int(3))? == "A T Focus x yes"
+        assert formatted("a = { b } { -c } { d.e }\n", "a", .Int(0))? == "{b} {-c} {d.e}"
+        assert formatted("a = { $$other }\n", "a", .Int(0))? == "{$$other}"
+    }
+}
+
+test "escapes give the character, and a wrong one is refused" {
+    provide { std.sys.Random.Fixed } {
+        assert formatted("a = { \"\\\"\\\\\\u00e9\\U01F600\" }\n", "a", .Int(0))? == "\"\\é\u{1F600}"
+    }
+    assert problems("a = { \"\\z\" }\n") == ["Unknown escape sequence"]
+    assert problems("a = { \"\\u12\" }\n").len() == 1
+    assert problems("a = { \"open\n") == ["Unterminated string literal"]
+}
+
+test "a wrong entry does not take the ones around it" {
+    let resource = Resource.parse("a = one\nb = { $$n\nc = three\n", .Strict)
+    assert [e.id.clone() for e in resource.entries].contains("a")
+    assert [e.id.clone() for e in resource.entries].contains("c")
+    assert resource.errors.len() == 1
+}
+
+test "messages that cite themselves or grow without end stop" {
+    provide { std.sys.Random.Fixed } {
+        assert formatted("a = { a }\n", "a", .Int(0))? == "{a}"
+        assert formatted("a = x { b }\nb = y { a }\n", "a", .Int(0))?.len() < 100
+        let doubling = "a0 = lol { $$n }\n"
+        for i in 1..60u64 { doubling.push("a$i = { a${i - 1} } { a${i - 1} }\n") }
+        assert formatted(doubling, "a59", .Int(1))?.len() < 10_000
+    }
+}
+
+test "a deep nesting is refused, not followed" {
+    let open = "a = ${"{ ".repeat(100_000)}1\n"
+    assert Resource.parse(open, .Strict).entries.is_empty()
+    let closed = "a = ${"{ ".repeat(5000)}1${" }".repeat(5000)}\nb = kept\n"
+    let resource = Resource.parse(closed, .Strict)
+    assert resource.errors.len() == 1
+    assert [e.id.clone() for e in resource.entries] == ["b"]
+}
+
+priv const PIECES: [str; 24] = [
+    "a", "-", ".", "=", " ", "\n", "\r\n", "{", "}", "[", "]", "*", "$$", "->", "\"", "\\", "\\u00", "1", ",", ":", "(", ")",
+    "é", "#",
+]
+
+test "no text stops the parser or the writer" {
+    provide { std.sys.Random.Fixed } {
+        let rng = std.rand.seeded(7)
+        for _ in 0..4000u64 {
+            let source = "a = "
+            for _ in 0..rng.below(40) { source.push(PIECES[rng.below(PIECES.len())]) }
+            let _ = formatted(source, "a", .Int(2))?
+            let _ = Resource.parse(source, .Lenient)
+        }
+    }
+}

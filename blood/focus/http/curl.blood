@@ -1,0 +1,182 @@
+namespace focus.http
+
+priv const POLL: std.time.Duration = std.time.millis(20)
+priv const CONNECT_WITHIN: str = "10"
+priv const EXIT_WITHIN: std.time.Duration = std.time.seconds(5)
+priv const MAX_HEAD: u64 = 256 * 1024
+priv const MAX_REASON: u64 = 4096
+
+priv const PASSED: [str; 16] = [
+    "PATH", "LANG", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE", "CURL_CA_BUNDLE",
+    "http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "HTTP_PROXY", "TMPDIR",
+]
+
+pub fn curl_environment() -> Vec<str> needs { std.sys.Env } {
+    let passed: Vec<str> = []
+    for name in PASSED {
+        if std.sys.Env.var(name) is .Some(value) { passed.push("$name=$value") }
+    }
+    passed
+}
+
+pub layer Http.Curl(move environment: Vec<str>): Http needs { std.sys.Process, std.sys.Clock } {
+    fn open(request: Request, stop: std.tasks.CancelSource) -> Answer fails { Failure } { start_curl("curl", environment, request, stop)? }
+    fn receive(mut answer: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> fails { Failure } { wait_for_piece(mut answer, stop)? }
+    fn close(move answer: Answer) { end_program(move answer) }
+}
+
+priv fn curl_settings(r: Request) -> str fails { Failure } {
+    let scheme = "=${scheme_of(r)?}"
+    let out = "silent\nshow-error\nno-buffer\ninclude\ngloboff\nhttp1.1\nsuppress-connect-headers\n"
+    push_setting(mut out, "proto", scheme)
+    match r.redirects {
+        .Refused(keys) => for key in keys { push_header(mut out, key) }
+        .Followed(at_most) => {
+            out.push("location\n")
+            push_setting(mut out, "proto-redir", scheme)
+            push_setting(mut out, "max-redirs", "$at_most")
+        }
+    }
+    if is_loopback(r.url) { push_setting(mut out, "noproxy", "*") }
+    push_setting(mut out, "connect-timeout", CONNECT_WITHIN)
+    push_setting(mut out, "user-agent", r.agent)
+    push_setting(mut out, "url", r.url)
+    for header in r.headers { push_header(mut out, header) }
+    if r.json is .Some(text) {
+        push_setting(mut out, "header", "Content-Type: application/json")
+        push_setting(mut out, "header", "Expect:")
+        push_setting(mut out, "data-raw", text)
+    }
+    out
+}
+
+priv fn push_header(mut out: str, header: Header) { push_setting(mut out, "header", "${header.name}: ${header.expose()}") }
+
+priv fn push_setting(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(" = \"")
+    let from: u64 = 0
+    for i in 0..value.len() {
+        if escaped(value.byte(i)) is .Some(escape) {
+            out.push(value[from..i])
+            out.push(escape)
+            from = i + 1
+        }
+    }
+    out.push(value[from..])
+    out.push("\"\n")
+}
+
+priv fn escaped(byte: u8) -> Option<str> {
+    match byte {
+        '\\' => .Some("\\\\")
+        '"' => .Some("\\\"")
+        '\n' => .Some("\\n")
+        '\r' => .Some("\\r")
+        '\t' => .Some("\\t")
+        _ => .None
+    }
+}
+
+priv fn start_curl(program: str, environment: Vec<str>, r: Request, stop: std.tasks.CancelSource) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let settings = curl_settings(r)?
+    defer settings.zeroize()
+    let command = std.sys.command(program)
+    command.args = ["-q", "-K", "-"]
+    command.env = .Some(environment.clone())
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
+        error => fail if error.kind is .NotFound { Failure.NoCurl } else { Failure.Curl(error.kind.message()) }
+    }
+    let running: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    running.push(move child)
+    let answer = Answer { status: 0, silence: r.silence, head: "", limit: r.limit, program: move running }
+    errdefer end_program(move answer)
+    if r.whole is .Some(whole) { answer.deadline = .Some(Deadline { at: std.sys.Clock.now().saturating_add(nanos_of(whole)), whole }) }
+    answer.program[0].write_all(settings) catch {
+        error => if !(error.kind is .BrokenPipe) { fail Failure.Curl(error.kind.message()) }
+    }
+    answer.program[0].close_stdin()
+    answer.read_head(r.redirects is .Followed(_), stop)?
+    answer
+}
+
+priv fn nanos_of(duration: std.time.Duration) -> u64 { std.num.max(duration.ns, 0).to_u64() }
+
+priv fn head_end(bytes: [u8]) -> u64 { std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n") }
+
+priv fn Answer.read_head(mut a: Answer, follows: bool, stop: std.tasks.CancelSource) needs { std.sys.Clock } fails { Failure } {
+    let silent_at = std.sys.Clock.now().saturating_add(nanos_of(a.silence))
+    loop {
+        let end = head_end(a.early)
+        while end == a.early.len() {
+            if end > MAX_HEAD { fail Failure.Protocol("the head of the answer is too long") }
+            if a.receive_until(silent_at, stop)? == 0 { fail Failure.Protocol("the answer has no head") }
+            end = head_end(a.early)
+        }
+        a.head = std.text.from_utf8_lossy(a.early.view_range(0, end))
+        a.early.consume(end + 4)
+        a.status = status_of(a.head) ?? fail Failure.Protocol("the answer does not start with a status")
+        let leads_on = follows && a.status is 301 | 302 | 303 | 307 | 308 && a.field("location") is .Some(_)
+        if a.status >= 200 && !leads_on { return }
+    }
+}
+
+priv fn status_of(head: str) -> Option<u16> {
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/") { return .None }
+    let status = (try words[1].parse_u64()).ok()?
+    if status < 100 || status > 999 { .None } else { .Some(status.to_u16()) }
+}
+
+priv fn wait_for_piece(mut a: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes>
+    needs { std.sys.Clock } fails { Failure }
+{
+    if a.early.is_empty() && a.receive_until(std.sys.Clock.now().saturating_add(nanos_of(a.silence)), stop)? == 0 { return .None }
+    .Some(std.mem.replace(mut a.early, std.bytes.Bytes.new()))
+}
+
+priv fn Answer.receive_until(mut a: Answer, silent_at: u64, stop: std.tasks.CancelSource) -> u64
+    needs { std.sys.Clock } fails { Failure }
+{
+    while !stop.is_cancelled() {
+        match (try a.program[0].read_stdout_within(mut a.early, nanos_of(POLL))) {
+            .Ok(0) => {
+                a.check_exit()?
+                return 0
+            }
+            .Ok(count) => return count
+            .Err(error) if error.kind is .TimedOut => ()
+            .Err(error) => fail Failure.Curl(error.kind.message())
+        }
+        let now = std.sys.Clock.now()
+        if a.deadline is .Some(end) && now >= end.at { fail Failure.Late(end.whole) }
+        if now >= silent_at { fail Failure.Silent(a.silence) }
+    }
+    fail Failure.Stopped
+}
+
+priv fn Answer.check_exit(mut a: Answer) fails { Failure } {
+    let exit = (try a.program[0].wait_within(nanos_of(EXIT_WITHIN))).ok() ?? .None
+    if exit is .Some(.Code(0)) { return }
+    let said = std.bytes.Bytes.new()
+    while said.len() < MAX_REASON {
+        if ((try a.program[0].read_stderr_within(mut said, 0)).ok() ?? 0) == 0 { break }
+    }
+    fail Failure.Curl(reason_in(std.text.from_utf8_lossy(said).trim()))
+}
+
+priv fn reason_in(said: str) -> str {
+    if said.is_empty() { return "curl stopped before the end of the answer" }
+    match (try said.find(") ")).ok() {
+        .Some(at) if said.starts_with("curl: (") => said[at + 2..].clone()
+        .Some(_) | .None => said.clone()
+    }
+}
+
+priv fn end_program(move a: Answer) needs { std.sys.Process } {
+    let Answer { program, .. } = move a
+    for child in move program { child.abort() }
+}

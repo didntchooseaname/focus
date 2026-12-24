@@ -1,0 +1,89 @@
+namespace focus.http
+
+priv enum Step { Say(str), Wait(std.time.Duration) }
+
+priv struct TestServer {
+    priv url: str
+    priv address: std.sys.SocketAddr
+    priv listener: std.os.Fd
+    priv answers: Vec<Vec<Step>>
+    priv heads: Mutex<Vec<str>>
+    priv stopped: Atomic<bool>
+}
+
+priv fn ok_with(body: str) -> Vec<Step> { [.Say("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")] }
+
+priv fn with_server<T>(answers: Vec<Vec<Step>>, use_server: str -> T) -> (T, Vec<str>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let server = TestServer {
+        url: "http://127.0.0.1:$port"
+        address: std.sys.SocketAddr.localhost(port)
+        listener: move listener
+        answers: answers.clone()
+        heads: Mutex.new([])
+        stopped: Atomic.new(false)
+    }
+    defer close_server(move server)
+    scope {
+        let serving = fork { serve(server) }
+        let got = use_server(server.url)
+        stop_server(server)
+        std.tasks.Task.join_ok(move serving)
+        (move got, server.heads.with { mut heads => heads.clone() })
+    }
+}
+
+priv fn close_server(move s: TestServer) needs { std.sys.Net } {
+    let TestServer { listener, heads, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move heads)
+}
+
+priv fn stop_server(s: TestServer) needs { std.sys.Net } {
+    s.stopped.store(true, .Release)
+    if (try std.sys.Net.connect(s.address, .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn serve(s: TestServer) needs { std.sys.Net, std.sys.Clock } {
+    let turn: u64 = 0
+    while !s.stopped.load(.Acquire) {
+        let .Ok(fd) = (try std.sys.Net.accept(s.listener)) else { return }
+        if turn < s.answers.len() && !s.stopped.load(.Acquire) {
+            let _ = (try answer_one(s, fd, s.answers[turn])).ok()
+            turn += 1
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn answer_one(s: TestServer, fd: std.os.Fd, steps: Vec<Step>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while head_end(data) == data.len() {
+        if std.sys.Net.recv(fd, mut data)? == 0 { return }
+    }
+    s.heads.with { mut heads => heads.push(std.text.from_utf8_lossy(data)) }
+    for step in steps {
+        match step {
+            .Say(text) => std.sys.Net.send(fd, text)?
+            .Wait(wait) => {
+                let until = std.sys.Clock.now() + nanos_of(wait)
+                while std.sys.Clock.now() < until && !s.stopped.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5)) }
+            }
+        }
+    }
+}
+
+priv fn to(url: str) -> Request {
+    Request { url: url.clone(), schemes: [.LocalHttp], redirects: .Refused([]), silence: std.time.seconds(20), limit: 1 << 20 }
+}
+
+priv fn exchange(request: Request) -> (u16, str) needs { Http } fails { Failure } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let answer = request.send(stop)?
+    defer Answer.close(move answer)
+    (answer.status, std.text.from_utf8_lossy(answer.read_all(stop)?))
+}

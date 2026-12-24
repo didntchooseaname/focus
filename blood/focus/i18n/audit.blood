@@ -1,0 +1,114 @@
+namespace focus.i18n
+
+pub struct AuditedMessage {
+    pub domain: str
+    pub variables: Set<str>
+    pub counts: Set<str>
+    pub variant_keys: Set<str>
+    pub text: str
+}
+
+pub struct Catalog {
+    pub messages: Map<str, AuditedMessage>
+    pub problems: Vec<str>
+}
+
+pub fn Catalog.read(texts: Embedded) -> Catalog {
+    let catalog = Catalog { messages: Map.new(), problems: [] }
+    for file in texts.files {
+        let resource = Resource.parse(file.1, .Strict)
+        for error in resource.errors {
+            catalog.problems.push("${texts.code}/${file.0}.ftl: ${error.problem.message()}")
+        }
+        for entry in resource.entries {
+            let id = if entry.kind is .Term { "-${entry.id}" } else { entry.id.clone() }
+            let message = AuditedMessage { domain: file.0.clone(), variables: Set.new(), counts: Set.new(), variant_keys: Set.new(), text: "" }
+            if entry.value is .Some(pattern) { message.text = message.read_pattern(pattern) }
+            if catalog.messages.contains(id) { catalog.problems.push("${texts.code}: duplicate id $id") }
+            catalog.messages.insert(move id, move message)
+        }
+    }
+    catalog
+}
+
+priv fn AuditedMessage.read_pattern(mut m: AuditedMessage, pattern: Pattern) -> str {
+    let text = ""
+    for part in pattern.parts {
+        match part {
+            .Text(run) => text.push(run)
+            .Placeable(expression) => text.push(m.read_expression(expression))
+        }
+    }
+    std.text.join(text.split_whitespace(), " ")
+}
+
+priv fn AuditedMessage.read_expression(mut m: AuditedMessage, expression: Expression) -> str {
+    match expression {
+        .Inline(inline) => m.read_inline(inline)
+        .Select { selector, variants } => {
+            let _ = m.read_inline(selector)
+            if selector is .Variable(id) && variants.all({ variant => variant.key.counts() }) { let _ = m.counts.insert(id.clone()) }
+            let longest = ""
+            let length: u64 = 0
+            for variant in variants {
+                let _ = m.variant_keys.insert(match variant.key {
+                    .Name(name) => name.clone()
+                    .Number(number) => "[$number]"
+                })
+                let text = m.read_pattern(variant.value)
+                if text.char_count() >= length {
+                    length = text.char_count()
+                    longest = move text
+                }
+            }
+            longest
+        }
+    }
+}
+
+priv fn AuditedMessage.read_inline(mut m: AuditedMessage, inline: Inline) -> str {
+    match inline {
+        .Variable(id) => {
+            let _ = m.variables.insert(id.clone())
+            ""
+        }
+        .Quoted(text) => text.clone()
+        .Nested(expression) => m.read_expression(expression.view())
+        .Function { arguments, .. } | .Term { arguments, .. } => {
+            for value in arguments.positional { let _ = m.read_inline(value) }
+            for named in arguments.named { let _ = m.read_inline(named.value) }
+            ""
+        }
+        .Number(_) | .Message { .. } => ""
+    }
+}
+
+pub fn Variant.Key.counts(k: Variant.Key) -> bool {
+    match k {
+        .Name(name) => PluralCategory.from_name(name) is .Some(_)
+        .Number(_) => true
+    }
+}
+
+@derive(Eq, Show)
+pub enum Departure {
+    Missing { key: str }
+    Extra { key: str }
+    OtherVariables { key: str }
+}
+
+pub fn Catalog.departures(c: Catalog, reference: Catalog) -> Vec<Departure> {
+    let found: Vec<Departure> = [.Missing(key.clone()) for key in reference.messages.keys_view() if !c.messages.contains(key)]
+    for key in c.messages.keys_view() {
+        match reference.messages.get_view(key) {
+            .None => found.push(.Extra(key.clone()))
+            .Some(expected) => if !same_names(expected.variables, c.messages.get_view(key)) { found.push(.OtherVariables(key.clone())) }
+        }
+    }
+    found
+}
+
+priv fn same_names(expected: Set<str>, message: Option<view AuditedMessage>) -> bool {
+    let .Some(found) = message else { return false }
+    expected.len() == found.variables.len() && expected.items_view().all { name => found.variables.contains(name) }
+}

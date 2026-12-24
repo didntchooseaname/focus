@@ -1,0 +1,224 @@
+namespace focus.http
+
+priv fn ask_with(answers: Vec<Vec<Step>>, change: str -> Request) -> (Result<(u16, str), Failure>, Vec<str>)
+    needs { Http, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    with_server(answers) { url => try exchange(change(url)) }?
+}
+
+test "a request says what it asks for and who asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let (got, heads) = ask_with([ok_with("{}")]) { url =>
+            Request {
+                url: "$url/v1/models?x=\"1\""
+                redirects: .Refused([Header.new("Authorization", "Bearer \"k\\1\"")])
+                headers: [Header.new("Accept", "text/plain")]
+                json: .Some("{\"a\": \"line\\n\"}\n")
+                ..to(url)
+            }
+        }?
+        assert got == .Ok((200, "{}"))
+        let head = heads[0]
+        assert head.starts_with("POST /v1/models?x=\"1\" HTTP/1.1\r\n")
+        for line in ["Authorization: Bearer \"k\\1\"", "Accept: text/plain", "User-Agent: focus", "Content-Type: application/json", "Content-Length: 16"] {
+            assert head.contains("\r\n$line\r\n")
+        }
+        assert !head.contains("Expect")
+    }
+}
+
+test "a redirection is followed only when the request says so, and not without an end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let away: Vec<Step> = [.Say("HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]
+        let (kept, asked) = ask_with([away.clone(), ok_with("x")]) { url => to(url) }?
+        assert kept == .Ok((302, ""))
+        assert asked.len() == 1
+        let (led, asked) = ask_with([away.clone(), ok_with("x")]) { url => Request { redirects: .Followed(1), ..to(url) } }?
+        assert led == .Ok((200, "x"))
+        assert asked[1].starts_with("GET /elsewhere ")
+        let (lost, asked) = ask_with([away.clone(), away.clone(), away]) { url => Request { redirects: .Followed(1), ..to(url) } }?
+        assert lost is .Err(.Curl(_))
+        assert asked.len() == 2
+    }
+}
+
+test "a redirection does not leave the scheme of the request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        for elsewhere in ["https://127.0.0.1:9/", "file:///etc/hostname", "ftp://127.0.0.1:9/"] {
+            let away: Vec<Step> = [.Say("HTTP/1.1 302 Found\r\nLocation: $elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]
+            let (got, _) = ask_with([away]) { url => Request { redirects: .Followed(5), ..to(url) } }?
+            assert got is .Err(.Curl(reason)) && reason.contains("rotocol")
+        }
+    }
+}
+
+priv fn fields_of(request: Request) -> (u16, Option<str>, Option<str>, str) needs { Http } fails { Failure } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let answer = request.send(stop)?
+    defer Answer.close(move answer)
+    (answer.status, answer.field("Retry-After"), answer.field("missing"), answer.read_start(stop, 3)?)
+}
+
+test "the head of an answer is the last one, with its fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let steps: Vec<Step> = [.Say("HTTP/1.1 103 Early Hints\r\nRetry-After: 1\r\n\r\nHTTP/1.1 429 Slow\r\nretry-after:  7 \r\nConnection: close\r\n\r\nwait")]
+        let (got, _) = with_server([steps]) { url => try fields_of(to(url)) }?
+        assert got == .Ok((429, .Some("7"), .None, "wai"))
+    }
+}
+
+test "what is not an answer, is too long or is cut is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let (long, _) = ask_with([ok_with("12345678")]) { url => Request { limit: 7, ..to(url) } }?
+        assert long == .Err(.TooLarge(7))
+        let (exact, _) = ask_with([ok_with("12345678")]) { url => Request { limit: 8, ..to(url) } }?
+        assert exact == .Ok((200, "12345678"))
+        let (cut, _) = ask_with([[.Say("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")]]) { url => to(url) }?
+        assert cut is .Err(.Curl(reason)) && !reason.starts_with("curl:")
+        let (mute, _) = ask_with([[]]) { url => to(url) }?
+        assert mute is .Err(.Curl(_))
+        let (refused, _) = ask_with([]) { url => Request { url: "http://127.0.0.1:1", ..to(url) } }?
+        assert refused is .Err(.Curl(_))
+    }
+}
+
+test "a silence and a whole time have their limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let wait: Step = .Wait(std.time.seconds(20))
+        let (silent, _) = ask_with([[wait.clone()]]) { url => Request { silence: std.time.seconds(1), ..to(url) } }?
+        assert silent == .Err(.Silent(std.time.seconds(1)))
+        let drops: Vec<Step> = [.Say("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")]
+        for _ in 0..100 {
+            drops.push(.Say("."))
+            drops.push(.Wait(std.time.millis(100)))
+        }
+        let (late, _) = ask_with([drops]) { url => Request { silence: std.time.seconds(5), whole: .Some(std.time.seconds(1)), ..to(url) } }?
+        assert late == .Err(.Late(std.time.seconds(1)))
+    }
+}
+
+test "an exchange ends as soon as it is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let begun: Step = .Say("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstart")
+        let wait: Step = .Wait(std.time.seconds(20))
+        let scenes: Vec<Vec<Step>> = [[wait.clone()], [begun, wait]]
+        for steps in scenes {
+            let (got, _) = with_server([steps.clone()]) { url => stopped_after(std.time.millis(300), to(url)) }?
+            assert got.0 == .Some(.Stopped)
+            assert got.1 < 200
+        }
+    }
+}
+
+priv fn send_alone(url: str) -> bool needs { Http } { (try exchange(to(url))) is .Ok((200, "x")) }
+
+test "a task can send a request without access to the environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Curl([]) } {
+        let (sent, _) = with_server([ok_with("x")]) { url =>
+            scope {
+                let sending = fork { send_alone(url) }
+                std.tasks.Task.join_ok(move sending)
+            }
+        }?
+        assert sent
+    }
+}
+
+priv fn stopped_after(wait: std.time.Duration, request: Request) -> (Option<Failure>, u64)
+    needs { Http, std.sys.Clock, std.tasks.Tasks }
+{
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let raised: Atomic<u64> = Atomic.new(0)
+    let ended: (Option<Failure>, u64) = (.None, 0)
+    scope {
+        let raising = fork {
+            std.sys.Clock.sleep(wait)
+            raised.store(std.sys.Clock.now(), .Release)
+            stop.cancel()
+        }
+        let got = try {
+            let answer = request.send(stop)?
+            defer Answer.close(move answer)
+            answer.read_all(stop)?
+        }
+        let now = std.sys.Clock.now()
+        std.tasks.Task.join_ok(move raising)
+        ended = (got.err(), now.saturating_sub(raised.load(.Acquire)) / 1_000_000)
+    }
+    ended
+}
+
+priv fn settings_in(text: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for line in text.lines() {
+        let .Ok(setting) = (try line.split_once(" = \"")) else {
+            found.push((line.clone(), ""))
+            continue
+        }
+        let value = ""
+        let at: u64 = 0
+        let quoted = setting.after
+        while at < quoted.len() && quoted.byte(at) != '"' {
+            let next = quoted.floor_char_boundary(at + 1)
+            if next == at { next = quoted.len() }
+            if quoted.byte(at) == '\\' {
+                value.push(match quoted.byte(at + 1) {
+                    'n' => "\n"
+                    'r' => "\r"
+                    't' => "\t"
+                    '\\' => "\\"
+                    _ => "\""
+                })
+                at += 2
+                continue
+            }
+            value.push_char(std.text.decode_char(quoted, at).c)
+            at += std.text.decode_char(quoted, at).len
+        }
+        assert at + 1 == quoted.len()
+        found.push((setting.before.clone(), value))
+    }
+    found
+}
+
+priv const PARTS: [str; 10] = ["\"", "\\", "\n", "\r", "\t", "url = \"x\"", "é", "a", " ", "\\n"]
+
+test "no body and no header can become another setting" {
+    verify.property(verify.TrialOptions { trials: 300 }) { t =>
+        let body = std.text.join(t.vec(12) { mut t => PARTS[t.pick(10)].clone() }, "")
+        let settings = settings_in(curl_settings(Request { json: .Some(body.clone()), headers: [Header.new("X", body)], ..to("http://127.0.0.1/") })?)
+        let named = ["silent", "show-error", "no-buffer", "include", "globoff", "http1.1", "suppress-connect-headers", "proto", "noproxy", "connect-timeout", "user-agent", "url", "header", "header", "header", "data-raw"]
+        assert [setting.0.clone() for setting in settings] == named
+        assert settings[12].1 == "X: $body"
+        assert settings[15].1 == body
+        true
+    }
+}
+
+priv layer Http.Through(program: str, move environment: Vec<str>): Http needs { std.sys.Process, std.sys.Clock } {
+    fn open(request: Request, stop: std.tasks.CancelSource) -> Answer fails { Failure } { start_curl(program, environment, request, stop)? }
+    fn receive(mut answer: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> fails { Failure } { wait_for_piece(mut answer, stop)? }
+    fn close(move answer: Answer) { end_program(move answer) }
+}
+
+test "the keys reach the program on its standard input, and its environment is short" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("focus-http")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let program = std.path.join(place.path(), "curl")
+        let seen = std.path.join(place.path(), "seen")
+        std.sys.write_text(program, "#!/bin/sh\n{ echo \"$$@\"; env; } > '$seen'\ncat > '$seen.settings'\nprintf 'HTTP/1.1 204 None\\r\\n\\r\\n'\n")?
+        let command = std.sys.command("chmod")
+        command.args = ["+x", program.clone()]
+        let _ = std.sys.Process.run(command)?
+        let request = Request { redirects: .Refused([Header.new("Authorization", "Bearer k-123")]), ..to("http://127.0.0.1/") }
+        let got = provide { Http.Through(program, curl_environment()) } { try exchange(request) }
+        assert got == .Ok((204, ""))
+        let told = std.sys.Fs.read_text(seen)?
+        assert told.starts_with("-q -K -\n")
+        for hidden in ["k-123", "Authorization", "HOME="] { assert !told.contains(hidden) }
+        assert std.sys.Fs.read_text("$seen.settings")?.contains("header = \"Authorization: Bearer k-123\"\n")
+    }
+}

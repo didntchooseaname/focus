@@ -1,0 +1,284 @@
+namespace focus.redact
+
+@derive(Copy, Eq, Show)
+pub struct Redactor.Options { pub secrets: bool = true, pub ip_addresses: bool = true, pub hostnames: bool = true }
+
+@derive(Eq, Show)
+pub struct Replacement { pub token: str, pub original: str, pub kind: Sensitive }
+
+@derive(Eq, Show)
+pub struct Redacted { pub text: str, pub replacements: Vec<Replacement> }
+
+pub const OPEN: str = "‹"
+pub const CLOSE: str = "›"
+
+priv const MIN_KNOWN_LEN: u64 = 4
+
+pub struct Redactor {
+    priv secrets: Vec<Redactor.Rule>
+    priv classes: Redactor.Classes
+    priv ipv4: regex.Matcher
+    priv ipv6: regex.Matcher
+    priv hostname: regex.Matcher
+    priv share: regex.Matcher
+    priv hashing: std.crypto.SipKey
+}
+
+pub fn Redactor.new() -> Redactor needs { std.sys.Random } fails { regex.Refused, std.os.Errno } {
+    Redactor.with_key(std.crypto.SipKey.random()?)?
+}
+
+pub fn Redactor.with_key(hashing: std.crypto.SipKey) -> Redactor fails { regex.Refused } {
+    let byte = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+    Redactor {
+        secrets: secret_rules()?
+        classes: Redactor.Classes.new()?
+        ipv4: compiled(glued([r"\b(?:", byte.clone(), r"\.){3}", byte, r"\b"]))?
+        ipv6: compiled("[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}")?
+        hostname: compiled(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,24})\b")?
+        share: compiled(r"\\\\([A-Za-z0-9][A-Za-z0-9._-]*)\\")?
+        hashing
+    }
+}
+
+@derive(Copy)
+pub struct Redactor.Match { pub start: u64, pub end: u64, pub kind: Sensitive, pub priority: u64 }
+
+pub fn Redactor.redact(r: Redactor, text: str, options: Redactor.Options, known: [Replacement]) -> Redacted {
+    let candidates = r.candidates(text, options)
+    let tokens: std.SecureMap<str, Replacement> = std.SecureMap.with_key(r.hashing)
+    for replacement in known {
+        if options.hide(replacement.kind) && replacement.original.len() >= MIN_KNOWN_LEN {
+            find_every(text, replacement.original, replacement.kind, mut candidates)
+        }
+        tokens.insert(replacement.original.clone(), replacement.clone())
+    }
+    r.replaced(text, r.pieces(text, mut candidates), move tokens, Counters.after(known))
+}
+
+pub fn Redactor.mask(r: Redactor, text: str, options: Redactor.Options, secrets: [str], mask: str) -> str {
+    with_mask(text, r.hidden(text, options, secrets), mask)
+}
+
+pub fn with_mask(text: str, pieces: [Redactor.Match], mask: str) -> str {
+    let out = std.text.Builder.new()
+    let cursor: u64 = 0
+    for piece in pieces {
+        if cursor == 0 || piece.start > cursor {
+            out.push_str(text[cursor..piece.start])
+            out.push_str(mask)
+        }
+        for _ in 0..std.bytes.count_byte(text[piece.start..piece.end], '\n') { out.push_str("\n") }
+        cursor = piece.end
+    }
+    out.push_str(text[cursor..])
+    out.finish()
+}
+
+pub fn Redactor.hidden(r: Redactor, text: str, options: Redactor.Options, secrets: [str]) -> Vec<Redactor.Match> {
+    let candidates = r.candidates(text, options)
+    for secret in secrets { if secret.len() >= MIN_KNOWN_LEN { find_every(text, secret, .Secret, mut candidates) } }
+    r.pieces(text, mut candidates)
+}
+
+priv fn Redactor.pieces(r: Redactor, text: str, mut candidates: Vec<Redactor.Match>) -> Vec<Redactor.Match> {
+    let outer = outermost(mut candidates)
+    let before = candidates.len()
+    let found: std.SecureMap<str, ()> = std.SecureMap.with_key(r.hashing)
+    for c in outer {
+        let original: view str = text[c.start..c.end]
+        if original.len() >= MIN_KNOWN_LEN && !found.contains_str(original)
+            && (!(c.kind is .Password) || r.classes.is_complex(original))
+        {
+            found.insert(original.to_owned(), ())
+            find_every(text, original, c.kind, mut candidates)
+        }
+    }
+    if candidates.len() > before { outer = outermost(mut candidates) }
+    apart(outer)
+}
+
+pub fn Redactor.candidates(r: Redactor, text: str, options: Redactor.Options) -> Vec<Redactor.Match> {
+    let candidates: Vec<Redactor.Match> = []
+    if options.secrets { r.find_secrets(text, mut candidates) }
+    if options.ip_addresses { r.find_addresses(text, mut candidates) }
+    if options.hostnames { r.find_hostnames(text, mut candidates) }
+    candidates
+}
+
+priv fn Redactor.Options.hide(options: Redactor.Options, kind: Sensitive) -> bool {
+    match kind.family() {
+        .Secret => options.secrets
+        .Address => options.ip_addresses
+        .Name => options.hostnames
+    }
+}
+
+priv fn Redactor.find_secrets(r: Redactor, text: str, mut candidates: Vec<Redactor.Match>) {
+    let priority: u64 = 0
+    for rule in r.secrets {
+        priority += 1
+        for found in rule.matcher.captures_all(text) {
+            let first: u64 = if found.len() == 1 { 0 } else { 1 }
+            for group in first..found.len() {
+                let .Some(span) = found.get(group) else { continue }
+                let end = end_of_value(text, span.lo, span.hi)
+                let end = if end < span.hi && !rule.filter.accepts(r.classes, text, span.lo, end) { span.hi } else { end }
+                if span.lo < end && rule.filter.accepts(r.classes, text, span.lo, end) {
+                    candidates.push(Redactor.Match { start: span.lo, end, kind: rule.kind, priority })
+                }
+            }
+        }
+    }
+}
+
+priv const ADDRESS: u64 = 1000
+priv const NAME: u64 = 1001
+
+priv fn Redactor.find_addresses(r: Redactor, text: str, mut candidates: Vec<Redactor.Match>) {
+    for span in regex.find_all(r.ipv4, text).view_of() {
+        let address: view str = text[span.lo..span.hi]
+        if address != "0.0.0.0" && address != "255.255.255.255" && !address.starts_with("127.") {
+            candidates.push(Redactor.Match { start: span.lo, end: span.hi, kind: .Ip, priority: ADDRESS })
+        }
+    }
+    let bytes: [u8] = text
+    for span in regex.find_all(r.ipv6, text).view_of() {
+        let opens = span.lo == 0 || !(std.text.is_ascii_alnum(bytes[span.lo - 1]) || bytes[span.lo - 1] is ':' | '.')
+        let closes = span.hi == bytes.len() || !(std.text.is_ascii_alnum(bytes[span.hi]) || bytes[span.hi] == ':')
+        if opens && closes && is_ipv6(text[span.lo..span.hi]) {
+            candidates.push(Redactor.Match { start: span.lo, end: span.hi, kind: .Ip, priority: ADDRESS })
+        }
+    }
+}
+
+priv fn lower_part(text: str, span: regex.Span) -> str { text[span.lo..span.hi].clone().ascii_lower_str() }
+
+priv fn Redactor.find_hostnames(r: Redactor, text: str, mut candidates: Vec<Redactor.Match>) {
+    for found in r.hostname.captures_all(text) {
+        let (.Some(whole), .Some(end)) = (found.get(0), found.get(1)) else { continue }
+        let name = lower_part(text, whole)
+        if is_one_of(lower_part(text, end), HOST_TLDS) && !is_public(name) && !regex.is_match(r.ipv4, name) {
+            candidates.push(Redactor.Match { start: whole.lo, end: whole.hi, kind: .Hostname, priority: NAME })
+        }
+    }
+    for found in r.share.captures_all(text) {
+        let (.Some(whole), .Some(host)) = (found.get(0), found.get(1)) else { continue }
+        if is_one_of(lower_part(text, host), DIRECTORIES) { continue }
+        if whole.lo > 0 {
+            let before: view str = text[text.char_start_before(whole.lo)..whole.lo]
+            if before is ":" | "\\" || has_alphanumeric(before) { continue }
+        }
+        candidates.push(Redactor.Match { start: host.lo, end: host.hi, kind: .Hostname, priority: NAME })
+    }
+}
+
+priv fn find_every(text: str, original: str, kind: Sensitive, mut candidates: Vec<Redactor.Match>) {
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), original) is .Some(start) {
+        at = start + original.len()
+        candidates.push(Redactor.Match { start, end: at, kind, priority: 0 })
+    }
+}
+
+pub fn outermost(mut candidates: Vec<Redactor.Match>) -> Vec<Redactor.Match> {
+    candidates.sort_by { a, b => a.start.cmp(b.start).then(b.end.cmp(a.end)).then(a.priority.cmp(b.priority)) }
+    let covered: u64 = 0
+    let outer: Vec<Redactor.Match> = []
+    for c in candidates {
+        if c.end <= covered { continue }
+        covered = c.end
+        outer.push(c)
+    }
+    outer
+}
+
+pub fn apart(outer: Vec<Redactor.Match>) -> Vec<Redactor.Match> {
+    let covered: u64 = 0
+    let pieces: Vec<Redactor.Match> = []
+    for c in outer {
+        pieces.push(Redactor.Match { start: std.num.max<u64>(c.start, covered), ..c })
+        covered = c.end
+    }
+    pieces
+}
+
+@derive(Copy)
+priv struct Counters { priv secret: u64 = 0, priv address: u64 = 0, priv name: u64 = 0 }
+
+priv fn Counters.after(known: [Replacement]) -> Counters {
+    let counters = Counters {}
+    for replacement in known {
+        counters.secret = std.num.max(counters.secret, token_number(replacement.token, Sensitive.Secret.prefix()) ?? 0)
+        counters.address = std.num.max(counters.address, token_number(replacement.token, Sensitive.Ip.prefix()) ?? 0)
+        counters.name = std.num.max(counters.name, token_number(replacement.token, Sensitive.Hostname.prefix()) ?? 0)
+    }
+    counters
+}
+
+priv fn token_number(token: str, prefix: str) -> Option<u64> {
+    let start = "$OPEN${prefix}_"
+    if !(token.starts_with(start) && token.ends_with(CLOSE)) || token.len() < start.len() + CLOSE.len() { return .None }
+    let number = (try std.num.parse_u32(token[start.len()..token.len() - CLOSE.len()])).ok()?
+    .Some(number.to_u64())
+}
+
+priv fn Counters.next_token(mut c: Counters, kind: Sensitive) -> str {
+    let number = match kind.family() {
+        .Secret => {
+            c.secret += 1
+            c.secret
+        }
+        .Address => {
+            c.address += 1
+            c.address
+        }
+        .Name => {
+            c.name += 1
+            c.name
+        }
+    }
+    "$OPEN${kind.prefix()}_$number$CLOSE"
+}
+
+priv fn Redactor.replaced(
+    r: Redactor, text: str, selected: Vec<Redactor.Match>, move tokens: std.SecureMap<str, Replacement>, move counters: Counters,
+) -> Redacted {
+    let out = std.text.Builder.new()
+    let replacements: Vec<Replacement> = []
+    let told: std.SecureMap<str, ()> = std.SecureMap.with_key(r.hashing)
+    let cursor: u64 = 0
+    for c in selected {
+        let original: view str = text[c.start..c.end]
+        if !tokens.contains_str(original) {
+            tokens.insert(original.to_owned(), Replacement { token: counters.next_token(c.kind), original: original.to_owned(), kind: c.kind })
+        }
+        let .Some(replacement) = tokens.get_view_str(original) else { continue }
+        out.push_str(text[cursor..c.start])
+        out.push_str(replacement.token)
+        cursor = c.end
+        if !told.contains_str(replacement.token) {
+            told.insert(replacement.token.clone(), ())
+            replacements.push(replacement.to_owned())
+        }
+    }
+    out.push_str(text[cursor..])
+    Redacted { text: out.finish(), replacements: move replacements }
+}
+
+pub fn Redactor.restore(r: Redactor, text: str, replacements: [Replacement]) -> str {
+    let originals: std.SecureMap<str, str> = std.SecureMap.with_key(r.hashing)
+    for replacement in replacements { originals.insert(replacement.token.clone(), replacement.original.clone()) }
+    let out = std.text.Builder.new()
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), CLOSE) is .Some(close) {
+        let end = close + CLOSE.len()
+        let start = at + (text[at..close].rfind(OPEN) ?? close - at)
+        let token: view str = text[start..end]
+        out.push_str(text[at..start])
+        out.push_str(originals.get_view_str(token) ?? token)
+        at = end
+    }
+    out.push_str(text[at..])
+    out.finish()
+}

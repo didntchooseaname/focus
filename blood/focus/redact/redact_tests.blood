@@ -1,0 +1,291 @@
+namespace focus.redact
+
+pub fn redactor() -> Redactor fails { regex.Refused } { Redactor.with_key(std.crypto.SipKey.from_bytes([7; 16]))? }
+
+priv const SECRETS: Redactor.Options = Redactor.Options { ip_addresses: false, hostnames: false }
+
+priv fn masked(redactor: Redactor, text: str) -> Redacted { redactor.redact(text, SECRETS, []) }
+
+priv fn first_visible(redactor: Redactor, cases: Vec<(str, str)>) -> Option<str> {
+    for case in cases {
+        let result = masked(redactor, case.0)
+        let told = false
+        for r in result.replacements { if r.original == case.1 { told = true } }
+        if !told || result.text.contains(case.1) || redactor.restore(result.text, result.replacements) != case.0 { return .Some(case.0.clone()) }
+    }
+    .None
+}
+
+priv fn first_changed(redactor: Redactor, texts: Vec<str>) -> Option<str> {
+    for text in texts { if masked(redactor, text).text != text { return .Some(text.clone()) } }
+    .None
+}
+
+test "passwords in context" {
+    assert first_visible(redactor()?, [
+        ("password=Sup3rS3cret!", "Sup3rS3cret!")
+        ("Password: \"two words\" end", "two words")
+        ("db_password = 'hunter2'", "hunter2")
+        ("DB_PASSWORD=abc123 ./run", "abc123")
+        ("mysql -u root -pMotDePasse1 -h db", "MotDePasse1")
+        ("hydra -l admin -p 'Winter2024!' ssh://10.0.0.5", "Winter2024!")
+        ("sshpass -p Azerty123 ssh user@host", "Azerty123")
+        ("nxc smb 10.0.0.5 -u admin -p Passw0rd! --shares", "Passw0rd!")
+        ("evil-winrm -i dc01 -u administrator -p 'P@ss w0rd'", "P@ss w0rd")
+        ("xfreerdp /v:10.0.0.5 /u:admin /p:Secret99 /cert:ignore", "Secret99")
+        ("curl --user admin --password s3cr3t https://x", "s3cr3t")
+        ("net user backdoor Winter2025! /add", "Winter2025!")
+        ("api_key: AbCdEf123456", "AbCdEf123456")
+        ("Authorization: Bearer abcdef0123456789token", "abcdef0123456789token")
+        ("ldap://svc:Pa55word@dc01.corp.local/", "Pa55word")
+        ("psql postgres://app:s3cr3tpw@db:5432/app", "s3cr3tpw")
+        ("  * Password : $$V[Z<TUC\"=d/A%g bb 54 39", "$$V[Z<TUC\"=d/A%g bb 54 39")
+        ("winrs -remote:server1 -u:server1\\administrator -p:Pass@1234 cmd", "Pass@1234")
+        ("./DumpSMBShare.py 'LAB.local/user2:Admin123@192.168.2.1' --debug", "Admin123")
+        ("psexec.py admin:Winter2025!x@10.0.0.5", "Winter2025!x")
+        ("$$password = ConvertTo-SecureString 'Gaxu@6991TEST$$#*!@#' -AsPlainText -Force", "Gaxu@6991TEST$$#*!@#")
+    ]) is .None
+}
+
+test "a password that starts with a letter outside ASCII, or between spaces of Unicode" {
+    assert first_visible(redactor()?, [
+        ("password=Été2025!", "Été2025!")
+        ("mdp: \"\u{a0}日本語1\u{a0}\"", "\u{a0}日本語1\u{a0}")
+        ("LAB/svc:🙂pass@dc01.lab", "🙂pass")
+    ]) is .None
+}
+
+test "ports, paths and prefixes are not passwords" {
+    let redactor = redactor()?
+    assert first_changed(redactor, [
+        "hydra -L users.txt -P rockyou.txt $$IP ssh"
+        "OLDPWD=/home/site/wwwroot"
+        "Password:\n```sh"
+        "* Password : (null)"
+        "// Token: 0x0600001C"
+        "token::elevate"
+        "NativeImages\\319a0d9503ee4d100dc96a09a626ae67\\x.dll"
+        "256 aec455676ebeba6554a3c3fc0829240e (ED25519)"
+        "Connect-MgGraph -AccessToken ($$t | ConvertTo-SecureString -AsPlainText)"
+        "def get_url_with_sas_token(blob_name):"
+        "print(\"Access Token: \"+json.loads(val)[\"access_token\"])"
+        "wmic /node:H /user:A /password:PASSWORD process call create x"
+        "nmap -p 80,443 10.0.0.1"
+        "nmap -p- 10.0.0.1"
+        "mkdir -p /opt/tools/x"
+        "ssh -p 2222 user@host"
+        "cp -p a b"
+        "ls -p"
+        "password reset flow"
+        "password=<fill in>"
+        "password=$${PASSWORD}"
+    ]) is .None
+    assert masked(redactor, "password=hunter2").text == "password=‹SECRET_1›"
+}
+
+test "a sign that closes what was opened before a value stays, and one that may belong to it is hidden" {
+    let redactor = redactor()?
+    for (text, shown) in [
+        ("{user: admin, password: hunter2}", "{user: admin, password: ‹SECRET_1›}")
+        ("x = {a: {token: abc12345}}; y", "x = {a: {token: ‹SECRET_1›}}; y")
+        ("(the password=hunter2), then [pwd=hunter2]", "(the password=‹SECRET_1›), then [pwd=‹SECRET_1›]")
+        ("password=hunter2}", "password=‹SECRET_1›")
+        ("{\npassword: hunter2}", "{\npassword: ‹SECRET_1›")
+        ("{password: hunter2}}", "{password: ‹SECRET_1›")
+        ("{password=hun{ter}2 {pwd=x1{2}", "{password=‹SECRET_1› {pwd=‹SECRET_2›")
+        ("{\"password\": \"hunter2}\"}", "{\"password\": \"‹SECRET_1›\"}")
+        ("(ldap://svc:Pa55word)@dc01/)", "(ldap://svc:‹SECRET_1›@dc01/)")
+        ("{pwd: ab}", "{pwd: ‹SECRET_1›")
+    ] {
+        let result = masked(redactor, text)
+        assert result.text == shown
+        assert redactor.restore(result.text, result.replacements) == text
+    }
+}
+
+test "the material of NTLM, LM and Kerberos" {
+    let pair = "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"
+    let v2 = "alice::CORP:1122334455667788:0123456789abcdef0123456789abcdef:0101000000000000c0653150de09d201"
+    let tgs = "$$krb5tgs$$23$$*svc$$CORP.LOCAL$$cifs/dc01*$$abcdef0123456789$$0123456789abcdef"
+    assert first_visible(redactor()?, [
+        ("Administrator:500:$pair:::", pair.clone())
+        ("secretsdump: Administrator:500:$pair:::", pair.clone())
+        ("psexec.py -hashes $pair x@y", pair.clone())
+        (v2.clone(), v2)
+        ("hash: $tgs", tgs)
+    ]) is .None
+}
+
+test "common hashes and tokens" {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    let aws_id = std.text.concat("AKIA", "IOSFODNN7EXAMPLE")
+    let aws_secret = std.text.concat("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let github = std.text.concat("ghp_", "a1B2".repeat(9))
+    let gitlab = std.text.concat("glpat-", "abcdefghij0123456789")
+    let slack = std.text.concat("xoxb-", "1234567890-abcdefghij")
+    let bcrypt = "$$2y$$10$$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"
+    let redactor = redactor()?
+    assert first_visible(redactor, [
+        ("md5 5f4dcc3b5aa765d61d8327deb882cf99 ok", "5f4dcc3b5aa765d61d8327deb882cf99")
+        ("sha1 5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8", "5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8")
+        ("sha256 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8", "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8")
+        (bcrypt.clone(), bcrypt)
+        ("root:$$6$$saltsalt$$Zk3vQ1u9hJxkYh0ZyG8a2dPq:19000:0:99999:7:::", "$$6$$saltsalt$$Zk3vQ1u9hJxkYh0ZyG8a2dPq")
+        ("token $jwt", jwt)
+        (aws_id.clone(), aws_id)
+        ("aws_secret_access_key = $aws_secret", aws_secret)
+        ("git clone https://$github@github.com/x/y", github)
+        (gitlab.clone(), gitlab)
+        ("slack $slack", slack)
+    ]) is .None
+    assert first_changed(redactor, ["deadbeef", "12345678901234567890123456789012", "abcdefabcdefabcdefabcdefabcdefab"]) is .None
+}
+
+test "private keys, whole and cut" {
+    let redactor = redactor()?
+    let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nabcdefabcdefabcdefabcdefabcdefabcdef\n"
+    for label in ["RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+        let text = "before\n-----BEGIN $label-----\n$body-----END $label-----\nafter"
+        let result = masked(redactor, text)
+        assert result.text == "before\n‹SECRET_1›\nafter"
+        assert result.replacements[0].kind is .PrivateKey
+        assert redactor.restore(result.text, result.replacements) == text
+    }
+    assert !masked(redactor, "-----BEGIN OPENSSH PRIVATE KEY-----\n$body").text.contains("MIIEvQ")
+}
+
+test "tokens stay the same across calls and what they stand for comes back exactly" {
+    let redactor = redactor()?
+    let first = masked(redactor, "password=hunter2 and AKIAIOSFODNN7EXAMPLE")
+    assert first.text == "password=‹SECRET_1› and ‹SECRET_2›"
+    let second = redactor.redact("again hunter2 in clear, then token=zzzz9999 and AKIAIOSFODNN7EXAMPLE", SECRETS, first.replacements)
+    assert second.text == "again ‹SECRET_1› in clear, then token=‹SECRET_3› and ‹SECRET_2›"
+    let merged = first.replacements.clone()
+    for r in second.replacements { if !merged.contains(r) { merged.push(r.clone()) } }
+    assert merged.len() == 3
+    assert redactor.restore("The password is ‹SECRET_1›, the key ‹SECRET_2›, ‹SECRET_3› and ‹SECRET_99› ‹open", merged)
+        == "The password is hunter2, the key AKIAIOSFODNN7EXAMPLE, zzzz9999 and ‹SECRET_99› ‹open"
+    let tricky = [
+        Replacement { token: "‹SECRET_1›", original: "‹SECRET_2›", kind: .Password }
+        Replacement { token: "‹SECRET_2›", original: "x", kind: .Password }
+    ]
+    assert redactor.restore("‹SECRET_1›", tricky) == "‹SECRET_2›"
+}
+
+test "the same value has the same token within one text" {
+    let result = masked(redactor()?, "password=hunter2 puis -p hunter2 de nouveau\nsshpass -p hunter2 ssh x")
+    assert result.replacements.len() == 1
+    assert !result.text.contains("hunter2")
+}
+
+test "addresses and names of machines are hidden when asked" {
+    let redactor = redactor()?
+    let text = "scan 10.10.11.42/24 and fe80::1ff:fe23:4567:890a to DC01.corp.local, \\\\FILESRV\\share, see github.com and main.rs, loopback 127.0.0.1 version 1.2.3"
+    assert masked(redactor, text).text == text
+    let result = redactor.redact(text, Redactor.Options {}, [])
+    assert result.text == "scan ‹IP_1›/24 and ‹IP_2› to ‹HOST_1›, \\\\‹HOST_2›\\share, see github.com and main.rs, loopback 127.0.0.1 version 1.2.3"
+    assert redactor.restore(result.text, result.replacements) == text
+    assert [r.kind.id() for r in result.replacements] == ["ip", "ip", "hostname", "hostname"]
+}
+
+test "an address of IPv6 is told from other hexadecimal groups" {
+    for address in ["fe80::1", "2001:db8:0:0:0:0:0:1", "1::", "::2", "1:2:3:4:5:6:7::", "::1:1"] { assert is_ipv6(address) }
+    for other in ["::", "::1", "0:0:0:0:0:0:0:1", "12:34:56", "1::2::3", ":1:2:3", "1:2:3:4:5:6:7:8:9", "::1:2:3:4:5:6:7:8", ":::", "x::1"] {
+        assert !is_ipv6(other)
+    }
+}
+
+test "with nothing to hide the text stays as it is" {
+    let text = "An ordinary note with `code` and [[links]], 3 tasks and the date 2026-11-12."
+    assert redactor()?.redact(text, Redactor.Options {}, []) == Redacted { text: text.clone(), replacements: [] }
+}
+
+test "what is not asked for is left alone" {
+    let redactor = redactor()?
+    let text = "password=hunter2 10.0.0.1"
+    let none = Redactor.Options { secrets: false, ip_addresses: false, hostnames: false }
+    assert redactor.redact(text, none, []).text == text
+    assert redactor.redact(text, Redactor.Options { ip_addresses: true, ..none }, []).text == "password=hunter2 ‹IP_1›"
+}
+
+priv const NOTE_PARTS: [str; 24] = [
+    "password=", "mot de passe : ", "-p ", "token: ", "hunter2", "S3cret!pass", "AKIAIOSFODNN7EXAMPLE", "10.10.11.42", "fe80::1",
+    "DC01.corp.local", "\\\\FILESRV\\share", "github.com", "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0",
+    " ", " ", "\n", "'", "\"", "é", "‹", "›", "/24", ":", "admin",
+]
+
+test "whatever is hidden comes back exactly, and is not left anywhere in the text" {
+    let redactor = redactor()?
+    verify.property(verify.TrialOptions { trials: 1500 }) { t =>
+        let text = std.text.join(t.vec(20) { mut t => NOTE_PARTS[t.pick(24)].clone() }, "")
+        let options = Redactor.Options { ip_addresses: t.bool(), hostnames: t.bool() }
+        let first = redactor.redact(text, options, [])
+        assert redactor.restore(first.text, first.replacements) == text
+        for hidden in first.replacements {
+            let everywhere = !(hidden.kind is .Password) || redactor.classes.is_complex(hidden.original)
+            assert hidden.original.len() < MIN_KNOWN_LEN || !everywhere || !first.text.contains(hidden.original)
+        }
+        let second = redactor.redact(text, options, first.replacements)
+        for hidden in first.replacements { assert hidden.original.len() < MIN_KNOWN_LEN || !second.text.contains(hidden.original) }
+        assert redactor.restore(second.text, second.replacements) == text
+        let changed = second.replacements.any { r => first.replacements.any { f => f.original == r.original && f.token != r.token } }
+        !changed
+    }
+}
+
+test "of two findings that overlap, nothing stays readable and each is hidden where it stands alone" {
+    let redactor = redactor()?
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nK0lUa7ZvatRhkzbUWtYIMEsd\n-----END RSA PRIVATE KEY-----"
+    let result = masked(redactor, "Authorization: Bearer 37xg524kGZzeyaXed===$key\nthen 37xg524kGZzeyaXed===-----BEGIN")
+    assert result.text == "Authorization: Bearer ‹SECRET_1›‹SECRET_2›\nthen ‹SECRET_1›"
+    let address = redactor.redact("fe80::110.10.11.42, 110.10.11.42", Redactor.Options {}, [])
+    assert address.text == "‹IP_1›‹IP_2›, ‹IP_3›"
+}
+
+test "nothing that a rule finds is left visible in part" {
+    let redactor = redactor()?
+    verify.property(verify.TrialOptions { trials: 3000 }) { t =>
+        let text = std.text.join(t.vec(20) { mut t => NOTE_PARTS[t.pick(24)].clone() }, "")
+        let found = redactor.candidates(text, Redactor.Options {})
+        let selected = apart(outermost(mut found))
+        for i in 1..selected.len() { assert selected[i - 1].end <= selected[i].start }
+        let shown = ""
+        let at: u64 = 0
+        for s in selected {
+            shown.push(text[at..s.start])
+            shown.push("#".repeat(s.end - s.start))
+            at = s.end
+        }
+        shown.push(text[at..])
+        let bytes: [u8] = shown
+        found.all { f => bytes[f.start..f.end].all { b => b == '#' } }
+    }
+}
+
+test "a mask hides the secrets that are given and those that are found" {
+    let secrets = ["pass", "password123", "Zebra|77", "abc"].to_vec()
+    for (text, masked) in [
+        ("login password123 pass", "login [x] [x]"), ("Zebra|77Zebra|77 abc", "[x] abc"), ("tried password=Other-Secret-12345", "tried [x]word=[x]"), ("nothing", "nothing"), ("", "")
+    ] { assert redactor()?.mask(text, SECRETS, secrets, "[x]") == masked }
+}
+
+test "a mask leaves each line where it was" {
+    let text = "one\n-----BEGIN PRIVATE KEY-----\nMIIEvQ\nabcd\n-----END PRIVATE KEY-----\nsix\n"
+    let masked = redactor()?.mask(text, SECRETS, [], "[x]")
+    let lines = masked.lines()
+    assert lines.len() == 6
+    assert lines[1] == "[x]"
+    assert lines[5] == "six"
+}
+
+test "no secret that is given stays under a mask, however they overlap" {
+    let r = redactor()?
+    let options = Redactor.Options { secrets: false, ip_addresses: false, hostnames: false }
+    verify.property(verify.TrialOptions { trials: 300 }) { t =>
+        let secrets = [["abab", "baba", "ababab", "éaba", "bbaaé", "aabb"][t.pick(6)].clone() for _ in 0..1 + t.pick(3)]
+        let text = ""
+        for _ in 0..t.pick(24) { text.push(["a", "b", "é"][t.pick(3)]) }
+        let masked = r.mask(text, options, secrets, "*")
+        !secrets.any { s => masked.contains(s) } && (masked.contains("*") || masked == text) && !masked.contains("**")
+    }
+}

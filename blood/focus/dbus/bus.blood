@@ -1,0 +1,179 @@
+namespace focus.dbus
+
+priv const READ_AT_ONCE: u64 = 65_536
+priv const SEND_WITHIN: std.time.Duration = std.time.millis(200)
+priv const MAX_KEPT: u64 = 256
+
+priv const BUS: str = "org.freedesktop.DBus"
+
+pub linear struct Bus {
+    priv socket: std.os.Fd
+    priv inbox: Inbox = Inbox {}
+    priv unread: Vec<Message> = []
+    priv next: Serial
+    priv name: Option<str> = .None
+}
+
+pub fn Bus.open(socket: str) -> Bus needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let user = std.os.current_euid() ?? fail Error.NoBus
+    let line = (try std.os.unix_connect_nonblocking(socket)).ok() ?? fail Error.NoBus
+    let bus = Bus { socket: move line, next: Serial(1) }
+    errdefer Bus.close(move bus)
+    let greeting = std.bytes.Bytes.new()
+    greeting.push_byte(0)
+    greeting.push_str("AUTH EXTERNAL ")
+    for digit in std.bytes.of_str("$user") { greeting.push_hex(digit.to_u64(), 2, .Lower) }
+    greeting.push_str("\r\nBEGIN\r\n")
+    send_all(bus.socket, greeting)?
+    let _ = bus.call(Call { to: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: "Hello" })?
+    bus
+}
+
+pub fn Bus.pair() -> (Bus, Bus) needs { std.os.Libc } fails { Error } {
+    let (here, there) = (try std.os.unix_pair_nonblocking()).ok() ?? fail Error.NoBus
+    (joined(move here, ":1.1"), joined(move there, ":1.2"))
+}
+
+priv fn joined(move socket: std.os.Fd, name: str) -> Bus {
+    Bus { socket: move socket, inbox: Inbox { greeting: .Over }, next: Serial(1), name: .Some(name.clone()) }
+}
+
+pub fn Bus.close(move b: Bus) needs { std.sys.Net } {
+    let Bus { socket, .. } = move b
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Bus.descriptor(b: Bus) -> i32 { b.socket.borrow().raw_fd() }
+
+pub fn Bus.name(b: Bus) -> Option<str> { b.name.clone() }
+
+pub fn Bus.call(mut b: Bus, call: Call) -> Serial needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let Call { to, path, interface, member, body, wakes } = call.clone()
+    b.post(Message { purpose: .Call { path, interface: .Some(interface), member }, serial: b.next, destination: .Some(to), body, wakes })?
+}
+
+pub fn Bus.reply(mut b: Bus, m: Message, body: Vec<Value>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = b.send(.Reply(m.serial), m.sender.clone(), body.clone())?
+}
+
+pub fn Bus.refuse(mut b: Bus, m: Message, name: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = b.send(.Refusal { to: m.serial, name: name.clone() }, m.sender.clone(), [])?
+}
+
+pub fn Bus.send(mut b: Bus, move purpose: Purpose, move destination: Option<str>, move body: Vec<Value>) -> Serial
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    b.post(Message { purpose: move purpose, serial: b.next, destination: move destination, body: move body })?
+}
+
+priv fn Bus.post(mut b: Bus, move m: Message) -> Serial needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let serial = m.serial
+    let bytes = std.bytes.Bytes.from_vec(m.encode()?.into_vec())
+    defer bytes.zeroize()
+    send_all(b.socket, bytes)?
+    b.next = after(serial)
+    serial
+}
+
+pub fn Bus.listen(mut b: Bus, rule: str) -> Serial needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    b.call(Call { to: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: "AddMatch", body: [.Text(rule.clone())] })?
+}
+
+pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { std.sys.Net } fails { Error } {
+    let ended = try b.read_on()
+    if ended is .Err(why) && b.unread.is_empty() { fail why }
+    std.mem.take(mut b.unread)
+}
+
+pub fn Bus.wait(b: Bus, within: std.time.Duration) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    let until = std.sys.Clock.now().saturating_add(std.num.max(within.ns, 0).to_u64())
+    !b.unread.is_empty() || (try wait_until(b.socket, .Readable, until)) is .Ok(_) && std.sys.Clock.now() < until
+}
+
+priv fn Bus.read_on(mut b: Bus) needs { std.sys.Net } fails { Error } {
+    loop {
+        let read = try std.sys.Net.recv_upto(b.socket, mut b.inbox.bytes, READ_AT_ONCE)
+        let came = match read {
+            .Ok(count) => count
+            .Err(error) if error.kind is .WouldBlock => return
+            .Err(_) => fail Error.Lost
+        }
+        if came == 0 { fail Error.Lost }
+        while move take_message(mut b.inbox)? is .Some(message) { b.keep(move message) }
+    }
+}
+
+priv fn Bus.keep(mut b: Bus, move message: Message) {
+    if b.name is .None && message.purpose is .Reply(to) && to == Serial(1) {
+        b.name = if message.body.get_view(0) is .Some(name) { name.as_str().map { move text => text.to_owned() } } else { .None }
+        return
+    }
+    let is_answer = message.purpose is .Reply(_) || message.purpose is .Refusal { .. }
+    if is_answer || b.unread.len() < MAX_KEPT { b.unread.push(move message) }
+}
+
+pub fn Bus.ask(mut b: Bus, call: Call, within: std.time.Duration) -> Vec<Value>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let serial = b.call(call)?
+    let answer = b.await(within) { m => m.answers(serial) }?
+    if answer.purpose is .Refusal { name, .. } { fail Error.Refused { name: name.clone(), reason: answer.reason() } }
+    answer.body
+}
+
+pub fn Message.answers(m: Message, serial: Serial) -> bool {
+    match m.purpose {
+        .Reply(to) => to == serial
+        .Refusal { to, .. } => to == serial
+        .Call { .. } | .Signal { .. } => false
+    }
+}
+
+pub fn Message.reason(m: Message) -> str {
+    let .Some(first) = m.body.get_view(0) else { return "" }
+    if first.as_str() is .Some(text) { text.to_owned() } else { "" }
+}
+
+pub fn Bus.await(mut b: Bus, within: std.time.Duration, wanted: Message -> bool) -> Message
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let until = std.sys.Clock.now().saturating_add(std.num.max(within.ns, 0).to_u64())
+    loop {
+        let ended = try b.read_on()
+        let place = b.unread.find_index { m => wanted(m) }
+        if place is .Some(at) && move (try b.unread.remove(at)).ok() is .Some(found) { return move found }
+        ended?
+        wait_until(b.socket, .Readable, until)?
+    }
+}
+
+priv fn send_all(socket: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    errdefer { let _ = try std.sys.Net.shutdown_write(socket) }
+    let until = std.sys.Clock.now().saturating_add(SEND_WITHIN.ns.to_u64())
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let written = try std.sys.Net.send_from(socket, bytes, sent)
+        match written {
+            .Ok(count) => sent += count
+            .Err(error) if error.kind is .WouldBlock => if (try wait_until(socket, .Writable, until)) is .Err(_) { fail Error.Lost }
+            .Err(_) => fail Error.Lost
+        }
+    }
+}
+
+priv fn wait_until(socket: std.os.Fd, ready: std.sys.InterestFlag, until: u64) needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail Error.Late }
+    let queue = lost_if_failed(try std.sys.Poll.open())?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    lost_if_failed(try std.sys.Poll.register_fd(mut queue, socket.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(ready)))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = lost_if_failed(try std.sys.Poll.wait(mut queue, mut events, .Some(until - now)))?
+}
+
+priv fn lost_if_failed<T>(move result: Result<T, std.sys.IoError>) -> T fails { Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(_) => fail Error.Lost
+    }
+}

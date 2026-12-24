@@ -1,0 +1,119 @@
+namespace focus.crash
+
+priv const KEPT: str = "crash.log"
+
+priv const RUNNING: str = "running-"
+priv const LOG: str = ".log"
+priv const NAMES: i64 = 16
+
+priv const FILE_MODE: u32 = 0o600
+priv const LIMIT: u64 = 256 * 1024
+priv const END: u64 = 64 * 1024
+priv const HEAD: u64 = 1024
+priv const PASSED_ON: u64 = 4 * 1024
+priv const TURNS: u64 = 64
+
+priv const FAULTS: [str; 3] = ["blood crash: ", "blood trap: ", "blood failure: "]
+
+priv const ERROR_OUTPUT: i32 = 2
+priv const KEPT_AS_IT_IS: str = "FOCUS_KEEP_STDERR"
+priv const COPY: i32 = 1030
+
+@target(os: "linux")
+pub shareable extern service Output {
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+}
+
+pub linear struct Report {
+    priv last: Option<str>
+    priv own: Option<Own>
+    priv turn: u64 = 0
+}
+
+priv linear struct Own {
+    priv path: str
+    priv head: u64
+    priv file: std.os.Fd
+    priv output: i32
+    priv before: std.os.Fd
+}
+
+pub fn Report.begin(data: Option<str>, name: str) -> Report
+    needs { Output, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(folder) = data else { return Report { last: .None, own: .None } }
+    let last = gather(folder)
+    if is_watched() { return Report { last, own: .None } }
+    Report { last, own: move (try send(folder, head_of(name), ERROR_OUTPUT)).ok() }
+}
+
+priv fn is_watched() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Env.var(KEPT_AS_IT_IS) is .Some(_) || [0i32, 1, ERROR_OUTPUT].any { output => std.sys.Stdio.is_tty(output) }
+}
+
+pub fn Report.last(r: Report) -> Option<str> { r.last.clone() }
+
+pub fn Report.keep_small(mut r: Report) needs { std.sys.Fs } {
+    r.turn += 1
+    if r.turn % TURNS == 0 && r.own is .Some(own) { shorten(own) }
+}
+
+priv fn shorten(own: Own) needs { std.sys.Fs } {
+    let length = (try std.sys.Fs.size(own.file)).ok() ?? 0
+    if length > LIMIT { let _ = (try std.sys.Fs.truncate(own.file, own.head)).ok() }
+}
+
+pub fn Report.close(move r: Report) needs { Output, std.sys.Fs } {
+    let Report { own, .. } = move r
+    if move own is .Some(held) {
+        let said = (try after_head(held)).ok() ?? ""
+        let Own { path, file, output, before, .. } = move held
+        let _ = Output.dup2(before.borrow().raw_fd(), output) catch { std.os.Errno { .. } => output }
+        if said != "" { let _ = (try std.sys.Fs.write_all(before, said)).ok() }
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        std.sys.Fs.close_quiet(move before)
+        std.sys.Fs.close_quiet(move file)
+    }
+}
+
+priv fn after_head(own: Own) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let length = std.sys.Fs.size(own.file)?
+    let from = std.num.max(own.head, length.saturating_sub(PASSED_ON))
+    let text = part(own.file, from, length.saturating_sub(from))?
+    if from == own.head { text } else { text[(text.find("\n") ?? 0)..].trim_start() }
+}
+
+priv fn send(data: str, head: str, output: i32) -> Own
+    needs { Output, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError }
+{
+    focus.private.ensure_folder(data)?
+    let before = std.os.from_raw(std.os.Libc.fcntl(output, COPY, ERROR_OUTPUT + 1)?)
+    errdefer std.sys.Fs.close_quiet(move before)
+    let (path, file) = move new_file(data)?
+    errdefer {
+        let _ = try std.sys.Fs.remove(path)
+        std.sys.Fs.close_quiet(move file)
+    }
+    std.sys.Fs.write_all(file, head)?
+    let end = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move end)
+    let _ = Output.dup2(end.borrow().raw_fd(), output)?
+    Own { path, head: head.len(), file, output, before }
+}
+
+priv fn new_file(data: str) -> (str, std.os.Fd) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    for at in now..now + NAMES {
+        let path = std.path.join(data, "$RUNNING$at$LOG")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, FILE_MODE) catch {
+            why => if why.kind is .Exists { continue } else { fail why }
+        }
+        if is_held(path, file) { return (path, move file) }
+        std.sys.Fs.close_quiet(move file)
+    }
+    fail std.sys.io(.Exists, data)
+}
+
+priv fn is_held(path: str, file: std.os.Fd) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)) is .Ok(_) && (try std.sys.Fs.exists(path)) is .Ok(true)
+}

@@ -1,0 +1,49 @@
+namespace focus.http
+
+priv fn refusal(request: Request) -> Option<Failure> { (try require_sendable(request)).err() }
+
+priv fn over(schemes: Vec<Scheme>, url: str) -> Request { Request { schemes: schemes.clone(), ..to(url) } }
+
+test "a request goes only where its schemes let it" {
+    assert refusal(over([.Https], "https://example.org/a")) is .None
+    assert refusal(over([.Https], "HTTPS://example.org/a")) is .None
+    assert refusal(over([.Https, .LocalHttp], "http://127.0.0.1:8080/a")) is .None
+    assert refusal(over([.Https, .OpenHttp], "http://192.168.1.10:8000/v1")) is .None
+    let refused = [
+        over([.Https], "http://127.0.0.1/"), over([.Https, .LocalHttp], "http://example.org/"), over([.LocalHttp], "https://127.0.0.1/")
+        over([.Https, .LocalHttp], "http://127.0.0.1@example.org/"), over([.Https, .OpenHttp], "file:///etc/passwd"), over([.Https], "example.org")
+        over([.Https], "https://example.org/\nurl"), over([.Https], "https://example.org/a b"), over([], "https://example.org/"), over([.Https], "")
+    ]
+    for request in refused { assert refusal(request) == .Some(.Address) }
+}
+
+test "a header that would start another one is refused by its name alone" {
+    for value in ["k-1\nHost: evil", "k-1\r", "k-1\u{0}", "k-1é"] {
+        let key = Request { redirects: .Refused([Header.new("X-Key", value)]), ..to("http://localhost/") }
+        assert refusal(key) == .Some(.Header("X-Key"))
+        assert refusal(Request { headers: [Header.new("X-Key", value)], ..to("http://localhost/") }) == .Some(.Header("X-Key"))
+        assert refusal(Request { agent: value.clone(), ..to("http://localhost/") }) == .Some(.Header("User-Agent"))
+        assert !"$key".contains("k-1")
+    }
+}
+
+test "a body that curl cannot read whole is refused" {
+    assert refusal(Request { json: .Some("a".repeat(MAX_POSTED)), ..to("http://localhost/") }) is .None
+    assert refusal(Request { json: .Some("a".repeat(MAX_POSTED + 1)), ..to("http://localhost/") }) == .Some(.TooLong)
+}
+
+test "only the addresses of this machine are its own" {
+    let own = [
+        "http://127.0.0.1:11434/v1", "http://127.0.0.1", "http://127.8.9.10:80/v1/", "https://localhost:1234/v1", "http://LOCALHOST:8080",
+        "http://[::1]:11434/v1", "http://[::1]", "http://[::ffff:127.0.0.1]:11434", " http://localhost:11434/v1?x=1 ", "HTTP://localhost",
+    ]
+    for url in own { assert is_loopback(url) }
+    let others = [
+        "http://192.168.1.10:11434/v1", "http://10.0.0.1", "https://api.openai.com/v1", "http://localhost.example.com:11434",
+        "http://127.0.0.1.nip.io/v1", "http://127.0.0.1@example.com/v1", "http://user:pass@localhost/v1", "http://@localhost/", "http://example.com#@127.0.0.1",
+        "http://[::ffff:8.8.8.8]", "http://[2001:db8::1]:11434", "http://0.0.0.0:11434", "http://2130706433/v1", "http://127.1/v1", "http://[::]",
+        "http://localhost:0/v1", "http://localhost:99999/v1", "http://local host/v1", "http://127.0.0.1\\@example.com", "http://127.0.0.1\\.example.com",
+        "http://%6c%6fcalhost/v1", "ftp://127.0.0.1/v1", "127.0.0.1:11434/v1", "localhost:1", "http://", "http:///v1", "", "file://localhost/", "http://localhost.",
+    ]
+    for url in others { assert !is_loopback(url) }
+}

@@ -1,0 +1,115 @@
+namespace focus.i18n.tool
+
+priv fn name(out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let texts = Texts.read(catalogs())
+    let clashes = texts.clashes()
+    if !clashes.is_empty() { return refuse("two messages have one name: ${std.text.join(clashes, ", ")}") }
+    std.sys.write_text(std.path.join(out, "texts.blood"), texts.source())?
+    0
+}
+
+priv fn enums_of(catalogs: Vec<(str, focus.i18n.Catalog)>) -> str { Texts.read(catalogs).source() }
+
+priv struct Texts {
+    priv fixed: Vec<str>
+    priv varying: Vec<Varying>
+}
+
+priv struct Varying {
+    priv key: str
+    priv fields: Vec<Field>
+}
+
+priv struct Field {
+    priv variable: str
+    priv kind: Field.Kind
+}
+
+@derive(Copy, Eq)
+priv enum Field.Kind {
+    Count
+    Text
+}
+
+priv fn Texts.read(catalogs: Vec<(str, focus.i18n.Catalog)>) -> Texts {
+    let texts = Texts { fixed: [], varying: [] }
+    let english = catalogs[0].1.messages
+    let keys = [key.clone() for key in english.keys_view() if !key.starts_with("-")]
+    keys.sort()
+    for key in keys {
+        let .Some(message) = english.get_view(key) else { continue }
+        if message.variables.is_empty() {
+            texts.fixed.push(key.clone())
+            continue
+        }
+        let fields = [Field { variable: name.clone(), kind: kind_of_value(catalogs, key, name) } for name in message.variables.items_view()]
+        texts.varying.push(Varying { key: key.clone(), fields: move fields })
+    }
+    texts
+}
+
+priv fn kind_of_value(catalogs: Vec<(str, focus.i18n.Catalog)>, key: str, variable: str) -> Field.Kind {
+    let counts = variable == "count" || catalogs.any { entry => entry.1.messages.get_view(key) is .Some(message) && message.counts.contains(variable) }
+    if counts { .Count } else { .Text }
+}
+
+priv fn variant_name(key: str) -> str {
+    let out = ""
+    for word in key.replace("_", "-").split_views("-") {
+        if word.is_empty() { continue }
+        out.push(word[..1].clone().upper())
+        out.push(word[1..])
+    }
+    out
+}
+
+priv fn field_name(variable: str) -> str {
+    match variable {
+        "type" => "kind"
+        "view" => "view_name"
+        "move" => "moved"
+        _ => variable.clone()
+    }
+}
+
+priv fn Field.declared(f: Field) -> str { "${field_name(f.variable)}: ${if f.kind is .Count { "i64" } else { "view str" }}" }
+
+priv fn Field.given(f: Field) -> str {
+    let name = field_name(f.variable)
+    "(\"${f.variable}\", ${if f.kind is .Count { ".Int($name)" } else { ".Text($name)" }})"
+}
+
+priv fn Texts.source(t: Texts) -> str {
+    let out = """
+        namespace focus.i18n
+
+        @derive(Copy, std.arena.Ordinal)
+        pub enum Text {
+
+        """
+    for key in t.fixed { out.push("    ${variant_name(key)}\n") }
+    out.push("}\n\n")
+    out.push("impl Eq for Text {\n    fn eq(a: Text, b: Text) -> bool { std.arena.Ordinal.index(a) == std.arena.Ordinal.index(b) }\n}\n")
+    out.push("\npriv const TEXT_KEYS: [str; ${t.fixed.len()}] = [\n")
+    for key in t.fixed { out.push("    \"$key\",\n") }
+    out.push("]\n\n@derive(Copy)\npub enum Message {\n")
+    for message in t.varying {
+        out.push("    ${variant_name(message.key)} { ${std.text.join([field.declared() for field in message.fields], ", ")} }\n")
+    }
+    out.push("}\n\npriv fn parts_of(m: Message) -> (str, Vec<(str, Arg)>) from { m } {\n    match m {\n")
+    for message in t.varying {
+        let names = std.text.join([field_name(field.variable) for field in message.fields], ", ")
+        let bound = if message.fields.len() == 1 { "($names)" } else { " { $names }" }
+        let given = std.text.join([field.given() for field in message.fields], ", ")
+        out.push("        .${variant_name(message.key)}$bound => (\"${message.key}\", [$given])\n")
+    }
+    out.push("    }\n}\n")
+    out
+}
+
+priv fn Texts.clashes(t: Texts) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let keys = t.fixed.clone()
+    for message in t.varying { keys.push(message.key.clone()) }
+    [key.clone() for key in keys if !seen.insert(variant_name(key))]
+}

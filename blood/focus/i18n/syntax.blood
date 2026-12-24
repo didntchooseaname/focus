@@ -1,0 +1,608 @@
+namespace focus.i18n
+
+pub struct Resource {
+    pub entries: Vec<Entry>
+    pub errors: Vec<SyntaxError>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Entry.Kind { Message, Term }
+
+pub struct Entry {
+    pub kind: Entry.Kind
+    pub id: str
+    pub value: Option<Pattern>
+    pub attributes: Vec<Attribute>
+}
+
+pub struct Attribute {
+    pub id: str
+    pub value: Pattern
+}
+
+pub struct Pattern { pub parts: Vec<Part> }
+
+pub enum Part {
+    Text(str)
+    Placeable(Expression)
+}
+
+pub enum Expression {
+    Inline(Inline)
+    Select { selector: Inline, variants: Vec<Variant> }
+}
+
+pub struct Variant {
+    pub key: Variant.Key
+    pub value: Pattern
+    pub role: Variant.Role
+}
+
+@derive(Copy, Eq)
+pub enum Variant.Role { Choice, Fallback }
+
+@derive(Eq)
+pub enum Variant.Key {
+    Name(str)
+    Number(str)
+}
+
+pub enum Inline {
+    Quoted(str)
+    Number(str)
+    Variable(str)
+    Message { id: str, attribute: Option<str> }
+    Term { id: str, attribute: Option<str>, arguments: Arguments }
+    Function { id: str, arguments: Arguments }
+    Nested(Box<Expression>)
+}
+
+pub struct Arguments {
+    pub positional: Vec<Inline> = []
+    pub named: Vec<Arguments.Named> = []
+}
+
+pub struct Arguments.Named {
+    pub name: str
+    pub value: Inline
+}
+
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub problem: SyntaxError.Problem
+    pub at: u64
+}
+
+@derive(Eq, Show)
+pub enum SyntaxError.Problem {
+    ExpectedToken { token: str }
+    ExpectedOneOf { range: str }
+    ExpectedMessageField { id: str }
+    ExpectedTermField { id: str }
+    ForbiddenCallee
+    MissingDefaultVariant
+    MissingValue
+    MultipleDefaultVariants
+    MessageReferenceAsSelector
+    TermReferenceAsSelector
+    MessageAttributeAsSelector
+    TermAttributeAsPlaceable
+    UnterminatedString
+    PositionalArgumentFollowsNamed
+    DuplicatedNamedArgument { name: str }
+    UnknownEscape
+    InvalidUnicodeEscape { sequence: str }
+    UnbalancedClosingBrace
+    ExpectedInlineExpression
+    ExpectedSimpleSelector
+    ExpectedLiteral
+    TooDeep
+}
+
+pub fn SyntaxError.Problem.message(p: SyntaxError.Problem) -> str {
+    match p {
+        .ExpectedToken(token) => "Expected a token starting with \"$token\""
+        .ExpectedOneOf(range) => "Expected one of \"$range\""
+        .ExpectedMessageField(id) => "Expected a message field for \"$id\""
+        .ExpectedTermField(id) => "Expected a term field for \"$id\""
+        .ForbiddenCallee => "Callee is not allowed here"
+        .MissingDefaultVariant => "The select expression must have a default variant"
+        .MissingValue => "Expected a value"
+        .MultipleDefaultVariants => "A select expression can only have one default variant"
+        .MessageReferenceAsSelector => "Message references can't be used as a selector"
+        .TermReferenceAsSelector => "Term references can't be used as a selector"
+        .MessageAttributeAsSelector => "Message attributes can't be used as a selector"
+        .TermAttributeAsPlaceable => "Term attributes can't be used as a selector"
+        .UnterminatedString => "Unterminated string literal"
+        .PositionalArgumentFollowsNamed => "Positional arguments must come before named arguments"
+        .DuplicatedNamedArgument(name) => "The \"$name\" argument appears twice"
+        .UnknownEscape => "Unknown escape sequence"
+        .InvalidUnicodeEscape(sequence) => "Invalid unicode escape sequence, \"$sequence\""
+        .UnbalancedClosingBrace => "Unbalanced closing brace"
+        .ExpectedInlineExpression => "Expected an inline expression"
+        .ExpectedSimpleSelector => "Expected a simple expression as selector"
+        .ExpectedLiteral => "Expected a string or number literal"
+        .TooDeep => "Expressions are nested too deeply"
+    }
+}
+
+priv const MAX_DEPTH: u64 = 64
+
+@derive(Copy)
+priv struct Parser {
+    priv source: view str
+    priv bytes: [u8]
+    priv at: u64 = 0
+    priv depth: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum CommentRule { Strict, Lenient }
+
+pub fn Resource.parse(source: str, comments: CommentRule) -> Resource {
+    let r = Parser { source, bytes: source }
+    let entries: Vec<Entry> = []
+    let errors: Vec<SyntaxError> = []
+    let _ = r.blank_block()
+    while r.at < r.bytes.len() {
+        r.depth = 0
+        if r.bytes[r.at] == '#' {
+            if (try r.comment(comments)) is .Err(error) {
+                errors.push(error.clone())
+                r.next_entry()
+            }
+        } else {
+            match move (try r.entry()) {
+                .Ok(entry) => entries.push(move entry)
+                .Err(error) => {
+                    errors.push(error.clone())
+                    r.next_entry()
+                }
+            }
+        }
+        let _ = r.blank_block()
+    }
+    Resource { entries: move entries, errors: move errors }
+}
+
+@inline
+priv fn Parser.peek(r: Parser, wanted: u8) -> bool { r.at < r.bytes.len() && r.bytes[r.at] == wanted }
+
+@inline
+priv fn Parser.peek_with(r: Parser, wanted: fn(u8) -> bool) -> bool { r.at < r.bytes.len() && wanted(r.bytes[r.at]) }
+
+priv fn Parser.eat(mut r: Parser, wanted: u8) -> bool {
+    let found = r.peek(wanted)
+    if found { r.at += 1 }
+    found
+}
+
+priv fn Parser.expect(mut r: Parser, wanted: u8) fails { SyntaxError } {
+    if !r.eat(wanted) {
+        fail SyntaxError { problem: .ExpectedToken(std.text.from_scalar(wanted.to_u32())), at: r.at }
+    }
+}
+
+priv fn Parser.skip_with(mut r: Parser, wanted: fn(u8) -> bool) {
+    while r.at < r.bytes.len() && wanted(r.bytes[r.at]) { r.at += 1 }
+}
+
+priv fn Parser.spaces(mut r: Parser) -> u64 {
+    let from = r.at
+    while r.peek(' ') { r.at += 1 }
+    r.at - from
+}
+
+@inline
+priv fn Parser.eol_len(r: Parser, at: u64) -> u64 {
+    if at >= r.bytes.len() { return 0 }
+    if r.bytes[at] == '\n' { return 1 }
+    if r.bytes[at] == '\r' && at + 1 < r.bytes.len() && r.bytes[at + 1] == '\n' { 2 } else { 0 }
+}
+
+priv fn Parser.eol(mut r: Parser) -> bool {
+    let len = r.eol_len(r.at)
+    r.at += len
+    len > 0
+}
+
+priv fn Parser.blank_block(mut r: Parser) -> u64 {
+    let lines: u64 = 0
+    while true {
+        let from = r.at
+        let _ = r.spaces()
+        if !r.eol() {
+            r.at = from
+            break
+        }
+        lines += 1
+    }
+    lines
+}
+
+priv fn Parser.blank(mut r: Parser) {
+    while true {
+        if r.peek(' ') { r.at += 1 } else if !r.eol() { break }
+    }
+}
+
+priv fn Parser.next_entry(mut r: Parser) {
+    while r.at < r.bytes.len() {
+        let c = r.bytes[r.at]
+        let line_start = r.at == 0 || r.bytes[r.at - 1] == '\n'
+        if line_start && (std.text.is_ascii_alpha(c) || c == '-' || c == '#') { break }
+        r.at += 1
+    }
+}
+
+priv fn Parser.comment(mut r: Parser, rule: CommentRule) fails { SyntaxError } {
+    let marks: u64 = 0
+    while marks < 3 && r.eat('#') { marks += 1 }
+    if rule is .Strict && r.at < r.bytes.len() && r.eol_len(r.at) == 0 { r.expect(' ')? }
+    while r.at < r.bytes.len() && r.eol_len(r.at) == 0 { r.at += 1 }
+    let _ = r.eol()
+}
+
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+priv fn Parser.name(mut r: Parser) -> str fails { SyntaxError } {
+    if !r.peek_with(std.text.is_ascii_alpha) {
+        fail SyntaxError { problem: .ExpectedOneOf("a-zA-Z"), at: r.at }
+    }
+    let from = r.at
+    r.skip_with(is_name_byte)
+    r.source[from..r.at].clone()
+}
+
+priv fn Parser.entry(mut r: Parser) -> Entry fails { SyntaxError } {
+    let from = r.at
+    let kind: Entry.Kind = if r.eat('-') { .Term } else { .Message }
+    let id = r.name()?
+    let _ = r.spaces()
+    r.expect('=')?
+    let value = r.pattern()?
+    let _ = r.blank_block()
+    let attributes = r.attributes()
+    if value is .None && (kind is .Term || attributes.is_empty()) {
+        let problem: SyntaxError.Problem = if kind is .Term { .ExpectedTermField(move id) } else { .ExpectedMessageField(move id) }
+        fail SyntaxError { problem: move problem, at: from }
+    }
+    Entry { kind, id: move id, value: move value, attributes: move attributes }
+}
+
+priv fn Parser.attributes(mut r: Parser) -> Vec<Attribute> {
+    let found: Vec<Attribute> = []
+    while true {
+        let line = r.at
+        let _ = r.spaces()
+        if !r.eat('.') {
+            r.at = line
+            break
+        }
+        match move (try r.attribute()) {
+            .Ok(attribute) => found.push(move attribute)
+            .Err(_) => {
+                r.at = line
+                break
+            }
+        }
+    }
+    move found
+}
+
+priv fn Parser.attribute(mut r: Parser) -> Attribute fails { SyntaxError } {
+    let id = r.name()?
+    let _ = r.spaces()
+    r.expect('=')?
+    let .Some(value) = r.pattern()? else { fail SyntaxError { problem: .MissingValue, at: r.at } }
+    Attribute { id: move id, value: move value }
+}
+
+@derive(Copy, Eq)
+priv enum Place { First, LineStart, Middle }
+
+@derive(Copy)
+priv struct Run {
+    priv from: u64
+    priv to: u64
+    priv indent: u64
+    priv place: Place
+}
+
+priv enum Piece {
+    Run(Run)
+    Placeable(Expression)
+}
+
+@derive(Copy, Eq)
+priv enum RunEnd { Line, CrLf, Brace, File }
+
+@derive(Copy)
+priv struct TextRun {
+    priv from: u64
+    priv to: u64
+    priv blank: bool
+    priv end: RunEnd
+}
+
+priv fn Parser.text_run(mut r: Parser) -> TextRun fails { SyntaxError } {
+    let from = r.at
+    let blank = true
+    while r.at < r.bytes.len() {
+        let c = r.bytes[r.at]
+        if c == '}' { fail SyntaxError { problem: .UnbalancedClosingBrace, at: r.at } }
+        if c == '{' { return TextRun { from, to: r.at, blank, end: .Brace } }
+        if c == '\n' {
+            r.at += 1
+            return TextRun { from, to: r.at, blank, end: .Line }
+        }
+        if r.eol_len(r.at) == 2 {
+            r.at += 1
+            return TextRun { from, to: r.at - 1, blank, end: .CrLf }
+        }
+        blank = blank && c == ' '
+        r.at += 1
+    }
+    TextRun { from, to: r.at, blank, end: .File }
+}
+
+priv fn Parser.pattern(mut r: Parser) -> Option<Pattern> fails { SyntaxError } {
+    let pieces: Vec<Piece> = []
+    let kept: u64 = 0
+    let common: Option<u64> = .None
+    let _ = r.spaces()
+    let place: Place = .First
+    if r.eol() {
+        let _ = r.blank_block()
+        place = .LineStart
+    }
+    while r.at < r.bytes.len() {
+        if r.eat('{') {
+            if place is .LineStart { common = .Some(0) }
+            pieces.push(.Placeable(r.placeable()?))
+            kept = pieces.len()
+            place = .Middle
+            continue
+        }
+        let from = r.at
+        let indent: u64 = 0
+        if place is .LineStart {
+            indent = r.spaces()
+            if r.at >= r.bytes.len() { break }
+            let c = r.bytes[r.at]
+            if indent == 0 && c != '\r' && c != '\n' { break }
+            if indent > 0 && (c == '.' || c == '}' || c == '[' || c == '*') {
+                r.at = from
+                break
+            }
+        }
+        let run = r.text_run()?
+        if run.from != run.to {
+            if place is .LineStart && !run.blank { common = .Some(std.num.min(common ?? indent, indent)) }
+            if !(place is .LineStart) || !run.blank || run.end is .Line {
+                pieces.push(.Run(Run { from, to: run.to, indent, place }))
+                if !run.blank { kept = pieces.len() }
+            }
+        }
+        place = if run.end is .Line | .CrLf { .LineStart } else { .Middle }
+    }
+    if kept == 0 { return .None }
+    pieces.truncate(kept)
+    let parts: Vec<Part> = []
+    let index: u64 = 0
+    for piece in move pieces {
+        index += 1
+        match move piece {
+            .Placeable(expression) => parts.push(.Placeable(move expression))
+            .Run(run) => {
+                let from = if run.place is .LineStart { run.from + std.num.min(run.indent, common ?? run.indent) } else { run.from }
+                let to = if index == kept { end_of_text(r.bytes, from, run.to) } else { run.to }
+                parts.push(.Text(r.source[from..to].clone()))
+            }
+        }
+    }
+    .Some(Pattern { parts: move parts })
+}
+
+priv fn end_of_text(bytes: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && (bytes[end - 1] == ' ' || bytes[end - 1] == '\n' || bytes[end - 1] == '\r') { end -= 1 }
+    end
+}
+
+priv fn Parser.placeable(mut r: Parser) -> Expression fails { SyntaxError } {
+    if r.depth >= MAX_DEPTH { fail SyntaxError { problem: .TooDeep, at: r.at } }
+    r.depth += 1
+    r.blank()
+    let expression = r.expression()?
+    let _ = r.spaces()
+    r.expect('}')?
+    r.depth -= 1
+    move expression
+}
+
+priv fn selector_problem(selector: Inline) -> Option<SyntaxError.Problem> {
+    match selector {
+        .Message { attribute, .. } => .Some(if attribute is .None { .MessageReferenceAsSelector } else { .MessageAttributeAsSelector })
+        .Term { attribute, .. } => if attribute is .None { .Some(.TermReferenceAsSelector) } else { .None }
+        .Quoted(_) | .Number(_) | .Variable(_) | .Function { .. } => .None
+        .Nested(_) => .Some(.ExpectedSimpleSelector)
+    }
+}
+
+priv fn Parser.expression(mut r: Parser) -> Expression fails { SyntaxError } {
+    let first = r.inline()?
+    r.blank()
+    if !(r.peek('-') && r.at + 1 < r.bytes.len() && r.bytes[r.at + 1] == '>') {
+        if first is .Term { attribute, .. } && attribute is .Some(_) {
+            fail SyntaxError { problem: .TermAttributeAsPlaceable, at: r.at }
+        }
+        return .Inline(move first)
+    }
+    if selector_problem(first) is .Some(problem) { fail SyntaxError { problem: problem.clone(), at: r.at } }
+    r.at += 2
+    let _ = r.spaces()
+    if !r.eol() { fail SyntaxError { problem: .ExpectedOneOf("\n | \r\n"), at: r.at } }
+    r.blank()
+    .Select { selector: move first, variants: r.variants()? }
+}
+
+priv fn Parser.variants(mut r: Parser) -> Vec<Variant> fails { SyntaxError } {
+    let variants: Vec<Variant> = []
+    let has_fallback = false
+    while true {
+        let role: Variant.Role = if r.eat('*') { .Fallback } else { .Choice }
+        if role is .Fallback {
+            if has_fallback { fail SyntaxError { problem: .MultipleDefaultVariants, at: r.at } }
+            has_fallback = true
+        }
+        if !r.eat('[') { break }
+        let key = r.variant_key()?
+        let .Some(value) = r.pattern()? else { fail SyntaxError { problem: .MissingValue, at: r.at } }
+        variants.push(Variant { key: move key, value: move value, role })
+        r.blank()
+    }
+    if !has_fallback { fail SyntaxError { problem: .MissingDefaultVariant, at: r.at } }
+    move variants
+}
+
+priv fn Parser.variant_key(mut r: Parser) -> Variant.Key fails { SyntaxError } {
+    r.blank()
+    let is_number = r.peek('-') || r.peek_with(std.text.is_ascii_digit)
+    let key: Variant.Key = if is_number { .Number(r.number()?) } else { .Name(r.name()?) }
+    r.blank()
+    r.expect(']')?
+    move key
+}
+
+priv fn Parser.digits(mut r: Parser) fails { SyntaxError } {
+    let from = r.at
+    r.skip_with(std.text.is_ascii_digit)
+    if r.at == from { fail SyntaxError { problem: .ExpectedOneOf("0-9"), at: r.at } }
+}
+
+priv fn Parser.number(mut r: Parser) -> str fails { SyntaxError } {
+    let from = r.at
+    let _ = r.eat('-')
+    r.digits()?
+    if r.eat('.') { r.digits()? }
+    r.source[from..r.at].clone()
+}
+
+priv fn Parser.attribute_name(mut r: Parser) -> Option<str> fails { SyntaxError } {
+    if r.eat('.') { .Some(r.name()?) } else { .None }
+}
+
+priv fn is_callee(name: str) -> bool {
+    name.find_byte_from(0) { b => std.text.is_ascii_lower(b) } is .None
+}
+
+priv fn Parser.argument_value(mut r: Parser) -> Inline fails { SyntaxError } {
+    if r.peek('"') || r.peek_with(std.text.is_ascii_alnum) { return r.inline()? }
+    fail SyntaxError { problem: .ExpectedLiteral, at: r.at }
+}
+
+priv fn Parser.inline(mut r: Parser) -> Inline fails { SyntaxError } {
+    if r.peek('"') { return .Quoted(r.quoted()?) }
+    if r.peek_with(std.text.is_ascii_digit) { return .Number(r.number()?) }
+    if r.eat('$') { return .Variable(r.name()?) }
+    if r.eat('{') { return .Nested(Box.new(r.placeable()?)) }
+    if r.eat('-') {
+        if !r.peek_with(std.text.is_ascii_alpha) {
+            r.at -= 1
+            return .Number(r.number()?)
+        }
+        let id = r.name()?
+        let attribute = r.attribute_name()?
+        let arguments = r.arguments()? ?? Arguments {}
+        return .Term { id: move id, attribute: move attribute, arguments: move arguments }
+    }
+    if !r.peek_with(std.text.is_ascii_alpha) { fail SyntaxError { problem: .ExpectedInlineExpression, at: r.at } }
+    let id = r.name()?
+    if r.arguments()? is .Some(arguments) {
+        if !is_callee(id) { fail SyntaxError { problem: .ForbiddenCallee, at: r.at } }
+        return .Function { id: move id, arguments: move arguments }
+    }
+    .Message { id: move id, attribute: r.attribute_name()? }
+}
+
+priv fn Parser.arguments(mut r: Parser) -> Option<Arguments> fails { SyntaxError } {
+    r.blank()
+    if !r.eat('(') { return .None }
+    if r.depth >= MAX_DEPTH { fail SyntaxError { problem: .TooDeep, at: r.at } }
+    r.depth += 1
+    let out = Arguments {}
+    r.blank()
+    while r.at < r.bytes.len() && !r.peek(')') {
+        let value = r.inline()?
+        r.blank()
+        if value is .Message { id, attribute } && attribute is .None && r.peek(':') {
+            if (out.named.any { n => n.name == id }) {
+                fail SyntaxError { problem: .DuplicatedNamedArgument(id.clone()), at: r.at }
+            }
+            r.at += 1
+            r.blank()
+            out.named.push(Arguments.Named { name: id.clone(), value: r.argument_value()? })
+        } else {
+            if !out.named.is_empty() { fail SyntaxError { problem: .PositionalArgumentFollowsNamed, at: r.at } }
+            out.positional.push(move value)
+        }
+        r.blank()
+        let _ = r.eat(',')
+        r.blank()
+    }
+    r.expect(')')?
+    r.depth -= 1
+    .Some(move out)
+}
+
+priv fn Parser.quoted(mut r: Parser) -> str fails { SyntaxError } {
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    while r.at < r.bytes.len() && r.bytes[r.at] != '"' {
+        let c = r.bytes[r.at]
+        if c == '\n' { fail SyntaxError { problem: .UnterminatedString, at: r.at } }
+        r.at += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let escape: u8 = if r.at < r.bytes.len() { r.bytes[r.at] } else { ' ' }
+        match escape {
+            '\\' | '"' => {
+                out.push_byte(escape)
+                r.at += 1
+            }
+            '{' => {
+                let _ = out.push_scalar(REPLACEMENT)
+                r.at += 1
+            }
+            'u' | 'U' => {
+                r.at += 1
+                let _ = out.push_scalar(r.code_point(if escape == 'u' { 4 } else { 6 })?)
+            }
+            _ => fail SyntaxError { problem: .UnknownEscape, at: r.at - 1 }
+        }
+    }
+    r.expect('"')?
+    out.into_str_lossy()
+}
+
+priv const REPLACEMENT: u32 = 0xFFFD
+
+priv fn Parser.code_point(mut r: Parser, digits: u64) -> u32 fails { SyntaxError } {
+    let from = r.at
+    let value: u32 = 0
+    while r.at - from < digits && r.peek_with(std.text.is_ascii_hexdigit) {
+        let c = r.bytes[r.at]
+        let digit = if c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+        value *= 16
+        value += digit.to_u32()
+        r.at += 1
+    }
+    if r.at - from != digits {
+        let end = if r.at < r.bytes.len() { r.at + r.source.decode_char(r.at).len } else { r.at }
+        fail SyntaxError { problem: .InvalidUnicodeEscape(r.source[from..end].clone()), at: r.at }
+    }
+    if value > 0x10FFFF || (value >= 0xD800 && value < 0xE000) { REPLACEMENT } else { value }
+}

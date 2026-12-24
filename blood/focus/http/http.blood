@@ -1,0 +1,66 @@
+namespace focus.http
+
+pub shareable service Http {
+    fn open(request: Request, stop: std.tasks.CancelSource) -> Answer fails { Failure }
+    fn receive(mut answer: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> fails { Failure }
+    fn close(move answer: Answer)
+}
+
+@derive(Copy)
+priv struct Deadline { priv at: u64, priv whole: std.time.Duration }
+
+pub linear struct Answer {
+    pub status: u16
+    pub silence: std.time.Duration
+    priv head: str
+    priv limit: u64
+    priv received: u64 = 0
+    priv complete: bool = false
+    priv early: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv program: Vec<std.sys.IoChild>
+    priv deadline: Option<Deadline> = .None
+    priv written: Vec<WrittenPiece> = []
+}
+
+pub fn Request.send(r: Request, stop: std.tasks.CancelSource) -> Answer needs { Http } fails { Failure } {
+    require_sendable(r)?
+    if stop.is_cancelled() { fail Failure.Stopped }
+    Http.open(r, stop)?
+}
+
+pub fn Answer.field(a: Answer, name: str) -> Option<str> { field_of(a.head, name) }
+
+priv fn field_of(head: str, name: str) -> Option<str> {
+    let value: Option<str> = .None
+    for line in head.split("\r\n") {
+        let .Ok(field) = try line.split_once(":") else { continue }
+        if field.before.eq_ignore_ascii_case(name) { value = .Some(field.after.trim()) }
+    }
+    value
+}
+
+pub fn Answer.next(mut a: Answer, stop: std.tasks.CancelSource) -> Option<std.bytes.Bytes> needs { Http } fails { Failure } {
+    if stop.is_cancelled() { fail Failure.Stopped }
+    if a.complete { return .None }
+    let .Some(piece) = Http.receive(mut a, stop)? else {
+        a.complete = true
+        return .None
+    }
+    a.received += piece.len()
+    if a.received > a.limit { fail Failure.TooLarge(a.limit) }
+    .Some(piece)
+}
+
+pub fn Answer.read_all(mut a: Answer, stop: std.tasks.CancelSource) -> std.bytes.Bytes needs { Http } fails { Failure } {
+    let body = std.bytes.Bytes.new()
+    while a.next(stop)? is .Some(piece) { body.push_bytes(piece) }
+    body
+}
+
+pub fn Answer.read_start(mut a: Answer, stop: std.tasks.CancelSource, limit: u64) -> str needs { Http } fails { Failure } {
+    let body = std.bytes.Bytes.new()
+    while body.len() < limit && a.next(stop)? is .Some(piece) { body.push_bytes(piece) }
+    std.text.from_utf8_lossy(body.view_range(0, std.num.min<u64>(body.len(), limit)))
+}
+
+pub fn Answer.close(move a: Answer) needs { Http } { Http.close(move a) }

@@ -1,0 +1,146 @@
+namespace focus.i18n
+
+@derive(Eq, Show)
+pub struct LanguageInfo {
+    pub code: str
+    pub native_name: str
+    pub direction: Direction
+}
+
+@derive(Eq, Show)
+pub struct Issue {
+    pub file: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct UnknownLanguage { pub code: str }
+
+priv struct Locale {
+    priv info: LanguageInfo
+    priv bundle: Bundle
+    priv templates: std.SecureMap<str, str>
+}
+
+priv const FALLBACK: str = "en"
+
+pub struct Messages {
+    priv locales: Vec<Locale>
+    priv current: u64
+    priv generation: u64
+    priv texts: std.arena.Arena<Text, str>
+}
+
+pub struct Messages.Loaded {
+    pub messages: Messages
+    pub issues: Vec<Issue>
+}
+
+pub fn Messages.load(user_folder: Option<view str>) -> Messages.Loaded needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let issues: Vec<Issue> = []
+    let locales = read_locales(user_folder, mut issues)?
+    let current = position(locales, FALLBACK) ?? 0
+    let messages = Messages { locales: move locales, current, generation: 0, texts: std.arena.Arena.new() }
+    messages.fill()
+    Messages.Loaded { messages: move messages, issues: move issues }
+}
+
+pub fn Messages.reload(mut m: Messages, user_folder: Option<view str>) -> Vec<Issue> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let issues: Vec<Issue> = []
+    let locales = read_locales(user_folder, mut issues)?
+    m.current = position(locales, m.language()) ?? position(locales, FALLBACK) ?? 0
+    m.locales = move locales
+    m.fill()
+    m.generation += 1
+    move issues
+}
+
+priv fn position(locales: Vec<Locale>, code: str) -> Option<u64> { locales.find_index { l => l.info.code == code } }
+
+priv fn resolve_code(locales: Vec<Locale>, code: str) -> Option<u64> {
+    let end = code.find_byte_from(0) { c => c == '.' || c == '@' } ?? code.len()
+    let wanted = code[..end].clone().replace("_", "-").lower()
+    if wanted.is_empty() { return .None }
+    if locales.find_index({ l => l.info.code.lower() == wanted }) is .Some(exact) { return .Some(exact) }
+    let primary = primary_subtag(wanted)
+    locales.find_index { l => primary_subtag(l.info.code.lower()) == primary }
+}
+
+priv fn primary_subtag(code: str) -> view str { code[..code.find_byte_in(0, code.len(), '-')] }
+
+pub fn Messages.set_language(mut m: Messages, code: str) fails { UnknownLanguage } {
+    let .Some(index) = resolve_code(m.locales, code) else { fail UnknownLanguage { code: code.clone() } }
+    if index != m.current {
+        m.current = index
+        m.fill()
+        m.generation += 1
+    }
+}
+
+pub fn Messages.language(m: Messages) -> view str { m.locales[m.current].info.code }
+
+pub fn Messages.direction(m: Messages) -> Direction { m.locales[m.current].info.direction }
+
+pub fn Messages.languages(m: Messages) -> Vec<LanguageInfo> { [l.info.clone() for l in m.locales] }
+
+pub fn Messages.generation(m: Messages) -> u64 { m.generation }
+
+pub fn Messages.system_language(m: Messages) -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() || value == "C" || value == "POSIX" { continue }
+        if resolve_code(m.locales, value) is .Some(index) { return m.locales[index].info.code.clone() }
+        break
+    }
+    FALLBACK
+}
+
+priv fn Messages.fallback(m: Messages) -> Option<view Locale> {
+    let .Some(index) = position(m.locales, FALLBACK) else { return .None }
+    if index == m.current { .None } else { .Some(m.locales[index]) }
+}
+
+priv fn Messages.fill(mut m: Messages) {
+    let texts = [m.find(key).to_owned() for key in TEXT_KEYS]
+    m.texts = std.arena.Arena.from_vec(move texts)
+}
+
+priv fn Messages.find(m: Messages, key: str) -> view str from { m, key } {
+    if m.locales[m.current].bundle.text(key) is .Some(text) { return text }
+    if m.fallback() is .Some(english) && english.bundle.text(key) is .Some(text) { return text }
+    key
+}
+
+pub fn Messages.text(m: Messages, text: Text) -> view str from { m } { m.texts.at_view(text) }
+
+pub fn Messages.format(m: Messages, message: Message) -> str {
+    let (key, args) = parts_of(message)
+    m.look_up(key, args) ?? key.clone()
+}
+
+pub fn Messages.look_up(m: Messages, key: str, args: [(str, Arg)]) -> Option<str> {
+    if m.locales[m.current].bundle.format(key, args) is .Some(text) { return .Some(move text) }
+    if m.fallback() is .Some(english) { english.bundle.format(key, args) } else { .None }
+}
+
+priv fn Text.key(t: Text) -> str { TEXT_KEYS[std.arena.Ordinal.index(t)] }
+
+impl Show for Text {
+    fn show(t: Text, mut out: str) { out.push(t.key()) }
+}
+
+pub fn Messages.template(m: Messages, name: str) -> Option<view str> {
+    if m.locales[m.current].templates.get_view_str(name) is .Some(text) { return .Some(text) }
+    if m.fallback() is .Some(english) { english.templates.get_view_str(name) } else { .None }
+}
+
+pub fn Messages.templates_in(m: Messages, folder: str) -> Vec<str> {
+    let names = m.locales[m.current].templates_in(folder)
+    if names.is_empty() && m.fallback() is .Some(english) { names = english.templates_in(folder) }
+    names.sort()
+    names
+}
+
+priv fn Locale.templates_in(l: Locale, folder: str) -> Vec<str> { [name[folder.len()..].clone() for name in l.templates.keys_view() if name.starts_with(folder)] }
+
+pub fn Messages.separators(m: Messages) -> Separators { m.locales[m.current].bundle.separators }

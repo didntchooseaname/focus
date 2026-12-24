@@ -1,0 +1,159 @@
+namespace focus.text
+
+priv const PLAIN: str = "AAAAAA\u{c6}CEEEEIIII\u{d0}NOOOOO\u{d7}OUUUUY\u{de}\u{df}aaaaaa\u{e6}ceeeeiiii\u{f0}nooooo\u{f7}ouuuuy\u{fe}yAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi\u{132}\u{133}JjKk\u{138}LlLlLlLlLlNnNnNn\u{149}\u{14a}\u{14b}OoOoOo\u{152}\u{153}RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZz\u{17f}"
+priv const FIRST: u32 = 0xC0
+
+priv fn plain_table() -> [u16; 192] {
+    let table: [u16; 192] = [0; 192]
+    let i: u64 = 0
+    for c in PLAIN.chars() {
+        table[i] = c.to_u16()
+        i += 1
+    }
+    table
+}
+
+priv const TABLE: [u16; 192] = plain_table()
+
+priv const FOLDED: [u16; 192] = folded_table()
+
+priv fn folded_table() -> [u16; 192] {
+    let table: [u16; 192] = [0; 192]
+    for i in 0..192 { table[i] = FoldMode {}.char(std.text.Char(FIRST + i.to_u32())).to_u16() }
+    table
+}
+
+@inline
+pub fn strip_accent(c: std.text.Char) -> std.text.Char {
+    if c < FIRST || c >= FIRST + 192 { return c }
+    std.text.Char(TABLE[(c - FIRST).to_u64()].to_u32())
+}
+
+@derive(Copy, Eq, Show)
+pub struct FoldMode {
+    pub case: bool = true
+    pub accents: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Exact {
+    pub case: bool = false
+    pub accents: bool = false
+}
+
+pub fn FoldMode.for_term(term: str, exact: Exact) -> FoldMode {
+    let upper = false
+    let accent = false
+    for scalar in term.chars() {
+        let c = std.text.Char(scalar)
+        upper = upper || (std.text.lower_char(c) != c)
+        accent = accent || strip_accent(c) != c
+    }
+    FoldMode { case: !(exact.case || upper), accents: !(exact.accents || accent) }
+}
+
+pub fn FoldMode.is_identity(m: FoldMode) -> bool { !m.case && !m.accents }
+
+@inline
+pub fn FoldMode.char(m: FoldMode, c: std.text.Char) -> std.text.Char {
+    let lowered = if m.case { std.text.lower_char(c) } else { c }
+    if m.accents { strip_accent(lowered) } else { lowered }
+}
+
+pub fn FoldMode.str(m: FoldMode, s: str) -> str { Folded.new(s, m).text }
+
+@derive(Copy)
+priv struct Shift {
+    priv folded: u64
+    priv original: u64
+}
+
+pub struct Folded {
+    pub text: str
+    priv shifts: Vec<Shift>
+    priv original_len: u64
+}
+
+pub fn Folded.new(s: str, mode: FoldMode) -> Folded {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let shifts: Vec<Shift> = []
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let drift: i64 = 0
+    while at < bytes.len() {
+        let run = std.bytes.find_non_ascii(bytes, at, bytes.len())
+        if run > at {
+            let start = out.len()
+            out.push_bytes(bytes[at..run])
+            if mode.case { lower_ascii(mut out.slice_mut(start, start + run - at)) }
+            at = run
+            continue
+        }
+        at += push_folded(s, at, mode, mut out)
+        let now = at.to_i64() - out.len().to_i64()
+        if now != drift {
+            shifts.push(Shift { folded: out.len(), original: at })
+            drift = now
+        }
+    }
+    Folded { text: out.into_str_lossy(), shifts: move shifts, original_len: s.len() }
+}
+
+pub fn Folded.original(f: Folded, folded: u64) -> u64 {
+    if folded >= f.text.len() { return f.original_len }
+    let low: u64 = 0
+    let high = f.shifts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if f.shifts[middle].folded <= folded { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return folded }
+    let shift = f.shifts[low - 1]
+    shift.original + (folded - shift.folded)
+}
+
+pub fn fold_for_index(s: str, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.reserve(s.len())
+    let bytes: [u8] = s
+    let mode = FoldMode {}
+    let at: u64 = 0
+    while at < bytes.len() {
+        let run = std.bytes.find_non_ascii(bytes, at, bytes.len())
+        if run > at {
+            out.push_bytes(bytes[at..run])
+            at = run
+            continue
+        }
+        at += push_folded(s, at, mode, mut out)
+    }
+    lower_ascii(mut out.slice_mut(0, out.len()))
+}
+
+@inline
+priv fn push_folded(s: str, at: u64, mode: FoldMode, mut out: std.bytes.Bytes) -> u64 {
+    let lead = s.byte(at)
+    if mode.case && mode.accents && lead >= 0xC3 && lead <= 0xC5 {
+        let c = FOLDED[((lead - 0xC3).to_u64() << 6) + (s.byte(at + 1) & 0x3F).to_u64()]
+        if c < 0x80 { out.push_byte(c.to_u8()) } else { let _ = out.push_scalar(c.to_u32()) }
+        return 2
+    }
+    let next = s.decode_char(at)
+    let _ = out.push_scalar(mode.char(std.text.Char(next.c)))
+    next.len
+}
+
+@overflow(wrap)
+priv fn lower_ascii(mut bytes: [u8]) {
+    let at: u64 = 0
+    while at + 32 <= bytes.len() {
+        let v = std.simd.u8x32.load_slice(bytes, at)
+        let capital = std.simd.u8x32.in_range(v, 'A', 'Z')
+        std.simd.u8x32.store_slice(v | std.simd.boolx32.select_u8(capital, 0x20, 0), mut bytes, at)
+        at += 32
+    }
+    while at < bytes.len() {
+        bytes[at] = std.text.ascii_lower(bytes[at])
+        at += 1
+    }
+}

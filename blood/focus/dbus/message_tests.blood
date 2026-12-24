@@ -1,0 +1,82 @@
+namespace focus.dbus
+
+priv const LITTLE: str = "6c020001d8000000070000003f000000050175000500000007017300040000003a312e3900000000080167002179626e716975787464736f676179617b73767d612869692961762873286276292900000700000001000000feffffff90eefeff00286bee00000000000efad5feffffff0000000000000080000000000000f83f06000000c3a9202278220000060000002f612f425f310005617b73767d0000000200000000ff00003600000000000000030000006f6e6500017300000100000031000000000000000300000074776f00026173000e000000010000006100000001000000620000001000000000000000010000000200000003000000fcffffff0800000001750000090000000000000002000000696e00000000000001640000000000000000d0bf"
+priv const BIG: str = "42020001000000d8000000070000003f050175000000000507017300000000043a312e3900000000080167002179626e716975787464736f676179617b73767d612869692961762873286276292900000700000000000001fffefffffffeee90ee6b280000000000fffffffed5fa0e0080000000000000003ff800000000000000000006c3a9202278220000000000062f612f425f310005617b73767d0000000000000200ff00000000003600000000000000036f6e6500017300000000000131000000000000000000000374776f00026173000000000e000000016100000000000001620000000000001000000000000000010000000200000003fffffffc0000000801750000000000090000000000000002696e00000000000001640000bfd0000000000000"
+priv const HELLO: str = "6c01000100000000010000006d00000001016f00150000002f6f72672f667265656465736b746f702f4442757300000002017300140000006f72672e667265656465736b746f702e4442757300000000030173000500000048656c6c6f00000006017300140000006f72672e667265656465736b746f702e4442757300000000"
+
+priv fn bytes_of(hex: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_hex_decoded(hex)?
+    bytes.into_vec()
+}
+
+priv fn every_type() -> Vec<Value> {
+    [
+        .Byte(7), .Bool(true), .I16(-2), .U16(65_535), .I32(-70_000), .U32(4_000_000_000), .I64(-5_000_000_000)
+        .U64(9_223_372_036_854_775_808), .F64(1.5), .Text("é \"x\""), .Path("/a/B_1"), .Signature("a{sv}"), .Bytes([0, 255])
+        Value.options([("one", .Text("1")), ("two", Value.texts(["a", "b"]))])
+        .List { of: "(ii)", items: [.Struct([.I32(1), .I32(2)]), .Struct([.I32(3), .I32(-4)])] }
+        .List { of: "v", items: [.Variant(.U32(9))] }
+        .Struct([.Text("in"), .Struct([.Bool(false), .Variant(.F64(-0.25))])])
+    ]
+}
+
+test "an answer in either order of the bytes is read" {
+    for hex in [LITTLE, BIG] {
+        let bytes = bytes_of(hex)?
+        assert length_of(bytes)? == .Some(bytes.len())
+        let .Some(m) = Message.decode(bytes)? else { fail NotFound {} }
+        assert m.purpose is .Reply(to) && to == Serial(5)
+        assert m.serial == Serial(7)
+        assert m.sender == .Some(":1.9")
+        assert m.destination is .None
+        assert m.body == every_type()
+    }
+}
+
+test "a call is written as another implementation does" {
+    let call: Purpose = .Call { path: "/org/freedesktop/DBus", interface: .Some(BUS), member: "Hello" }
+    let m = Message { purpose: call, serial: Serial(1), destination: .Some(BUS) }
+    assert m.encode()?.into_vec() == bytes_of(HELLO)?
+}
+
+test "a message says where it goes and what for, and reads back the same" {
+    let purposes: Vec<Purpose> = [
+        .Call { path: "/a", interface: .None, member: "M" }
+        .Reply(Serial(3))
+        .Refusal { to: Serial(4_294_967_295), name: "org.x.Error" }
+        .Signal { path: "/", interface: "org.x", member: "S" }
+    ]
+    for purpose in purposes {
+        let m = Message { purpose: purpose.clone(), serial: Serial(9), destination: .Some(":1.2"), body: [.Text("t")] }
+        let .Some(read) = Message.decode(m.encode()?.into_vec())? else { fail NotFound {} }
+        assert read.purpose == purpose
+        assert read.body == m.body
+        assert read.serial == Serial(9)
+        assert read.destination == .Some(":1.2")
+    }
+}
+
+test "what the format cannot hold is refused before it is sent" {
+    let bad: Vec<Value> = [
+        .Text("a\0b"), .Path("a"), .Path("/a/"), .Path("/a//b"), .Path("/é"), .Signature("a"), .Signature("()"), .Signature("a{vs}"), .Struct([])
+        .List { of: "s", items: [.U32(1)] }, .List { of: "ss", items: [] }, .List { of: "y", items: [] }, .Map { key: "v", value: "s", entries: [] }
+        .Map { key: "s", value: "v", entries: [(Value.U32(1), Value.Variant(.Byte(1)))] }
+    ]
+    for value in bad { assert (try message_with(value).encode()) is .Err(.Unwritable) }
+    let deep: Value = .Byte(1)
+    for _ in 0..80 { deep = .Variant(move deep) }
+    assert (try message_with(deep).encode()) is .Err(.Unwritable)
+}
+
+priv fn message_with(value: Value) -> Message { Message { purpose: .Reply(Serial(1)), serial: Serial(1), body: [value.clone()] } }
+
+test "a kind of message that does not exist yet is stepped over, and one without its fields is refused" {
+    let bytes = bytes_of(HELLO)?
+    bytes[1] = 9
+    assert Message.decode(bytes)? is .None
+    for kind in [0u8, 2, 3] {
+        bytes[1] = kind
+        assert (try Message.decode(bytes)) is .Err(.Malformed)
+    }
+}

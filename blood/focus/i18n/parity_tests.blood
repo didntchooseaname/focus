@@ -1,0 +1,262 @@
+namespace focus.i18n
+
+priv const LOCALES: str = "../locales"
+priv const TRANSLATIONS: [str; 3] = ["fr", "ar", "zh-CN"]
+
+priv fn catalog_of(code: str) -> Catalog fails { NotFound } {
+    for texts in embedded() {
+        if texts.code == code { return Catalog.read(texts) }
+    }
+    fail NotFound {}
+}
+
+test "every language has the keys and the variables of English" {
+    let english = catalog_of("en")?
+    assert english.problems.is_empty()
+    assert english.messages.len() > 2000
+    for code in TRANSLATIONS {
+        let other = catalog_of(code)?
+        assert other.problems.is_empty()
+        assert other.departures(english) == []
+    }
+}
+
+test "plural messages have the categories of their language" {
+    let english = catalog_of("en")?
+    let arabic = catalog_of("ar")?
+    let french = catalog_of("fr")?
+    let chinese = catalog_of("zh-CN")?
+    let plurals: u64 = 0
+    for key in english.messages.keys_view() {
+        if !english.messages.get(key)?.variant_keys.contains("one") { continue }
+        plurals += 1
+        for category in ["zero", "one", "two", "few", "many", "other"] {
+            assert arabic.messages.get(key)?.variant_keys.contains(category)
+        }
+        assert french.messages.get(key)?.variant_keys.contains("one")
+        assert !chinese.messages.get(key)?.variant_keys.contains("one")
+    }
+    assert plurals > 15
+}
+
+test "every language has the templates" {
+    for texts in embedded() {
+        for (folder, count) in [("ops/", 6u64), ("slash/", 9), ("help/", 10)] {
+            assert [t.0.clone() for t in texts.templates if t.0.starts_with(folder)].len() == count
+        }
+    }
+}
+
+test "every language has templates for new notes, its own or those of English" {
+    provide { std.sys.Host } {
+        let m = Messages.load(.None)?.messages
+        let english = m.templates_in("starters/")
+        assert english.len() == 15
+        assert english[0] == "Exam journal BSCP"
+        for code in ["ar", "zh-CN", "fr"] {
+            m.set_language(code)?
+            let names = m.templates_in("starters/")
+            assert names.len() == 15
+            assert (names == english) == (code != "fr")
+            for name in names { assert m.template("starters/$name") is .Some(text) && text.contains("# {{title}}") }
+        }
+    }
+}
+
+test "the embedded texts are the files of the repository" {
+    provide { std.sys.Host } {
+        for texts in embedded() {
+            let folder = std.path.join(LOCALES, texts.code)
+            for file in texts.files { assert std.sys.Fs.read_text(std.path.join(folder, "${file.0}.ftl"))? == file.1 }
+            for template in texts.templates {
+                assert std.sys.Fs.read_text(std.path.join(folder, "templates/${template.0}.md"))? == template.1
+            }
+            assert [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.ends_with(".ftl")].len() == texts.files.len()
+        }
+    }
+}
+
+test "each text has its variant, in the order of the names" {
+    let english = Catalog.read(embedded()[0]).messages
+    let fixed = [key.clone() for key in english.keys_view() if english.get_view(key) is .Some(message) && message.variables.is_empty()]
+    fixed.sort()
+    assert fixed == [key.clone() for key in TEXT_KEYS]
+}
+
+priv fn is_forbidden(c: u32) -> bool {
+    c == 0x2014 || c == 0x2013 || c == 0x2192 || c == 0x2190 || c == 0xB7 || c == 0x2022
+        || (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x2600 && c <= 0x27BF)
+}
+
+priv fn has_forbidden(text: str) -> bool {
+    for c in text.chars() {
+        if is_forbidden(c) { return true }
+    }
+    false
+}
+
+test "texts avoid forbidden typography" {
+    assert has_forbidden("a \u{2014} b")
+    assert has_forbidden("\u{1F600}")
+    assert !has_forbidden("a - b…")
+    for texts in embedded() {
+        for file in texts.files { assert !has_forbidden(file.1) }
+        for template in texts.templates { assert !has_forbidden(template.1) }
+    }
+}
+
+priv fn outside_code(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let quoted = false
+        for part in line.split("`") {
+            if !quoted { out.push(part) }
+            quoted = !quoted
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn link_targets(written: str) -> Vec<str> {
+    let text = outside_code(written)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), "](") is .Some(open) {
+        at = open + 2
+        if text.find_sub_in(at, text.len(), ")") is .Some(close) {
+            let target = text[at..close].clone()
+            out.push(if target.contains("/") { "path" } else { move target })
+        }
+    }
+    at = 0
+    while text.find_sub_in(at, text.len(), "[[") is .Some(open) {
+        at = open + 2
+        if text.find_sub_in(at, text.len(), "]]") is .Some(close) {
+            let end = at + (text[at..close].find_byte_from(0) { c => c == '|' || c == '#' } ?? close - at)
+            out.push("[[${text[at..end]}")
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Block { Code, Diagram }
+
+priv fn code_blocks(text: str, wanted: Block) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let open: Option<Block> = .None
+    let body = ""
+    for line in text.lines() {
+        if line.trim_start_view().starts_with("```") {
+            if open is .Some(kind) {
+                if kind == wanted { blocks.push(body.clone()) }
+                open = .None
+            } else {
+                open = .Some(if line.trim_start_view().starts_with("```mermaid") { .Diagram } else { .Code })
+                body = ""
+            }
+        } else if open is .Some(_) {
+            body.push(line)
+            body.push("\n")
+        }
+    }
+    blocks
+}
+
+priv fn headings(text: str) -> Vec<u64> {
+    let levels: Vec<u64> = []
+    let in_code = false
+    for line in text.lines() {
+        if line.trim_start_view().starts_with("```") { in_code = !in_code }
+        let level = line.skip_bytes(0) { c => c == '#' }
+        if !in_code && level > 0 { levels.push(level) }
+    }
+    levels
+}
+
+priv fn shape(text: str) -> Vec<str> {
+    [first_word(line) for line in text.lines() if line.starts_with("#") || line.starts_with("- [ ]") || line.trim_view().is_empty()]
+}
+
+priv fn first_word(line: str) -> str { line[..line.find_byte_in(0, line.len(), ' ')].clone() }
+
+test "the templates of a mission keep the structure of English" {
+    let all = embedded()
+    for texts in all {
+        for i in 0..texts.templates.len() {
+            let name: view str = texts.templates[i].0
+            let translated: view str = texts.templates[i].1
+            if !name.starts_with("ops/") { continue }
+            assert name == all[0].templates[i].0
+            let english: view str = all[0].templates[i].1
+            assert shape(translated) == shape(english)
+            assert translated.count("{title}") == english.count("{title}")
+            assert translated.count("{name}") == english.count("{name}")
+        }
+    }
+}
+
+test "the help keeps the links, the code, the diagrams and the headings of English" {
+    let all = embedded()
+    for texts in all {
+        for i in 0..texts.templates.len() {
+            let name: view str = texts.templates[i].0
+            let translated: view str = texts.templates[i].1
+            let english: view str = all[0].templates[i].1
+            if !name.starts_with("help/") { continue }
+            assert link_targets(translated) == link_targets(english)
+            if texts.code == "fr" {
+                assert code_blocks(translated, .Code).len() == code_blocks(english, .Code).len()
+            } else {
+                assert code_blocks(translated, .Code) == code_blocks(english, .Code)
+            }
+            assert code_blocks(translated, .Diagram).len() == code_blocks(english, .Diagram).len()
+            assert headings(translated) == headings(english)
+        }
+    }
+}
+
+test "a note from the slash menu does not start with an empty line" {
+    for texts in embedded() {
+        for template in texts.templates {
+            if !template.0.starts_with("slash/") { continue }
+            let lines = template.1.lines()
+            assert lines.len() > 0
+            assert !lines[0].trim_view().is_empty()
+        }
+    }
+}
+
+test "every action of the assistant has a label and a description in each language" {
+    let ids = [
+        "summarize", "refine", "rephrase", "correct", "translate-fr", "translate-en", "continue", "explain", "tasks",
+        "title-tags", "mermaid", "note-from-outline", "ops-finding", "ops-exec-summary", "ops-next-enum",
+    ]
+    for texts in embedded() {
+        let catalog = Catalog.read(texts)
+        for id in ids {
+            assert !catalog.messages.get("ai-action-$id-label")?.text.is_empty()
+            assert !catalog.messages.get("ai-action-$id-desc")?.text.is_empty()
+        }
+    }
+}
+
+priv const EXAM_KEYS: [str; 43] = [
+    "ops-exam-oscp-machine-1", "ops-exam-milestone-initial-access", "ops-exam-milestone-privilege-escalation", "ops-exam-oscp-machine-2",
+    "ops-exam-oscp-machine-3", "ops-exam-oscp-machine-4", "ops-exam-oscp-machine-5", "ops-exam-oscp-machine-6",
+    "ops-exam-oscp-rule-1", "ops-exam-oscp-rule-2", "ops-exam-oscp-rule-3", "ops-exam-oscp-rule-4",
+    "ops-exam-oscp-rule-5", "ops-exam-oscp-rule-6", "ops-exam-osep-rule-1", "ops-exam-osep-rule-2",
+    "ops-exam-osep-rule-3", "ops-exam-osep-rule-4", "ops-exam-oswe-rule-1", "ops-exam-oswe-rule-2",
+    "ops-exam-oswe-rule-3", "ops-exam-osed-rule-1", "ops-exam-osed-rule-2", "ops-exam-osed-rule-3",
+    "ops-exam-osed-rule-4", "ops-exam-crtp-rule-1", "ops-exam-crtp-rule-2", "ops-exam-crte-rule-1",
+    "ops-exam-crte-rule-2", "ops-exam-crto-rule-1", "ops-exam-crto-rule-2", "ops-exam-pnpt-rule-1",
+    "ops-exam-pnpt-rule-2", "ops-exam-cpts-rule-1", "ops-exam-cpts-rule-2", "ops-exam-cpts-rule-3",
+    "ops-exam-bscp-rule-1", "ops-exam-bscp-rule-2", "ops-exam-bscp-rule-3", "ops-exam-ejpt-rule-1",
+    "ops-exam-ejpt-rule-2", "ops-exam-ecppt-rule-1", "ops-exam-ecppt-rule-2",
+]
+
+test "the keys of the exam of a mission exist" {
+    let english = catalog_of("en")?
+    for key in EXAM_KEYS { assert english.messages.contains(key) }
+}

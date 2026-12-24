@@ -1,0 +1,164 @@
+namespace focus.desktop_keyring
+
+priv const ANSWER_WITHIN: std.time.Duration = std.time.seconds(5)
+priv const READER_WITHIN: std.time.Duration = std.time.seconds(120)
+
+priv const SECRETS: str = "org.freedesktop.secrets"
+priv const SERVICE: str = "/org/freedesktop/secrets"
+priv const PROMPT_ENDS: str = "type='signal',sender='org.freedesktop.secrets',interface='org.freedesktop.Secret.Prompt',member='Completed'"
+priv const NOTHING: str = "/"
+
+@derive(Copy, Eq, Show)
+priv enum Refusal {
+    Dismissed
+    Unreadable
+}
+
+pub layer Session(move socket: Option<str>): focus.keyring.Keyring needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    fn find(attributes: Vec<(str, str)>) -> Option<str> {
+        let found: Option<Option<str>> = try find_on(socket, attributes)
+        found ?? .None
+    }
+    fn keep(attributes: Vec<(str, str)>, label: str, secret: str) -> bool {
+        let done: Option<()> = try keep_on(socket, attributes, label, secret)
+        done is .Some(_)
+    }
+    fn remove(attributes: Vec<(str, str)>) -> bool {
+        let done: Option<()> = try remove_on(socket, attributes)
+        done is .Some(_)
+    }
+    fn available() -> bool { (try reach(socket)) is .Ok(_) }
+}
+
+priv fn find_on(socket: Option<str>, attributes: Vec<(str, str)>) -> Option<str>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let bus = focus.dbus.Bus.open(socket.clone() ?? fail focus.dbus.Error.NoBus)?
+    defer focus.dbus.Bus.close(move bus)
+    let found = search(mut bus, attributes)?
+    if found.is_empty() { return .None }
+    unlock(mut bus, [found[0].clone()])?
+    let session = open_session(mut bus)?
+    let answer = ask(mut bus, found[0], "Item", "GetSecret", [.Path(session)])?
+    let .Some(.Struct(parts)) = answer.get_view(0) else { fail Refusal.Unreadable }
+    let .Some(.Bytes(secret)) = parts.get_view(2) else { fail Refusal.Unreadable }
+    .Some((try std.text.from_utf8(secret)).ok() ?? fail Refusal.Unreadable)
+}
+
+priv fn keep_on(socket: Option<str>, attributes: Vec<(str, str)>, label: str, secret: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let bus = focus.dbus.Bus.open(socket.clone() ?? fail focus.dbus.Error.NoBus)?
+    defer focus.dbus.Bus.close(move bus)
+    let before = search(mut bus, attributes)?
+    let collection = default_collection(mut bus)?
+    let touched = before.clone()
+    touched.push(collection.clone())
+    unlock(mut bus, touched)?
+    let session = open_session(mut bus)?
+    let properties = focus.dbus.Value.options([
+        ("org.freedesktop.Secret.Item.Label", .Text(label.clone()))
+        ("org.freedesktop.Secret.Item.Attributes", attributes_of(attributes, .Some("org.freedesktop.Secret.Generic")))
+    ])
+    let content = focus.dbus.Value.Struct([.Path(session), .Bytes([]), .Bytes(std.bytes.of_str(secret)), .Text("text/plain")])
+    let answer = ask(mut bus, collection, "Collection", "CreateItem", [move properties, move content, .Bool(true)])?
+    let item = what_was_made(mut bus, answer)?
+    for old in before { if old != item { delete(mut bus, old)? } }
+}
+
+priv fn remove_on(socket: Option<str>, attributes: Vec<(str, str)>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let .Ok(bus) = move (try focus.dbus.Bus.open(socket.clone() ?? return)) else { return }
+    defer focus.dbus.Bus.close(move bus)
+    let answer = try search(mut bus, attributes)
+    if answer is .Err(why) && why.is_absent() { return }
+    let found = answer?
+    if found.is_empty() { return }
+    unlock(mut bus, found)?
+    for item in found { delete(mut bus, item)? }
+}
+
+priv fn reach(socket: Option<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error } {
+    let bus = focus.dbus.Bus.open(socket.clone() ?? fail .NoBus)?
+    defer focus.dbus.Bus.close(move bus)
+    let _ = ask(mut bus, SERVICE, "Service", "ReadAlias", [.Text("default")])?
+}
+
+priv fn ask(mut bus: focus.dbus.Bus, object: str, interface: str, member: str, move body: Vec<focus.dbus.Value>) -> Vec<focus.dbus.Value>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let call = focus.dbus.Call { to: SECRETS, path: object.clone(), interface: "org.freedesktop.Secret.$interface", member: member.clone(), body: move body }
+    bus.ask(call, ANSWER_WITHIN)?
+}
+
+priv fn search(mut bus: focus.dbus.Bus, attributes: Vec<(str, str)>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error }
+{
+    let items: Vec<str> = []
+    for list in ask(mut bus, SERVICE, "Service", "SearchItems", [attributes_of(attributes, .None)])? {
+        for item in list.as_strs() { items.push(item.clone()) }
+    }
+    items
+}
+
+priv fn attributes_of(attributes: Vec<(str, str)>, schema: Option<str>) -> focus.dbus.Value {
+    let entries = [(focus.dbus.Value.Text(pair.0.clone()), focus.dbus.Value.Text(pair.1.clone())) for pair in attributes]
+    if schema is .Some(name) { entries.push((.Text("xdg:schema"), .Text(name.clone()))) }
+    .Map { key: "s", value: "s", entries }
+}
+
+priv fn unlock(mut bus: focus.dbus.Bus, objects: Vec<str>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let paths = focus.dbus.Value.List { of: "o", items: [focus.dbus.Value.Path(object.clone()) for object in objects] }
+    let answer = ask(mut bus, SERVICE, "Service", "Unlock", [move paths])?
+    let _ = answer_of_reader(mut bus, object_in(answer, 1)?)?
+}
+
+priv fn answer_of_reader(mut bus: focus.dbus.Bus, prompt: str) -> Option<focus.dbus.Value>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    if prompt == NOTHING { return .None }
+    let _ = bus.listen(PROMPT_ENDS)?
+    let _ = ask(mut bus, prompt, "Prompt", "Prompt", [.Text("")])?
+    let ended = bus.await(READER_WITHIN) { m => m.purpose is .Signal { path, member, .. } && path == prompt && member == "Completed" }?
+    if !(ended.body.get_view(0) is .Some(.Bool(false))) { fail Refusal.Dismissed }
+    if ended.body.get_view(1) is .Some(result) { .Some(result.inside().to_owned()) } else { .None }
+}
+
+priv fn what_was_made(mut bus: focus.dbus.Bus, answer: Vec<focus.dbus.Value>) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let made = object_in(answer, 0)?
+    if made != NOTHING { return made }
+    let result = answer_of_reader(mut bus, object_in(answer, 1)?)? ?? fail Refusal.Unreadable
+    object_in([move result], 0)?
+}
+
+priv fn open_session(mut bus: focus.dbus.Bus) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    object_in(ask(mut bus, SERVICE, "Service", "OpenSession", [.Text("plain"), .Variant(.Text(""))])?, 1)?
+}
+
+priv fn default_collection(mut bus: focus.dbus.Bus) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let known = object_in(ask(mut bus, SERVICE, "Service", "ReadAlias", [.Text("default")])?, 0)?
+    if known != NOTHING { return known }
+    let properties = focus.dbus.Value.options([("org.freedesktop.Secret.Collection.Label", .Text("Default keyring"))])
+    let answer = ask(mut bus, SERVICE, "Service", "CreateCollection", [move properties, .Text("default")])?
+    what_was_made(mut bus, answer)?
+}
+
+priv fn delete(mut bus: focus.dbus.Bus, item: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.dbus.Error, Refusal }
+{
+    let _ = answer_of_reader(mut bus, object_in(ask(mut bus, item, "Item", "Delete", [])?, 0)?)?
+}
+
+priv fn object_in(answer: Vec<focus.dbus.Value>, at: u64) -> str fails { Refusal } {
+    let .Some(.Path(name)) = answer.get_view(at) else { fail Refusal.Unreadable }
+    name.clone()
+}

@@ -1,0 +1,52 @@
+namespace focus.private
+
+priv const FOLDER_MODE: u32 = 0o700
+priv const FILE_MODE: u32 = 0o600
+priv const OTHERS: u32 = 0o077
+priv const NOT_OTHERS: u32 = 0o7700
+
+pub fn ensure_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !at.is_empty() && !std.sys.Fs.exists(at)? {
+        missing.push(at.clone())
+        at = std.path.parent(at) ?? ""
+    }
+    while (try missing.pop()).ok() is .Some(folder) {
+        std.sys.Fs.create_dir_mode(folder, FOLDER_MODE) catch { why => if !(why.kind is .Exists) { fail why } }
+    }
+}
+
+pub fn close_folder(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(user) = std.os.current_euid() else { return false }
+    (try close_for(path, user)).ok() ?? false
+}
+
+priv fn close_for(path: str, user: u32) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let folder = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let there = std.sys.Fs.stat_fd(folder)?
+    let mode = there.mode.to_u32()
+    if !(there.kind is .Dir) || mode & OTHERS == 0 || owner_of(folder)? != user { return false }
+    std.sys.set_file_mode(folder, mode & NOT_OTHERS)?
+    true
+}
+
+priv fn owner_of(folder: std.os.Fd) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let layout = std.sys.stat_layout()
+    ((folder.fstat()?.words[layout.uid_at].to_u64() >> layout.uid_shift) & 0xffff_ffff).to_u32()
+}
+
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_folder(std.path.parent(path) ?? "")?
+    let file = std.sys.AtomicFile.create(path, FILE_MODE)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        file.write_all(bytes)?
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Ordered)?
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) catch { why => if !(why.kind is .NotFound) { fail why } }
+}

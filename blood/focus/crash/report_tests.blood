@@ -1,0 +1,184 @@
+namespace focus.crash
+
+priv layer OnDisk = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc }
+
+priv const NAME: str = "Focus 1.2.3"
+priv const TRAP: str = "blood trap: bounds_check in focus.app.draw at app.blood:7: index 3 out of bounds for len 3\nbacktrace:\n  #0 draw (0x1)\n"
+
+priv fn names_in(data: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [entry.name.clone() for entry in std.sys.Fs.list(data)?] }
+
+priv fn leave(data: str, number: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    focus.private.write_file(std.path.join(data, "$RUNNING$number$LOG"), text)?
+}
+
+priv fn begin(data: str, output: std.os.Fd) -> Report
+    needs { Output, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.os.Errno, std.sys.IoError }
+{
+    let last = gather(data)
+    Report { last, own: .Some(move send(data, head_of(NAME), output.borrow().raw_fd())?) }
+}
+
+test "a run that ends well leaves nothing, and all that it wrote goes where it went before" {
+    provide { OnDisk, Output } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (data, elsewhere) = (std.path.join(temp.path(), "data"), std.path.join(temp.path(), "elsewhere"))
+        let output = std.sys.Fs.open(elsewhere, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move output)
+        std.sys.Fs.write_all(output, "before\n")?
+        let report = begin(data, output)?
+        {
+            errdefer Report.close(move report)
+            assert report.last() is .None
+            std.sys.Fs.write_all(output, "within\n")?
+            let names = names_in(data)?
+            assert names.len() == 1
+            assert is_of_a_run(names[0])
+            let path = std.path.join(data, names[0])
+            let text = std.sys.Fs.read_text(path)?
+            assert text.starts_with("Focus 1.2.3, started 20")
+            assert text.contains("\nLinux ")
+            assert text.ends_with("\n\nwithin\n")
+            assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        }
+        report.close()
+        std.sys.Fs.write_all(output, "after\n")?
+        assert std.sys.Fs.read_text(elsewhere)? == "before\nwithin\nafter\n"
+        assert names_in(data)?.is_empty()
+        assert gather(data) is .None
+    }
+}
+
+test "an error that ended a run is told once, and only the last one is kept" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (data, kept) = (temp.path().clone(), std.path.join(temp.path(), KEPT))
+        leave(data, 100, "head\n\n${TRAP}first")?
+        leave(data, 200, "head\n\nblood crash: SIGSEGV (signal 11) addr=0x0\nsecond")?
+        std.sys.Fs.write(std.path.join(data, "running-notes.log"), std.bytes.of_str("not ours"))?
+        assert gather(data) == .Some(kept.clone())
+        assert std.sys.Fs.read_text(kept)?.ends_with("second")
+        assert std.sys.Fs.stat(kept)?.mode.to_u32() & 0o777 == 0o600
+        assert gather(data) is .None
+        assert std.sys.Fs.exists(kept)?
+        leave(data, 300, TRAP)?
+        assert gather(data) == .Some(kept.clone())
+        assert std.sys.Fs.read_text(kept)? == TRAP
+        let names = names_in(data)?
+        names.sort()
+        assert names == [KEPT, "running-notes.log"]
+    }
+}
+
+test "a run that was stopped from outside is no news" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        leave(temp.path(), 100, "head\n\nui wgpu error (2): the surface is lost\n")?
+        leave(temp.path(), 200, "")?
+        assert gather(temp.path()) is .None
+        assert names_in(temp.path())?.is_empty()
+        assert gather(std.path.join(temp.path(), "nowhere")) is .None
+    }
+}
+
+test "two windows write in files of their own, and none takes that of the other" {
+    provide { OnDisk, Output } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = std.path.join(temp.path(), "data")
+        let one = std.sys.Fs.open(std.path.join(temp.path(), "one"), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move one)
+        let two = std.sys.Fs.open(std.path.join(temp.path(), "two"), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move two)
+        let first = begin(data, one)?
+        {
+            errdefer Report.close(move first)
+            std.sys.Fs.write_all(one, TRAP)?
+            let second = begin(data, two)?
+            {
+                errdefer Report.close(move second)
+                std.sys.Fs.write_all(two, "of the second\n")?
+                assert second.last() is .None
+                let texts = [std.sys.Fs.read_text(std.path.join(data, name))? for name in names_in(data)?]
+                assert texts.len() == 2
+                assert texts.count { text => text.contains(TRAP) } == 1
+                assert texts.count { text => text.contains("of the second") } == 1
+                assert !(texts.any { text => text.contains(TRAP) && text.contains("of the second") })
+            }
+            second.close()
+            assert names_in(data)?.len() == 1
+        }
+        first.close()
+    }
+}
+
+test "an error that comes back with each frame does not fill the disk" {
+    provide { OnDisk, Output } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = std.path.join(temp.path(), "data")
+        let output = std.sys.Fs.open(std.path.join(temp.path(), "elsewhere"), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move output)
+        let report = begin(data, output)?
+        errdefer Report.close(move report)
+        let path = std.path.join(data, names_in(data)?[0])
+        let line = "${"x".repeat(1023)}\n"
+        for _ in 0..4 * TURNS {
+            for _ in 0..8 { std.sys.Fs.write_all(output, line)? }
+            report.keep_small()
+            assert std.sys.Fs.stat(path)?.len <= LIMIT + TURNS * 8 * 1024
+        }
+        std.sys.Fs.write_all(output, TRAP)?
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with(NAME)
+        assert text.ends_with(TRAP)
+        assert !text.contains("\0")
+        report.close()
+    }
+}
+
+test "a long report goes on to the output with its last lines" {
+    provide { OnDisk, Output } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let elsewhere = std.path.join(temp.path(), "elsewhere")
+        let output = std.sys.Fs.open(elsewhere, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move output)
+        let report = begin(std.path.join(temp.path(), "data"), output)?
+        {
+            errdefer Report.close(move report)
+            for at in 0..1000 { std.sys.Fs.write_all(output, "line $at\n")? }
+        }
+        report.close()
+        let lines = [line.clone() for line in std.sys.Fs.read_text(elsewhere)?.lines()]
+        assert lines.len() > 100
+        assert lines.len() < 1000
+        assert lines[lines.len() - 1] == "line 999"
+        assert lines[0] == "line ${1000 - lines.len()}"
+    }
+}
+
+test "a long report is kept with its head and its end" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        leave(temp.path(), 100, "$NAME\n\n${"y".repeat(3 * (END + HEAD))}\n$TRAP")?
+        let kept = gather(temp.path()) ?? ""
+        let text = std.sys.Fs.read_text(kept)?
+        assert text.starts_with(NAME)
+        assert text.ends_with(TRAP)
+        assert text.len() < 2 * END
+    }
+}
+
+test "the head names the system and nothing of its reader" {
+    assert named_in("NAME=Arch\nPRETTY_NAME=\"Arch Linux\"\nHOME_URL=x\n") == "Arch Linux"
+    assert named_in("PRETTY_NAME=Void\n") == "Void"
+    assert named_in("") == ""
+    assert is_of_a_run("running-1766550000000.log")
+    assert !is_of_a_run("running-.log")
+    assert !is_of_a_run("crash.log")
+    assert !is_of_a_run("running-1.log.bak")
+}

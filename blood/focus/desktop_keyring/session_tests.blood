@@ -1,0 +1,102 @@
+namespace focus.desktop_keyring
+
+priv const DOCS: Vec<(str, str)> = [("service", "focus"), ("account", "docs")]
+priv const TICKETS: Vec<(str, str)> = [("service", "focus"), ("account", "tickets")]
+
+priv enum Step {
+    Find(Vec<(str, str)>)
+    Keep(Vec<(str, str)>, str)
+    Remove(Vec<(str, str)>)
+    Available
+}
+
+priv fn answers(socket: Option<str>, steps: Vec<Step>) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { Session(socket.clone()) } {
+        [answer_to(step) for step in steps]
+    }
+}
+
+priv fn answer_to(step: Step) -> str needs { focus.keyring.Keyring } {
+    let done = match step {
+        .Find(attributes) => return focus.keyring.Keyring.find(attributes) ?? "no"
+        .Keep(attributes, secret) => focus.keyring.Keyring.keep(attributes, "Focus: test", secret)
+        .Remove(attributes) => focus.keyring.Keyring.remove(attributes)
+        .Available => focus.keyring.Keyring.available()
+    }
+    if done { "yes" } else { "no" }
+}
+
+test "a secret goes to the keyring and comes back, and takes the place of the one before" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (got, left) = with_keyring(Fake {}) { socket => answers(.Some(socket.clone()), [
+            .Available, .Find(DOCS), .Keep(DOCS, "first"), .Keep(TICKETS, "other"), .Keep(DOCS, "é secret\n")
+            .Find(DOCS), .Find(TICKETS), .Remove(DOCS), .Find(DOCS), .Remove(DOCS)
+        ]) }?
+        assert got == ["yes", "no", "yes", "yes", "yes", "é secret\n", "other", "yes", "no", "yes"]
+        assert left.items.len() == 1
+    }
+}
+
+test "a secret that another program wrote is found, and replaced though it has other attributes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let kept: Vec<FakeItem> = [item("1", DOCS, "old", false), item("2", TICKETS, "other", false)]
+        let (got, left) = with_keyring(Fake { items: kept }) { socket =>
+            answers(.Some(socket.clone()), [.Find(DOCS), .Keep(DOCS, "new"), .Find(DOCS), .Find(TICKETS)])
+        }?
+        assert got == ["old", "yes", "new", "other"]
+        assert left.items.len() == 2
+    }
+}
+
+test "a locked keyring asks the reader, who may decline" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for reader in [Reader.Agrees, Reader.Declines] {
+            let (got, left) = with_keyring(Fake { items: [item("1", DOCS, "abc", true)], reader }) { socket =>
+                answers(.Some(socket.clone()), [.Find(DOCS), .Keep(DOCS, "def"), .Remove(DOCS)])
+            }?
+            if reader is .Agrees {
+                assert got == ["abc", "yes", "yes"] && left.items.is_empty()
+            } else {
+                assert got == ["no", "no", "no"] && left.items.len() == 1
+            }
+        }
+    }
+}
+
+test "looking whether there is a keyring asks nothing of the reader" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (got, left) = with_keyring(Fake { items: [item("1", DOCS, "abc", true)] }) { socket =>
+            answers(.Some(socket.clone()), [.Available, .Find(TICKETS)])
+        }?
+        assert got == ["yes", "no"]
+        assert !left.heard.contains("Prompt") && !left.heard.contains("Unlock")
+    }
+}
+
+test "a keyring that asks before it writes, and has no place for new secrets yet" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (got, left) = with_keyring(Fake { has_default: false, asks: true }) { socket =>
+            answers(.Some(socket.clone()), [.Keep(DOCS, "abc"), .Find(DOCS), .Remove(DOCS)])
+        }?
+        assert got == ["yes", "abc", "yes"]
+        assert left.items.is_empty() && left.heard.contains("CreateCollection")
+    }
+}
+
+test "a secret that is not text is not given" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let odd = FakeItem { path: "/item/1", attributes: DOCS.clone(), secret: .Bytes([0xff]), locked: false }
+        let (got, _) = with_keyring(Fake { items: [odd] }) { socket => answers(.Some(socket.clone()), [.Find(DOCS)]) }?
+        assert got == ["no"]
+    }
+}
+
+test "without a bus or a service there is no keyring, and it is known at once" {
+    provide { std.sys.Host, std.os.Libc } {
+        focus.private_bus.with_bus() { socket =>
+            for bus in [Option.Some(socket.clone()), .Some("/nonexistent/bus"), .None] {
+                assert answers(bus, [.Available, .Find(DOCS), .Keep(DOCS, "abc"), .Remove(DOCS)]) == ["no", "no", "no", "yes"]
+            }
+        }?
+    }
+}

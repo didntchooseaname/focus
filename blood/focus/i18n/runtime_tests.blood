@@ -1,0 +1,144 @@
+namespace focus.i18n
+
+priv fn embedded_messages() -> Messages needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let loaded = Messages.load(.None)?
+    let messages = move loaded.messages
+    messages
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "a language switch updates the text, the direction and the generation" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let loaded = Messages.load(.None)?
+        assert loaded.issues.is_empty()
+        let m = move loaded.messages
+        let before = m.generation()
+        assert m.text(.UiCmdOpenNote) == "Open a note"
+        m.set_language("fr")?
+        assert m.generation() > before
+        assert m.text(.UiCmdOpenNote) == "Ouvrir une note"
+        assert m.direction() == .Ltr
+        m.set_language("ar")?
+        assert m.direction() == .Rtl
+        m.set_language("zh_cn.UTF-8")?
+        assert m.language() == "zh-CN"
+        m.set_language("zh")?
+        assert m.language() == "zh-CN"
+        assert (try m.set_language("tlh")) is .Err(_)
+        assert [l.code.clone() for l in m.languages()] == ["en", "fr", "ar", "zh-CN"]
+        assert [l.native_name.clone() for l in m.languages()] == ["English", "Français", "العربية", "简体中文"]
+    }
+}
+
+test "a text that a language lacks is in English" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write("/user/fr/ui.ftl", "ui-cmd-open-note = Ouvrir (utilisateur)\nonly-there = là\n")?
+        let loaded = Messages.load(.Some("/user"))?
+        assert loaded.issues.is_empty()
+        let m = move loaded.messages
+        m.set_language("fr")?
+        assert m.text(.UiCmdOpenNote) == "Ouvrir (utilisateur)"
+        assert m.text(.UiCmdCommands) == "Afficher les commandes"
+        assert m.look_up("graph-node-links", [("count", .Int(1))]) is .Some(text) && text == "1 lien"
+        assert m.look_up("only-there", []) is .Some(text) && text == "là"
+        assert m.look_up("no-such-key", []) is .None
+    }
+}
+
+test "the folder of the user adds a language and names the files that are wrong" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write("/user/es/ui.ftl", "meta-native-name = Español\nui-cmd-open-note = Abrir una nota\n")?
+        write("/user/es/settings.ftl", "settings-title = { \n")?
+        write("/user/es/templates/ops/finding.md", "# { title }\n")?
+        let loaded = Messages.load(.Some("/user"))?
+        assert loaded.issues.len() == 1
+        assert loaded.issues[0].file.ends_with("es/settings.ftl")
+        let m = move loaded.messages
+        let .Some(index) = m.languages().find_index({ l => l.code == "es" }) else { fail NotFound {} }
+        assert m.languages()[index].native_name == "Español"
+        assert m.languages()[index].direction == .Ltr
+        m.set_language("es")?
+        assert m.text(.UiCmdOpenNote) == "Abrir una nota"
+        assert m.text(.UiCmdCommands) == "Show commands"
+        assert m.template("ops/finding") is .Some(finding) && finding == "# { title }\n"
+        assert m.template("ops/readme-lab") is .Some(readme) && readme.contains("{name}")
+        assert m.template("no/such") is .None
+        assert m.reload(.None)?.is_empty()
+        assert m.language() == "en"
+    }
+}
+
+test "reading the texts again keeps the language" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = embedded_messages()?
+        m.set_language("ar")?
+        let before = m.generation()
+        let _ = m.reload(.Some("/no/such/folder"))?
+        assert m.language() == "ar"
+        assert m.generation() == before + 1
+    }
+}
+
+test "the language of the system follows the environment" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test } {
+        let m = embedded_messages()?
+        std.sys.Env.TestControl.set("LC_ALL", "fr_FR.UTF-8")
+        assert m.system_language() == "fr"
+        std.sys.Env.TestControl.set("LC_ALL", "ar_EG.UTF-8")
+        assert m.system_language() == "ar"
+        std.sys.Env.TestControl.set("LC_ALL", "de_DE.UTF-8")
+        assert m.system_language() == "en"
+        std.sys.Env.TestControl.set("LC_ALL", "C")
+        std.sys.Env.TestControl.set("LANG", "zh_CN.UTF-8")
+        assert m.system_language() == "zh-CN"
+        std.sys.Env.TestControl.unset("LC_ALL")
+        std.sys.Env.TestControl.unset("LANG")
+        assert m.system_language() == "en"
+    }
+}
+
+priv fn noun(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !(c >= '0' && c <= '9') && !std.text.is_whitespace(std.text.Char(c)) { out.push_scalar(c) }
+    }
+    out
+}
+
+test "plurals follow each language" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = embedded_messages()?
+        assert m.format(.GraphNodeLinks(1)) == "1 link"
+        assert m.format(.GraphNodeLinks(2)) == "2 links"
+        assert m.format(.GraphNodeLinks(2545)) == "2,545 links"
+        m.set_language("fr")?
+        assert m.format(.GraphNodeLinks(0)) == "0 lien"
+        assert m.format(.GraphNodeLinks(1)) == "1 lien"
+        assert m.format(.GraphNodeLinks(2)) == "2 liens"
+        assert m.format(.GraphNodeLinks(2545)) == "2\u{a0}545 liens"
+        m.set_language("ar")?
+        let nouns: Set<str> = Set.new()
+        for n in [0i64, 1, 2, 3, 11, 100] { let _ = nouns.insert(noun(m.format(.GraphNodeLinks(n)))) }
+        assert nouns.len() >= 5
+        m.set_language("zh-CN")?
+        assert m.format(.GraphNodeLinks(1)) == m.format(.GraphNodeLinks(2)).replace("2", "1")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn length_of(m: Messages, text: Text) -> u64 { m.text(text).len() }
+
+test "asking for a text allocates nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let m = embedded_messages()?
+        for code in ["en", "fr", "ar", "zh-CN"] {
+            m.set_language(code)?
+            assert length_of(m, .UiCmdOpenNote) > 0
+            assert length_of(m, .SettingsTitle) > 0
+        }
+    }
+}

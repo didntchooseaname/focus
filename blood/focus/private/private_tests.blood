@@ -1,0 +1,83 @@
+namespace focus.private
+
+priv layer OnDisk = { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc }
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+test "what is made is closed to the others, and a folder that is there keeps its rights" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let theirs = std.path.join(temp.path(), "theirs")
+        std.sys.Fs.create_dir_mode(theirs, 0o755)?
+        let file = std.path.join(theirs, "ours/below/file")
+        write_file(file, "one")?
+        write_file(file, "two")?
+        assert std.sys.Fs.read_text(file)? == "two"
+        assert mode(file)? == 0o600
+        assert mode(std.path.join(theirs, "ours"))? == 0o700
+        assert mode(std.path.join(theirs, "ours/below"))? == 0o700
+        assert mode(theirs)? == 0o755
+        ensure_folder(theirs)?
+        assert mode(theirs)? == 0o755
+    }
+}
+
+test "a file that others could read is closed to them when it is written again" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = std.path.join(temp.path(), "file")
+        std.sys.Fs.write_durable(file, "one", .Ordered)?
+        write_file(file, "two")?
+        assert mode(file)? == 0o600
+    }
+}
+
+test "a folder is closed once, and what is in it stays" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = std.path.join(temp.path(), "open")
+        std.sys.Fs.make_dir_all(std.path.join(folder, "inside"))?
+        let inside = mode(std.path.join(folder, "inside"))?
+        assert close_folder(folder)
+        assert mode(folder)? == 0o700
+        assert !close_folder(folder)
+        assert mode(std.path.join(folder, "inside"))? == inside
+    }
+}
+
+test "a link, a file, nothing at all and the folder of another user are left alone" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = std.path.join(temp.path(), "open")
+        std.sys.Fs.create_dir_mode(folder, 0o755)?
+        let link = std.path.join(temp.path(), "link")
+        std.sys.Fs.symlink(folder, link)?
+        assert !close_folder(link)
+        assert mode(folder)? == 0o755
+        let file = std.path.join(temp.path(), "file")
+        std.sys.Fs.write_durable(file, "one", .Ordered)?
+        let before = mode(file)?
+        assert !close_folder(file)
+        assert mode(file)? == before
+        assert !close_folder(std.path.join(temp.path(), "none"))
+        let .Some(user) = std.os.current_euid() else { return }
+        assert !close_for(folder, user + 1)? && mode(folder)? == 0o755
+        assert close_for(folder, user)? && mode(folder)? == 0o700
+    }
+}
+
+test "a file is removed, and one that is gone is no failure" {
+    provide { OnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("focus-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = std.path.join(temp.path(), "file")
+        write_file(file, "one")?
+        remove_file(file)?
+        assert !std.sys.Fs.exists(file)?
+        remove_file(file)?
+    }
+}

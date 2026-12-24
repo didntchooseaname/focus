@@ -1,0 +1,323 @@
+namespace focus.i18n
+
+@derive(Copy)
+pub enum Arg {
+    Text(view str)
+    Int(i64)
+    Float(f64)
+}
+
+pub enum Value {
+    Nothing
+    Plain(str)
+    Varies { pattern: Pattern, bare: str }
+}
+
+pub struct Stored {
+    pub kind: Entry.Kind
+    pub value: Value
+    pub attributes: Vec<Attribute>
+}
+
+pub struct Bundle {
+    pub separators: Separators
+    pub plural: PluralRule
+    pub entries: std.SecureMap<str, Stored>
+}
+
+pub fn Bundle.new(code: str) -> Bundle needs { std.sys.Random } fails { std.sys.IoError } {
+    Bundle { separators: Separators.for_language(code), plural: PluralRule.for_language(code), entries: std.SecureMap.new()? }
+}
+
+@derive(Copy, Eq)
+pub enum Precedence { First, Last }
+
+pub fn Bundle.add(mut b: Bundle, move entries: Vec<Entry>, precedence: Precedence) -> Vec<Taken> {
+    let taken: Vec<Taken> = []
+    for entry in move entries {
+        let known = b.entries.contains_str(entry.id)
+        if known && precedence is .First {
+            taken.push(Taken { kind: entry.kind, id: entry.id.clone() })
+            continue
+        }
+        let Entry { kind, id, value, attributes } = move entry
+        b.entries.insert(move id, Stored { kind, value: stored_value(move value), attributes: move attributes })
+    }
+    move taken
+}
+
+@derive(Eq, Show)
+pub struct Taken {
+    pub kind: Entry.Kind
+    pub id: str
+}
+
+priv fn stored_value(move value: Option<Pattern>) -> Value {
+    let .Some(pattern) = move value else { return .Nothing }
+    if pattern.parts.len() == 1 && (try pattern.parts.pop()).ok() is .Some(part) {
+        return match move part {
+            .Text(text) => .Plain(move text)
+            other => .Varies { pattern: Pattern { parts: [move other] }, bare: "" }
+        }
+    }
+    .Varies { pattern: move pattern, bare: "" }
+}
+
+pub fn Bundle.settle(mut b: Bundle) {
+    let written = [b.without_arguments(i) for i in 0..b.entries.len()]
+    written.reverse()
+    let values = b.entries.values_view_mut()
+    for stored in mut values {
+        let .Some(Written { text, dependence }) = written.pop() ?? .None else { continue }
+        let settled: Value = match move std.mem.replace(mut stored.value, .Nothing) {
+            .Varies { pattern, .. } if dependence is .Arguments => .Varies { pattern: move pattern, bare: move text }
+            .Varies { .. } | .Plain(_) | .Nothing => .Plain(move text)
+        }
+        stored.value = move settled
+    }
+}
+
+priv struct Written {
+    priv text: str
+    priv dependence: Dependence
+}
+
+@derive(Copy, Eq)
+priv enum Dependence { Nothing, Arguments }
+
+priv fn Bundle.without_arguments(b: Bundle, index: u64) -> Option<Written> {
+    let .Varies { pattern, .. } = b.entries.values_view()[index].value else { return .None }
+    let progress = Progress.at(Site { entry: index })
+    let text = ""
+    Scope { bundle: b, args: [] }.pattern_into(mut progress, pattern, mut text)
+    .Some(Written { text: move text, dependence: progress.dependence })
+}
+
+pub fn Bundle.text(b: Bundle, key: str) -> Option<view str> {
+    let .Some(stored) = b.entries.get_view_str(key) else { return .None }
+    if stored.kind is .Term { return .None }
+    match stored.value {
+        .Nothing => .None
+        .Plain(text) => .Some(text)
+        .Varies { bare, .. } => .Some(bare)
+    }
+}
+
+pub fn Bundle.format(b: Bundle, key: str, args: [(str, Arg)]) -> Option<str> {
+    let .Some(index) = b.entries.index_of_str_opt(key) else { return .None }
+    let stored = b.entries.values_view()[index]
+    if stored.kind is .Term { return .None }
+    match stored.value {
+        .Nothing => .None
+        .Plain(text) => .Some(text.clone())
+        .Varies { pattern, .. } => {
+            let progress = Progress.at(Site { entry: index })
+            let text = ""
+            Scope { bundle: b, args }.pattern_into(mut progress, pattern, mut text)
+            .Some(move text)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Site {
+    priv entry: u64
+    priv attribute: Option<u64> = .None
+}
+
+priv const MAX_PLACEABLES: u64 = 100
+
+@derive(Eq)
+priv enum Resolved {
+    Text(str)
+    Number { value: f64, fraction_digits: u64 }
+    Unknown
+}
+
+priv struct Named {
+    priv name: str
+    priv value: Resolved
+}
+
+@derive(Copy)
+priv struct Scope {
+    priv bundle: view Bundle
+    priv args: [(str, Arg)]
+}
+
+priv struct Progress {
+    priv call: Option<Vec<Named>>
+    priv placeables: u64
+    priv overflowed: bool
+    priv dependence: Dependence
+    priv open: Vec<Site>
+}
+
+priv fn Progress.at(site: Site) -> Progress {
+    Progress { call: .None, placeables: 0, overflowed: false, dependence: .Nothing, open: [site] }
+}
+
+priv fn Scope.pattern_into(s: Scope, mut p: Progress, pattern: Pattern, mut out: str) {
+    for part in pattern.parts {
+        if p.overflowed { return }
+        match part {
+            .Text(text) => out.push(text)
+            .Placeable(expression) => {
+                p.placeables += 1
+                if p.placeables > MAX_PLACEABLES {
+                    p.overflowed = true
+                    return
+                }
+                s.expression_into(mut p, expression, mut out)
+                if p.overflowed { push_source(mut out, source_of(expression)) }
+            }
+        }
+    }
+}
+
+priv fn source_of(expression: Expression) -> view Inline {
+    match expression {
+        .Inline(inline) => inline
+        .Select { selector, .. } => selector
+    }
+}
+
+priv fn push_source(mut out: str, inline: Inline) {
+    match inline {
+        .Message { id, attribute } => out.push("{$id${suffix_of(attribute)}}")
+        .Term { id, attribute, .. } => out.push("{-$id${suffix_of(attribute)}}")
+        .Function { id, .. } => out.push("{$id()}")
+        .Variable(id) => out.push("{$$$id}")
+        .Quoted(_) | .Number(_) | .Nested(_) => out.push("{}")
+    }
+}
+
+priv fn suffix_of(attribute: Option<str>) -> str { if attribute is .Some(name) { ".$name" } else { "" } }
+
+priv fn number_of(source: str) -> Resolved {
+    let value = std.num.parse_f64(source) ?? return .Text(source.clone())
+    let point = source.find_byte_in(0, source.len(), '.')
+    .Number { value, fraction_digits: if point == source.len() { 0 } else { source.len() - point - 1 } }
+}
+
+priv fn Scope.expression_into(s: Scope, mut p: Progress, expression: Expression, mut out: str) {
+    match expression {
+        .Inline(inline) => s.inline_into(mut p, inline, mut out)
+        .Select { selector, variants } => {
+            let chosen = s.resolve(mut p, selector)
+            for variant in variants {
+                if s.matches(variant.key, chosen) {
+                    s.pattern_into(mut p, variant.value, mut out)
+                    return
+                }
+            }
+            for variant in variants {
+                if variant.role is .Fallback {
+                    s.pattern_into(mut p, variant.value, mut out)
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn Scope.matches(s: Scope, key: Variant.Key, chosen: Resolved) -> bool {
+    match (key, chosen) {
+        (.Name(name), .Text(text)) => name == text
+        (.Name(name), .Number { value, fraction_digits }) => {
+            let .Some(wanted) = PluralCategory.from_name(name) else { return false }
+            s.bundle.plural.category(Operands.from_number(value, fraction_digits)) == wanted
+        }
+        (.Number(number), .Number { .. }) => number_of(number) == chosen
+        _ => false
+    }
+}
+
+priv fn Scope.variable(s: Scope, mut p: Progress, id: str) -> Option<Resolved> {
+    if p.call is .Some(named) {
+        for arg in named {
+            if arg.name == id { return .Some(arg.value.clone()) }
+        }
+        return .None
+    }
+    p.dependence = .Arguments
+    for arg in s.args {
+        if arg.0 == id {
+            return .Some(match arg.1 {
+                .Text(text) => .Text(text.to_owned())
+                .Int(n) => .Number { value: n.to_f64(), fraction_digits: 0 }
+                .Float(n) => .Number { value: n, fraction_digits: 0 }
+            })
+        }
+    }
+    .None
+}
+
+priv fn Scope.value_into(s: Scope, resolved: Resolved, mut out: str) {
+    match resolved {
+        .Text(text) => out.push(text)
+        .Number { value, .. } => push_number(mut out, value, 3, s.bundle.separators)
+        .Unknown => ()
+    }
+}
+
+priv fn Scope.inline_into(s: Scope, mut p: Progress, inline: Inline, mut out: str) {
+    match inline {
+        .Quoted(text) => out.push(text)
+        .Number(source) => s.value_into(number_of(source), mut out)
+        .Variable(id) => match s.variable(mut p, id) {
+            .Some(value) => s.value_into(value, mut out)
+            .None => push_source(mut out, inline)
+        }
+        .Message { id, attribute } => s.reference_into(mut p, .Message, id, attribute, inline, mut out)
+        .Term { id, attribute, arguments } => {
+            let named = [Named { name: arg.name.clone(), value: s.resolve(mut p, arg.value) } for arg in arguments.named]
+            p.call = .Some(move named)
+            s.reference_into(mut p, .Term, id, attribute, inline, mut out)
+            p.call = .None
+        }
+        .Function { .. } => push_source(mut out, inline)
+        .Nested(expression) => s.expression_into(mut p, expression.view(), mut out)
+    }
+}
+
+priv fn Scope.reference_into(s: Scope, mut p: Progress, kind: Entry.Kind, id: str, attribute: Option<str>, inline: Inline, mut out: str) {
+    let bundle = s.bundle
+    let .Some(index) = bundle.entries.index_of_str_opt(id) else { return push_source(mut out, inline) }
+    let stored = bundle.entries.values_view()[index]
+    if stored.kind != kind { return push_source(mut out, inline) }
+    if attribute is .Some(name) {
+        for i in 0..stored.attributes.len() {
+            if stored.attributes[i].id == name {
+                return s.cited_into(mut p, Site { entry: index, attribute: .Some(i) }, stored.attributes[i].value, inline, mut out)
+            }
+        }
+        return push_source(mut out, inline)
+    }
+    match stored.value {
+        .Plain(text) => out.push(text)
+        .Varies { pattern, .. } => s.cited_into(mut p, Site { entry: index }, pattern, inline, mut out)
+        .Nothing => push_source(mut out, inline)
+    }
+}
+
+priv fn Scope.cited_into(s: Scope, mut p: Progress, site: Site, pattern: Pattern, inline: Inline, mut out: str) {
+    if p.open.contains(site) { return push_source(mut out, inline) }
+    p.open.push(site)
+    s.pattern_into(mut p, pattern, mut out)
+    p.open.truncate(p.open.len() - 1)
+}
+
+priv fn Scope.resolve(s: Scope, mut p: Progress, inline: Inline) -> Resolved {
+    match inline {
+        .Quoted(text) => .Text(text.clone())
+        .Number(source) => number_of(source)
+        .Variable(id) => s.variable(mut p, id) ?? .Unknown
+        .Function { .. } => .Unknown
+        .Message { .. } | .Term { .. } | .Nested(_) => {
+            let text = ""
+            s.inline_into(mut p, inline, mut text)
+            .Text(move text)
+        }
+    }
+}
