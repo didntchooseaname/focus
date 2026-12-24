@@ -3,11 +3,10 @@ ops-new-engagement = مهمة جديدة
 ops-switch-engagement = تبديل المهمة
 ops-no-engagement = لا توجد مهمة نشطة
 ops-dashboard = لوحة المهمة
-ops-set-target = تعيين كهدف
+ops-deadline = الموعد النهائي: { $date }
 ops-target = الهدف
 ops-variables = المتغيرات
 ops-report-export-sysreptor = تصدير إلى SysReptor
-ops-sysreptor-written = كُتب مشروع SysReptor في { $path }. استورده في SysReptor كمشروع. ما تُرك أو عُدّل:
 ops-sysreptor-failed = فشل التصدير إلى SysReptor: { $detail }
 ops-proofs-name = اسم الإثبات (local.txt, proof.txt...)
 ops-proofs-value = القيمة
@@ -22,18 +21,17 @@ ops-timer-stop = إيقاف
 ops-timer-stopped = توقّف بعد { $duration } من العمل.
 ops-trash = نقل إلى سلة المهملات
 ops-trash-title = نقل { $name } إلى سلة المهملات؟
-ops-trash-confirm-vault = ينتقل مجلد { $name } إلى سلة مهملات الخزنة (المجلد .trash) حيث يمكنك استعادته. لا يُحذف.
+ops-trash-confirm-vault = ينتقل مجلد { $name } إلى سلة مهملات الخزنة (المجلد ‎.trash) حيث يمكنك استعادته. لا يُحذف.
 ops-trash-confirm-system = ينتقل مجلد { $name } إلى سلة مهملات النظام حيث يمكنك استعادته. لا يُحذف.
 ops-trash-do = نقل إلى سلة المهملات
 ops-var-credential-pick = اختيار من بيانات الاعتماد
 ops-var-credential-linked = يتبع بيانات اعتماد
 ops-var-credential-unlink = التوقف عن تتبع بيانات الاعتماد
-ops-credentials-use = استخدام بيانات الاعتماد هذه للمتغيرات
+ops-credentials-use = استخدام للمتغيرات
 ops-credentials-used = المتغيرات المعيّنة: { $names }.
 ops-commands-show-secrets = إظهار الأسرار في الأوامر
 ops-commands-hide-secrets = إخفاء الأسرار في الأوامر
-ops-substitute-hint = استبدال المتغيرات في الأوامر
-ops-context = السياق
+ops-substitute-hint = القيم في الأوامر
 ops-copy-resolved = نسخ بعد الحل
 ops-copy-raw = نسخ خام
 ops-open-source-note = فتح الملاحظة المصدر
@@ -77,8 +75,6 @@ ops-section-checklists = قوائم التحقق
 ops-section-commands = مكتبة الأوامر
 ops-section-exam = الاختبار
 ops-section-report = التقرير
-ops-section-evidence = الأدلة
-ops-section-scope = النطاق
 
 ops-journal-add = إضافة إدخال
 ops-journal-placeholder = ما حدث وعلى أي هدف
@@ -122,11 +118,7 @@ ops-finding-cwe-invalid = { $value } ليس معرّف CWE ولا اسمًا ف�
 ops-finding-cwe-none = لا يوجد ضعف مطابق
 ops-finding-body = النص
 ops-finding-body-placeholder = اكتب الملاحظة هنا (Markdown)
-ops-finding-body-save = حفظ النص
 ops-finding-body-reload = إعادة التحميل من الملاحظة
-ops-finding-preview = معاينة
-ops-finding-attack = تقنيات ATT&CK
-ops-finding-score = درجة CVSS
 ops-finding-vector = متجه CVSS
 ops-finding-count =
     { $count ->
@@ -151,10 +143,8 @@ ops-credentials-hide = إخفاء
 
 ops-checklist-progress = اكتمل { $done } من { $total }
 ops-checklist-next-step = الخطوة التالية
-ops-checklist-from-note = استخدام ملاحظة كقالب
 
 ops-exam-profile = ملف الاختبار
-ops-exam-time-left = المتبقي { $duration }
 ops-exam-time-over = انتهى الوقت
 ops-exam-alert = المتبقي أقل من { $minutes } د
 ops-exam-points =
@@ -174,13 +164,9 @@ ops-report-build = إنشاء التقرير
 ops-report-export-html = تصدير بصيغة HTML
 ops-report-export-pdf = تصدير بصيغة PDF
 ops-evidence-paste = لصق لقطة شاشة كدليل
-ops-reminder-sent-data = ما يغادر جهازك
 
 ops-stat-hosts = الأجهزة
 ops-stat-owned = تمت السيطرة
-ops-stat-findings = الاكتشافات
-ops-stat-critical = حرجة
-ops-stat-checklist = قائمة التحقق
 ops-latest-events = آخر الأحداث
 
 ops-exam-oscp-rule-1 = الاختبار تحت المراقبة.
@@ -307,13 +293,20 @@ ops-checklist-exam-label = سير عمل الاختبار
 
 ops-cancel = إلغاء
 ops-close = إغلاق
-ops-commands-count = الأوامر: { $count }
+ops-commands-count =
+    { $count ->
+        [zero] لا أوامر
+        [one] أمر واحد
+        [two] أمران
+        [few] { $count } أوامر
+        [many] { $count } أمرًا
+       *[other] { $count } أمر
+    }
 ops-commands-empty = لم يُعثر على أي أمر. يقرأ Focus كتل الشيفرة الخاصة بسطر الأوامر في ملاحظاتك، داخل المجلدات المحددة في الإعدادات.
 ops-commands-journaled = أُضيف الأمر إلى اليومية.
 ops-commands-no-match = لا يوجد أمر يطابق هذا البحث
 ops-commands-search = ابحث بالأداة أو الأمر أو العنوان
 ops-commands-to-journal = إضافة إلى اليومية
-ops-copied = تم النسخ
 ops-credentials-column-domain = النطاق
 ops-credentials-column-kind = النوع
 ops-credentials-copy = نسخ السر
@@ -347,9 +340,11 @@ ops-journal-empty = اليومية فارغة. أضف إدخالًا من شري
 ops-journal-no-match = لا يوجد إدخال يطابق هذا المرشّح
 ops-loading = جارٍ قراءة المهمة…
 ops-new-client = العميل
+ops-new-optional = اختياري
 ops-new-create = إنشاء المهمة
 ops-new-kind = نوع المهمة
 ops-new-name = الاسم
+ops-new-name-hint = مثال: ACME، اختبار داخلي
 ops-new-name-required = أعطِ المهمة اسمًا.
 ops-new-scope-placeholder = عناوين أو نطاقات
 ops-new-template = قالب قائمة المراجعة
@@ -364,11 +359,10 @@ ops-host-cited-findings = النتائج التي تشير إلى هذا الم�
 ops-host-cited-credentials = بيانات الاعتماد التي تشير إلى هذا المضيف
 ops-journal-copy-link = نسخ رابط هذا الإدخال
 ops-report-author = المؤلف
-ops-report-empty = أنشئ التقرير لمعاينته هنا.
+ops-report-author-hint = اسمك أو اسم الفريق
 ops-report-include-credentials = بيانات الاعتماد
 ops-report-include-journal = اليومية
 ops-report-mask-secrets = حجب الأسرار
-ops-report-preview = معاينة
 ops-report-secrets-warning = سيحتوي التقرير على أسرار بنص صريح.
 ops-report-write = كتابة Report.md
 ops-report-written = تمت كتابة { $file }.
@@ -379,47 +373,26 @@ ops-var-name-placeholder = الاسم
 ops-var-value-placeholder = القيمة
 
 ops-finding-sheet = النتيجة
-ops-finding-sheet-empty = حدّد نتيجة لقراءة ملاحظتها.
 
-ops-exam-start = بدء مؤقت الامتحان
 ops-exam-not-started = { $minutes } دقيقة، لم يبدأ
-ops-finding-edit = تعديل
-ops-finding-edit-done = تم
 ops-finding-techniques = تقنيات ATT&CK
 ops-finding-asset-placeholder = أضف أصلًا (مضيف أو عنوان)
 ops-finding-technique-placeholder = أضف تقنية (T1059.001)
 ops-finding-asset-remove = إزالة هذا الأصل
 ops-finding-technique-remove = إزالة هذه التقنية
 ops-finding-technique-invalid = «{ $value }» ليس معرّف تقنية في ATT&CK.
-ops-filter-severity = الخطورة: { $value }
-ops-filter-status = الحالة: { $value }
 ops-scope = النطاق
 ops-scope-placeholder = عناوين أو نطاقات، Enter للحفظ
 ops-hosts-import-file = اختيار ملف فحص…
-ops-hosts-import-burp = استيراد مشكلات Burp
 ops-hosts-import-burp-hint = الصق ملف XML الذي يكتبه Burp Suite عبر Report selected issues (بتنسيق XML)، أو اختر الملف. تصبح المشكلات من النوع نفسه على المضيف نفسه اكتشافًا واحدًا.
-ops-hosts-burp-placeholder = الصق ملف XML من Burp هنا
-ops-hosts-import-burp-file = اختيار ملف XML من Burp…
 ops-hosts-import-burp-report = اكتشافات أُنشئت: { $created }، اكتملت بمواقع جديدة: { $extended }، مشكلات مستوردة سابقًا: { $skipped }، إيجابيات كاذبة مستبعدة: { $ignored }.
-ops-hosts-import-too-large = الملف كبير جدًا: { $size }، والحد الأقصى { $limit }.
-ops-sort-severity = مرتبة حسب الخطورة
-ops-sort-creation = الأحدث أولًا
 
-ops-targets-address = عنوان أو نطاق أو اسم
-ops-targets-hostname = اسم المضيف
-ops-targets-os = النظام
-ops-targets-tags = وسوم، مفصولة بفواصل
 ops-targets-paste-placeholder = 10.0.0.5
     10.0.1.0/24
     dc01.corp.local
 ops-targets-add-button = إضافة أهداف
-ops-targets-manual = إضافة هدف
-ops-targets-add = إضافة
-ops-targets-list = لصق قائمة أو قراءة ملف
 ops-targets-hint = هدف واحد في كل سطر: عنوان أو نطاق (CIDR) أو اسم، ثم اسم مضيف اختياريًا. يبدأ # تعليقًا. يُقرأ ملف CSV ذو سطر عناوين حسب عناوينه: ip أو address وhostname أو name وos وtags وnotes (فاصلة أو فاصلة منقوطة أو علامة جدولة).
-ops-targets-preview-button = معاينة
 ops-targets-file = اختيار ملف نصي أو CSV…
-ops-targets-known = هذا الهدف موجود في المهمة.
 ops-targets-created = الأهداف المنشأة: { $count }.
 ops-targets-preview = للإنشاء: { $create }. موجودة: { $known }. مرفوضة: { $refused }.
 ops-targets-more = و{ $count } أخرى

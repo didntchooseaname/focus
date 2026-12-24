@@ -10,10 +10,8 @@ ai-new-conversation = Nouvelle conversation
 ai-history = Historique
 ai-history-empty = Aucune conversation pour l'instant.
 ai-reasoning = Raisonnement
-ai-reasoning-show = Afficher le raisonnement
-ai-reasoning-hide = Masquer le raisonnement
 ai-generating = Génération en cours…
-ai-tool-call = Appel d'outil : { $name }
+ai-tool-call = Appel d'outil : { $name }
 ai-tool-search-notes = Recherche dans les notes
 ai-tool-read-note = Lecture d'une note
 ai-tool-list-folder = Liste d'un dossier
@@ -23,41 +21,14 @@ ai-tool-list-tags = Liste des tags
 ai-confirm-title = Confirmer cette modification
 ai-confirm-apply = Appliquer
 ai-confirm-reject = Refuser
-ai-confirm-always-allow = Toujours autoriser cet outil pour { $server }
-ai-diff-title = Différences
-ai-context-note = Note courante : { $path }
 ai-context-selection = Sélection
-ai-context-added = Ajoutée avec @ : { $path }
 ai-context-remove = Retirer du contexte
 ai-tokens-approx = ~{ $count }
 ai-tokens-approx-thousands = ~{ $count }k
-ai-context-tokens =
-    { $count ->
-        [one] Environ { $count } jeton
-       *[other] Environ { $count } jetons
-    }
-ai-usage-tokens =
-    { $count ->
-        [one] { $count } jeton
-       *[other] { $count } jetons
-    }
-ai-usage-cached = { $percent } % servis par le cache
-ai-usage-cost = Coût estimé { $cost }
-ai-balance = Solde : { $amount }
 ai-redaction-notice =
     { $count ->
         [one] { $count } secret masqué avant l'envoi
        *[other] { $count } secrets masqués avant l'envoi
-    }
-ai-connection-ok = La connexion fonctionne. Solde : { $amount }.
-ai-connection-testing = Test de la connexion…
-ai-mcp-state-running = En cours
-ai-mcp-state-stopped = Arrêté
-ai-mcp-state-error = Erreur
-ai-mcp-tools =
-    { $count ->
-        [one] { $count } outil
-       *[other] { $count } outils
     }
 ai-actions-edit = Modifier les actions
 ai-action-duplicate = Dupliquer
@@ -114,23 +85,23 @@ ai-setup = Configurer l'IA
 ai-setup-title = Configurer l'IA, étape { $step } sur 3
 ai-setup-provider = Choisissez où l'IA s'exécute. Vous pourrez changer plus tard dans les réglages de l'IA.
 ai-setup-hosted = Avec un compte
-ai-setup-hosted-hint = Un service sur internet : vos questions et les notes qu'elles utilisent lui sont envoyées, avec une clé d'API à vous.
+ai-setup-hosted-hint = Un service sur internet : vos questions et les notes qu'elles utilisent lui sont envoyées, avec une clé d'API à vous.
 ai-setup-local = Sur cet ordinateur
-ai-setup-local-hint = Un serveur de modèles que vous faites tourner vous-même : rien ne quitte cet ordinateur.
+ai-setup-local-hint = Un serveur de modèles que vous faites tourner vous-même : rien ne quitte cet ordinateur.
 ai-setup-key = Clé d'API de { $provider }
 ai-setup-key-placeholder = Collez la clé
 ai-setup-key-hint = La clé est gardée dans le trousseau du système, jamais dans le fichier de réglages.
 ai-setup-key-missing = Collez d'abord la clé.
+ai-setup-key-unfit = Ce n'est pas une clé API : une clé n'a ni espace ni lettre spéciale.
 ai-setup-local-start = Lancez { $provider } sur cet ordinateur, puis testez l'adresse ci-dessous.
 ai-setup-address = Adresse de { $provider }
 ai-setup-test = Tester la connexion
 ai-setup-testing = Test en cours…
-ai-setup-no-models = Le serveur a répondu mais ne liste aucun modèle : saisissez le nom du modèle dans les réglages de l'IA.
-ai-setup-models = { $provider } a répondu. Choisissez le modèle :
+ai-setup-no-models = Le serveur a répondu mais ne liste aucun modèle : saisissez le nom du modèle dans les réglages de l'IA.
+ai-setup-models = { $provider } a répondu. Choisissez le modèle :
 ai-setup-done = Commencer
 ai-setup-back = Retour
-ai-setup-settings = Tous les réglages de l'IA
-ai-restricted = Ce coffre est restreint : l'IA peut le lire mais pas le modifier.
+ai-restricted = Ce coffre est restreint : l'IA peut le lire mais pas le modifier.
 ai-setup-tip = Choisir le fournisseur d'IA et sa clé dans les réglages
 ai-history-untitled = Conversation sans titre
 ai-history-delete = Supprimer la conversation
@@ -145,38 +116,40 @@ ai-tool-run-failed = { $count } en échec
 ai-proposal-replace = Remplacement proposé
 ai-confirm-applied = Appliqué
 ai-confirm-rejected = Refusé
-ai-diff-more = Lignes non affichées : { $count }
+ai-diff-more = Lignes non affichées : { $count }
 ai-usage-input = { $count } en entrée
 ai-usage-output = { $count } en sortie
 ai-usage-cache = { $percent } % en cache
+ai-answered = La réponse est là
 ai-stopped = Arrêté
-ai-copied = Copié
 ai-scroll-bottom = Aller en bas
-ai-scroll-bottom-new = Aller en bas : du nouveau texte plus bas
+ai-scroll-bottom-new = Aller en bas : du nouveau texte plus bas
 ai-action-needs-selection = Sélectionnez du texte d'abord
 ai-action-needs-note = Ouvrez d'abord une note
-ai-needs-key = Ajoutez une clé d'API dans les réglages
 ai-actions-running = Attendez la fin de la réponse
-ai-masking-active = Les secrets sont masqués avant l'envoi
-ai-mention-empty = Aucune note correspondante
 ai-actions-target-selection = S'applique à la sélection
 ai-actions-target-note = S'applique à la note
 ai-actions-no-target = Ouvrez une note ou sélectionnez du texte pour utiliser les actions.
 ai-error-missing-key = Aucune clé API { $provider } n'est définie. Ajoutez-en une dans Réglages › IA.
+ai-error-not-a-key = Ce qui est gardé comme clé API { $provider } n'en est pas une : une clé n'a ni espace ni lettre spéciale. Rien n'a été envoyé. Remettez la clé dans Réglages › IA.
+ai-error-not-a-key-variable = La variable d'environnement { $variable } ne contient pas une clé API { $provider } : une clé n'a ni espace ni lettre spéciale. Rien n'a été envoyé. Corrigez la variable, puis relancez Focus.
 ai-error-invalid-key = { $provider } a refusé la clé API (401). Vérifiez-la dans Réglages › IA.
+ai-error-key-in-clear = L'adresse de { $provider } n'est pas chiffrée (http) : votre clé API n'a pas été envoyée. Utilisez une adresse https ou retirez la clé dans Réglages › IA.
 ai-error-balance = Le solde { $provider } est insuffisant (402). Rechargez le compte puis réessayez.
 ai-error-rate-limit = { $provider } a reçu trop de requêtes (429). Réessayez dans { $seconds } s.
-ai-error-bad-request = { $provider } a refusé la requête ({ $status }) : { $message }
+ai-error-bad-request = { $provider } a refusé la requête ({ $status }) : { $message }
 ai-error-server = { $provider } est indisponible ({ $status }). Réessayez dans un instant.
 ai-error-interrupted = { $provider } a interrompu la réponse avant la fin ({ $reason }). Réessayez.
-ai-error-network = Focus ne joint pas { $provider } : { $message }. Vérifiez la connexion puis réessayez.
-ai-error-protocol = { $provider } a envoyé une réponse que Focus ne peut pas lire : { $message }. Réessayez.
-ai-error-refused = Le modèle a refusé cette demande (catégorie : { $category }). Reformulez-la ou choisissez un autre modèle.
+ai-error-network = Focus ne joint pas { $provider } : { $message }. Vérifiez la connexion puis réessayez.
+ai-error-protocol = { $provider } a envoyé une réponse que Focus ne peut pas lire : { $message }. Réessayez.
+ai-error-refused = Le modèle a refusé cette demande (catégorie : { $category }). Reformulez-la ou choisissez un autre modèle.
 ai-error-no-model = Aucun modèle n'est réglé pour { $provider } et aucun ne peut être choisi à votre place. Réglez le modèle dans Réglages › IA, puis réessayez.
-ai-tools-disabled = Ce modèle n'accepte pas les outils : Focus a renvoyé la demande sans eux.
-ai-step-limit = La réponse a utilisé toutes ses étapes d'outils avant de finir. « Continuer » la reprend, ou augmentez « Étapes d'outils au plus » dans Réglages › IA.
+ai-action-on-note = { $action } : { $note }
+ai-error-told = { $provider } répond : { $message }
+ai-tools-disabled = Ce modèle n'accepte pas les outils : Focus a renvoyé la demande sans eux.
+ai-step-limit = La réponse a utilisé toutes ses étapes d'outils avant de finir. « Continuer » la reprend, ou augmentez « Étapes d'outils au plus » dans Réglages › IA.
 ai-continue = Continuer
-ai-continue-prompt = Reprends là où tu t'es arrêté.
+ai-continue-prompt = Reprends là où tu t'es arrêté, dans la même langue.
 ai-effort = Effort de raisonnement
 ai-effort-off = Aucun
 ai-effort-low = Faible
@@ -186,11 +159,6 @@ ai-effort-off-hint = Réponse directe
 ai-effort-low-hint = Rapide
 ai-effort-high-hint = Approfondi
 ai-effort-max-hint = Le plus lent
-ai-link-unresolved = Aucune note ne correspond à { $target }.
-ai-mcp-failed = Le serveur MCP { $server } n'a pas démarré : { $reason }
-ai-usage-conversation = Cette conversation : { $tokens } jetons, coût estimé { $cost }.
-ai-ops-reminder = Mode Ops : question, contexte et résultats d'outils partent chez { $provider }.
-ai-ops-reminder-detail = Mode Ops : votre question, les pastilles de contexte et les résultats des outils partent chez { $provider }. Mots de passe, empreintes, clés et jetons sont masqués d'abord ; les adresses IP ne le sont que si l'option est active.
-ai-ops-reminder-local = Mode Ops : la question, le contexte et les résultats d'outils vont à { $provider } sur cette machine ({ $url }) et n'en sortent pas.
-ai-ops-reminder-local-detail = Mode Ops : votre question, les pastilles de contexte et les résultats des outils vont à { $provider } sur cette machine ({ $url }) et n'en sortent pas. Rien n'est envoyé sur le réseau.
-ai-provider-local = La requête reste sur cette machine (adresse { $url }).
+ai-mcp-failed = Le serveur MCP { $server } n'a pas démarré : { $reason }
+ai-ops-reminder = Mode Ops : question, contexte et résultats d'outils partent chez { $provider }.
+ai-ops-reminder-local = Mode Ops : la question, le contexte et les résultats d'outils vont à { $provider } sur cette machine ({ $url }) et n'en sortent pas.

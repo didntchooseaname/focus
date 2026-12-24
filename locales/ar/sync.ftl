@@ -5,6 +5,7 @@ sync-error-busy = يعمل أمر git آخر في الخزنة. ستعيد ال�
 sync-error-detached = الخزنة ليست على أي فرع. انتقل إلى { $branch } باستخدام git، ثم زامن من جديد.
 sync-error-branch = الخزنة على الفرع { $current } والمزامنة تستخدم { $wanted }. غيّر الفرع في الإعدادات، أو انتقل إلى { $wanted }.
 sync-error-auth = رفض الخادم بيانات الاعتماد. تحقق من الرمز في الإعدادات، المزامنة.
+sync-error-not-a-token = ما هو محفوظ كرمز وصول ليس رمزًا: لا يحتوي الرمز على مسافات ولا على أحرف خاصة. لم يُرسل شيء. تحقق من الرمز في الإعدادات، المزامنة.
 sync-error-not-found = لم يُعثر على المستودع { $repository }، أو لا يراه الرمز.
 sync-error-network = تعذر الوصول إلى الخادم: { $detail }
 sync-error-remote-ahead = على الخادم تغييرات ليست على هذا الجهاز، والاتجاه هو الإرسال فقط.
@@ -33,7 +34,6 @@ sync-notice-too-large = { $count ->
     }
 sync-notice-started = أصبحت الخزنة مستودع git متزامنًا مع الخادم.
 sync-notice-failed = فشلت المزامنة. { $detail }
-sync-notice-not-a-note = لم تعد ملاحظة نسخة التعارض هذه موجودة. افتح النسخة من شجرة الملفات.
 sync-status-running = جارٍ المزامنة
 sync-status-conflicts = { $count ->
         [zero] لا تعارضات
@@ -43,13 +43,13 @@ sync-status-conflicts = { $count ->
         [many] { $count } تعارضًا
        *[other] { $count } تعارض
     }
-sync-status-conflicts-tip = نسخ تعارض تنتظر الدمج. انقر لمقارنة الأولى بملاحظتها.
+sync-status-conflicts-tip = بقي نص هذا الجهاز في الملاحظة، والنص الآخر في نسخة بجانبها. قارن بينهما، واحتفظ بما تريد، ثم احذف النسخة.
 sync-status-failed = فشلت المزامنة
-sync-status-failed-tip = { $time }. { $detail } انقر لفتح إعدادات المزامنة.
+sync-status-failed-tip = { $time }. { $detail }
 sync-status-done = متزامن
-sync-status-done-tip = آخر مزامنة { $time }. ملفات مُرسلة: { $sent }. مُستقبلة: { $received }. انقر للمزامنة الآن.
+sync-status-done-tip = آخر مزامنة { $time }. ملفات مُرسلة: { $sent }. مُستقبلة: { $received }.
 sync-status-idle = مزامنة
-sync-status-idle-tip = لم تتم المزامنة بعد على هذا الجهاز. انقر للمزامنة الآن.
+sync-status-idle-tip = لم تتم المزامنة بعد على هذا الجهاز.
 sync-answer-send = حذفها من الخادم أيضًا
 sync-answer-restore = إعادتها
 sync-answer-apply = حذفها هنا أيضًا

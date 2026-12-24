@@ -1,4 +1,4 @@
-history-title = Versions de { $note }
+history-title = Versions de « { $note } »
 history-close = Fermer
 history-loading = Lecture des versions…
 history-empty = Aucune version de cette note pour le moment
@@ -41,24 +41,23 @@ history-error-unknown-note = La note n'est plus dans le coffre.
 history-error-gone = Cette version n'existe plus. La liste a été rechargée.
 history-error-damaged = La copie stockée de cette version est abîmée et ne peut pas être lue.
 history-error-io = L'historique n'a pas pu être lu ou écrit ({ $path }). Vérifiez ses permissions.
-history-error-conflict = La note a changé sur le disque. La liste et les changements ont été rechargés : vérifiez-les, puis restaurez de nouveau.
-history-error-other = La note n'a pas pu être écrite : { $detail }
-history-merge = Fusionner
-history-merge-title = Fusionner la copie de conflit dans la note
-history-merge-all-note = Tout de la note
-history-merge-all-copy = Tout de la copie
-history-merge-note = Note
-history-merge-copy = Copie de conflit
-history-merge-take-note = Garder les lignes de la note
-history-merge-take-copy = Garder les lignes de la copie
-history-merge-take-both = Garder les deux, la note d'abord
-history-merge-blocks = différences
-history-merge-from-copy = prises de la copie
-history-merge-keys = Haut et bas : différence. Gauche et droite : côté. B : les deux.
-history-merge-cancel = Annuler
-history-merge-save = Enregistrer dans la note
-history-merge-saved = Fusion enregistrée dans la note
-history-merge-conflict = La note a changé sur le disque depuis l'ouverture de la fusion. Rien n'a été écrit : annulez, puis fusionnez de nouveau à partir du nouveau texte.
-history-merge-trash-offer = La note est enregistrée. Mettre la copie de conflit à la corbeille ?
+history-error-conflict = La note a changé sur le disque. La liste et les changements ont été rechargés : vérifiez-les, puis restaurez de nouveau.
+history-error-other = La note n'a pas pu être écrite : { $detail }
+history-merge-trash-offer = La note est enregistrée. Mettre la copie de conflit à la corbeille ?
 history-merge-keep = Garder la copie
-history-merge-trash = Mettre la copie à la corbeille
+history-merge-trash = La mettre à la corbeille
+history-yesterday = Hier
+history-chosen =
+    { $count ->
+        [one] { $count } changement choisi sur { $total }
+       *[other] { $count } changements choisis sur { $total }
+    }
+history-restore-chosen =
+    { $count ->
+        [one] Restaurer { $count } changement
+       *[other] Restaurer { $count } changements
+    }
+history-choose-none = Ne rien choisir
+history-choose-change = Prendre ce changement
+history-both-kept = les deux gardés
+history-keys = Gauche et droite : liste ou changements. Espace : un seul changement. B : les deux. Entrée : restaurer.

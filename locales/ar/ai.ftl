@@ -10,8 +10,6 @@ ai-new-conversation = محادثة جديدة
 ai-history = السجل
 ai-history-empty = لا توجد محادثات بعد.
 ai-reasoning = الاستدلال
-ai-reasoning-show = إظهار الاستدلال
-ai-reasoning-hide = إخفاء الاستدلال
 ai-generating = جارٍ التوليد…
 ai-tool-call = استدعاء أداة: { $name }
 ai-tool-search-notes = البحث في الملاحظات
@@ -23,35 +21,10 @@ ai-tool-list-tags = سرد الوسوم
 ai-confirm-title = أكّد هذا التغيير
 ai-confirm-apply = تطبيق
 ai-confirm-reject = رفض
-ai-confirm-always-allow = السماح دائمًا بهذه الأداة لـ { $server }
-ai-diff-title = الفروقات
-ai-context-note = الملاحظة الحالية: { $path }
 ai-context-selection = التحديد
-ai-context-added = أُضيف بالرمز @: { $path }
 ai-context-remove = إزالة من السياق
 ai-tokens-approx = ~{ $count }
 ai-tokens-approx-thousands = ~{ $count } ألف
-ai-context-tokens =
-    { $count ->
-        [zero] لا رموز
-        [one] نحو رمز واحد
-        [two] نحو رمزين
-        [few] نحو { $count } رموز
-        [many] نحو { $count } رمزًا
-       *[other] نحو { $count } رمز
-    }
-ai-usage-tokens =
-    { $count ->
-        [zero] لا رموز
-        [one] رمز واحد
-        [two] رمزان
-        [few] { $count } رموز
-        [many] { $count } رمزًا
-       *[other] { $count } رمز
-    }
-ai-usage-cached = { $percent } % قُدّمت من ذاكرة التخزين المؤقت
-ai-usage-cost = التكلفة التقديرية { $cost }
-ai-balance = الرصيد: { $amount }
 ai-redaction-notice =
     { $count ->
         [zero] لم يُخفَ أي سر قبل الإرسال
@@ -60,20 +33,6 @@ ai-redaction-notice =
         [few] أُخفيت { $count } أسرار قبل الإرسال
         [many] أُخفي { $count } سرًا قبل الإرسال
        *[other] أُخفي { $count } سر قبل الإرسال
-    }
-ai-connection-ok = الاتصال يعمل. الرصيد: { $amount }.
-ai-connection-testing = جارٍ اختبار الاتصال…
-ai-mcp-state-running = قيد التشغيل
-ai-mcp-state-stopped = متوقف
-ai-mcp-state-error = خطأ
-ai-mcp-tools =
-    { $count ->
-        [zero] لا أدوات
-        [one] أداة واحدة
-        [two] أداتان
-        [few] { $count } أدوات
-        [many] { $count } أداة
-       *[other] { $count } أداة
     }
 ai-actions-edit = تحرير الإجراءات
 ai-action-duplicate = تكرار
@@ -137,6 +96,7 @@ ai-setup-key = مفتاح API لـ { $provider }
 ai-setup-key-placeholder = الصق المفتاح
 ai-setup-key-hint = يُحفظ المفتاح في سلسلة مفاتيح النظام، ولا يُكتب أبدًا في ملف الإعدادات.
 ai-setup-key-missing = الصق المفتاح أولًا.
+ai-setup-key-unfit = هذا ليس مفتاح API: لا يحتوي المفتاح على مسافات ولا على أحرف خاصة.
 ai-setup-local-start = شغّل { $provider } على هذا الحاسوب، ثم اختبر العنوان أدناه.
 ai-setup-address = عنوان { $provider }
 ai-setup-test = اختبار الاتصال
@@ -145,7 +105,6 @@ ai-setup-no-models = ردّ الخادم لكنه لا يسرد أي نموذج:
 ai-setup-models = ردّ { $provider }. اختر النموذج:
 ai-setup-done = ابدأ
 ai-setup-back = رجوع
-ai-setup-settings = كل إعدادات الذكاء الاصطناعي
 ai-restricted = هذه الخزنة مقيّدة: يمكن للذكاء الاصطناعي قراءتها دون تعديلها.
 ai-setup-tip = اختر مزوّد الذكاء الاصطناعي ومفتاحه في الإعدادات
 ai-history-untitled = محادثة بلا عنوان
@@ -169,21 +128,21 @@ ai-diff-more = أسطر غير معروضة: { $count }
 ai-usage-input = { $count } مُدخلة
 ai-usage-output = { $count } مُخرجة
 ai-usage-cache = { $percent } % من الذاكرة المؤقتة
+ai-answered = الإجابة جاهزة
 ai-stopped = أُوقف
-ai-copied = تم النسخ
 ai-scroll-bottom = الانتقال إلى الأسفل
 ai-scroll-bottom-new = الانتقال إلى الأسفل: يوجد نص جديد
 ai-action-needs-selection = حدّد نصًا أولًا
 ai-action-needs-note = افتح ملاحظة أولًا
-ai-needs-key = أضف مفتاح API في الإعدادات
 ai-actions-running = انتظر انتهاء الإجابة
-ai-masking-active = تُحجب الأسرار قبل الإرسال
-ai-mention-empty = لا توجد ملاحظة مطابقة
 ai-actions-target-selection = يُطبَّق على التحديد
 ai-actions-target-note = يُطبَّق على الملاحظة
 ai-actions-no-target = افتح ملاحظة أو حدّد نصًا لاستخدام الإجراءات.
 ai-error-missing-key = لم يُعيَّن مفتاح { $provider } API. أضفه من الإعدادات › الذكاء الاصطناعي.
+ai-error-not-a-key = ما هو محفوظ كمفتاح { $provider } API ليس مفتاحًا: لا يحتوي المفتاح على مسافات ولا على أحرف خاصة. لم يُرسل شيء. أعد كتابة المفتاح في الإعدادات › الذكاء الاصطناعي.
+ai-error-not-a-key-variable = لا يحتوي متغير البيئة { $variable } على مفتاح { $provider } API: لا يحتوي المفتاح على مسافات ولا على أحرف خاصة. لم يُرسل شيء. صحّح المتغير ثم أعد تشغيل Focus.
 ai-error-invalid-key = رفض { $provider } مفتاح API (401). تحقق منه في الإعدادات › الذكاء الاصطناعي.
+ai-error-key-in-clear = عنوان { $provider } غير مشفّر (http)، لذلك لم يُرسَل مفتاح API. استخدم عنوان https أو أزل المفتاح من الإعدادات › الذكاء الاصطناعي.
 ai-error-balance = رصيد { $provider } غير كافٍ (402). اشحن الحساب ثم أعد المحاولة.
 ai-error-rate-limit = تلقى { $provider } طلبات كثيرة جدًا (429). أعد المحاولة بعد { $seconds } ث.
 ai-error-bad-request = رفض { $provider } الطلب ({ $status }): { $message }
@@ -193,10 +152,12 @@ ai-error-network = تعذّر على Focus الوصول إلى { $provider }: { 
 ai-error-protocol = أرسل { $provider } ردًا لا يستطيع Focus قراءته: { $message }. أعد المحاولة.
 ai-error-refused = رفض النموذج هذا الطلب (الفئة: { $category }). أعد صياغته أو اختر نموذجًا آخر.
 ai-error-no-model = لم يُحدَّد نموذج لـ { $provider } ولا يمكن اختيار أحدها نيابةً عنك. حدّد النموذج في الإعدادات › الذكاء الاصطناعي ثم أعد المحاولة.
+ai-action-on-note = { $action }: { $note }
+ai-error-told = يقول { $provider }: { $message }
 ai-tools-disabled = هذا النموذج لا يقبل الأدوات: أعاد Focus إرسال الطلب بدونها.
 ai-step-limit = استنفدت الإجابة كل خطوات الأدوات قبل أن تنتهي. «متابعة» تستأنفها، أو ارفع «أقصى عدد لخطوات الأدوات» في الإعدادات › الذكاء الاصطناعي.
 ai-continue = متابعة
-ai-continue-prompt = تابع من حيث توقفت.
+ai-continue-prompt = تابع من حيث توقفت، باللغة نفسها.
 ai-effort = جهد الاستدلال
 ai-effort-off = بلا
 ai-effort-low = منخفض
@@ -206,11 +167,6 @@ ai-effort-off-hint = إجابة مباشرة
 ai-effort-low-hint = سريع
 ai-effort-high-hint = متعمّق
 ai-effort-max-hint = الأبطأ
-ai-link-unresolved = لا توجد ملاحظة تطابق { $target }.
 ai-mcp-failed = لم يبدأ خادم MCP ‏{ $server }: { $reason }
-ai-usage-conversation = هذه المحادثة: { $tokens } رمزًا، التكلفة التقديرية { $cost }.
 ai-ops-reminder = وضع Ops: السؤال والسياق ونتائج الأدوات تُرسل إلى { $provider }.
-ai-ops-reminder-detail = وضع Ops: يُرسل سؤالك وشرائح السياق ونتائج الأدوات إلى { $provider }. تُخفى كلمات المرور والتجزئات والمفاتيح والرموز أولًا؛ وتُخفى عناوين IP فقط إذا كان الخيار مفعلًا.
 ai-ops-reminder-local = وضع Ops: يذهب السؤال والسياق ونتائج الأدوات إلى { $provider } على هذا الجهاز ({ $url }) ولا تغادره.
-ai-ops-reminder-local-detail = وضع Ops: يذهب سؤالك وشارات السياق ونتائج الأدوات إلى { $provider } على هذا الجهاز ({ $url }) ولا تغادره. لا يُرسل شيء عبر الشبكة.
-ai-provider-local = يبقى الطلب على هذا الجهاز (العنوان { $url }).

@@ -3,11 +3,10 @@ ops-new-engagement = New engagement
 ops-switch-engagement = Switch engagement
 ops-no-engagement = No active engagement
 ops-dashboard = Engagement dashboard
-ops-set-target = Set as target
+ops-deadline = Due: { $date }
 ops-target = Target
 ops-variables = Variables
 ops-report-export-sysreptor = Export to SysReptor
-ops-sysreptor-written = SysReptor project written to { $path }. Import it in SysReptor as a project. What was left out or adjusted:
 ops-sysreptor-failed = The SysReptor export failed: { $detail }
 ops-proofs-name = Proof name (local.txt, proof.txt...)
 ops-proofs-value = Value
@@ -28,12 +27,11 @@ ops-trash-do = Move to the trash
 ops-var-credential-pick = Choose from the credentials
 ops-var-credential-linked = Follows a credential
 ops-var-credential-unlink = Stop following the credential
-ops-credentials-use = Use this credential for the variables
+ops-credentials-use = Use for the variables
 ops-credentials-used = Variables set: { $names }.
 ops-commands-show-secrets = Show secrets in the commands
 ops-commands-hide-secrets = Hide secrets in the commands
-ops-substitute-hint = Replace variables in commands
-ops-context = Context
+ops-substitute-hint = Values in the commands
 ops-copy-resolved = Copy resolved
 ops-copy-raw = Copy raw
 ops-open-source-note = Open the source note
@@ -77,8 +75,6 @@ ops-section-checklists = Checklists
 ops-section-commands = Command library
 ops-section-exam = Exam
 ops-section-report = Report
-ops-section-evidence = Evidence
-ops-section-scope = Scope
 
 ops-journal-add = Add an entry
 ops-journal-placeholder = What happened, on which target
@@ -114,11 +110,7 @@ ops-finding-cwe-invalid = { $value } is not a CWE identifier or a name in the ca
 ops-finding-cwe-none = No weakness matches
 ops-finding-body = Text
 ops-finding-body-placeholder = Write the finding here (Markdown)
-ops-finding-body-save = Save text
 ops-finding-body-reload = Reload from the note
-ops-finding-preview = Preview
-ops-finding-attack = ATT&CK techniques
-ops-finding-score = CVSS score
 ops-finding-vector = CVSS vector
 ops-finding-count =
     { $count ->
@@ -139,10 +131,8 @@ ops-credentials-hide = Hide
 
 ops-checklist-progress = { $done } of { $total } done
 ops-checklist-next-step = Next step
-ops-checklist-from-note = Use a note as a template
 
 ops-exam-profile = Exam profile
-ops-exam-time-left = { $duration } left
 ops-exam-time-over = Time is over
 ops-exam-alert = Less than { $minutes } min left
 ops-exam-points =
@@ -158,13 +148,9 @@ ops-report-build = Build the report
 ops-report-export-html = Export as HTML
 ops-report-export-pdf = Export as PDF
 ops-evidence-paste = Paste a screenshot as evidence
-ops-reminder-sent-data = What leaves your machine
 
 ops-stat-hosts = Hosts
 ops-stat-owned = Owned
-ops-stat-findings = Findings
-ops-stat-critical = Critical
-ops-stat-checklist = Checklist
 ops-latest-events = Latest events
 
 ops-exam-oscp-rule-1 = The exam is proctored.
@@ -291,13 +277,16 @@ ops-checklist-exam-label = Exam workflow
 
 ops-cancel = Cancel
 ops-close = Close
-ops-commands-count = Commands: { $count }
+ops-commands-count =
+    { $count ->
+        [one] { $count } command
+       *[other] { $count } commands
+    }
 ops-commands-empty = No command found. Focus reads the shell code blocks of your own notes, in the folders set in the settings.
 ops-commands-journaled = Command added to the journal.
 ops-commands-no-match = No command matches this search
 ops-commands-search = Search by tool, command or heading
 ops-commands-to-journal = Add to the journal
-ops-copied = Copied
 ops-credentials-column-domain = Domain
 ops-credentials-column-kind = Type
 ops-credentials-copy = Copy the secret
@@ -327,9 +316,11 @@ ops-journal-empty = The journal is empty. Add an entry from the Ops bar.
 ops-journal-no-match = No entry matches this filter
 ops-loading = Reading the engagement…
 ops-new-client = Client
+ops-new-optional = Optional
 ops-new-create = Create the engagement
 ops-new-kind = Type of engagement
 ops-new-name = Name
+ops-new-name-hint = E.g. ACME, internal test
 ops-new-name-required = Give the engagement a name.
 ops-new-scope-placeholder = Addresses or domains
 ops-new-template = Checklist template
@@ -344,11 +335,10 @@ ops-host-cited-findings = Findings that cite this host
 ops-host-cited-credentials = Credentials that cite this host
 ops-journal-copy-link = Copy the link to this entry
 ops-report-author = Author
-ops-report-empty = Build the report to preview it here.
+ops-report-author-hint = Your name, or that of the team
 ops-report-include-credentials = Credentials
 ops-report-include-journal = Journal
 ops-report-mask-secrets = Mask secrets
-ops-report-preview = Preview
 ops-report-secrets-warning = The report will contain secrets in clear text.
 ops-report-write = Write Report.md
 ops-report-written = { $file } written.
@@ -359,47 +349,26 @@ ops-var-name-placeholder = NAME
 ops-var-value-placeholder = Value
 
 ops-finding-sheet = Finding
-ops-finding-sheet-empty = Select a finding to read its note.
 
-ops-exam-start = Start the exam timer
 ops-exam-not-started = { $minutes } minutes, not started
-ops-finding-edit = Edit
-ops-finding-edit-done = Done
 ops-finding-techniques = ATT&CK techniques
 ops-finding-asset-placeholder = Add an asset (host or address)
 ops-finding-technique-placeholder = Add a technique (T1059.001)
 ops-finding-asset-remove = Remove this asset
 ops-finding-technique-remove = Remove this technique
 ops-finding-technique-invalid = “{ $value }” is not an ATT&CK technique identifier.
-ops-filter-severity = Severity: { $value }
-ops-filter-status = Status: { $value }
 ops-scope = Scope
 ops-scope-placeholder = Addresses or domains, Enter to save
 ops-hosts-import-file = Choose a scan file…
-ops-hosts-import-burp = Import Burp issues
 ops-hosts-import-burp-hint = Paste the XML that Burp Suite writes with Report selected issues (XML format), or choose the file. Issues of one type on one host become a single finding.
-ops-hosts-burp-placeholder = Paste the Burp XML here
-ops-hosts-import-burp-file = Choose a Burp XML file…
 ops-hosts-import-burp-report = Findings created: { $created }, completed with new locations: { $extended }, issues already imported: { $skipped }, false positives left out: { $ignored }.
-ops-hosts-import-too-large = File too large: { $size }, at most { $limit }.
-ops-sort-severity = Sorted by severity
-ops-sort-creation = Newest first
 
-ops-targets-address = Address, range or name
-ops-targets-hostname = Host name
-ops-targets-os = System
-ops-targets-tags = Tags, comma separated
 ops-targets-paste-placeholder = 10.0.0.5
     10.0.1.0/24
     dc01.corp.local
 ops-targets-add-button = Add targets
-ops-targets-manual = Add one target
-ops-targets-add = Add
-ops-targets-list = Paste a list or read a file
 ops-targets-hint = One target per line: an address, a range (CIDR) or a name, then optionally a host name. # starts a comment. A CSV with a header row is read by its headers: ip or address, hostname or name, os, tags, notes (comma, semicolon or tab).
-ops-targets-preview-button = Preview
 ops-targets-file = Choose a text or CSV file…
-ops-targets-known = This target is already in the engagement.
 ops-targets-created = Targets created: { $count }.
 ops-targets-preview = To create: { $create }. Already present: { $known }. Refused: { $refused }.
 ops-targets-more = and { $count } more

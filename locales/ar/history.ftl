@@ -47,22 +47,29 @@ history-error-damaged = النسخة المخزنة من هذا الإصدار �
 history-error-io = تعذّرت قراءة السجل أو الكتابة فيه ({ $path }). تحقق من أذوناته.
 history-error-conflict = تغيّرت الملاحظة على القرص. أُعيد تحميل القائمة والتغييرات: راجعها ثم استعد من جديد.
 history-error-other = تعذّرت كتابة الملاحظة: { $detail }
-history-merge = دمج
-history-merge-title = دمج نسخة التعارض في الملاحظة
-history-merge-all-note = الكل من الملاحظة
-history-merge-all-copy = الكل من النسخة
-history-merge-note = الملاحظة
-history-merge-copy = نسخة التعارض
-history-merge-take-note = الإبقاء على أسطر الملاحظة
-history-merge-take-copy = الإبقاء على أسطر النسخة
-history-merge-take-both = الإبقاء على الاثنين، الملاحظة أولًا
-history-merge-blocks = اختلافات
-history-merge-from-copy = مأخوذة من النسخة
-history-merge-keys = الأعلى والأسفل: الاختلاف. اليمين واليسار: الجانب. B: الاثنان.
-history-merge-cancel = إلغاء
-history-merge-save = الحفظ في الملاحظة
-history-merge-saved = حُفظ الدمج في الملاحظة
-history-merge-conflict = تغيّرت الملاحظة على القرص منذ فتح الدمج. لم يُكتب شيء: ألغِ ثم ادمج من جديد انطلاقًا من النص الجديد.
 history-merge-trash-offer = حُفظت الملاحظة. هل تنقل نسخة التعارض إلى سلة المهملات؟
 history-merge-keep = الإبقاء على النسخة
-history-merge-trash = نقل النسخة إلى سلة المهملات
+history-merge-trash = نقلها إلى سلة المهملات
+history-yesterday = أمس
+history-chosen =
+    { $count ->
+        [zero] لم يُختر أي تغيير من { $total }
+        [one] اختير تغيير واحد من { $total }
+        [two] اختير تغييران من { $total }
+        [few] اختيرت { $count } تغييرات من { $total }
+        [many] اختير { $count } تغييرًا من { $total }
+       *[other] اختير { $count } تغيير من { $total }
+    }
+history-restore-chosen =
+    { $count ->
+        [zero] لا تغيير للاستعادة
+        [one] استعادة تغيير واحد
+        [two] استعادة تغييرين
+        [few] استعادة { $count } تغييرات
+        [many] استعادة { $count } تغييرًا
+       *[other] استعادة { $count } تغيير
+    }
+history-choose-none = إلغاء الاختيار
+history-choose-change = أخذ هذا التغيير
+history-both-kept = الاثنان محفوظان
+history-keys = اليسار واليمين: القائمة أو التغييرات. المسافة: أخذ تغيير واحد. B: الإبقاء على الاثنين. Enter: استعادة.

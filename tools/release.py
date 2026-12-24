@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Version and notes of a release, read from the commit history (Conventional Commits 1.0.0).
 
+  tools/release.py version            the version of the sources, which must be one in all of them
   tools/release.py next               what the release workflow should do, as key=value lines
-  tools/release.py stamp <version>    writes the version into the workspace manifest
+  tools/release.py stamp <version>    writes the version into the sources
   tools/release.py notes <version> [--assets <dir>] [--repository <owner/name>]
   tools/release.py lint <range>       checks the commit messages of a git range
 
 A breaking change raises the major number (the minor one before 1.0.0), `feat` the minor
 number, `fix` and `perf` the patch number. Other types release nothing. The version of
-the workspace manifest is a floor: the next release never goes below it.
+the sources is a floor: the next release never goes below it.
 """
 
 import argparse
@@ -19,18 +20,19 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "Cargo.toml"
+VERSION_FILES = tuple(ROOT / "blood" / "focus" / name for name in ("app/version.blood", "mcp/command.blood"))
 PRODUCT = "Focus"
 TYPES = ("feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "style", "chore", "revert")
 SUBJECT = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<scope>[a-z0-9-]+)\))?(?P<breaking>!)?: (?P<description>.+)$")
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
-VERSION_FIELD = re.compile(r'(\[workspace\.package\]\n(?:[^\[]*\n)*?version = ")([^"]+)(")')
+BREAKING_TEXT = re.compile(r"^BREAKING[ -]CHANGE: (.+?)(?=\n\n|\Z)", re.MULTILINE | re.DOTALL)
+VERSION_FIELD = re.compile(
+    r'(?m)^((?:pub|priv) const VERSION: str = "|@cli\.Command\(name: "focus-mcp", version: ")([0-9]+\.[0-9]+\.[0-9]+)(")'
+)
 SECTIONS = (("breaking", "Breaking changes"), ("feat", "Features"), ("fix", "Fixes"), ("perf", "Performance"))
 SYSTEMS = (
     (".AppImage", "Linux x86_64, AppImage"),
     ("-linux-x86_64.tar.gz", "Linux x86_64, archive"),
-    ("-windows-x64.zip", "Windows x64"),
-    ("-windows-arm64.zip", "Windows 11 on ARM64"),
 )
 
 
@@ -42,8 +44,16 @@ def parse(version):
     return tuple(int(part) for part in version.split("."))
 
 
-def manifest_version():
-    return VERSION_FIELD.search(MANIFEST.read_text()).group(2)
+def source_version():
+    found = {}
+    for file in VERSION_FILES:
+        name = str(file.relative_to(ROOT))
+        found[name] = sorted({match.group(2) for match in VERSION_FIELD.finditer(file.read_text())})
+        if not found[name]:
+            sys.exit(f"no version in {name}")
+    if len({version for versions in found.values() for version in versions}) > 1:
+        sys.exit("the sources have several versions: " + ", ".join(f"{' and '.join(all)} in {name}" for name, all in found.items()))
+    return found[str(VERSION_FILES[0].relative_to(ROOT))][0]
 
 
 def last_tag(commit="HEAD", besides=None):
@@ -80,7 +90,7 @@ def bump(version, kinds):
 
 
 def plan(commit="HEAD"):
-    floor = parse(manifest_version())
+    floor = parse(source_version())
     previous = last_tag(commit)
     if git("tag", "--contains", commit, "--list", "v[0-9]*").split():
         return {"release": "false", "reason": "this commit is already part of a release"}
@@ -105,11 +115,11 @@ def plan(commit="HEAD"):
 
 
 def stamp(version):
-    parse(version)
-    text, count = VERSION_FIELD.subn(rf"\g<1>{version}\g<3>", MANIFEST.read_text())
-    if count != 1:
-        sys.exit("no version field under [workspace.package] in Cargo.toml")
-    MANIFEST.write_text(text)
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        sys.exit(f"not a version: {version}")
+    source_version()
+    for file in VERSION_FILES:
+        file.write_text(VERSION_FIELD.sub(rf"\g<1>{version}\g<3>", file.read_text()))
 
 
 def size(path):
@@ -153,6 +163,9 @@ def notes(version, assets, repository):
                 description = match.group("description")
                 where = f"{match.group('scope')}, " if match.group("scope") else ""
                 groups[key].append(f"- {description[0].upper()}{description[1:]} ({where}{commit[:7]})")
+        changes = [text for _, _, body in commits(previous, until) for text in BREAKING_TEXT.findall(body)]
+        if changes:
+            lines += ["## Before you update", "", *(f"- {' '.join(text.split())}" for text in changes), ""]
         lines += [f"## Changes since {previous[1:]}", ""]
         for key, title in SECTIONS:
             if groups[key]:
@@ -168,8 +181,8 @@ def notes(version, assets, repository):
                 "`SHA256SUMS.txt` holds the same sums: `sha256sum --check --ignore-missing SHA256SUMS.txt`.",
                 "",
                 *signature_note(),
-                "The Windows files are compiled on Linux and are not run before publication. They are "
-                "not signed: Windows asks for a confirmation at the first launch.",
+                "They run on Linux with glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35) and a "
+                "desktop on Wayland or X11.",
                 "",
             ]
     if previous and repository:
@@ -201,6 +214,7 @@ def lint(spec):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version")
     commands.add_parser("next")
     commands.add_parser("stamp").add_argument("version")
     notes_command = commands.add_parser("notes")
@@ -210,7 +224,9 @@ def main():
     commands.add_parser("lint").add_argument("range")
     args = parser.parse_args()
 
-    if args.command == "next":
+    if args.command == "version":
+        print(source_version())
+    elif args.command == "next":
         for key, value in plan().items():
             print(f"{key}={value}")
     elif args.command == "stamp":

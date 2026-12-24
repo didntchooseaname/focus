@@ -1,0 +1,11 @@
+slash-recent = Utilisés en dernier
+slash-ops-closed = Ouvrez d'abord un engagement
+slash-ai-ask = Poser une question sur cette note
+slash-ops-journal = Écrire dans le journal de l'engagement
+slash-ops-finding = Remplir un constat
+slash-ops-host = Ajouter des hôtes, ou en lier un par son adresse
+slash-ops-credential = Ajouter un identifiant
+slash-ops-variable = Ajouter une variable, ou en écrire une par son nom
+slash-ops-command = Chercher une commande dans les notes
+slash-ops-score = Donner un score à un constat
+slash-ops-evidence = Ranger l'image avec les preuves

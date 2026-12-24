@@ -1,54 +1,39 @@
-# Search syntax
+# Search
 
-The search panel finds text in every note as you type. Back to [[index|Help]].
+Ctrl Shift F looks in every note while you type. Back to [[index|Help]].
 
-## Terms
+## Words
 
-Words separated by a space must all be in the note. Case is ignored unless the term has an upper case letter, and accents are ignored unless the term has one (a setting can change this). A term of fewer than three characters only matches whole words.
+All the words have to be in the note. Capitals and accents only count once you type one.
 
-| You write | Focus finds |
+| You type | Finds |
 |---|---|
-| `golden ticket` | notes that contain both words |
-| `"golden ticket"` | notes that contain the exact phrase |
-| `kerberoast OR asreproast` | notes that contain either word |
-| `golden -silver` | notes with `golden` and without `silver` |
-| `(kerberoast OR asreproast) -lab` | parentheses group terms |
-| `/CVE-\d{4}-\d+/` | a regular expression between slashes |
-
-`OR` binds less tightly than a space: `a b OR c` means `(a and b) or c`.
+| `golden ticket` | notes with both words |
+| `"golden ticket"` | notes with these words in a row |
+| `golden OR silver` | notes with one or the other |
+| `golden -silver` | notes with the first and without the second |
+| `(golden OR silver) -lab` | parentheses group |
+| `/CVE-\d{4}-\d+/` | a regular expression |
 
 ## Operators
 
-| Operator | Restricts to | Example |
+| Operator | Looks in | Example |
 |---|---|---|
-| `tag:` | notes with this tag, nested tags included | `tag:#red-team` |
-| `path:` | notes whose path contains the text | `path:Certifications` |
-| `file:` | notes whose file name contains the text | `file:index` |
-| `title:` | notes whose title contains the text | `title:Kerberos` |
-| `heading:` | notes with a heading that contains the text | `heading:Enumeration` |
-| `task:` | notes with a task that contains the text | `task:review` |
-| `task-todo:`, `task-done:` | the same, open tasks or done tasks only | `task-todo:report` |
-| `prop:` | notes whose frontmatter property matches | `prop:status=ready` |
+| `tag:` | tags, with those under them | `tag:red-team` |
+| `path:`, `file:` | the path, the name of the file | `path:Projects` |
+| `title:`, `heading:` | the title, the headings | `heading:Summary` |
+| `task:`, `task-todo:`, `task-done:` | tasks, those to do, those done | `task-todo:report` |
+| `prop:` | the properties | `prop:status=ready` |
+| `content:` | the text only | `content:budget` |
 
-An operator applies to the term that follows it. An unknown operator, such as `foo:bar`, is searched as text and the panel says so under the field. An unclosed quotation mark or parenthesis is also reported there, and the query still runs.
+An operator is for the word that follows it. One that does not exist is searched as text, and the panel says so.
 
-## Options and results
+## Search by meaning
 
-- Three toggles under the field: match case, whole word, and regular expression. With the regular expression toggle on, the whole text of the field is one expression.
-- The sort order is relevance, path, newest first or oldest first.
-- Results are grouped by note. Each note shows its title, its folder and its number of matches, and can be folded. Each line shows its line number and the match.
-- The selected line shows its matches in inverse video, the other lines show them in bold with an underline. Arrows move, Enter opens the note at that line.
-- The query is run again after every keystroke and the previous run is cancelled, so typing never waits for a search.
+Under the notes that have the words come those that are close in meaning, whatever words they use. This needs a model. With one on your own machine, such as one that Ollama runs, no note leaves it. An online service works too: it gets the text of your notes, with the secrets hidden, and what you search. Focus asks you first, for each vault, and says how much would go. Settings, section Search, has the choice, the limit of words per day, and the buttons that stop it and discard the index.
 
-## Assisted search
+With the AI on, a row under the results asks the assistant about the words of the query. Choose it, or press Ctrl Shift Enter in the field. Enter alone sends nothing.
 
-With an API key and the AI switch on, pressing Enter on a query asks the model to widen it into several queries, runs them, merges and ranks the results, and writes a short answer with numbered citations above the list. The generated queries are shown as chips that you can edit, remove or add to. See [[ai-and-privacy|AI and privacy]] for what is sent. Without a key, or when the request fails, the local results stay and a single line says what went wrong.
+## Replacing in the vault
 
-## Replace across the vault
-
-Ctrl Shift H adds a replace field under the query. Focus lists, note by note, each line before and after the change, with a checkbox on every note and every line. Nothing is written until you press Apply.
-
-- The text replaced comes from the query: its plain terms, a phrase when you write words one after the other, or the whole expression in regular expression mode. Operators such as `tag:` only choose which notes are looked at.
-- In regular expression mode, `$1` in the replacement stands for the first group.
-- A note that changed on disk after the preview is left as it is and listed in the report.
-- Files that are not valid UTF-8 are left out and counted.
+Ctrl Shift R adds a second field. Every line that would change is listed as it is and as it will be, and you can leave out a line or a whole note. Nothing is written before you say so, and one press undoes all of it. With a regular expression, `$1` is its first group.

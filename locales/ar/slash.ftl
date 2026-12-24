@@ -1,0 +1,11 @@
+slash-recent = المستخدمة مؤخرًا
+slash-ops-closed = افتح مهمة أولًا
+slash-ai-ask = اسأل عن هذه الملاحظة
+slash-ops-journal = الكتابة في سجل المهمة
+slash-ops-finding = تعبئة اكتشاف
+slash-ops-host = إضافة أجهزة، أو الربط بأحدها بعنوانه
+slash-ops-credential = إضافة بيانات اعتماد
+slash-ops-variable = إضافة متغير، أو كتابة أحدها باسمه
+slash-ops-command = البحث عن أمر في الملاحظات
+slash-ops-score = تقييم اكتشاف
+slash-ops-evidence = حفظ الصورة مع الأدلة

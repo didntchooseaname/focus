@@ -5,6 +5,7 @@ sync-error-busy = Another git command is working in the vault. Sync tries again 
 sync-error-detached = The vault is not on a branch. Check out { $branch } with git, then sync again.
 sync-error-branch = The vault is on the branch { $current } and sync uses { $wanted }. Change the branch in Settings, or check out { $wanted }.
 sync-error-auth = The server refused the credentials. Check the token in Settings, Sync.
+sync-error-not-a-token = What is kept as the access token is not one: a token has no spaces and no special letters. Nothing was sent. Check the token in Settings, Sync.
 sync-error-not-found = The repository { $repository } was not found, or the token cannot see it.
 sync-error-network = The server could not be reached: { $detail }
 sync-error-remote-ahead = The server has changes this device does not have, and the direction is Send only.
@@ -25,19 +26,18 @@ sync-notice-too-large = { $count ->
     }
 sync-notice-started = The vault is now a git repository, synced with the server.
 sync-notice-failed = Sync failed. { $detail }
-sync-notice-not-a-note = The note of this conflict copy is gone. Open the copy from the file tree.
 sync-status-running = Syncing
 sync-status-conflicts = { $count ->
         [one] 1 conflict
        *[other] { $count } conflicts
     }
-sync-status-conflicts-tip = Conflict copies wait to be merged. Click to compare the first one with its note.
+sync-status-conflicts-tip = The text of this device stayed in the note, and the other one is in a copy beside it. Compare them, keep what you want, then delete the copy.
 sync-status-failed = Sync failed
-sync-status-failed-tip = { $time }. { $detail } Click to open the sync settings.
+sync-status-failed-tip = { $time }. { $detail }
 sync-status-done = Synced
-sync-status-done-tip = Last sync { $time }. Files sent: { $sent }. Received: { $received }. Click to sync now.
+sync-status-done-tip = Last sync { $time }. Files sent: { $sent }. Received: { $received }.
 sync-status-idle = Sync
-sync-status-idle-tip = Not synced yet on this device. Click to sync now.
+sync-status-idle-tip = Not synced yet on this device.
 sync-answer-send = Delete them on the server too
 sync-answer-restore = Bring them back
 sync-answer-apply = Delete them here too

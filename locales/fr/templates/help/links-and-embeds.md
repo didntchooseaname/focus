@@ -1,55 +1,34 @@
 # Liens et inclusions
 
-Un lien compte partout où il est écrit, et Focus garde les liens valides quand vous renommez ou déplacez des notes. Retour à [[index|l'aide]].
+Un lien compte où qu'il soit écrit, et il reste juste quand une note est renommée ou déplacée. Retour à [[index|l'aide]].
 
-## Sortes de liens
+## Les écrire
 
-| Vous écrivez | Signification |
+| Vous écrivez | Sens |
 |---|---|
 | `[[Note]]` | lien vers une note, par son nom |
-| `[[Note\|texte]]` | la même chose, affichée `texte` |
-| `[[Note#Titre]]` | lien vers un titre de la note |
-| `[[Note#^bloc]]` | lien vers un bloc qui se termine par `^bloc` |
-| `[texte](dossier/note.md)` | lien Markdown avec un chemin relatif à la note courante |
-| `![[Note]]` | inclusion : le contenu de la note est montré sur place |
-| `![[Note#Titre]]` | inclure une seule section |
-| `![[image.png\|300]]` | image, 300 pixels de large |
-| `#tag/sous-tag` | tag ; un clic lance la recherche `tag:` |
+| `[[Note\|mots]]` | le même, affiché `mots` |
+| `[[Note#Titre]]` | lien vers un titre |
+| `[[Note#^bloc]]` | lien vers le bloc qui finit par `^bloc` |
+| `[mots](dossier/note.md)` | lien Markdown, depuis le dossier de la note |
+| `![[Note]]` | la note, incluse sur place |
+| `![[image.png\|300]]` | image, large de 300 points |
+| `#tag/partie` | tag |
+| `[^1]` | note de bas de page, écrite `[^1]: mots` sur sa propre ligne |
 
-Cliquez sur un lien pour l'ouvrir, Ctrl clic pour l'ouvrir dans un nouvel onglet. Un lien qui ne mène nulle part est dessiné avec un soulignement ondulé et compte comme lien non résolu, listé dans le panneau du bas sous Liens cassés.
+Un clic suit le lien, Ctrl clic l'ouvre dans un nouvel onglet. Le lien d'une note qui n'existe pas propose de la créer.
 
-## Comment un nom est résolu
+## Où mène un nom
 
-Focus suit les règles d'Obsidian, dans cet ordre :
+Focus lit les noms comme Obsidian : un chemin depuis la note, un chemin depuis la racine du coffre, le fichier qui porte ce nom, puis un alias donné dans les propriétés d'une note.
 
-1. un chemin relatif à la note qui contient le lien ;
-2. un chemin depuis la racine du coffre ;
-3. le seul fichier de ce nom, où qu'il soit ;
-4. un alias déclaré dans le frontmatter d'une note.
+## Partout dans une note
 
-Si rien ne correspond, le lien est non résolu.
+Les liens comptent dans le texte, dans les tableaux et les encadrés, dans les propriétés, dans un canevas, et dans les boîtes d'un diagramme (`A["Voir [[Note]]"]`). Tous suivent un renommage. Les réglages, section Fichiers et liens, permettent de l'éviter.
 
-## Liens hors du texte
+## Autour d'une note
 
-Un lien est reconnu à tous les endroits où il peut être écrit :
+La page Liens, à droite, donne les notes qui mènent ici, celles qui nomment cette note sans lien, où vont ses propres liens, et ceux qui ne mènent nulle part, avec ce qu'ils visaient peut-être. Une mention devient un lien d'une pression, et toutes à la fois aussi. Tout s'annule.
 
-- texte courant, titres, listes, tableaux, callouts, notes de bas de page et légendes d'images ;
-- propriétés du frontmatter, en valeur (`related: "[[Note]]"`) ou dans une liste. En vue de lecture la propriété est montrée en pastille dont le lien se clique ;
-- diagrammes Mermaid, dans le libellé d'un nœud (`A["Voir [[Note]]"]`, affiché sans les crochets) ou avec une directive click (`click A "[[Note]]"`).
-
-Dans l'export HTML un nœud de diagramme lié est un lien. La vue de lecture ne dessine pas encore de nœuds cliquables.
-
-Tous ces liens comptent pour les rétroliens, les liens sortants, le graphe et les outils MCP. Quand vous renommez ou déplacez une note, Focus réécrit les liens qui la visent dans les autres notes (les réglages, section Fichiers et liens, peuvent le désactiver), et le sous-dossier de ses pièces jointes la suit.
-
-## Notes de bas de page
-
-`[^1]` dans le texte et `[^1]: la note` seule sur sa ligne. Les références sont numérotées dans l'ordre d'apparition, quelle que soit l'étiquette choisie. Survoler une référence montre la note, cliquer y mène, et une flèche dans la note ramène au texte.
-
-## Propriétés, tags et commentaires
-
-- Le frontmatter entre deux lignes `---` est montré en pastilles en haut d'une note en vue de lecture.
-- `%% texte %%` est un commentaire : masqué en lecture, conservé dans le fichier.
-- `==texte==` surligne.
-
-> [!note] Callouts
-> Une citation qui commence par `[!note]`, `[!warning]` et les autres types d'Obsidian est dessinée comme un callout. `[!note]+` le rend repliable et ouvert, `[!note]-` repliable et fermé. Ce cadre en est un.
+> [!note] Encadrés
+> Une citation qui commence par `[!note]`, `[!warning]` ou une autre sorte d'Obsidian s'affiche comme cet encadré. `[!note]-` commence fermé et `[!note]+` ouvert.

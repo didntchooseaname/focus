@@ -10,8 +10,6 @@ ai-new-conversation = 新对话
 ai-history = 历史记录
 ai-history-empty = 还没有对话。
 ai-reasoning = 推理
-ai-reasoning-show = 显示推理
-ai-reasoning-hide = 隐藏推理
 ai-generating = 正在生成…
 ai-tool-call = 工具调用：{ $name }
 ai-tool-search-notes = 正在搜索笔记
@@ -23,37 +21,13 @@ ai-tool-list-tags = 正在列出标签
 ai-confirm-title = 确认此修改
 ai-confirm-apply = 应用
 ai-confirm-reject = 拒绝
-ai-confirm-always-allow = 始终允许 { $server } 使用此工具
-ai-diff-title = 差异
-ai-context-note = 当前笔记：{ $path }
 ai-context-selection = 选中内容
-ai-context-added = 通过 @ 添加：{ $path }
 ai-context-remove = 从上下文中移除
 ai-tokens-approx = ~{ $count }
 ai-tokens-approx-thousands = ~{ $count }千
-ai-context-tokens =
-    { $count ->
-       *[other] 约 { $count } 个 token
-    }
-ai-usage-tokens =
-    { $count ->
-       *[other] { $count } 个 token
-    }
-ai-usage-cached = { $percent } % 来自缓存
-ai-usage-cost = 预估费用 { $cost }
-ai-balance = 余额：{ $amount }
 ai-redaction-notice =
     { $count ->
        *[other] 发送前已屏蔽 { $count } 项机密信息
-    }
-ai-connection-ok = 连接正常。余额：{ $amount }。
-ai-connection-testing = 正在测试连接…
-ai-mcp-state-running = 运行中
-ai-mcp-state-stopped = 已停止
-ai-mcp-state-error = 错误
-ai-mcp-tools =
-    { $count ->
-       *[other] { $count } 个工具
     }
 ai-actions-edit = 编辑操作
 ai-action-duplicate = 复制
@@ -117,6 +91,7 @@ ai-setup-key = { $provider } 的 API 密钥
 ai-setup-key-placeholder = 粘贴密钥
 ai-setup-key-hint = 密钥保存在系统密钥环中，绝不写入设置文件。
 ai-setup-key-missing = 请先粘贴密钥。
+ai-setup-key-unfit = 这不是 API 密钥：密钥不含空格或特殊字母。
 ai-setup-local-start = 在这台电脑上启动 { $provider }，然后测试下面的地址。
 ai-setup-address = { $provider } 的地址
 ai-setup-test = 测试连接
@@ -125,7 +100,6 @@ ai-setup-no-models = 服务器有回应，但没有列出任何模型：请在 A
 ai-setup-models = { $provider } 已回应。选择模型：
 ai-setup-done = 开始
 ai-setup-back = 返回
-ai-setup-settings = 全部 AI 设置
 ai-restricted = 此库受限：AI 可以读取但不能修改。
 ai-setup-tip = 在设置中选择 AI 提供方及其密钥
 ai-history-untitled = 未命名对话
@@ -142,21 +116,21 @@ ai-diff-more = 未显示的行数：{ $count }
 ai-usage-input = 输入 { $count }
 ai-usage-output = 输出 { $count }
 ai-usage-cache = 缓存 { $percent } %
+ai-answered = 回答已完成
 ai-stopped = 已停止
-ai-copied = 已复制
 ai-scroll-bottom = 滚动到底部
 ai-scroll-bottom-new = 滚动到底部：下方有新内容
 ai-action-needs-selection = 请先选中文本
 ai-action-needs-note = 请先打开笔记
-ai-needs-key = 请在设置中添加 API 密钥
 ai-actions-running = 请等待回答结束
-ai-masking-active = 发送前会遮盖密钥
-ai-mention-empty = 没有匹配的笔记
 ai-actions-target-selection = 应用于所选内容
 ai-actions-target-note = 应用于整篇笔记
 ai-actions-no-target = 打开笔记或选中文本后才能使用操作。
 ai-error-missing-key = 尚未设置 { $provider } API 密钥。请在“设置 › AI”中添加。
+ai-error-not-a-key = 所保存的 { $provider } API 密钥并不是密钥：密钥不含空格或特殊字母。未发送任何内容。请在“设置 › AI”中重新输入密钥。
+ai-error-not-a-key-variable = 环境变量 { $variable } 中的内容不是 { $provider } API 密钥：密钥不含空格或特殊字母。未发送任何内容。请更正该变量，然后重新启动 Focus。
 ai-error-invalid-key = { $provider } 拒绝了该 API 密钥（401）。请在“设置 › AI”中检查。
+ai-error-key-in-clear = { $provider } 的地址未加密（http），因此未发送你的 API 密钥。请在“设置 › AI”中改用 https 地址或移除密钥。
 ai-error-balance = { $provider } 账户余额不足（402）。请充值后重试。
 ai-error-rate-limit = 发给 { $provider } 的请求过多（429）。请在 { $seconds } 秒后重试。
 ai-error-bad-request = { $provider } 拒绝了该请求（{ $status }）：{ $message }
@@ -166,10 +140,12 @@ ai-error-network = Focus 无法连接 { $provider }：{ $message }。请检查�
 ai-error-protocol = { $provider } 返回了 Focus 无法读取的响应：{ $message }。请重试。
 ai-error-refused = 模型拒绝了此请求（类别：{ $category }）。请改写或选择其他模型。
 ai-error-no-model = 未为 { $provider } 设置模型，也无法自动选择。请在设置 › AI 中设置模型，然后重试。
+ai-action-on-note = { $action }：{ $note }
+ai-error-told = { $provider } 的答复：{ $message }
 ai-tools-disabled = 此模型不接受工具：Focus 已在不带工具的情况下重新发送请求。
 ai-step-limit = 回答在完成前已用完所有工具步数。点击“继续”接着进行，或在 设置 › AI 中提高“最大工具步数”。
 ai-continue = 继续
-ai-continue-prompt = 从你停下的地方继续。
+ai-continue-prompt = 从你停下的地方继续，使用同一种语言。
 ai-effort = 推理强度
 ai-effort-off = 无
 ai-effort-low = 低
@@ -179,11 +155,6 @@ ai-effort-off-hint = 直接回答
 ai-effort-low-hint = 较快
 ai-effort-high-hint = 深入
 ai-effort-max-hint = 最慢
-ai-link-unresolved = 没有笔记匹配 { $target }。
 ai-mcp-failed = MCP 服务器 { $server } 未能启动：{ $reason }
-ai-usage-conversation = 本次对话：{ $tokens } 个 token，估算费用 { $cost }。
 ai-ops-reminder = Ops 模式：问题、上下文和工具结果会发送给 { $provider }。
-ai-ops-reminder-detail = Ops 模式：您的问题、上下文标签和工具结果会发送给 { $provider }。密码、哈希、密钥和令牌会先被屏蔽；仅在开启该选项时才屏蔽 IP 地址。
 ai-ops-reminder-local = Ops 模式：问题、上下文和工具结果会发送到本机上的 { $provider }（{ $url }），不会离开本机。
-ai-ops-reminder-local-detail = Ops 模式：你的问题、上下文标签和工具结果会发送到本机上的 { $provider }（{ $url }），不会离开本机，也不会经网络发送。
-ai-provider-local = 请求保留在本机（地址 { $url }）。

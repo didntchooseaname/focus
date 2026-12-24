@@ -1,52 +1,45 @@
 # Getting started
 
-This page covers opening a vault, the layout of the window and the three views of a note. Back to [[index|Help]].
+A vault, a window, and one page where you read and write. Back to [[index|Help]].
 
 ## Open a vault
 
-A vault is any folder of Markdown files. On the first launch Focus asks for the language, then for the vault to open. Later launches reopen the last vault and the tabs that were open, unless you turn that off in Settings, section General. You can open another folder at any time from the same section, and the latest vaults are listed there.
+A vault is a folder of Markdown files. Ctrl Shift O goes to another one, and the latest are listed there. The next start opens the last vault with its tabs, each where you left it.
 
-Focus writes to the vault only when you act: saving a note, renaming, moving, pasting an image, running a replace. It creates nothing in the vault when it opens one. Its caches (search index, metadata) live outside the vault, in `~/.cache/focus/`.
+Focus writes in the vault only what you ask for. Its caches are in `~/.cache/focus`, the versions of your notes and the conversations in `~/.local/share/focus`, your settings in `~/.config/focus`.
+
+A vault from someone else may have links that lead out of it, or plugins. Focus then asks whether you trust it. Until you do, the assistant and the agents can read it and change nothing.
 
 ## The window
 
-```mermaid
-flowchart LR
-  A["Left bar<br>Files, Search, Tags, Bookmarks"] --- B["Tabs and the note<br>Edit, Split, Read"] --- C["Right bar<br>Outline, Links, Info, AI, Ops"]
-  B --- D["Bottom panel<br>Journal, Tasks, Broken links"]
-```
+- On the left: files, search, tags, bookmarks and the calendar of the daily notes. Ctrl Shift B shows or hides them.
+- On the right: the outline of the note, its links, what is known of it, the graph around it and the assistant. Ctrl Alt B.
+- At the bottom: the tasks of the vault and the links that lead nowhere. Ctrl J.
+- In the middle, tabs. Drag one to an end of the page, or press Ctrl \, to have two notes side by side.
 
-- The left bar holds the file tree, the search panel, the tags with their counters and the bookmarks read from `.obsidian/bookmarks.json`. Toggle it with Ctrl Shift B.
-- The right bar shows the outline of the note, its links, information about it, and the AI and Ops tabs. Toggle it with Ctrl Alt B.
-- The bottom panel opens with Ctrl J.
-- The title bar has back and forward buttons, the breadcrumb of the note, the Search field that opens the palette, and the switch between the three views.
-- The status bar shows whether the note is saved, the cursor position and the word count.
-
-Bars can be resized by dragging the rule between them and the note. The width of each bar, the open tabs and the theme are restored at the next launch.
+F6 goes from one part to the next without the pointer.
 
 ## The palette
 
-Ctrl K, Ctrl P or Ctrl O opens the palette. Typing finds notes by fuzzy match on their titles. Enter opens the note, Ctrl Enter opens it in a new tab. A prefix changes what is searched:
+Ctrl K finds a note, a picture or any file by a part of its name. Enter opens it, Ctrl Enter opens it in a new tab. The last line makes the note when there is none of that name.
 
-| Prefix | Searches |
+| You type first | Finds |
 |---|---|
-| none | notes |
+| nothing | notes and files |
 | `>` | commands |
 | `#` | tags |
-| `@` | headings of the current note |
-| `/` | the full text of the vault |
+| `@` | headings of the note |
+| `/` | lines of every note |
 
-## Three views of a note
+## Writing and reading
 
-| View | What you see |
-|---|---|
-| Edit | the Markdown source, with highlighting and soft wrapping |
-| Split | the source on the left, the rendered note on the right, scrolled together |
-| Read | the rendered note: headings, callouts, tables, code with highlighting, images, Mermaid diagrams, footnotes |
+In Live, the note looks as it reads and you write in it. The marks of Markdown show around the caret only. Edit shows the note as it is in the file, marks and all. In Read nothing can be changed by mistake. Ctrl E goes from writing to reading and back. Alt Enter opens the link at the caret.
 
-Ctrl E switches between editing and reading. In the source, the slash menu ([[slash-menu|The slash menu]]) inserts blocks and the shortcuts in [[keyboard-shortcuts|Keyboard shortcuts]] format text.
+- Point at a block: the handle beside it carries it elsewhere, and `+` adds one below. Several blocks that are selected move together.
+- Tables are written cell by cell, formulas and diagrams show under their code while you type.
+- A pasted picture goes to the folder of the attachments, with a link where the caret is.
 
-Focus saves 800 ms after your last keystroke, by writing a temporary file and renaming it. If the note changes on disk while you are editing it, a banner offers to reload it or to keep your version.
+Focus saves a moment after your last letter. When another program changed the note, both changes are kept if they are on different lines. Otherwise a bar asks which text stays, or keeps both.
 
-> [!note] Settings
-> Ctrl , opens the settings. A search field at the top filters them by label and description. Each setting applies at once and has a Reset button.
+> [!note] Going back
+> Ctrl Z undoes, also after a save. The versions of a note go further back: right click on its tab, then Versions. You can take back all of a version, or only some of its changes.

@@ -2,10 +2,9 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-exclude=()
-for c in ${FOCUS_CHECK_EXCLUDE:-}; do exclude+=(--exclude "$c"); done
-jobs=${FOCUS_CHECK_JOBS:-4}
-[ "$jobs" -gt 4 ] && jobs=4
+export LC_ALL=C.UTF-8
+export BLOOD_JOBS=${FOCUS_CHECK_JOBS:-3}
+scope=${FOCUS_CHECK_PATH:-.}
 log=${FOCUS_CHECK_LOG:-$root/target/check}
 mkdir -p "$log"
 failed=0
@@ -20,7 +19,7 @@ want() {
 
 step() {
     want "$1" || return 0
-    if "$2" > "$log/$1.txt" 2>&1; then
+    if "${@:2}" > "$log/$1.txt" 2>&1; then
         echo "ok    $1"
     else
         echo "FAIL  $1 (full output: target/check/$1.txt)"
@@ -31,100 +30,92 @@ step() {
     return 0
 }
 
-per_crate() {
-    grep -oE '(crates/[a-z0-9-]+|app)/' | sed 's#/$##; s#^crates/##' | sort | uniq -c | sort -rn | awk '{printf "  %s: %s\n", $2, $1}'
-}
-
-check_fmt() {
-    local out
-    out=$(cargo fmt --check 2>&1)
-    [ -z "$out" ] && return 0
-    echo "files that rustfmt would change, by crate (diff hunks):"
-    echo "$out" | grep '^Diff in' | sed -E 's#Diff in .*/(crates/[a-z0-9-]+|app)/.*#\1/#' | per_crate
-    return 1
-}
-
-check_clippy() {
-    local out
-    out=$(cargo clippy --workspace "${exclude[@]}" --all-targets -j "$jobs" -- -D warnings 2>&1)
-    local status=$?
-    [ $status -eq 0 ] && return 0
-    echo "warnings and errors by crate:"
-    echo "$out" | grep -E '^ *--> (crates/[a-z0-9-]+|app)/' | per_crate
-    echo "$out" | grep -E '^(error|warning)' | grep -v 'generated' | sort | uniq -c | sort -rn | head -8
-    return 1
-}
-
-check_test() {
-    local out
-    out=$(cargo test --workspace --no-fail-fast "${exclude[@]}" -j "$jobs" 2>&1)
-    local status=$?
-    [ $status -eq 0 ] && return 0
-    echo "failed tests:"
-    echo "$out" | grep -E '^test .* FAILED$' | sed 's/^test //; s/ \.\.\. FAILED//' | head -30
-    echo "$out" | grep -E '^error(\[|:)' | head -5
-    return 1
-}
-
-check_i18n() {
-    local out
-    out=$(cargo test -p focus-i18n -j "$jobs" 2>&1)
-    local status=$?
-    [ $status -eq 0 ] && return 0
-    echo "$out" | grep -E 'FAILED|panicked|assertion|lacks|missing from|has extra' | head -15
-    return 1
-}
+allowed() { grep -v '^#' "$1" | grep -v '^$'; }
 
 check_chars() {
     local hits
-    hits=$(grep -rnP '[\x{2014}\x{2013}\x{2190}-\x{21FF}\x{27F5}-\x{27FF}\x{2900}-\x{297F}\x{1F300}-\x{1FAFF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}]' \
-        --include='*.rs' --include='*.ftl' --include='*.md' --include='*.sh' --include='*.focus' --include='*.toml' \
-        app crates locales docs tools README.md \
-        --exclude-dir=target --exclude-dir=tests --exclude-dir=reference --exclude-dir=data --exclude=tests.rs --exclude='tests_*.rs' 2>/dev/null || true)
-    hits=$(echo "$hits" | grep -vEf <(grep -v '^#' "$root/tools/check-chars-allowed.txt" | grep -v '^$') || true)
-    hits=$(echo "$hits" | grep -v '^$' || true)
+    hits=$(git ls-files 'blood/focus/*.blood' 'blood/tools/*' 'locales/*.ftl' 'tools/*.sh' 'tools/*.focus' 'blood/*.md' README.md |
+        grep -vE '_tests\.blood$|/fixtures/|/data/|^blood/pkg/' |
+        tr '\n' '\0' |
+        xargs -0 -r grep -nHP '[\x{2014}\x{2013}\x{2190}-\x{21FF}\x{27F5}-\x{27FF}\x{2900}-\x{297F}\x{1F300}-\x{1FAFF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}]' |
+        grep -vEf <(allowed tools/check-chars-allowed.txt))
     [ -z "$hits" ] && return 0
-    echo "$hits" | cut -c1-150 | head -20
-    echo "total: $(echo "$hits" | wc -l) lines"
+    echo "$hits"
     return 1
 }
 
 check_french() {
-    local allow="$root/tools/check-french-allowed.txt"
-    local hits="" file
-    while IFS= read -r file; do
-        hits+=$(sed '/^#\[cfg(test)\]/,$d' "$file" | grep -nP '[àâçéèêëîïôùûüÿœÀÂÇÉÈÊÎÔÙÛ]' | sed "s#^#$file:#")$'\n'
-    done < <(find app crates -name '*.rs' -not -path '*/target/*' -not -path '*/tests/*' -not -path '*/examples/*' -not -path '*/benches/*' -not -name 'tests.rs' -not -name 'tests_*.rs' -not -name 'testvault.rs')
-    if [ -f "$allow" ]; then
-        hits=$(echo "$hits" | grep -vEf <(grep -v '^#' "$allow" | grep -v '^$') || true)
-    fi
-    hits=$(echo "$hits" | grep -v '^$' || true)
+    local hits
+    hits=$(git ls-files 'blood/focus/*.blood' |
+        grep -vE '_tests\.blood$|/fixtures/|/data/|^blood/focus/i18n/embedded/|/tool/' |
+        tr '\n' '\0' |
+        xargs -0 -r grep -nHP '[àâçéèêëîïôùûüÿœÀÂÇÉÈÊÎÔÙÛ]' |
+        grep -vEf <(allowed tools/check-french-allowed.txt))
     [ -z "$hits" ] && return 0
-    echo "$hits" | cut -c1-140 | head -25
-    echo "total: $(echo "$hits" | wc -l) lines; by crate:"
-    echo "$hits" | per_crate
+    echo "$hits"
     return 1
 }
 
-check_comments() {
-    local dir name count
-    for dir in app crates/*; do
-        [ -d "$dir/src" ] || continue
-        name=${dir#crates/}
-        count=$(grep -rE '^\s*//' "$dir/src" --include='*.rs' | wc -l)
-        printf '  %-18s %5d\n' "$name" "$count"
-    done
-    return 0
+check_versions() {
+    local version hits
+    tools/release.py version || return 1
+    version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' blood/workspace.blood)
+    [ -n "$version" ] || { echo "blood/workspace.blood names no toolchain"; return 1; }
+    hits=$(grep -nHE '(^|[^0-9.])0\.0\.[0-9]' .github/workflows/*.yml .github/actions/*/action.yml nix/*.nix README.md NOTICE | grep -vF "$version")
+    [ -z "$hits" ] && return 0
+    echo "Blood is $version in blood/workspace.blood, and not here:"
+    echo "$hits"
+    return 1
 }
 
-step fmt check_fmt
-step clippy check_clippy
-step test check_test
-step i18n check_i18n
+blood_at() { (cd blood && blood "$1" "$scope"); }
+
+packages_of_part() {
+    local folder
+    git ls-files 'blood/*package.blood' | sed 's|^blood/||; s|/package\.blood$||' | grep -v /fixtures/ | while read -r folder; do
+        echo "$folder $(cd blood && git ls-files "$folder/*.blood" | xargs grep -hc '^ *test "' | awk '{ sum += $1 } END { print sum + 0 }')"
+    done | awk -v part="${1%/*}" -v parts="${1#*/}" '
+        { split($1, at, "/"); unit = at[1] "/" at[2]; if ($1 == unit || !(unit in weight)) weight[unit] = $2; held[unit] = held[unit] " " $1 }
+        END {
+            while (length(weight) > 0) {
+                heaviest = ""
+                for (unit in weight) if (heaviest == "" || weight[unit] > weight[heaviest] || (weight[unit] == weight[heaviest] && unit < heaviest)) heaviest = unit
+                lightest = 1
+                for (i = 2; i <= parts; i++) if (load[i] < load[lightest]) lightest = i
+                load[lightest] += weight[heaviest] + 1
+                if (lightest == part) printf "%s", held[heaviest]
+                delete weight[heaviest]
+            }
+        }'
+}
+
+tests() {
+    [ -n "${FOCUS_CHECK_PART:-}" ] || { blood_at test; return; }
+    local packages
+    read -r -a packages <<< "$(packages_of_part "$FOCUS_CHECK_PART")"
+    echo "${#packages[@]} packages: ${packages[*]}"
+    [ ${#packages[@]} -gt 0 ] && (cd blood && blood test "${packages[@]}")
+}
+
+build() { if [ "$scope" = . ]; then tools/build.sh; else blood_at build; fi; }
+
+uses_blood() {
+    local s
+    for s in check lint test build; do want "$s" && return 0; done
+    return 1
+}
+if uses_blood && ! tools/fetch.sh > "$log/fetch.txt" 2>&1; then
+    echo "FAIL  the packages of Blood (tools/fetch.sh)"
+    head -n 12 "$log/fetch.txt" | cut -c1-160
+    exit 1
+fi
+
 step chars check_chars
 step french check_french
-if want comments; then
-    echo "comment lines per crate (src only):"
-    check_comments
-fi
+step versions check_versions
+step rules python3 tools/blood_rules.py ${FOCUS_CHECK_PATH:-}
+step check blood_at check
+step lint blood_at lint
+step test tests
+step build build
 exit $failed

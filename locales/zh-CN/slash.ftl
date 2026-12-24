@@ -1,0 +1,11 @@
+slash-recent = 最近使用
+slash-ops-closed = 请先打开一个项目
+slash-ai-ask = 就这篇笔记提问
+slash-ops-journal = 写入项目日志
+slash-ops-finding = 填写发现项
+slash-ops-host = 添加主机，或按地址链接到主机
+slash-ops-credential = 添加凭据
+slash-ops-variable = 添加变量，或按名称写入变量
+slash-ops-command = 在笔记中查找命令
+slash-ops-score = 为发现项评分
+slash-ops-evidence = 将图片存入证据

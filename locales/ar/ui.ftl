@@ -1,30 +1,21 @@
 meta-native-name = العربية
 meta-direction = rtl
 
-ui-app-name = Focus
 ui-none = بلا
 ui-list-separator = { "، " }
-ui-not-measured = غير مقاس
 
 ui-language-system = النظام
 ui-language-name-en = English
 ui-language-name-fr = Français
 ui-language-name-ar = العربية
 ui-language-name-zh-cn = 简体中文
-ui-welcome-title = اختر لغتك
-ui-welcome-subtitle = يمكنك تغييرها لاحقًا من الإعدادات، عام.
-ui-welcome-continue = متابعة
-ui-updates-title = هل تريد أن يقترح عليك Focus تحديثاته؟
 ui-updates-subtitle = عندها يسأل Focus موقع GitHub عن أحدث إصدار عند التشغيل ثم كل ساعة، ويعرض شريطًا عند صدور إصدار جديد. لا يُثبَّت شيء دون نقرة منك. يمكنك تغيير هذا الخيار لاحقًا من الإعدادات، عام.
 ui-updates-yes = نعم، اقترح عليّ التحديثات
-ui-updates-no = لا، لا تتحقق
 
 ui-action-close = إغلاق
 ui-action-copy = نسخ
 ui-action-cancel = إلغاء
-ui-action-delete = حذف
-ui-action-rename = إعادة تسمية
-ui-action-export = تصدير
+ui-action-stop = إيقاف
 ui-action-reload = إعادة التحميل
 ui-action-keep-mine = الاحتفاظ بنسختي
 ui-action-keep-both = الاحتفاظ بالنسختين
@@ -34,8 +25,13 @@ ui-cmd-open-note = فتح ملاحظة
 ui-cmd-commands = عرض الأوامر
 ui-cmd-settings = فتح الإعدادات
 ui-cmd-check-updates = البحث عن تحديث
-ui-cmd-toggle-left = إظهار الشريط الجانبي الأيسر أو إخفاؤه
-ui-cmd-toggle-right = إظهار الشريط الجانبي الأيمن أو إخفاؤه
+ui-cmd-toggle-left = إظهار الشريط الجانبي الأيمن أو إخفاؤه
+ui-cmd-toggle-right = إظهار الشريط الجانبي الأيسر أو إخفاؤه
+ui-cmd-outline = إظهار مخطط الملاحظة
+ui-cmd-links = إظهار روابط الملاحظة
+ui-cmd-info = إظهار معلومات الملاحظة
+ui-cmd-tasks = إظهار مهام الخزنة
+ui-cmd-broken = إظهار الروابط المعطلة في الخزنة
 ui-cmd-toggle-bottom = إظهار اللوحة السفلية أو إخفاؤها
 ui-cmd-search = البحث في الخزنة
 ui-cmd-files = عرض الملفات
@@ -49,17 +45,20 @@ ui-cmd-view-source = التبديل إلى التحرير
 ui-cmd-view-live = التبديل إلى العرض الحي
 ui-cmd-view-reading = التبديل إلى القراءة
 ui-cmd-block-source = فتح مصدر الكتلة
-ui-cmd-dismiss = إغلاق العنصر العلوي
+ui-cmd-open-at-caret = فتح الرابط عند المؤشر
+ui-cmd-open-at-caret-beside = فتح الرابط عند المؤشر في علامة تبويب جديدة
 ui-cmd-journal-entry = إضافة مدخل إلى السجل
 ui-cmd-daily-note = فتح ملاحظة اليوم
 ui-cmd-quick-capture = التقاط سريع
+ui-capture-placeholder = ما تريد تدوينه
 ui-capture-no-vault = افتح خزانة لالتقاط سطر
-ui-capture-to-daily = يضيف سطرًا في نهاية ملاحظة اليوم. Enter يضيف، Escape يغلق.
-ui-capture-to-note = يضيف سطرًا في نهاية { $path }. Enter يضيف، Escape يغلق.
+ui-capture-to-daily = يضيف سطرًا في نهاية ملاحظة اليوم. Enter يضيف، Esc يغلق.
+ui-capture-to-note = يضيف سطرًا في نهاية { $path }. Enter يضيف، Esc يغلق.
 ui-capture-add = إضافة
 ui-capture-done = أُضيف السطر إلى { $path }
 ui-capture-failed = لم يُضف السطر: { $detail }
 ui-cmd-new-from-template = ملاحظة جديدة من قالب
+ui-cmd-insert-template = إدراج قالب
 ui-cmd-go-to-page = الانتقال إلى صفحة
 ui-cmd-open-system = فتح بواسطة النظام
 ui-cmd-rotate-image = تدوير الصورة باتجاه عقارب الساعة
@@ -70,7 +69,10 @@ ui-template-provided = مقدَّم من Focus
 ui-cmd-export-note = تصدير الملاحظة
 ui-cmd-export-vault = تصدير الخزنة
 ui-cmd-import = استيراد ملاحظات
+ui-file-in-folder = يظهر { $name } في مجلده
+ui-file-unopened = { $name }: { $why }
 ui-cmd-tidy-attachments = ترتيب مرفقات الملاحظة
+ui-cmd-tidy-vault = ترتيب مرفقات الخزنة
 ui-cmd-orphan-attachments = البحث عن المرفقات اليتيمة
 ui-cmd-copy-html = نسخ الملاحظة بصيغة HTML
 ui-cmd-copy-markdown = نسخ الملاحظة بصيغة Markdown
@@ -78,18 +80,18 @@ ui-cmd-versions = عرض إصدارات الملاحظة
 ui-cmd-sync-now = مزامنة الخزنة الآن
 ui-cmd-merge-note = دمج الملاحظة الحالية مع ملاحظة أخرى…
 ui-cmd-extract-selection = استخراج إلى ملاحظة…
+ui-cmd-attach-files = إرفاق ملفات…
 ui-cmd-move-block-up = نقل الكتلة إلى الأعلى
 ui-cmd-move-block-down = نقل الكتلة إلى الأسفل
 ui-cmd-insert-block = إدراج كتلة أسفلها
 ui-cmd-find = البحث في الملاحظة
 ui-cmd-find-replace = البحث والاستبدال في الملاحظة
+ui-cmd-replace-vault = استبدال في الخزنة كلها
 ui-cmd-new-note = ملاحظة جديدة
 ui-cmd-save = الحفظ الآن
 ui-cmd-reopen-tab = إعادة فتح علامة التبويب المغلقة
 ui-cmd-pin-tab = تثبيت علامة التبويب أو إلغاء تثبيتها
-ui-tab-pin = تثبيت
 ui-tab-unpin = إلغاء التثبيت
-ui-tab-pinned-stays = علامة التبويب مثبتة: يتركها { $keys } مفتوحة. ألغِ تثبيتها، أو استخدم إغلاق علامة التبويب من قائمتها.
 ui-cmd-tab-1 = الانتقال إلى علامة التبويب 1
 ui-cmd-tab-2 = الانتقال إلى علامة التبويب 2
 ui-cmd-tab-3 = الانتقال إلى علامة التبويب 3
@@ -108,35 +110,17 @@ ui-cmd-fullscreen = ملء الشاشة
 ui-cmd-shortcuts = اختصارات لوحة المفاتيح
 ui-cmd-quit = إنهاء
 ui-cmd-paste-plain = اللصق كنص عادي
-ui-cmd-context-menu = فتح القائمة السياقية
+ui-cmd-page-menu = قائمة الملاحظة
+ui-cmd-selection-bar = شريط التحديد
 ui-zoom-interface-size = حجم الواجهة { $size } %
 ui-fixed-undo = تراجع
-ui-fixed-redo = إعادة
-ui-fixed-indent = إزاحة عنصر القائمة
-ui-fixed-outdent = إلغاء إزاحة عنصر القائمة
-ui-fixed-replace-all = استبدال كل التطابقات
-ui-fixed-tree-rename = إعادة التسمية (الملفات)
-ui-fixed-tree-trash = النقل إلى سلة المهملات (الملفات)
-ui-fixed-tree-new-folder = مجلد جديد (الملفات)
-ui-fixed-tree-duplicate = تكرار (الملفات)
-ui-fixed-tree-move = النقل إلى (الملفات)
-ui-fixed-tree-copy-path = نسخ المسار (الملفات)
-ui-fixed-tree-copy-link = نسخ الرابط (الملفات)
-ui-fixed-tree-filter = التصفية بالاسم (الملفات)
-ui-fixed-tree-menu = القائمة السياقية (الملفات)
-ui-fixed-search-case = مطابقة حالة الأحرف (البحث)
-ui-fixed-search-word = كلمة كاملة (البحث)
-ui-fixed-search-regex = تعبير نمطي (البحث)
-ui-fixed-search-sort = تغيير ترتيب الفرز (البحث)
-ui-fixed-search-replace = إظهار الاستبدال (البحث)
-ui-fixed-search-help = صيغة الاستعلام (البحث)
-ui-menu-versions = الإصدارات
-ui-versions-outside = هذه الملاحظة خارج الخزنة: لا إصدارات لها
 ui-copied-html = نُسخت الملاحظة بصيغة HTML
 ui-copied-markdown = نُسخت الملاحظة بصيغة Markdown
+ui-copied = تم النسخ
+ui-copied-secret = تم النسخ. يُمحى من الحافظة بعد { $seconds } ث.
+ui-not-copied = لم يُنسخ شيء: لم تقبله الحافظة.
 ui-cmd-graph = فتح الرسم البياني
-ui-cmd-graph-vault = رسم الخزنة كاملة
-ui-cmd-crumb-menu = فتح قائمة مسار التنقل
+ui-cmd-graph-note = رسم الملاحظة البياني
 ui-cmd-ask-ai = اسأل الذكاء الاصطناعي
 ui-cmd-ops-dashboard = عرض لوحة المهمة
 ui-cmd-ops-hosts = عرض المضيفين
@@ -144,6 +128,7 @@ ui-cmd-ops-findings = عرض النتائج
 ui-cmd-ops-credentials = عرض بيانات الاعتماد
 ui-cmd-ops-commands = عرض مكتبة الأوامر
 ui-cmd-ops-report = عرض التقرير
+ui-cmd-ops-journal = عرض السجل
 
 ui-key-ctrl = Ctrl
 ui-key-alt = Alt
@@ -168,11 +153,10 @@ ui-key-menu = القائمة
 ui-key-add = لوحة الأرقام +
 ui-key-subtract = لوحة الأرقام -
 ui-key-ctrl-enter = Ctrl Enter
-ui-key-shift-enter = Shift Enter
 ui-key-up-down = أعلى أسفل
 
-ui-titlebar-toggle-left = الشريط الجانبي الأيسر
-ui-titlebar-toggle-right = الشريط الجانبي الأيمن
+ui-titlebar-toggle-left = الشريط الجانبي الأيمن
+ui-titlebar-toggle-right = الشريط الجانبي الأيسر
 ui-titlebar-toggle-bottom = اللوحة السفلية
 ui-titlebar-back = رجوع
 ui-titlebar-forward = تقدم
@@ -180,23 +164,13 @@ ui-titlebar-search-prompt = بحث…
 ui-view-source = تحرير
 ui-view-live = حي
 ui-view-reading = قراءة
-ui-ops-label = Ops
 
 ui-left-files = الملفات
-ui-crumb-reveal = إظهار في الملفات
 ui-left-search = بحث
 ui-left-tags = الوسوم
 ui-left-bookmarks = الإشارات المرجعية
-ui-left-search-placeholder = البحث في الخزنة
-ui-left-search-empty = اكتب عبارة البحث. العوامل: tag:, path:, file:, title:, heading:, task:, "عبارة", -excluded, OR.
-ui-left-search-unavailable = يبدأ البحث في النص الكامل بعد بناء فهرس الخزنة.
-ui-left-tags-unavailable = تظهر الوسوم بعد بناء فهرس الخزنة.
 ui-vault-loading = جارٍ قراءة الخزنة…
-ui-loading-reading = جارٍ قراءة ملاحظات { $vault }…
-ui-loading-indexing = جارٍ فهرسة { $vault } للبحث…
 ui-crash-notice = أُغلق Focus بسبب خطأ في المرة الماضية. التقرير موجود في { $path }.
-ui-notice-open = فتح
-ui-notice-copy-path = نسخ المسار
 ui-trust-title = قد تكون هذه الخزنة من شخص آخر
 ui-trust-why = وجد Focus ما يمكن لخزنة مشتركة أو منزّلة أن تستخدمه للوصول إلى بقية حاسوبك:
 ui-trust-links = { $count ->
@@ -216,22 +190,21 @@ ui-trust-plugins = { $count ->
     [many] { $count } إضافةً لـ Obsidian، لا يشغّلها Focus أبدًا: { $names }
    *[other] { $count } إضافة لـ Obsidian، لا يشغّلها Focus أبدًا: { $names }
 }
+ui-trust-part = لم يُفحص سوى جزء من هذه الخزنة: ملفاتها كثيرة جدًا.
 ui-trust-effect = لا يكتب Focus أبدًا عبر هذه الروابط. وإلى أن تثق بالخزنة، يمكن للذكاء الاصطناعي وللوكلاء المتصلين عبر focus-mcp قراءتها دون تعديلها.
 ui-trust-keep = إبقاؤها مقيّدة
 ui-trust-confirm = الثقة بهذه الخزنة
 ui-trust-done = هذه الخزنة موثوقة: يمكن للذكاء الاصطناعي ولـ focus-mcp الكتابة فيها.
 ui-status-restricted = مقيّدة
-ui-status-restricted-tip = هذه الخزنة غير موثوقة بعد: لا يمكن للذكاء الاصطناعي ولا لـ focus-mcp الكتابة فيها. انقر للتفاصيل.
-ui-vault-none = لا توجد خزنة مفتوحة. اختر مجلد الملاحظات.
 ui-vault-open-folder = فتح مجلد
 ui-vault-picker-title = افتح خزنة
 ui-vault-picker-subtitle = الخزنة مجلد من ملاحظات Markdown. تُفتح خزنة Obsidian كما هي.
 ui-vault-recent = الخزنات الأخيرة
+ui-vault-forget = إزالة من القائمة
 
 ui-tab-close = إغلاق علامة التبويب
 ui-tab-none = لا توجد ملاحظة مفتوحة. اخترها من الشجرة أو اضغط Ctrl K.
 ui-note-loading = جارٍ قراءة الملاحظة…
-ui-reading-unavailable = عرض القراءة غير متاح بعد. انتقل إلى التحرير بالضغط على Ctrl E.
 
 ui-right-outline = المخطط
 ui-right-links = الروابط
@@ -239,48 +212,28 @@ ui-right-info = معلومات
 ui-right-ai = الذكاء الاصطناعي
 ui-right-ops = Ops
 ui-outline-empty = لا تحتوي هذه الملاحظة على عناوين أقسام.
+ui-outline-go = الانتقال إلى هذا القسم
+ui-outline-show = عرض هذا القسم مع البقاء هنا
 ui-outline-pdf-empty = لا يحتوي ملف PDF هذا على فهرس
 ui-info-no-note = افتح ملاحظة لعرض تفاصيلها.
-ui-links-unavailable = تظهر الروابط الراجعة والروابط الصادرة بعد بناء فهرس الخزنة.
 ui-links-backlinks = الروابط الواردة
 ui-links-outgoing = الروابط الصادرة
 ui-links-unlinked = إشارات غير مرتبطة
 ui-links-unlinked-none = لا توجد إشارات غير مرتبطة.
 ui-links-unlinked-partial = توقف البحث مبكرًا: قد تشير إليها ملاحظات أخرى أيضًا.
-ui-links-unlinked-more =
-    { $count ->
-        [zero] لا ملاحظات أخرى
-        [one] ملاحظة أخرى واحدة
-        [two] ملاحظتان أخريان
-        [few] { $count } ملاحظات أخرى
-        [many] { $count } ملاحظة أخرى
-       *[other] { $count } ملاحظة أخرى
-    }
 ui-links-link = اربط هذه الإشارة
-ui-links-linked = رُبطت الإشارة
-ui-links-link-changed = تغيّرت الملاحظة منذ البحث. حُدّثت القائمة، أعد المحاولة.
-ui-links-link-failed = تعذّر ربط الإشارة: { $error }
-ui-ai-no-key = الذكاء الاصطناعي غير مُعدّ. اختر مزوّدًا وأضف مفتاحه في الإعدادات، قسم الذكاء الاصطناعي.
-ui-ai-open-settings = فتح إعدادات الذكاء الاصطناعي
-ui-ops-empty = لا توجد مهمة نشطة. أنشئ واحدة من لوحة الأوامر (> مهمة جديدة).
-ui-info-path = المسار
 ui-info-words = الكلمات
 ui-info-size = الحجم
 ui-info-modified = التعديل
 ui-info-headings = العناوين
 ui-info-properties = الخصائص
 
-ui-bottom-journal = السجل
 ui-bottom-tasks = المهام
 ui-bottom-broken = الروابط المعطلة
-ui-panel-close = إغلاق اللوحة
-ui-journal-empty = يمتلئ السجل في وضع Ops. فعّله من الإعدادات، قسم Ops.
-ui-tasks-unavailable = تظهر مهام الخزنة بعد بناء الفهرس.
-ui-broken-unavailable = تظهر الروابط المعطلة بعد بناء الفهرس.
 
 ui-status-saved = تم الحفظ
 ui-status-modified = معدّل
-ui-status-cursor = السطر { $line }، العمود { $column }
+ui-status-unsaved = غير محفوظ
 ui-status-words =
     { $count ->
         [zero] لا كلمات
@@ -292,15 +245,6 @@ ui-status-words =
     }
 ui-status-image-size = { $width } × { $height } بكسل
 ui-status-pdf-page = الصفحة { $page } من { $count }
-ui-notes-count =
-    { $count ->
-        [zero] لا ملاحظات
-        [one] ملاحظة واحدة
-        [two] ملاحظتان
-        [few] { $count } ملاحظات
-        [many] { $count } ملاحظة
-       *[other] { $count } ملاحظة
-    }
 
 ui-palette-placeholder = افتح ملاحظة. > أوامر، # وسوم، @ عناوين، / نص كامل
 ui-palette-no-match = لا توجد ملاحظة مطابقة
@@ -309,14 +253,17 @@ ui-palette-no-heading = لا يوجد عنوان مطابق في الملاحظ�
 ui-palette-open = فتح
 ui-palette-new-tab = علامة تبويب جديدة
 ui-palette-template-placeholder = اختر قالبًا للملاحظة الجديدة
+ui-palette-insert-placeholder = اختر قالبًا لإدراجه
+ui-palette-name-placeholder = اسم الملاحظة الجديدة
 ui-palette-create = إنشاء
+ui-palette-create-named = إنشاء «{ $name }»
+ui-palette-run = تنفيذ
+ui-palette-move = نقل إلى هنا
+ui-palette-merge = دمج
+ui-palette-insert = إدراج
 ui-palette-browse = استعراض
 ui-palette-close = إغلاق
-ui-compose-at-end = إضافة في النهاية
-ui-compose-at-start = إضافة في البداية
-ui-compose-new-note = ملاحظة جديدة
 ui-merge-placeholder = دمج { $note } في…
-ui-extract-placeholder = استخراج التحديد إلى…
 ui-editor-cut = قص
 ui-editor-paste = لصق
 ui-editor-select-all = تحديد الكل
@@ -332,66 +279,26 @@ ui-update-restart = إعادة التشغيل
 ui-update-retry = إعادة المحاولة
 ui-update-dismiss = إخفاء حتى الإصدار التالي
 ui-update-current = Focus { $version } محدَّث
-ui-conflict-versions-failed = تعذر الاحتفاظ بالنص الموجود على القرص وبنصك كإصدارين. تحقق من مجلد بيانات Focus.
-ui-conflict-merge-overlap = تتداخل تعديلاتك الآن مع التعديلات على القرص: لا يمكن دمجها. اختر إجراءً آخر.
 ui-conflict-both-kept = حُفظت نسختك باسم «{ $name }»
+ui-stuck-title = لا يمكن حفظ هذه التغييرات
+ui-stuck-detail = { $note }: { $error }. يستطيع Focus الاحتفاظ بما كتبته ضمن إصدارات الملاحظة، ويمكنك استعادته منها لاحقًا.
+ui-stuck-keep = الاحتفاظ به والمغادرة
+ui-stuck-stay = البقاء
+ui-stuck-lost-title = سيضيع ما كتبته
+ui-stuck-lost-detail = تعذّر الاحتفاظ به في الملاحظة وضمن إصداراتها. انسخه إلى برنامج آخر، أو ابقَ حتى يقبل القرص الكتابة من جديد.
+ui-stuck-lose = المغادرة وفقدانه
 ui-copies-message = { $count ->
-        [zero] لم تترك أداة المزامنة أي نسخة تعارض لهذه الملاحظة في مجلدها
-        [one] تركت أداة مزامنة نسخة تعارض واحدة لهذه الملاحظة في مجلدها
-        [two] تركت أداة مزامنة نسختي تعارض لهذه الملاحظة في مجلدها
-        [few] تركت أداة مزامنة { $count } نسخ تعارض لهذه الملاحظة في مجلدها
-        [many] تركت أداة مزامنة { $count } نسخة تعارض لهذه الملاحظة في مجلدها
-       *[other] تركت أداة مزامنة { $count } نسخة تعارض لهذه الملاحظة في مجلدها
+        [zero] لا توجد نسخ تعارض لهذه الملاحظة في مجلدها
+        [one] توجد نسخة تعارض واحدة لهذه الملاحظة في مجلدها
+        [two] توجد نسختا تعارض لهذه الملاحظة في مجلدها
+        [few] توجد { $count } نسخ تعارض لهذه الملاحظة في مجلدها
+        [many] توجد { $count } نسخة تعارض لهذه الملاحظة في مجلدها
+       *[other] توجد { $count } نسخة تعارض لهذه الملاحظة في مجلدها
     }
 ui-copies-show = العرض في الإصدارات
-ui-toast-renamed = تمت إعادة تسمية الملاحظة
-ui-toast-indexed = أُعيد بناء الفهرس: { $count } ملاحظة في { $duration }
-ui-toast-conflict = تغيرت الملاحظة على القرص. أعد التحميل أو احتفظ بنسختك.
-ui-toast-close = إغلاق الإشعار
 
 ui-menu-open-new-tab = فتح في علامة تبويب جديدة
-ui-menu-move-to = نقل إلى…
 ui-menu-copy-link = نسخ الرابط
-ui-menu-export-html = تصدير بصيغة HTML
-
-ui-kit-buttons = الأزرار
-ui-kit-segments = المقاطع
-ui-kit-typography = الخطوط
-ui-kit-fields = الحقول
-ui-kit-checkboxes = مربعات الاختيار
-ui-kit-chips = الرقاقات والاختصارات
-ui-kit-status = نقاط الحالة وتلميح الأدوات
-ui-kit-tabs = علامات تبويب الملاحظات
-ui-kit-tree = صفوف الشجرة
-ui-kit-menu = قائمة السياق
-ui-kit-toasts = الإشعارات
-ui-kit-hatch = التهشير
-ui-kit-sheet = الورقة
-ui-kit-primary = أساسي
-ui-kit-secondary = ثانوي
-ui-kit-ghost = شفاف
-ui-kit-danger = مدمّر
-ui-kit-icon = أيقونة
-ui-kit-large = كبير
-ui-kit-with-note = مع ملاحظة
-ui-kit-error = خطأ
-ui-kit-checked = محدد
-ui-kit-state-rest = الراحة
-ui-kit-state-hover = التمرير
-ui-kit-state-pressed = الضغط
-ui-kit-state-focus = التركيز
-ui-kit-state-disabled = معطل
-ui-kit-all = الكل
-ui-kit-critical = حرج
-ui-kit-high = عالٍ
-ui-kit-conflict = تعارض على القرص
-ui-kit-index-error = خطأ في الفهرس
-ui-kit-type-ui-lg = عنوان لوحة، 14 / 22
-ui-kit-type-ui = نص الواجهة، 13 / 20
-ui-kit-type-ui-sm = صف كثيف ومسار، 12.5 / 18
-ui-kit-type-display-sm = اكتشافات المهمة
-ui-kit-sample-backlinks = روابط راجعة
-ui-kit-sample-notes = ملاحظات
 
 ui-cmd-bold = تغليظ النص
 ui-cmd-italic = جعل النص مائلًا
@@ -505,7 +412,7 @@ ui-slash-tag-desc = تسمية الملاحظة
 ui-slash-tag-keywords = وسم tag label
 
 ui-slash-attachment-label = مرفق
-ui-slash-attachment-desc = اختيار ملف: غير متاح بعد
+ui-slash-attachment-desc = ملفات من القرص، مع رابط لكل منها
 ui-slash-attachment-keywords = مرفق ملف attachment file
 
 ui-slash-date-label = التاريخ
@@ -595,26 +502,14 @@ fmt-duration-hour-min = { $hours } س { $minutes } د
 fmt-duration-day-hour = { $days } ي { $hours } س
 
 fmt-list-separator = { "، " }
-ui-ai-text-changed = تغيّر النص منذ أن قرأه الذكاء الاصطناعي: لم يُستبدل شيء. أعد تشغيل الإجراء.
-ui-note-untitled = بلا عنوان
 ui-paste-no-image = لا تحتوي الحافظة على صورة.
-ui-file-saved = حُفظ في { $path }
+ui-clipboard-silent = البرنامج الذي نُسخ منه المحتوى لا يستجيب
+ui-clipboard-too-large = المحتوى المنسوخ أكبر من أن يُلصق
 ui-attachment-saved = حُفظ المرفق: { $path }
-ui-evidence-saved = حُفظ الدليل مع الاكتشاف: { $path }
 ui-attachment-reused = الملف نفسه موجود في الخزنة، رُبط: { $path }
 ui-attachment-not-file = { $path } ليس ملفًا: لم يُرفق شيء.
 ui-attachment-too-large = { $path } أكبر من { $limit }: لم يُرفق.
 ui-attachment-folder = { $path } مجلد: أفلته على شجرة الملفات لاستيراده.
-ui-paste-files-refused = { $count ->
-    [zero] كل العناوين في الحافظة ملفات محلية.
-    [one] عنوان واحد في الحافظة ليس ملفًا محليًا: لم يُرفق.
-    [two] عنوانان في الحافظة ليسا ملفين محليين: لم يُرفقا.
-    [few] { $count } عناوين في الحافظة ليست ملفات محلية: لم تُرفق.
-    [many] { $count } عنوانًا في الحافظة ليست ملفات محلية: لم تُرفق.
-   *[other] { $count } عنوان في الحافظة ليست ملفات محلية: لم تُرفق.
-}
-ui-loose-crumb = خارج الخزنة
-ui-loose-tab = { $title } (خارج الخزنة)
 ui-find-previous = التطابق السابق
 ui-find-next = التطابق التالي
 ui-find-case = مطابقة حالة الأحرف
@@ -623,12 +518,21 @@ ui-find-replace-all = استبدال الكل
 ui-find-close = إغلاق البحث
 ui-find-none = لا تطابق
 ui-find-count = { $current } من { $total }
-ui-find-replace-keys = Enter يستبدل، Ctrl Enter يستبدل الكل
+ui-find-replaced =
+    { $count ->
+        [zero] لا شيء للاستبدال
+        [one] استبدال واحد. يمكن التراجع بـ Ctrl Z.
+        [two] استبدالان. يمكن التراجع بـ Ctrl Z.
+        [few] { $count } استبدالات. يمكن التراجع بـ Ctrl Z.
+        [many] { $count } استبدالًا. يمكن التراجع بـ Ctrl Z.
+       *[other] { $count } استبدال. يمكن التراجع بـ Ctrl Z.
+    }
 ui-palette-page = الانتقال إلى الصفحة { $page } من { $count }
 ui-palette-page-hint = اكتب رقم صفحة من 1 إلى { $count }
-ui-image-copied = نُسخت الصورة
-ui-image-copy-failed = فشل نسخ الصورة: { $error }
-ui-conflict-copy = نسخة غير محفوظة
+ui-picture-small = صورة صغيرة
+ui-picture-medium = صورة متوسطة
+ui-picture-large = صورة كبيرة
+ui-picture-own = الصورة بحجمها الأصلي
 
 vault-filter-placeholder = التصفية بالاسم
 vault-filter-none = لا يطابق أي اسم ملف هذه التصفية
@@ -636,8 +540,6 @@ vault-tree-empty = لا توجد ملاحظات في هذه الخزنة بعد.
 vault-new-note-name = بلا عنوان
 vault-new-folder-name = مجلد جديد
 vault-root = جذر الخزنة
-vault-outside = رابط رمزي إلى ملف خارج الخزنة
-vault-outside-skipped = رابط خارجي، غير متتبَّع
 vault-menu-open-tab = فتح في علامة تبويب جديدة
 vault-menu-versions = الإصدارات
 vault-menu-new-note = ملاحظة جديدة
@@ -654,7 +556,6 @@ vault-move-none = لا يوجد مجلد مطابق
 vault-trash-question = نقل «{ $name }» إلى سلة المهملات؟
 vault-trash-detail = ينتقل إلى مجلد ‎.trash في الخزنة، ويمكنك استرجاعه منه.
 vault-trash-detail-system = ينتقل إلى سلة مهملات النظام، ويمكن لمدير الملفات استرجاعه منها.
-vault-cancel = إلغاء
 vault-renamed =
     { $count ->
         [0] أُعيدت التسمية إلى { $name }. لا روابط لإعادة كتابتها.
@@ -677,31 +578,53 @@ vault-moved =
     }
 vault-trashed = نُقل { $name } إلى سلة المهملات
 vault-duplicated = كُرّر باسم { $name }
-vault-created = أُنشئ { $name }
-vault-copied-path = نُسخ المسار
-vault-copied-link = نُسخ الرابط
+vault-going = الملاحظات المعدّلة: { $done } من { $total }
+vault-partly =
+    { $failed ->
+        [zero] لم تبقَ أي ملاحظة على حالها: { $path }
+        [one] بقيت ملاحظة واحدة على حالها: { $path }
+        [two] بقيت ملاحظتان على حالهما، الأولى: { $path }
+        [few] بقيت { $failed } ملاحظات على حالها، الأولى: { $path }
+        [many] بقيت { $failed } ملاحظة على حالها، الأولى: { $path }
+       *[other] بقيت { $failed } ملاحظة على حالها، الأولى: { $path }
+    }
+vault-links-lost =
+    { $count ->
+        [zero] لم يتعذر تحديث أي رابط.
+        [one] تعذر تحديث رابط واحد: لا يعيد Focus كتابة هذه الصيغة.
+        [two] تعذر تحديث رابطين: لا يعيد Focus كتابة هذه الصيغة.
+        [few] تعذر تحديث { $shown } روابط: لا يعيد Focus كتابة هذه الصيغة.
+        [many] تعذر تحديث { $shown } رابطًا: لا يعيد Focus كتابة هذه الصيغة.
+       *[other] تعذر تحديث { $shown } رابط: لا يعيد Focus كتابة هذه الصيغة.
+    }
+vault-cut-question = أصبح «{ $from }» «{ $to }»، وانقطع التغيير
+vault-cut-detail =
+    { $count ->
+        [zero] لا توجد ملاحظة بالاسم القديم.
+        [one] ما زالت ملاحظة واحدة بالاسم القديم.
+        [two] ما زالت ملاحظتان بالاسم القديم.
+        [few] ما زالت { $count } ملاحظات بالاسم القديم.
+        [many] ما زالت { $count } ملاحظة بالاسم القديم.
+       *[other] ما زالت { $count } ملاحظة بالاسم القديم.
+    }
+vault-cut-tidy-question = انقطع ترتيب المرفقات
+vault-cut-tidy-detail =
+    { $count ->
+        [zero] لم يكن هناك ملف للترتيب.
+        [one] كان ملف واحد سيُرتَّب.
+        [two] كان ملفان سيُرتَّبان.
+        [few] كانت { $count } ملفات ستُرتَّب.
+        [many] كان { $count } ملفًا سيُرتَّب.
+       *[other] كان { $count } ملف سيُرتَّب.
+    }
+vault-cut-finish = إتمام
+vault-cut-later = لاحقًا
+vault-cut-leave = اتركه كما هو
+ui-secrets-in-clear = تبقى أسرار مكتوبة دون تشفير في ملف الإعدادات: لم تقبلها أي سلسلة مفاتيح.
 vault-tags-empty = لا توجد وسوم في هذه الخزنة بعد. اكتب ‎#وسم في ملاحظة أو في ترويستها.
 ui-tag-rename-title = إعادة تسمية ‎#{ $tag }
-ui-tag-rename-label = الاسم الجديد
 ui-tag-rename-invalid = يتكوّن الوسم من حروف وأرقام و _ و - و /، وفيه محرف واحد على الأقل ليس رقمًا
-ui-tag-rename-counting = جارٍ عدّ الملاحظات…
 ui-tag-rename-none = لا تتغير أي ملاحظة بهذا الاسم
-ui-tag-rename-figures =
-    { $notes ->
-        [zero] لا ملاحظات
-        [one] ملاحظة واحدة
-        [two] ملاحظتان
-        [few] { $notes } ملاحظات
-        [many] { $notes } ملاحظة
-       *[other] { $notes } ملاحظة
-    }، { $occurrences ->
-        [zero] لا مواضع
-        [one] موضع واحد
-        [two] موضعان
-        [few] { $occurrences } مواضع
-        [many] { $occurrences } موضعًا
-       *[other] { $occurrences } موضع
-    } لإعادة التسمية
 ui-tag-rename-existing = الوسم ‎#{ $tag } موجود: يصبح الوسمان وسمًا واحدًا
 ui-tag-renamed =
     { $notes ->
@@ -722,12 +645,7 @@ ui-tag-renamed-partly =
        *[other] أُعيدت تسمية الوسم إلى ‎#{ $to } في { $notes } ملاحظة. بقيت { $failed } ملاحظة على حالها، أولاها: { $path }
     }
 ui-merge-title = دمج الملاحظات
-ui-merge-source = الملاحظة
-ui-merge-destination = في
 ui-merge-what-end = يُضاف نص { $source } في نهاية { $destination }، وتنضم خصائصه إلى خصائص { $destination }.
-ui-merge-what-start = يُضاف نص { $source } في بداية { $destination }، وتنضم خصائصه إلى خصائص { $destination }.
-ui-merge-what-new = تصبح { $source } الملاحظة الجديدة { $destination }.
-ui-merge-counting = جارٍ عدّ الروابط…
 ui-merge-links =
     { $links ->
         [0] لا يؤدي إليها أي رابط.
@@ -740,7 +658,6 @@ ui-merge-links =
     }
 ui-merge-trash = تنتقل { $source } إلى سلة مهملات الخزنة. يبقى النصان في إصدارات { $destination }.
 ui-merge-trash-system = تنتقل { $source } إلى سلة مهملات النظام، ويمكن لمدير الملفات استرجاعها منها. يبقى النصان في إصدارات { $destination }.
-ui-merge-no-note = افتح ملاحظة لدمجها في أخرى
 ui-note-merged =
     { $links ->
         [zero] دُمجت الملاحظة في { $destination }. لم يُعَد كتابة أي رابط.
@@ -750,10 +667,7 @@ ui-note-merged =
         [many] دُمجت الملاحظة في { $destination }. أُعيدت كتابة { $links } رابطًا.
        *[other] دُمجت الملاحظة في { $destination }. أُعيدت كتابة { $links } رابطًا.
     }
-ui-extract-no-selection = حدّد نصًا في ملاحظة في وضع التحرير أو المباشر لاستخراجه
-ui-selection-extracted = استُخرج إلى { $destination }
-ui-extract-source-changed = أُضيف النص إلى { $destination }، لكن الملاحظة تغيّرت في الأثناء: بقي التحديد في مكانه
-vault-tasks-open = مفتوحة
+ui-merge-dropped = لدى { $destination } قيم أخرى لهذه الخصائص، فبقيت كما كانت: { $names }
 vault-tasks-done = منجزة
 vault-tasks-all = الكل
 vault-tasks-empty = لا مهام هنا. السطر الذي يبدأ بـ ‎- [ ]‎ مهمة.
@@ -789,16 +703,7 @@ vault-broken-total-files = { $links ->
        *[other] { $files } ملف
     }
 vault-broken-create = إنشاء الملاحظة
-vault-error-io = تعذّرت قراءة { $path } أو كتابته. تحقّق من وجود الملف وإمكانية الكتابة فيه.
-vault-error-outside = { $path } خارج الخزنة. اختر مسارًا داخلها.
-vault-error-exists = { $path } موجود بالفعل. اختر اسمًا آخر.
-vault-error-unknown = لم تعد هذه الملاحظة في الخزنة.
-vault-error-conflict = تغيّر { $path } على القرص. أعد تحميله قبل الحفظ.
-vault-error-other = رفضت الخزنة العملية. تحقّق من المسار وحاول مجددًا.
-vault-name-empty = اكتب اسمًا.
 vault-name-forbidden = لا يمكن أن يحتوي الاسم على { $character }. يرفضه Windows وObsidian.
-vault-name-unlinkable = لا يمكن أن يحتوي الاسم على { $character }: لن يصل أي رابط إلى الملاحظة.
-vault-name-hidden = لا يمكن أن يبدأ الاسم بنقطة: سيصبح الملف مخفيًا.
 vault-name-dot = لا يمكن أن ينتهي الاسم بنقطة. يرفضه Windows.
 vault-name-reserved = { $name } محجوز في Windows. اختر اسمًا آخر.
 vault-name-long = هذا الاسم طويل جدًا: { $max } بايت على الأكثر.
@@ -838,7 +743,7 @@ ui-status-index =
        *[other] { $shown } ملاحظة مفهرسة
     }
 ui-status-agent = وكيل متصل
-ui-status-agent-tip = وصل وكيل إلى هذه النافذة عبر المقبس المحلي، آخر طلب في { $time }.
+ui-agent-unheard = لا يمكن للوكلاء الوصول إلى هذه النافذة: { $reason }
 ui-agent-inserted =
     { $count ->
         [zero] لم يُدرج الوكيل أي حرف في { $note }.
@@ -851,7 +756,6 @@ ui-agent-inserted =
 ui-address-title = أتريد فتح هذا العنوان بتطبيق آخر؟
 ui-address-why = يفتح Focus عناوين الويب والبريد والهاتف مباشرة. أما هذا العنوان فيُسلَّم إلى التطبيق الذي يربطه النظام بمخططه.
 ui-address-open = فتح
-ui-address-refused = لم يُفتح العنوان: { $target }
 ui-obsidian-refused = لم يُتبع العنوان: لا ينفّذ Focus { $name }، فهو لا يستدعي أي عنوان ولا يملك مدير خزائن
 ui-obsidian-unknown = لم يُتبع العنوان: الإجراء { $action } غير معروف
 ui-obsidian-malformed = لم يُتبع العنوان: تتعذر قراءته
@@ -869,15 +773,6 @@ ui-obsidian-overwrite-title = استبدال محتوى ملاحظة؟
 ui-obsidian-why = يطلب عنوان obsidian:// الكتابة في هذه الخزانة. لا يُكتب شيء قبل تأكيدك.
 ui-obsidian-text = النص المكتوب
 ui-obsidian-empty = ملاحظة فارغة
-ui-obsidian-replaces =
-    { $lines ->
-    [zero] يستبدل محتوى الملاحظة الحالي
-    [one] يستبدل السطر الموجود في الملاحظة حاليًا
-    [two] يستبدل السطرين الموجودين في الملاحظة حاليًا
-    [few] يستبدل الأسطر الـ{ $lines } الموجودة في الملاحظة حاليًا
-    [many] يستبدل السطور الـ{ $lines } الموجودة في الملاحظة حاليًا
-    *[other] يستبدل الأسطر الـ{ $lines } الموجودة في الملاحظة حاليًا
-    }
 ui-obsidian-create = إنشاء
 ui-obsidian-append = إضافة
 ui-obsidian-prepend = إضافة
@@ -891,74 +786,22 @@ vault-imported =
         [many] نُسخ { $count } من الملفات إلى { $folder }.
        *[other] نُسخ { $count } من الملفات إلى { $folder }.
     }
-vault-import-cancelled =
-    { $count ->
-        [zero] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-        [one] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-        [two] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-        [few] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-        [many] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-       *[other] توقف النسخ: نُسخ { $count } من الملفات إلى { $folder }.
-    }
-vault-import-skip-link =
-    { $count ->
-        [zero] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-        [one] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-        [two] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-        [few] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-        [many] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-       *[other] تُخطّي { $count } من العناصر، أولها { $name }: روابط رمزية تخرج عمّا أُعطي، أو ملفات تعذّر نسخها.
-    }
-vault-import-skip-special =
-    { $count ->
-        [zero] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-        [one] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-        [two] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-        [few] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-        [many] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-       *[other] تُخطّي { $count } من العناصر، أولها { $name }: أجهزة أو مقابس أو أنابيب أو روابط.
-    }
-vault-import-skip-failed =
-    { $count ->
-        [zero] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-        [one] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-        [two] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-        [few] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-        [many] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-       *[other] تعذّر نسخ { $count } من العناصر، أولها { $name }.
-    }
 vault-menu-copy = نسخ
 vault-menu-paste = لصق
 vault-copied-file = نُسخ { $name }
 vault-paste-empty = لا ملفات في الحافظة.
-vault-paste-remote =
-    { $count ->
-        [zero] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-        [one] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-        [two] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-        [few] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-        [many] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-       *[other] لا تُلصق إلا ملفات هذا الحاسوب: تُرك { $count } من العناوين.
-    }
 vault-paste-failed = تعذّرت قراءة الحافظة: { $detail }
-ui-status-copying =
-    { $count ->
-        [zero] جارٍ النسخ: لا ملفات، { $size }
-        [one] جارٍ النسخ: ملف واحد، { $size }
-        [two] جارٍ النسخ: ملفان، { $size }
-        [few] جارٍ النسخ: { $count } ملفات، { $size }
-        [many] جارٍ النسخ: { $count } ملفًا، { $size }
-       *[other] جارٍ النسخ: { $count } ملف، { $size }
-    }
-ui-status-copy-cancel = إلغاء
-ui-status-history = سجل الإصدارات: { $error }
-ui-switch-title = فتح الخزنة { $to }؟
-ui-switch-why = ينتمي هذا الملف إلى { $to }. تُحفظ ملاحظات { $from } ثم تُغلق { $from }.
-ui-switch-open = فتح الخزنة
-ui-cmd-split-right = تقسيم إلى اليمين
-ui-cmd-focus-other-group = الانتقال إلى مجموعة علامات التبويب الأخرى
+ui-cmd-move-across = نقل إلى الجانب الآخر
+ui-cmd-other-half = الانتقال إلى الجانب الآخر
+ui-cmd-close-others = إغلاق علامات التبويب الأخرى
+ui-cmd-tab-back = نقل علامة التبويب إلى الوراء
+ui-cmd-tab-forward = نقل علامة التبويب إلى الأمام
+ui-cmd-split-right = تقسيم إلى اليسار
 ui-left-calendar = التقويم
 ui-cmd-calendar = عرض تقويم الملاحظات اليومية
+ui-cmd-tags = إظهار الوسوم
+ui-cmd-bookmarks = إظهار الإشارات المرجعية
+ui-cmd-bookmark = إضافة الملاحظة إلى الإشارات المرجعية أو إزالتها
 vault-calendar-title = { $month } { $year }
 vault-calendar-previous = الشهر السابق
 vault-calendar-next = الشهر التالي
@@ -994,3 +837,13 @@ vault-calendar-weekday-3 = ر
 vault-calendar-weekday-4 = خ
 vault-calendar-weekday-5 = ج
 vault-calendar-weekday-6 = س
+
+# Where an address or another launch of Focus leads.
+ui-other-vault-question = هل تفتح الخزنة { $name }؟
+ui-other-vault-why = يقود عنوان obsidian:// إلى هذه الخزنة. يُحفظ أولا ما كتبته هنا.
+ui-other-vault-go = افتح الخزنة
+ui-launch-unheard = لا تصل عمليات التشغيل الأخرى لـ Focus إلى هذه النافذة: { $reason }
+ui-ask-notes = ماذا تقول ملاحظاتي عن { $words }؟
+ui-ask-notes-with = ماذا تقول ملاحظاتي عن { $words }؟ ابحث بـ: { $query }
+ui-notice-answered = انتهى المساعد من إجابته
+ui-notice-asks = المساعد ينتظر إجابتك

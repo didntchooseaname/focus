@@ -1,39 +1,35 @@
 # Le menu « / »
 
-Taper `/` en début de ligne ou après une espace, dans l'éditeur de source, ouvre un menu sous le curseur. Dans la vue en direct, le `+` à gauche de la poignée d'un bloc ouvre le même menu sur une nouvelle ligne sous le bloc, et Ctrl+Maj+Entrée fait de même pour le bloc où se trouve le curseur ; Échap retire la ligne. Retour à [[index|l'aide]].
+Tapez `/` en début de ligne ou après une espace : une liste s'ouvre sous le curseur. Le `+` à côté d'un bloc, ou Ctrl Maj Entrée, l'ouvre sur une nouvelle ligne dessous. Retour à [[index|l'aide]].
 
-## L'utiliser
+## S'en servir
 
-- Continuez à taper pour filtrer. La correspondance est floue, sur le libellé et sur des mots-clés en français et en anglais : `/tab`, `/table` et `/tableau` trouvent tous le tableau.
-- Haut et Bas déplacent, Entrée ou Tab insère, Échap ferme. Retour arrière sur le `/` annule.
-- Les éléments utilisés récemment viennent en premier. Les groupes sont masqués dès que vous tapez un filtre.
-- Chaque ligne montre une icône, un libellé, une courte description et son raccourci s'il en a un. Les mêmes commandes sont dans la palette après `>`.
+Continuez à taper pour filtrer. Les mots de votre langue et ceux de l'anglais marchent : `/table` trouve le tableau partout. Entrée insère, Échap ferme, et effacer le `/` abandonne. Ce que vous avez utilisé en dernier vient d'abord.
 
-## Groupes
+## Ce qu'il insère
 
 | Groupe | Entrées |
 |---|---|
-| Mise en forme | titres 1 à 6, gras, italique, barré, surlignage, code en ligne, citation, filet |
-| Listes | liste à puces, liste numérotée, liste de tâches |
-| Blocs | bloc de code, tableau, callouts, bloc repliable, formule, note de bas de page, commentaire |
-| Liens et médias | lien vers une note, lien externe, image, inclusion de note, tag, pièce jointe |
-| Diagrammes Mermaid | organigramme, séquence, états, classes, entité-relation, Gantt, camembert, carte mentale, chronologie |
-| Insertions | date, heure, date et heure, gabarit du coffre, propriété, table des matières |
-| IA | les actions de l'assistant, traduire, et Demander à l'IA |
-| Ops | entrée de journal, nouveau constat, identifiant, hôte, variable de contexte, commande du coffre, vecteur CVSS, preuve du presse-papiers (mode Ops seulement) |
+| Mise en forme | titres, gras, italique, barré, surligné, code, citation, filet |
+| Listes | puces, numéros, tâches |
+| Blocs | code, tableau, encadrés, bloc repliable, formule, note de bas de page, commentaire |
+| Liens et médias | note, adresse, note incluse, image, tag, fichier |
+| Diagrammes | organigramme, séquence, états, classes, entités, Gantt, secteurs, carte mentale, frise |
+| Insertions | date, heure, modèle, propriété, table des matières |
+| IA | les actions de l'assistant |
+| Ops | entrée de journal, constat, hôte, identifiant, variable, commande, preuve |
 
-Les callouts existent en douze types (note, info, tip, warning, danger, example, quote, question, success, failure, bug, abstract), chacun en boîte simple, en boîte repliable ouverte au départ, ou fermée au départ. Une entrée dont la fonction n'est pas disponible est affichée mais ne peut pas être insérée.
+Une entrée qui ne peut pas encore servir est montrée, et dit pourquoi.
 
-## Ce qu'insère une entrée de diagramme
+## Diagrammes
 
-Chaque entrée Mermaid insère un squelette valide que vous modifiez. L'entrée d'organigramme donne un petit diagramme :
+Un bloc de code dont la langue est `mermaid` s'affiche en dessin. Cliquez dessus pour changer son code : le dessin suit dessous.
 
 ```mermaid
 flowchart LR
   A[Début] --> B{Question}
-  B -->|oui| C[Le faire]
+  B -->|oui| C[Faire]
   B -->|non| D[Arrêter]
 ```
 
-> [!tip] Mermaid dans une note
-> Un bloc délimité qui commence par ` ```mermaid ` est dessiné en vues lecture et scindée, aux couleurs de l'interface. Une erreur de syntaxe affiche le message du moteur avec la source. Voir [[links-and-embeds|Liens et inclusions]] pour qu'un nœud ouvre une note.
+Une boîte peut mener à une note : voir [[links-and-embeds|Liens et inclusions]].

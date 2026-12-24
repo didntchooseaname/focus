@@ -1,50 +1,37 @@
 # Brancher un agent
 
-`focus-mcp` est un petit programme qu'un agent IA comme Claude Code lance et avec lequel il parle sur son entrée et sa sortie standard, par le Model Context Protocol. Par lui l'agent peut chercher et lire dans votre coffre, suivre les liens, et écrire des notes quand vous l'autorisez. Retour à [[index|l'aide]].
+Un agent comme Claude Code peut chercher, lire et, si vous le permettez, changer votre coffre. Il parle à `focus-mcp`, un programme livré avec Focus, par le Model Context Protocol. Retour à [[index|l'aide]].
 
 ```mermaid
 flowchart LR
-  A[Agent] <-->|stdio, MCP| B[focus-mcp]
-  B --> C[(Coffre)]
-  B -.->|seulement si Focus est ouvert| D[Fenêtre Focus]
+  A[Agent] --> B[focus-mcp]
+  B --> C[Coffre]
+  B --> D[Fenêtre de Focus, quand elle est ouverte]
 ```
 
-## Ce qui quitte votre machine
+## Le déclarer
 
-Chaque résultat d'outil que reçoit l'agent (texte de note, extraits de recherche, lignes de journal) part chez le fournisseur de cet agent, dans la conversation, selon les conditions de ce fournisseur. Focus n'envoie rien de lui-même. En mode Ops, mots de passe et empreintes sont masqués dans les résultats d'outils sauf si vous lancez le serveur avec `--reveal-secrets`. Une note qui ne doit jamais quitter votre machine n'a pas sa place dans le coffre que vous exposez.
-
-## Installer et déclarer
-
-Construisez le serveur et placez-le dans votre chemin :
-
-```text
-cargo build --release -p focus-mcp
-install -m 755 target/release/focus-mcp ~/.local/bin/focus-mcp
-```
-
-Déclarez-le une fois dans Claude Code, pour tous vos projets :
+Les réglages, section IA, ont la commande du coffre ouvert, avec un bouton qui la copie. Pour Claude Code, elle ressemble à ceci :
 
 ```text
 claude mcp add --transport stdio --scope user focus -- focus-mcp --vault "$HOME/notes"
 claude mcp list
 ```
 
-Une ligne `focus` marquée connectée signifie que le serveur a démarré et répondu. Remplacez `$HOME/notes` par votre coffre.
+## Lecture seule, ou avec changements
 
-## Lecture seule, ou avec écriture
+| Commande | L'agent peut |
+|---|---|
+| `focus-mcp --vault <path>` | chercher et lire |
+| `focus-mcp --vault <path> --write` | aussi créer, changer, renommer et jeter des notes |
 
-| Mode | Commande | L'agent peut |
-|---|---|---|
-| Lecture seule (défaut) | `focus-mcp --vault <chemin>` | chercher, lire, analyser. Les outils d'écriture n'existent pas |
-| Écriture | `focus-mcp --vault <chemin> --write` | aussi créer, modifier, renommer et mettre à la corbeille des notes, cocher des tâches, exporter des fichiers, écrire dans les missions |
+> [!warning] Avec `--write`, Focus ne demande rien
+> La seule question est celle que pose votre agent avant d'utiliser un outil. Donnez-le à un agent que vous laisseriez écrire dans le coffre, et gardez une copie du coffre.
 
-> [!warning] Aucune confirmation de la part de Focus
-> Avec `--write`, les appels s'exécutent sans confirmation de Focus. La seule confirmation est celle que votre agent demande avant d'employer un outil. N'employez `--write` qu'avec un agent que vous laisseriez modifier le coffre, et gardez le coffre sous gestion de versions ou sauvegardé.
+## Ce qui sort de votre machine
 
-Garder deux déclarations, une pour la lecture et une avec `--write`, permet de choisir à chaque session laquelle est active.
+Ce que l'agent lit va chez le fournisseur de l'agent, selon ses conditions. Les mots de passe et les empreintes d'un engagement sont masqués, sauf si la commande a `--reveal-secrets`. Une note qui ne doit jamais sortir n'a pas sa place dans un coffre qu'un agent lit.
 
-## Les outils
+## Dans la fenêtre
 
-Lecture : `search_notes`, `read_note`, `list_folder`, `get_backlinks`, `get_outline`, `list_tags`, `get_neighbors`, `list_tasks`, `shortest_path`, `most_linked`, `orphan_notes`, `list_attachments`, `orphan_attachments`. Écriture : `create_note`, `append_to_note`, `replace_in_note`, `toggle_task`, `rename_note`, `trash_note`, `export_note`. Les outils `ops_*` apparaissent quand le coffre a un dossier de missions, et les outils `app_*` ne répondent que lorsque la fenêtre Focus est ouverte. `search_notes` prend la syntaxe de [[search-syntax|Syntaxe de recherche]].
-
-`assets/skill/SKILL.md` est une compétence Claude Code qui apprend à l'agent à chercher avant de lire, à citer le chemin de chaque note et à ne jamais écrire sans demande.
+Quand Focus est ouvert, l'agent peut demander quelle note est affichée, en ouvrir une, chercher, et insérer du texte au curseur, dans un coffre auquel vous faites confiance. La barre du bas dit qu'un agent est passé. Les réglages, section IA, permettent de l'éteindre.

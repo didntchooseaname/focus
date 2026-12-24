@@ -42,22 +42,19 @@ history-error-damaged = 此版本的存储副本已损坏，无法读取。
 history-error-io = 无法读取或写入历史记录（{ $path }）。请检查其权限。
 history-error-conflict = 笔记在磁盘上已更改。列表和更改已重新加载：请检查后再恢复。
 history-error-other = 无法写入笔记：{ $detail }
-history-merge = 合并
-history-merge-title = 将冲突副本合并到笔记中
-history-merge-all-note = 全部采用笔记
-history-merge-all-copy = 全部采用副本
-history-merge-note = 笔记
-history-merge-copy = 冲突副本
-history-merge-take-note = 保留笔记中的行
-history-merge-take-copy = 保留副本中的行
-history-merge-take-both = 两者都保留，笔记在前
-history-merge-blocks = 处差异
-history-merge-from-copy = 处采用副本
-history-merge-keys = 上下键：切换差异。左右键：选择一侧。B：两者都保留。
-history-merge-cancel = 取消
-history-merge-save = 保存到笔记
-history-merge-saved = 合并结果已保存到笔记
-history-merge-conflict = 合并打开后，笔记在磁盘上已更改。未写入任何内容：请取消，然后基于新文本重新合并。
 history-merge-trash-offer = 笔记已保存。要将冲突副本移到回收站吗？
 history-merge-keep = 保留副本
-history-merge-trash = 将副本移到回收站
+history-merge-trash = 移到回收站
+history-yesterday = 昨天
+history-chosen =
+    { $count ->
+       *[other] 已选择 { $count } 处更改，共 { $total } 处
+    }
+history-restore-chosen =
+    { $count ->
+       *[other] 恢复 { $count } 处更改
+    }
+history-choose-none = 取消选择
+history-choose-change = 采用此处更改
+history-both-kept = 两者都保留
+history-keys = 左右键：列表或更改。空格：采用一处更改。B：两者都保留。回车：恢复。

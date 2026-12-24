@@ -1,124 +1,127 @@
-# focus and focus-mcp, built with crane: the dependencies are a derivation of
-# their own, built again only when Cargo.lock or a manifest changes, so a change
-# to the code compiles the workspace's crates alone.
 {
   lib,
-  craneLib,
-  pkg-config,
-  aws-lc,
-  fontconfig,
-  freetype,
-  libxcb,
-  libxkbcommon,
-  wayland,
-  vulkan-loader,
+  stdenvNoCC,
+  fetchurl,
+  callPackage,
+  cacert,
+  bubblewrap,
+  git,
+  glibc,
+  shell ? callPackage ./blood-shell.nix { },
 }:
 
 let
-  manifest = lib.importTOML ../Cargo.toml;
-
+  written = lib.splitString "\"" (builtins.readFile ../blood/focus/app/version.blood);
+  version = builtins.elemAt written 1;
+  bloodVersion = "0.0.22";
+  toolchain = stdenvNoCC.mkDerivation {
+    pname = "blood";
+    version = bloodVersion;
+    src = fetchurl {
+      url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-linux-x86_64.tar.gz";
+      hash = "sha256-8hiUUldZZ/ANdU6KnGfcapFfnY6BELZVFNz1JUfiC3s=";
+    };
+    sourceRoot = ".";
+    dontConfigure = true;
+    dontBuild = true;
+    dontFixup = true;
+    installPhase = ''
+      root=$(dirname "$(find "$NIX_BUILD_TOP" -name std-store -type d | head -n 1)")
+      cp -r "$root" $out
+    '';
+  };
+  home = ''
+    export HOME=$NIX_BUILD_TOP/home
+    mkdir -p "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+    cp -r --no-preserve=ownership ${toolchain} "$HOME/.blood/toolchains/v${bloodVersion}"
+    chmod -R u+w "$HOME/.blood"
+    ln -s "../toolchains/v${bloodVersion}/blood" "$HOME/.blood/bin/blood"
+    export BLOOD_PKG_CACHE=$NIX_BUILD_TOP/packages
+    blood() {
+      bwrap --tmpfs / --ro-bind /nix /nix --ro-bind /bin /bin --ro-bind /etc /etc --bind /proc /proc \
+        --dev-bind /dev /dev --bind "$NIX_BUILD_TOP" "$NIX_BUILD_TOP" --tmpfs /tmp \
+        --ro-bind ${glibc}/lib/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 \
+        "$HOME/.blood/bin/blood" "$@"
+    }
+  '';
+  packages = stdenvNoCC.mkDerivation {
+    name = "focus-blood-packages";
+    src = lib.fileset.toSource {
+      root = ../blood;
+      fileset = lib.fileset.unions [
+        ../blood/workspace.blood
+        ../blood/package.lock
+        (lib.fileset.fileFilter (file: file.name == "package.blood") ../blood)
+      ];
+    };
+    nativeBuildInputs = [
+      bubblewrap
+      cacert
+      git
+    ];
+    dontConfigure = true;
+    dontFixup = true;
+    buildPhase = ''
+      ${home}
+      blood pkg fetch
+    '';
+    installPhase = ''
+      rm -rf "$BLOOD_PKG_CACHE/git" "$BLOOD_PKG_CACHE/ffi-symbols"
+      find "$BLOOD_PKG_CACHE" -name '*.lock' -type f -delete
+      cp -r "$BLOOD_PKG_CACHE" $out
+    '';
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    outputHash = "sha256-2Yyl2qH3ybsBvOWmcv/mFEK8pdU5t6QRSSlcKEw+AFg=";
+  };
+in
+stdenvNoCC.mkDerivation {
+  pname = "focus";
+  inherit version;
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.difference ../. (
-      lib.fileset.unions (
-        map lib.fileset.maybeMissing [
-          ../.github
-          ../README.md
-          ../media
-          ../nix
-          ../flake.nix
-          ../flake.lock
-        ]
-      )
-    );
-  };
-
-  # gpui and its renderers are patched copies in vendor/ ([patch.crates-io]).
-  # Path crates are emptied in crane's dummy source like the workspace's own,
-  # so they would compile again with every change to the code: kept whole,
-  # they compile once with the other dependencies.
-  vendored = lib.fileset.toSource {
-    root = ../vendor;
-    fileset = ../vendor;
-  };
-
-  commonArgs = {
-    inherit src;
-    pname = "focus";
-    inherit (manifest.workspace.package) version;
-    strictDeps = true;
-    cargoExtraArgs = "--locked --package focus --package focus-mcp";
-
-    nativeBuildInputs = [ pkg-config ];
-    buildInputs = [
-      aws-lc
-      fontconfig
-      freetype
-      libxcb
-      libxkbcommon
-      wayland
+    fileset = lib.fileset.unions [
+      ../LICENSE
+      ../NOTICE
+      ../README.md
+      ../assets
+      ../blood
+      ../fixtures
+      ../focus.desktop
+      ../locales
+      ../tools
     ];
   };
-
-  # Built for the package only (crane would also check the dependencies and
-  # build their tests): clippy compiles what it needs on top.
-  cargoArtifacts = craneLib.buildDepsOnly (
-    removeAttrs commonArgs [ "src" ]
-    // {
-      doCheck = false;
-      buildPhaseCargoCommand = "cargoWithProfile build ${commonArgs.cargoExtraArgs}";
-      dummySrc = craneLib.mkDummySrc {
-        inherit src;
-        extraDummyScript = ''
-          rm -rf $out/vendor
-          cp -r --no-preserve=mode ${vendored} $out/vendor
-        '';
-      };
-    }
-  );
-in
-craneLib.buildPackage (
-  commonArgs
-  // {
-    inherit cargoArtifacts;
-    doCheck = false;
-
-    postInstall = ''
-      install -Dm644 focus.desktop $out/share/applications/focus.desktop
-      install -Dm644 assets/icons/focus.png $out/share/icons/hicolor/256x256/apps/focus.png
-    '';
-
-    postFixup = ''
-      patchelf --add-rpath ${
-        lib.makeLibraryPath [
-          fontconfig
-          libxkbcommon
-          vulkan-loader
-          wayland
-        ]
-      } $out/bin/focus
-    '';
-
-    passthru.checks = {
-      clippy = craneLib.cargoClippy (
-        commonArgs
-        // {
-          inherit cargoArtifacts;
-          cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-        }
-      );
-      fmt = craneLib.cargoFmt {
-        inherit (commonArgs) src pname version;
-        cargoExtraArgs = "--all";
-      };
-    };
-
-    meta = {
-      description = "Opens your Markdown notes and Obsidian vaults in a native application, drawn without a web view";
-      homepage = "https://github.com/didntchooseaname/focus";
-      license = lib.licenses.agpl3Plus;
-      mainProgram = "focus";
-      platforms = [ "x86_64-linux" ];
-    };
-  }
-)
+  nativeBuildInputs = shell.nativeBuildInputs ++ [ bubblewrap ];
+  inherit (shell)
+    BLOOD_CC
+    WGPU_NATIVE_LIB
+    VULKAN_LOADER_LIB
+    WAYLAND_PROTOCOLS
+    ;
+  dontConfigure = true;
+  dontFixup = true;
+  buildPhase = ''
+    ${home}
+    patchShebangs tools
+    cp -r ${packages} "$BLOOD_PKG_CACHE"
+    chmod -R u+w "$BLOOD_PKG_CACHE"
+    export BLOOD_OFFLINE=1 BLOOD_JOBS=$NIX_BUILD_CORES
+    mkdir "$NIX_BUILD_TOP/programs"
+    (
+      cd blood
+      blood build focus/app --symbols -o "$NIX_BUILD_TOP/programs/focus"
+      blood build focus/mcp --symbols -o "$NIX_BUILD_TOP/programs/focus-mcp"
+    )
+    FOCUS_PROGRAMS=$NIX_BUILD_TOP/programs tools/build.sh "$NIX_BUILD_TOP/tree"
+  '';
+  installPhase = "cp -r $NIX_BUILD_TOP/tree $out";
+  passthru = { inherit toolchain packages; };
+  meta = {
+    description = "Opens your Markdown notes and Obsidian vaults in a native application, drawn without a web view";
+    homepage = "https://github.com/didntchooseaname/focus";
+    license = lib.licenses.agpl3Plus;
+    mainProgram = "focus";
+    platforms = [ "x86_64-linux" ];
+  };
+}

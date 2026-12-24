@@ -1,30 +1,21 @@
 meta-native-name = 简体中文
 meta-direction = ltr
 
-ui-app-name = Focus
 ui-none = 无
 ui-list-separator = { "、" }
-ui-not-measured = 未测量
 
 ui-language-system = 跟随系统
 ui-language-name-en = English
 ui-language-name-fr = Français
 ui-language-name-ar = العربية
 ui-language-name-zh-cn = 简体中文
-ui-welcome-title = 选择语言
-ui-welcome-subtitle = 之后可在“设置”的“通用”中更改。
-ui-welcome-continue = 继续
-ui-updates-title = 要让 Focus 向你提示更新吗？
 ui-updates-subtitle = 启用后，Focus 会在启动时以及之后每小时向 GitHub 查询最新版本，有新版本时显示提示条。未经你点击，不会安装任何内容。之后可在“设置”的“通用”中更改。
 ui-updates-yes = 是，向我提示更新
-ui-updates-no = 否，不检查
 
 ui-action-close = 关闭
 ui-action-copy = 复制
 ui-action-cancel = 取消
-ui-action-delete = 删除
-ui-action-rename = 重命名
-ui-action-export = 导出
+ui-action-stop = 停止
 ui-action-reload = 重新载入
 ui-action-keep-mine = 保留我的版本
 ui-action-keep-both = 两者都保留
@@ -36,6 +27,11 @@ ui-cmd-settings = 打开设置
 ui-cmd-check-updates = 检查更新
 ui-cmd-toggle-left = 显示或隐藏左侧栏
 ui-cmd-toggle-right = 显示或隐藏右侧栏
+ui-cmd-outline = 显示笔记大纲
+ui-cmd-links = 显示笔记的链接
+ui-cmd-info = 显示笔记的信息
+ui-cmd-tasks = 显示库中的任务
+ui-cmd-broken = 显示库中的失效链接
 ui-cmd-toggle-bottom = 显示或隐藏底部面板
 ui-cmd-search = 搜索库
 ui-cmd-files = 显示文件
@@ -49,10 +45,12 @@ ui-cmd-view-source = 切换到编辑
 ui-cmd-view-live = 切换到实时
 ui-cmd-view-reading = 切换到阅读
 ui-cmd-block-source = 打开块的源码
-ui-cmd-dismiss = 关闭最上层面板
+ui-cmd-open-at-caret = 打开光标处的链接
+ui-cmd-open-at-caret-beside = 在新标签页中打开光标处的链接
 ui-cmd-journal-entry = 添加日志条目
 ui-cmd-daily-note = 打开今天的笔记
 ui-cmd-quick-capture = 快速记录
+ui-capture-placeholder = 想记下的内容
 ui-capture-no-vault = 先打开一个库再记录
 ui-capture-to-daily = 在今日笔记末尾添加一行。Enter 添加，Escape 关闭。
 ui-capture-to-note = 在 { $path } 末尾添加一行。Enter 添加，Escape 关闭。
@@ -60,6 +58,7 @@ ui-capture-add = 添加
 ui-capture-done = 已添加到 { $path }
 ui-capture-failed = 未添加：{ $detail }
 ui-cmd-new-from-template = 从模板新建笔记
+ui-cmd-insert-template = 插入模板
 ui-cmd-go-to-page = 转到页面
 ui-cmd-open-system = 用系统打开
 ui-cmd-rotate-image = 顺时针旋转图像
@@ -70,7 +69,10 @@ ui-template-provided = Focus 提供
 ui-cmd-export-note = 导出笔记
 ui-cmd-export-vault = 导出库
 ui-cmd-import = 导入笔记
+ui-file-in-folder = 已在文件夹中显示 { $name }
+ui-file-unopened = { $name }：{ $why }
 ui-cmd-tidy-attachments = 整理笔记的附件
+ui-cmd-tidy-vault = 整理库中的附件
 ui-cmd-orphan-attachments = 查找孤立附件
 ui-cmd-copy-html = 将笔记复制为 HTML
 ui-cmd-copy-markdown = 将笔记复制为 Markdown
@@ -78,18 +80,18 @@ ui-cmd-versions = 查看笔记的历史版本
 ui-cmd-sync-now = 立即同步库
 ui-cmd-merge-note = 将当前笔记与另一篇笔记合并…
 ui-cmd-extract-selection = 提取到笔记…
+ui-cmd-attach-files = 附加文件…
 ui-cmd-move-block-up = 上移块
 ui-cmd-move-block-down = 下移块
 ui-cmd-insert-block = 在下方插入块
 ui-cmd-find = 在笔记中查找
 ui-cmd-find-replace = 在笔记中查找和替换
+ui-cmd-replace-vault = 在整个库中替换
 ui-cmd-new-note = 新建笔记
 ui-cmd-save = 立即保存
 ui-cmd-reopen-tab = 重新打开已关闭的标签页
 ui-cmd-pin-tab = 固定或取消固定标签页
-ui-tab-pin = 固定
 ui-tab-unpin = 取消固定
-ui-tab-pinned-stays = 标签页已固定：{ $keys } 不会关闭它。请取消固定，或使用其菜单中的“关闭标签页”。
 ui-cmd-tab-1 = 转到标签页 1
 ui-cmd-tab-2 = 转到标签页 2
 ui-cmd-tab-3 = 转到标签页 3
@@ -108,35 +110,17 @@ ui-cmd-fullscreen = 全屏
 ui-cmd-shortcuts = 键盘快捷键
 ui-cmd-quit = 退出
 ui-cmd-paste-plain = 粘贴为纯文本
-ui-cmd-context-menu = 打开上下文菜单
+ui-cmd-page-menu = 笔记菜单
+ui-cmd-selection-bar = 所选内容的工具栏
 ui-zoom-interface-size = 界面大小 { $size } %
 ui-fixed-undo = 撤销
-ui-fixed-redo = 重做
-ui-fixed-indent = 缩进列表项
-ui-fixed-outdent = 减少列表项缩进
-ui-fixed-replace-all = 替换所有匹配
-ui-fixed-tree-rename = 重命名（文件）
-ui-fixed-tree-trash = 移到回收站（文件）
-ui-fixed-tree-new-folder = 新建文件夹（文件）
-ui-fixed-tree-duplicate = 创建副本（文件）
-ui-fixed-tree-move = 移动到（文件）
-ui-fixed-tree-copy-path = 复制路径（文件）
-ui-fixed-tree-copy-link = 复制链接（文件）
-ui-fixed-tree-filter = 按名称筛选（文件）
-ui-fixed-tree-menu = 上下文菜单（文件）
-ui-fixed-search-case = 区分大小写（搜索）
-ui-fixed-search-word = 全字匹配（搜索）
-ui-fixed-search-regex = 正则表达式（搜索）
-ui-fixed-search-sort = 更改排序方式（搜索）
-ui-fixed-search-replace = 显示替换（搜索）
-ui-fixed-search-help = 查询语法（搜索）
-ui-menu-versions = 历史版本
-ui-versions-outside = 此笔记不在库中：没有历史版本
 ui-copied-html = 已将笔记复制为 HTML
 ui-copied-markdown = 已将笔记复制为 Markdown
+ui-copied = 已复制
+ui-copied-secret = 已复制，{ $seconds } 秒后从剪贴板清除。
+ui-not-copied = 未复制任何内容：剪贴板未接受。
 ui-cmd-graph = 打开关系图
-ui-cmd-graph-vault = 整个库的关系图
-ui-cmd-crumb-menu = 打开路径导航菜单
+ui-cmd-graph-note = 笔记的关系图
 ui-cmd-ask-ai = 询问 AI
 ui-cmd-ops-dashboard = 显示任务仪表板
 ui-cmd-ops-hosts = 显示主机
@@ -144,6 +128,7 @@ ui-cmd-ops-findings = 显示发现
 ui-cmd-ops-credentials = 显示凭据
 ui-cmd-ops-commands = 显示命令库
 ui-cmd-ops-report = 显示报告
+ui-cmd-ops-journal = 显示日志
 
 ui-key-ctrl = Ctrl
 ui-key-alt = Alt
@@ -168,7 +153,6 @@ ui-key-menu = 菜单
 ui-key-add = 小键盘 +
 ui-key-subtract = 小键盘 -
 ui-key-ctrl-enter = Ctrl Enter
-ui-key-shift-enter = Shift Enter
 ui-key-up-down = 上 下
 
 ui-titlebar-toggle-left = 左侧栏
@@ -180,44 +164,33 @@ ui-titlebar-search-prompt = 搜索…
 ui-view-source = 编辑
 ui-view-live = 实时
 ui-view-reading = 阅读
-ui-ops-label = Ops
 
 ui-left-files = 文件
-ui-crumb-reveal = 在文件中显示
 ui-left-search = 搜索
 ui-left-tags = 标签
 ui-left-bookmarks = 书签
-ui-left-search-placeholder = 搜索库
-ui-left-search-empty = 输入查询内容。运算符：tag:、path:、file:、title:、heading:、task:、"短语"、-excluded、OR。
-ui-left-search-unavailable = 库索引建立完成后即可使用全文搜索。
-ui-left-tags-unavailable = 库索引建立完成后将显示标签。
 ui-vault-loading = 正在读取库…
-ui-loading-reading = 正在读取 { $vault } 的笔记…
-ui-loading-indexing = 正在为搜索索引 { $vault }…
 ui-crash-notice = Focus 上次因错误而关闭。报告位于 { $path }。
-ui-notice-open = 打开
-ui-notice-copy-path = 复制路径
 ui-trust-title = 这个库可能来自他人
 ui-trust-why = Focus 发现了共享或下载的库可用来访问你电脑其他部分的内容：
 ui-trust-links = { $count } 个符号链接指向库外：
 ui-trust-more = 另有 { $count } 个
 ui-trust-plugins = { $count } 个 Obsidian 插件，Focus 从不运行它们：{ $names }
+ui-trust-part = 文件太多，只检查了此库的一部分。
 ui-trust-effect = Focus 从不通过这些链接写入。在你信任此库之前，AI 以及通过 focus-mcp 连接的代理只能读取它，不能修改。
 ui-trust-keep = 保持受限
 ui-trust-confirm = 信任此库
 ui-trust-done = 此库已受信任：AI 和 focus-mcp 可以写入。
 ui-status-restricted = 受限
-ui-status-restricted-tip = 此库尚未受信任：AI 和 focus-mcp 不能写入。点击查看详情。
-ui-vault-none = 没有打开的库。请选择笔记文件夹。
 ui-vault-open-folder = 打开文件夹
 ui-vault-picker-title = 打开库
 ui-vault-picker-subtitle = 库是一个 Markdown 笔记文件夹。Obsidian 库可直接打开。
 ui-vault-recent = 最近的库
+ui-vault-forget = 从列表中移除
 
 ui-tab-close = 关闭标签页
 ui-tab-none = 没有打开的笔记。请在目录树中选择一篇，或按 Ctrl K。
 ui-note-loading = 正在读取笔记…
-ui-reading-unavailable = 阅读视图暂不可用。按 Ctrl E 切换到编辑。
 
 ui-right-outline = 大纲
 ui-right-links = 链接
@@ -225,50 +198,34 @@ ui-right-info = 信息
 ui-right-ai = AI
 ui-right-ops = Ops
 ui-outline-empty = 这篇笔记没有章节标题。
+ui-outline-go = 转到此章节
+ui-outline-show = 显示此章节并停留在此
 ui-outline-pdf-empty = 此 PDF 没有目录
 ui-info-no-note = 打开一篇笔记以查看详情。
-ui-links-unavailable = 库索引建立完成后将显示反向链接和出链。
 ui-links-backlinks = 反向链接
 ui-links-outgoing = 出站链接
 ui-links-unlinked = 未链接的提及
 ui-links-unlinked-none = 没有未链接的提及。
 ui-links-unlinked-partial = 搜索提前停止：可能还有其他笔记提及它。
-ui-links-unlinked-more = 另有 { $count } 条笔记
 ui-links-link = 链接此提及
-ui-links-linked = 已链接提及
-ui-links-link-changed = 自搜索以来笔记已更改。列表已更新，请重试。
-ui-links-link-failed = 无法链接该提及：{ $error }
-ui-ai-no-key = 尚未设置 AI。请在“设置”的“AI”中选择提供方并添加其密钥。
-ui-ai-open-settings = 打开 AI 设置
-ui-ops-empty = 没有进行中的项目。请从命令面板创建（> 新建项目）。
-ui-info-path = 路径
 ui-info-words = 字数
 ui-info-size = 大小
 ui-info-modified = 修改时间
 ui-info-headings = 标题
 ui-info-properties = 属性
 
-ui-bottom-journal = 日志
 ui-bottom-tasks = 任务
 ui-bottom-broken = 失效链接
-ui-panel-close = 关闭面板
-ui-journal-empty = 日志在 Ops 模式下记录。请在“设置”的“Ops”中开启。
-ui-tasks-unavailable = 索引建立完成后将显示库中的任务。
-ui-broken-unavailable = 索引建立完成后将显示失效链接。
 
 ui-status-saved = 已保存
 ui-status-modified = 已修改
-ui-status-cursor = 第 { $line } 行，第 { $column } 列
+ui-status-unsaved = 未保存
 ui-status-words =
     { $count ->
        *[other] { $shown } 字
     }
 ui-status-image-size = { $width } × { $height } 像素
 ui-status-pdf-page = 第 { $page } 页，共 { $count } 页
-ui-notes-count =
-    { $count ->
-       *[other] { $count } 篇笔记
-    }
 
 ui-palette-placeholder = 打开笔记。> 命令，# 标签，@ 标题，/ 全文
 ui-palette-no-match = 没有匹配的笔记
@@ -277,14 +234,17 @@ ui-palette-no-heading = 当前笔记中没有匹配的标题
 ui-palette-open = 打开
 ui-palette-new-tab = 新标签页
 ui-palette-template-placeholder = 为新笔记选择模板
+ui-palette-insert-placeholder = 选择要插入的模板
+ui-palette-name-placeholder = 新笔记的名称
 ui-palette-create = 创建
+ui-palette-create-named = 创建“{ $name }”
+ui-palette-run = 执行
+ui-palette-move = 移动到此处
+ui-palette-merge = 合并
+ui-palette-insert = 插入
 ui-palette-browse = 浏览
 ui-palette-close = 关闭
-ui-compose-at-end = 添加到末尾
-ui-compose-at-start = 添加到开头
-ui-compose-new-note = 新建笔记
 ui-merge-placeholder = 将 { $note } 合并到…
-ui-extract-placeholder = 将选中内容提取到…
 ui-editor-cut = 剪切
 ui-editor-paste = 粘贴
 ui-editor-select-all = 全选
@@ -300,59 +260,19 @@ ui-update-restart = 重新启动
 ui-update-retry = 重试
 ui-update-dismiss = 在下个版本之前隐藏
 ui-update-current = Focus { $version } 已是最新版本
-ui-conflict-versions-failed = 无法将磁盘上的文本和你的文本保留为版本。请检查 Focus 的数据文件夹。
-ui-conflict-merge-overlap = 你的更改与磁盘上的更改现在有重叠，无法合并。请选择其他操作。
 ui-conflict-both-kept = 你的版本已保存为“{ $name }”
-ui-copies-message = 同步工具在此笔记的文件夹中留下了 { $count } 个冲突副本
+ui-stuck-title = 这些更改无法保存
+ui-stuck-detail = { $note }：{ $error }。Focus 可以把你写的内容保留在笔记的历史版本中，以后可从那里恢复。
+ui-stuck-keep = 保留并离开
+ui-stuck-stay = 留下
+ui-stuck-lost-title = 你写的内容将会丢失
+ui-stuck-lost-detail = 它既无法保存到笔记，也无法保留在历史版本中。请将其复制到其他程序，或留在此处，直到磁盘可以重新写入。
+ui-stuck-lose = 离开并丢弃
+ui-copies-message = 此笔记的文件夹中有它的 { $count } 个冲突副本
 ui-copies-show = 在版本中查看
-ui-toast-renamed = 笔记已重命名
-ui-toast-indexed = 索引已重建：{ $count } 篇笔记，用时 { $duration }
-ui-toast-conflict = 笔记在磁盘上发生了变化。请重新载入或保留你的版本。
-ui-toast-close = 关闭通知
 
 ui-menu-open-new-tab = 在新标签页中打开
-ui-menu-move-to = 移动到…
 ui-menu-copy-link = 复制链接
-ui-menu-export-html = 导出为 HTML
-
-ui-kit-buttons = 按钮
-ui-kit-segments = 分段控件
-ui-kit-typography = 字体排版
-ui-kit-fields = 输入框
-ui-kit-checkboxes = 复选框
-ui-kit-chips = 标签和快捷键
-ui-kit-status = 状态点和提示
-ui-kit-tabs = 笔记标签页
-ui-kit-tree = 目录树行
-ui-kit-menu = 右键菜单
-ui-kit-toasts = 通知
-ui-kit-hatch = 底纹
-ui-kit-sheet = 纸面
-ui-kit-primary = 主要
-ui-kit-secondary = 次要
-ui-kit-ghost = 幽灵
-ui-kit-danger = 危险操作
-ui-kit-icon = 图标
-ui-kit-large = 大
-ui-kit-with-note = 带备注
-ui-kit-error = 错误
-ui-kit-checked = 已勾选
-ui-kit-state-rest = 默认
-ui-kit-state-hover = 悬停
-ui-kit-state-pressed = 按下
-ui-kit-state-focus = 聚焦
-ui-kit-state-disabled = 禁用
-ui-kit-all = 全部
-ui-kit-critical = 严重
-ui-kit-high = 高
-ui-kit-conflict = 磁盘冲突
-ui-kit-index-error = 索引错误
-ui-kit-type-ui-lg = 面板标题，14 / 22
-ui-kit-type-ui = 界面文字，13 / 20
-ui-kit-type-ui-sm = 紧凑行和路径，12.5 / 18
-ui-kit-type-display-sm = 项目发现项
-ui-kit-sample-backlinks = 条反向链接
-ui-kit-sample-notes = 篇笔记
 
 ui-cmd-bold = 加粗
 ui-cmd-italic = 倾斜
@@ -466,7 +386,7 @@ ui-slash-tag-desc = 笔记的标签
 ui-slash-tag-keywords = 标签 biaoqian tag label
 
 ui-slash-attachment-label = 附件
-ui-slash-attachment-desc = 选择文件：暂不可用
+ui-slash-attachment-desc = 磁盘上的文件，每个都带链接
 ui-slash-attachment-keywords = 附件 文件 fujian wenjian attachment file
 
 ui-slash-date-label = 日期
@@ -556,21 +476,14 @@ fmt-duration-hour-min = { $hours } 小时 { $minutes } 分钟
 fmt-duration-day-hour = { $days } 天 { $hours } 小时
 
 fmt-list-separator = { "、" }
-ui-ai-text-changed = AI 读取后文本已更改：未替换任何内容。请重新运行该操作。
-ui-note-untitled = 无标题
 ui-paste-no-image = 剪贴板中没有图片。
-ui-file-saved = 已保存到 { $path }
+ui-clipboard-silent = 提供复制内容的程序没有响应
+ui-clipboard-too-large = 复制的内容过大，无法粘贴
 ui-attachment-saved = 附件已保存：{ $path }
-ui-evidence-saved = 证据已随发现项保存：{ $path }
 ui-attachment-reused = 库中已有相同文件，已链接：{ $path }
 ui-attachment-not-file = { $path } 不是文件：未附加任何内容。
 ui-attachment-too-large = { $path } 大于 { $limit }：未附加。
 ui-attachment-folder = { $path } 是文件夹：请拖到文件树上以导入。
-ui-paste-files-refused = { $count ->
-   *[other] 剪贴板中有 { $count } 个地址不是本地文件：未附加。
-}
-ui-loose-crumb = 库外
-ui-loose-tab = { $title }（库外）
 ui-find-previous = 上一个匹配
 ui-find-next = 下一个匹配
 ui-find-case = 区分大小写
@@ -579,12 +492,17 @@ ui-find-replace-all = 全部替换
 ui-find-close = 关闭搜索
 ui-find-none = 无匹配
 ui-find-count = 第 { $current } 个，共 { $total } 个
-ui-find-replace-keys = Enter 替换，Ctrl Enter 全部替换
+ui-find-replaced =
+    { $count ->
+        [0] 没有可替换的内容
+       *[other] 已替换 { $count } 处。按 Ctrl Z 可撤销。
+    }
 ui-palette-page = 转到第 { $page } 页，共 { $count } 页
 ui-palette-page-hint = 输入 1 到 { $count } 之间的页码
-ui-image-copied = 已复制图像
-ui-image-copy-failed = 复制图像失败：{ $error }
-ui-conflict-copy = 未保存的副本
+ui-picture-small = 小图
+ui-picture-medium = 中图
+ui-picture-large = 大图
+ui-picture-own = 图片原始大小
 
 vault-filter-placeholder = 按名称筛选
 vault-filter-none = 没有文件名与筛选条件匹配
@@ -592,8 +510,6 @@ vault-tree-empty = 此仓库还没有笔记。按 Ctrl N 新建一篇。
 vault-new-note-name = 未命名
 vault-new-folder-name = 新建文件夹
 vault-root = 仓库根目录
-vault-outside = 指向仓库外文件的符号链接
-vault-outside-skipped = 外部链接，未跟随
 vault-menu-open-tab = 在新标签页中打开
 vault-menu-versions = 历史版本
 vault-menu-new-note = 新建笔记
@@ -610,7 +526,6 @@ vault-move-none = 没有匹配的文件夹
 vault-trash-question = 将“{ $name }”移到回收站？
 vault-trash-detail = 它会进入仓库的 .trash 文件夹，可以从那里取回。
 vault-trash-detail-system = 它会进入系统回收站，可以用文件管理器从那里还原。
-vault-cancel = 取消
 vault-renamed =
     { $count ->
         [0] 已重命名为 { $name }。没有需要改写的链接。
@@ -623,26 +538,38 @@ vault-moved =
     }
 vault-trashed = 已将 { $name } 移到回收站
 vault-duplicated = 已创建副本 { $name }
-vault-created = 已创建 { $name }
-vault-copied-path = 已复制路径
-vault-copied-link = 已复制链接
+vault-going = 已修改笔记：{ $done } / { $total }
+vault-partly =
+    { $failed ->
+       *[other] { $failed } 篇笔记保持原样，第一篇：{ $path }
+    }
+vault-links-lost =
+    { $count ->
+       *[other] { $shown } 个链接未能更新：Focus 不会改写这种写法。
+    }
+vault-cut-question = “{ $from }”已改为“{ $to }”，但更改中断了
+vault-cut-detail =
+    { $count ->
+       *[other] 仍有 { $count } 篇笔记使用旧名称。
+    }
+vault-cut-tidy-question = 整理附件时中断了
+vault-cut-tidy-detail =
+    { $count ->
+       *[other] 原本要整理 { $count } 个文件。
+    }
+vault-cut-finish = 完成更改
+vault-cut-later = 稍后
+vault-cut-leave = 保持现状
+ui-secrets-in-clear = 设置文件中仍有明文密钥：没有密钥环接收它们。
 vault-tags-empty = 此仓库还没有标签。在笔记或其属性中写 #标签。
 ui-tag-rename-title = 重命名 #{ $tag }
-ui-tag-rename-label = 新名称
 ui-tag-rename-invalid = 标签由字母、数字、_、- 和 / 组成，且至少有一个字符不是数字
-ui-tag-rename-counting = 正在统计笔记…
 ui-tag-rename-none = 使用此名称不会改变任何笔记
-ui-tag-rename-figures = 将重命名 { $notes } 篇笔记中的 { $occurrences } 处
 ui-tag-rename-existing = #{ $tag } 已存在：两个标签将合而为一
 ui-tag-renamed = 标签已重命名：#{ $from } 在 { $notes } 篇笔记中改为 #{ $to }
 ui-tag-renamed-partly = 标签已在 { $notes } 篇笔记中重命名为 #{ $to }。{ $failed } 篇笔记保持原样，第一篇：{ $path }
 ui-merge-title = 合并笔记
-ui-merge-source = 笔记
-ui-merge-destination = 合并到
 ui-merge-what-end = { $source } 的内容将添加到 { $destination } 的末尾，其属性并入 { $destination } 的属性。
-ui-merge-what-start = { $source } 的内容将添加到 { $destination } 的开头，其属性并入 { $destination } 的属性。
-ui-merge-what-new = { $source } 将成为新笔记 { $destination }。
-ui-merge-counting = 正在统计链接…
 ui-merge-links =
     { $links ->
         [0] 没有链接指向它。
@@ -650,12 +577,8 @@ ui-merge-links =
     }
 ui-merge-trash = { $source } 将移入仓库的回收站。两份内容都保留在 { $destination } 的历史版本中。
 ui-merge-trash-system = { $source } 将移入系统回收站，可在文件管理器中恢复。两份内容都保留在 { $destination } 的历史版本中。
-ui-merge-no-note = 请先打开一篇笔记，再将其合并到另一篇
 ui-note-merged = 笔记已合并到 { $destination }。已改写 { $links } 个链接。
-ui-extract-no-selection = 请在编辑或实时视图中选中笔记文本后再提取
-ui-selection-extracted = 已提取到 { $destination }
-ui-extract-source-changed = 文本已添加到 { $destination }，但笔记在此期间已更改：选中内容保留原处
-vault-tasks-open = 未完成
+ui-merge-dropped = { $destination } 的这些属性已有其他值，保持不变：{ $names }
 vault-tasks-done = 已完成
 vault-tasks-all = 全部
 vault-tasks-empty = 这里没有任务。以 - [ ] 开头的行就是任务。
@@ -663,16 +586,7 @@ vault-broken-empty = 没有失效链接：每个链接都指向一篇笔记或�
 vault-broken-total = { $notes } 篇笔记中有 { $links } 个失效链接
 vault-broken-total-files = { $files } 个文件中有 { $links } 个失效链接
 vault-broken-create = 创建笔记
-vault-error-io = 无法读取或写入 { $path }。请检查文件是否存在且可写。
-vault-error-outside = { $path } 不在仓库内。请选择仓库内的路径。
-vault-error-exists = { $path } 已存在。请换一个名称。
-vault-error-unknown = 这篇笔记已不在仓库中。
-vault-error-conflict = { $path } 在磁盘上已更改。保存前请重新加载。
-vault-error-other = 仓库拒绝了此操作。请检查路径后重试。
-vault-name-empty = 请输入名称。
 vault-name-forbidden = 名称不能包含 { $character }。Windows 和 Obsidian 都不接受。
-vault-name-unlinkable = 名称不能包含 { $character }：链接将无法指向这篇笔记。
-vault-name-hidden = 名称不能以点开头：文件会被隐藏。
 vault-name-dot = 名称不能以点结尾。Windows 不接受。
 vault-name-reserved = { $name } 是 Windows 的保留名称。请换一个名称。
 vault-name-long = 名称太长：最多 { $max } 字节。
@@ -697,12 +611,11 @@ ui-status-index =
        *[other] 已索引 { $shown } 篇笔记
     }
 ui-status-agent = 代理已连接
-ui-status-agent-tip = 有代理通过本地套接字访问了此窗口，最近一次在 { $time }。
+ui-agent-unheard = 智能体无法连接此窗口：{ $reason }
 ui-agent-inserted = 代理在 { $note } 中插入了 { $count } 个字符。
 ui-address-title = 用其他应用打开此地址？
 ui-address-why = Focus 直接打开网页、邮件和电话地址。此地址将交给系统为其协议关联的应用。
 ui-address-open = 打开
-ui-address-refused = 未打开地址：{ $target }
 ui-obsidian-refused = 未打开地址：Focus 不执行 { $name }，它不回调任何地址，也没有库管理器
 ui-obsidian-unknown = 未打开地址：未知操作 { $action }
 ui-obsidian-malformed = 未打开地址：无法读取
@@ -720,7 +633,6 @@ ui-obsidian-overwrite-title = 替换笔记的内容？
 ui-obsidian-why = 一个 obsidian:// 地址请求写入此库。确认前不会写入任何内容。
 ui-obsidian-text = 写入的文本
 ui-obsidian-empty = 一篇空笔记
-ui-obsidian-replaces = 将替换笔记当前的 { $lines } 行
 ui-obsidian-create = 创建
 ui-obsidian-append = 添加
 ui-obsidian-prepend = 添加
@@ -729,41 +641,22 @@ vault-imported =
     { $count ->
        *[other] 已将 { $count } 个文件复制到 { $folder }。
     }
-vault-import-cancelled =
-    { $count ->
-       *[other] 复制已停止：已将 { $count } 个文件复制到 { $folder }。
-    }
-vault-import-skip-link =
-    { $count ->
-       *[other] 已跳过 { $count } 项，首项为 { $name }：指向所给内容之外的符号链接，或无法复制的文件。
-    }
-vault-import-skip-special =
-    { $count ->
-       *[other] 已跳过 { $count } 项，首项为 { $name }：设备、套接字、管道或链接。
-    }
-vault-import-skip-failed =
-    { $count ->
-       *[other] 无法复制 { $count } 项，首项为 { $name }。
-    }
 vault-menu-copy = 复制
 vault-menu-paste = 粘贴
 vault-copied-file = 已复制 { $name }
 vault-paste-empty = 剪贴板中没有文件。
-vault-paste-remote =
-    { $count ->
-       *[other] 只能粘贴本机文件：已略过 { $count } 个地址。
-    }
 vault-paste-failed = 无法读取剪贴板：{ $detail }
-ui-status-copying = 正在复制：{ $count } 个文件，{ $size }
-ui-status-copy-cancel = 取消
-ui-status-history = 版本历史：{ $error }
-ui-switch-title = 打开库 { $to }？
-ui-switch-why = 此文件属于 { $to }。{ $from } 的笔记会先保存，然后 { $from } 关闭。
-ui-switch-open = 打开库
+ui-cmd-move-across = 移到另一侧
+ui-cmd-other-half = 转到另一侧
+ui-cmd-close-others = 关闭其他标签页
+ui-cmd-tab-back = 向前移动标签页
+ui-cmd-tab-forward = 向后移动标签页
 ui-cmd-split-right = 向右拆分
-ui-cmd-focus-other-group = 切换到另一个标签页组
 ui-left-calendar = 日历
 ui-cmd-calendar = 显示每日笔记日历
+ui-cmd-tags = 显示标签
+ui-cmd-bookmarks = 显示书签
+ui-cmd-bookmark = 将笔记加入书签或移除
 vault-calendar-title = { $year }年{ $month }
 vault-calendar-previous = 上个月
 vault-calendar-next = 下个月
@@ -794,3 +687,13 @@ vault-calendar-weekday-3 = 三
 vault-calendar-weekday-4 = 四
 vault-calendar-weekday-5 = 五
 vault-calendar-weekday-6 = 六
+
+# Where an address or another launch of Focus leads.
+ui-other-vault-question = 打开库 { $name }？
+ui-other-vault-why = 一个 obsidian:// 地址指向此库。您在这里写的内容会先保存。
+ui-other-vault-go = 打开库
+ui-launch-unheard = Focus 的其他启动无法连接到此窗口：{ $reason }
+ui-ask-notes = 我的笔记里关于 { $words } 写了什么？
+ui-ask-notes-with = 我的笔记里关于 { $words } 写了什么？请用此查询搜索：{ $query }
+ui-notice-answered = 助手已回答完毕
+ui-notice-asks = 助手正在等待您的答复

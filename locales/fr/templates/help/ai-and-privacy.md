@@ -1,49 +1,35 @@
 # IA et confidentialité
 
-L'assistant parle à l'API DeepSeek. Cette page dit ce qui quitte votre machine et comment les secrets sont masqués. Retour à [[index|l'aide]].
+L'assistant lit les notes que vous lui montrez, cherche dans le coffre et propose des changements. Il est éteint tant que vous n'avez pas choisi où il tourne. Retour à [[index|l'aide]].
+
+## Où il tourne
+
+- Sur votre machine : Ollama, LM Studio, vLLM ou un serveur qui parle comme OpenAI. Rien n'en sort.
+- Chez un fournisseur : DeepSeek, OpenCode, OpenAI ou Anthropic, avec votre clé. La clé est gardée dans le trousseau de votre bureau, ou lue dans une variable comme `DEEPSEEK_API_KEY`. Elle n'est jamais dans les réglages ni dans un message.
 
 ## Ce qui est envoyé
 
-Focus n'envoie rien de lui-même. Une requête n'est construite que lorsque vous demandez quelque chose, et elle ne contient que :
-
-- votre message ;
-- le contexte que vous voyez dans les pastilles au-dessus de la saisie : la note courante, la sélection, et les notes ajoutées avec `@`. Une estimation en jetons est affichée ;
-- les résultats des outils que le modèle a appelés pour chercher et lire dans le coffre (recherche, lecture d'une note, liste d'un dossier, rétroliens, plan, tags). Chaque appel est montré dans la conversation.
+Rien ne part tout seul. Une question part avec ce que vous voyez dans la liste au-dessus de sa zone de saisie : la note affichée, ce qui y est sélectionné, les notes que vous avez ajoutées avec `@`. Retirez ce qui doit rester. Quand le modèle cherche ou lit une note pour répondre, la conversation le montre et ce qu'il a lu part aussi.
 
 ```mermaid
 flowchart LR
-  A[Votre note et message] --> B[Masquage des secrets]
-  B --> C[API DeepSeek]
-  C --> D[Réponse avec jetons masqués]
-  D --> E[Restaurée sur votre machine]
+  A[Question et notes] --> B[Secrets masqués]
+  B --> C[Modèle]
+  C --> D[Réponse]
+  D --> E[Secrets remis ici]
 ```
 
-La réponse du modèle revient avec les valeurs masquées toujours remplacées par des jetons comme `SECRET_1`, et Focus remet localement les valeurs d'origine avant de l'afficher.
+Avant l'envoi, les mots de passe, empreintes, clés et jetons sont remplacés par des marques comme `SECRET_1`, puis remis dans la réponse sur votre machine. Les réglages peuvent aussi masquer les adresses et les noms de machines.
 
-## Masquage
+> [!warning] Le masquage suit des motifs
+> Un secret qui ressemble à des mots ordinaires est envoyé tel quel. Gardez hors de la conversation une note qui ne doit jamais sortir.
 
-Avant l'envoi, Focus remplace par un jeton ce qui ressemble à un secret : mots de passe, empreintes, clés et jetons reconnus par leur forme. Deux options l'étendent aux adresses IP et aux noms d'hôtes.
+## Ce qu'il change
 
-> [!warning] Le masquage repose sur des motifs
-> Un texte qui ne correspond à aucun motif connu est envoyé tel quel. Si une note ne doit jamais quitter votre machine, ne l'ajoutez pas au contexte et gardez-la hors du coffre que vous exposez aux outils.
+Rien sans votre accord. Un changement s'affiche en différence, avec Appliquer et Refuser, et il s'annule. Dans un coffre auquel vous ne faites pas confiance, l'assistant ne fait que lire.
 
-## Recherche assistée
+Sélectionnez du texte, puis demandez : résumer, reformuler, corriger, traduire, expliquer, faire un diagramme. La réponse prend la place de la sélection une fois acceptée, va dessous, ou devient une note. Les actions se changent dans les réglages, section IA.
 
-Avec une clé d'API et l'interrupteur IA actif dans le panneau de recherche, Entrée envoie :
+## Ce qui reste sur votre machine
 
-- votre requête, masquée ;
-- les noms des dossiers et les tags les plus utilisés du coffre (30 de chaque au plus) et la langue de l'interface, pour que le modèle écrive des requêtes adaptées à votre coffre ;
-- pour les notes trouvées, 40 au plus, leur titre et leur chemin et jusqu'à trois extraits de 600 caractères au plus, masqués.
-
-Cela n'arrive que sur Entrée, jamais pendant la frappe. Le panneau montre le coût estimé de l'exécution. Si la requête échoue, vos résultats locaux restent et une ligne explique pourquoi. Voir [[search-syntax|Syntaxe de recherche]] pour le panneau lui-même.
-
-## Écrire dans le coffre
-
-L'assistant ne fait que lire par défaut. Quand il propose une modification, Focus montre la différence et attend votre confirmation avant d'écrire. Les actions sur une sélection (résumer, reformuler, corriger, traduire, continuer, expliquer, extraire les tâches, suggérer un titre et des tags, générer un diagramme) mettent leur résultat dans la conversation, remplacent la sélection après un aperçu, l'insèrent dessous ou créent une note, selon l'action. Les prompts et les actions se modifient dans les réglages, section IA.
-
-## Clé, modèle et stockage
-
-- La clé d'API est lue dans la variable `DEEPSEEK_API_KEY` si elle existe, sinon dans le trousseau du système par `secret-tool`, sinon dans `~/.config/focus/deepseek.key`, que Focus crée en mode 0600. La clé n'apparaît jamais dans un journal ni dans une erreur.
-- Le modèle par défaut est `deepseek-flash` ; `deepseek-v4-pro` peut être choisi.
-- Les conversations sont enregistrées par coffre dans `~/.local/share/focus/`, sur votre machine.
-- Les prompts sont en anglais. La langue de la réponse suit la langue de l'interface, celle de la note ou une langue que vous fixez, selon le réglage.
+Les conversations sont dans `~/.local/share/focus`, par coffre, sauf si les réglages disent de ne pas les garder. La [[search-syntax|recherche par le sens]] utilise un modèle de votre machine, sauf si vous choisissez un service en ligne dans les réglages et l'acceptez pour ce coffre.

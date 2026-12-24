@@ -1,54 +1,39 @@
-# Syntaxe de recherche
+# Recherche
 
-Le panneau de recherche trouve du texte dans toutes les notes pendant la frappe. Retour à [[index|l'aide]].
+Ctrl Maj F cherche dans toutes les notes pendant que vous tapez. Retour à [[index|l'aide]].
 
-## Termes
+## Mots
 
-Les mots séparés par une espace doivent tous figurer dans la note. La casse est ignorée sauf si le terme contient une majuscule, et les accents sont ignorés sauf si le terme en contient un (un réglage peut changer cela). Un terme de moins de trois caractères ne correspond qu'à des mots entiers.
+Tous les mots doivent être dans la note. Les majuscules et les accents ne comptent que si vous en tapez.
 
-| Vous écrivez | Focus trouve |
+| Vous tapez | Trouve |
 |---|---|
-| `golden ticket` | les notes qui contiennent les deux mots |
-| `"golden ticket"` | les notes qui contiennent la phrase exacte |
-| `kerberoast OR asreproast` | les notes qui contiennent l'un ou l'autre |
-| `golden -silver` | les notes avec `golden` et sans `silver` |
-| `(kerberoast OR asreproast) -lab` | les parenthèses groupent les termes |
-| `/CVE-\d{4}-\d+/` | une expression régulière entre barres obliques |
-
-`OR` lie moins fort que l'espace : `a b OR c` signifie `(a et b) ou c`.
+| `golden ticket` | les notes avec les deux mots |
+| `"golden ticket"` | les notes avec ces mots à la suite |
+| `golden OR silver` | les notes avec l'un ou l'autre |
+| `golden -silver` | les notes avec le premier et sans le second |
+| `(golden OR silver) -lab` | les parenthèses groupent |
+| `/CVE-\d{4}-\d+/` | une expression régulière |
 
 ## Opérateurs
 
-| Opérateur | Restreint à | Exemple |
+| Opérateur | Cherche dans | Exemple |
 |---|---|---|
-| `tag:` | les notes avec ce tag, sous-tags compris | `tag:#red-team` |
-| `path:` | les notes dont le chemin contient le texte | `path:Certifications` |
-| `file:` | les notes dont le nom de fichier contient le texte | `file:index` |
-| `title:` | les notes dont le titre contient le texte | `title:Kerberos` |
-| `heading:` | les notes avec un titre de section qui contient le texte | `heading:Enumeration` |
-| `task:` | les notes avec une tâche qui contient le texte | `task:review` |
-| `task-todo:`, `task-done:` | la même chose, tâches ouvertes ou terminées seulement | `task-todo:report` |
-| `prop:` | les notes dont une propriété du frontmatter correspond | `prop:status=ready` |
+| `tag:` | les tags, avec ceux qu'ils contiennent | `tag:red-team` |
+| `path:`, `file:` | le chemin, le nom du fichier | `path:Projets` |
+| `title:`, `heading:` | le titre, les titres de la note | `heading:Résumé` |
+| `task:`, `task-todo:`, `task-done:` | les tâches, à faire, faites | `task-todo:rapport` |
+| `prop:` | les propriétés | `prop:statut=prêt` |
+| `content:` | le texte seulement | `content:budget` |
 
-Un opérateur s'applique au terme qui le suit. Un opérateur inconnu, comme `foo:bar`, est cherché comme du texte et le panneau le signale sous le champ. Un guillemet ou une parenthèse non fermés sont aussi signalés ici, et la requête s'exécute quand même.
+Un opérateur vaut pour le mot qui le suit. Un opérateur qui n'existe pas est cherché comme du texte, et le panneau le dit.
 
-## Options et résultats
+## Recherche par le sens
 
-- Trois bascules sous le champ : respecter la casse, mot entier, et expression régulière. Avec l'expression régulière activée, tout le texte du champ est une seule expression.
-- L'ordre de tri est la pertinence, le chemin, le plus récent d'abord ou le plus ancien d'abord.
-- Les résultats sont groupés par note. Chaque note montre son titre, son dossier et son nombre d'occurrences, et peut être repliée. Chaque ligne montre son numéro de ligne et l'occurrence.
-- La ligne sélectionnée montre ses occurrences en vidéo inverse, les autres lignes les montrent en gras soulignées. Les flèches déplacent, Entrée ouvre la note à cette ligne.
-- La requête est relancée à chaque frappe et la précédente est annulée : la saisie n'attend jamais une recherche.
+Sous les notes qui ont les mots viennent celles dont le sens est proche, quels que soient leurs mots. Il faut un modèle. Avec un modèle de votre propre machine, par exemple avec Ollama, aucune note n'en sort. Un service en ligne convient aussi : il reçoit le texte de vos notes, secrets masqués, et ce que vous cherchez. Focus vous le demande d'abord, pour chaque coffre, et dit combien partirait. Les réglages, section Recherche, ont ce choix, la limite de mots par jour, et les boutons qui l'arrêtent et jettent l'index.
 
-## Recherche assistée
+Avec l'IA active, une ligne sous les résultats interroge l'assistant sur les mots de la requête. Choisissez-la, ou appuyez sur Ctrl Maj Entrée dans le champ. Entrée seule n'envoie rien.
 
-Avec une clé d'API et l'interrupteur IA actif, Entrée sur une requête demande au modèle de l'élargir en plusieurs requêtes, les exécute, fusionne et classe les résultats, et écrit une courte réponse avec des citations numérotées au-dessus de la liste. Les requêtes générées sont affichées sous forme de pastilles que vous pouvez modifier, retirer ou compléter. Voir [[ai-and-privacy|IA et confidentialité]] pour ce qui est envoyé. Sans clé, ou quand la requête échoue, les résultats locaux restent et une seule ligne dit ce qui s'est passé.
+## Remplacer dans le coffre
 
-## Remplacer dans tout le coffre
-
-Ctrl Maj H ajoute un champ de remplacement sous la requête. Focus liste, note par note, chaque ligne avant et après le changement, avec une case à cocher sur chaque note et chaque ligne. Rien n'est écrit tant que vous n'appuyez pas sur Appliquer.
-
-- Le texte remplacé vient de la requête : ses termes simples, une phrase quand vous écrivez des mots à la suite, ou toute l'expression en mode expression régulière. Les opérateurs comme `tag:` ne font que choisir les notes examinées.
-- En mode expression régulière, `$1` dans le remplacement désigne le premier groupe.
-- Une note modifiée sur le disque après l'aperçu est laissée telle quelle et listée dans le compte rendu.
-- Les fichiers qui ne sont pas de l'UTF-8 valide sont écartés et comptés.
+Ctrl Maj R ajoute un second champ. Chaque ligne qui changerait est montrée comme elle est et comme elle sera, et vous pouvez écarter une ligne ou une note entière. Rien n'est écrit avant votre accord, et une pression annule le tout. Avec une expression régulière, `$1` est son premier groupe.

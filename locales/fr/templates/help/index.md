@@ -1,18 +1,18 @@
 # Aide de Focus
 
-Focus ouvre un dossier de notes Markdown, coffre Obsidian compris, et travaille dessus sans rien convertir. Ces pages décrivent ce que fait Focus et comment le piloter.
+Focus ouvre un dossier de notes Markdown, coffre Obsidian compris, et travaille dessus sans rien convertir.
 
 | Page | Contenu |
 |---|---|
-| [[getting-started\|Premiers pas]] | Ouvrir un coffre, la disposition de la fenêtre, les vues d'une note |
-| [[keyboard-shortcuts\|Raccourcis clavier]] | Tous les raccourcis, par endroit |
-| [[search-syntax\|Syntaxe de recherche]] | Opérateurs du champ de recherche et options du panneau |
-| [[slash-menu\|Le menu « / »]] | Insérer mise en forme, blocs, diagrammes et plus en tapant `/` |
-| [[links-and-embeds\|Liens et inclusions]] | Liens wiki, ancres, inclusions, tags, notes de bas de page |
-| [[graph\|Le graphe]] | Le coffre entier sous forme de graphe, et le graphe local |
-| [[ai-and-privacy\|IA et confidentialité]] | Ce que l'assistant envoie à DeepSeek et comment les secrets sont masqués |
-| [[ops-mode\|Mode Ops]] | Missions, hôtes, constats, journal, listes de contrôle |
-| [[connect-an-agent\|Brancher un agent]] | Laisser Claude Code ou un autre client MCP travailler sur le coffre |
+| [[getting-started\|Premiers pas]] | Ouvrir un coffre, la fenêtre, la palette, écrire et lire |
+| [[keyboard-shortcuts\|Raccourcis clavier]] | Les touches qui dépendent de l'endroit où vous êtes |
+| [[slash-menu\|Le menu « / »]] | Insérer blocs, liens et diagrammes en tapant `/` |
+| [[links-and-embeds\|Liens et inclusions]] | Liens, inclusions, tags, notes de bas de page, et comment ils suivent un renommage |
+| [[search-syntax\|Recherche]] | Le panneau de recherche, ses opérateurs, la recherche par le sens, le remplacement |
+| [[graph\|Le graphe]] | Le graphe du coffre et celui d'une note |
+| [[ai-and-privacy\|IA et confidentialité]] | Ce que l'assistant peut faire, et ce qui sort de votre machine |
+| [[ops-mode\|Mode Ops]] | Engagements, hôtes, constats, journal, rapport |
+| [[connect-an-agent\|Brancher un agent]] | Laisser Claude Code ou un autre agent travailler sur le coffre |
 
-> [!tip] Lire ces pages
-> Ce sont des notes Markdown ordinaires. Les liens entre elles fonctionnent comme ceux de vos notes : un clic ouvre, Ctrl clic ouvre dans un nouvel onglet.
+> [!tip] Trouver vite
+> Ctrl Maj P liste toutes les commandes avec leurs touches. Cette aide en fait partie.

@@ -1,42 +1,20 @@
 # The graph
 
-The graph draws the vault: one node per note, one edge per link. Back to [[index|Help]].
+Ctrl G shows the vault as a graph: a node for each note, a line for each link. Back to [[index|Help]].
 
-## The whole graph
+## Looking at it
 
-It opens in a central tab. A layout based on forces is computed in the background and stops by itself once the graph is stable, so an open graph uses no processor time at rest.
+- Point at a node: it stands out with its neighbors. Click it to open the note, drag it to move it.
+- The wheel zooms where the pointer is, dragging the ground moves the view, and a double click on it shows everything.
+- Type a word: the notes that have it light up, by name first and then by their text. Enter goes from one to the next, and a button keeps only those.
+- The arrows go from node to node, Enter opens, `+`, `-` and `0` zoom.
 
-- Hover a node: the node, its neighbors and their edges stand out and the rest fades; the title is shown.
-- Click a node to open its note. Drag a node to move it.
-- Zoom with the wheel, centered on the pointer. Pan by dragging the background, or with the arrow keys; `+` and `-` zoom, `0` fits the whole graph in the view, Escape clears the selection.
-- Labels appear according to the zoom and to how many links a node has, and nodes outside the view are not drawn.
+A disc is a note, a square a tag, a ring a note that does not exist yet. The colors are those of the folders or of the tags, as you choose. The list of the colors hides a group in one press.
 
-The graph uses no color to say what a node is. The shape does:
+## What it shows
 
-| Shape | Node |
-|---|---|
-| round, bigger with more links | note |
-| square | tag |
-| empty ring | link to a note that does not exist |
+The settings of the graph add the tags, the attachments and the links that lead nowhere, and change its forces. The film plays the vault from its first note to the last. A node that you moved stays there, and Reset positions lets it go.
 
-## Options and filters
+## Around a note
 
-| Control | Effect |
-|---|---|
-| Filter by query | keeps the notes that match a query written like in [[search-syntax\|the search panel]] |
-| Folders | keeps the notes of some folders |
-| Orphans | shows or hides notes that have no links |
-| Show tag nodes | adds a square node per tag, linked to its notes and to its parent tag |
-| Show unresolved links | adds the ring nodes |
-| Show attachments | adds the attached files |
-| Find a node | centers the view on a note and highlights it |
-| Forces | repulsion, link distance and gravity of the layout |
-
-Positions are kept from one session to the next, and a new note appears near its neighbors.
-
-## The local graph
-
-The Links tab of the right bar draws the neighborhood of the active note, at a depth of 1 to 3 links, and follows you as you move between notes. Clicking a node opens its note.
-
-> [!tip] Reading a vault by theme
-> Turn on the tag nodes: notes that share a tag gather around it, and nested tags (`attack/T1558`) hang from their parent.
+The Graph page on the right shows one note and its neighbors, one to three links away, and follows you from note to note. Ctrl Alt G opens it.
