@@ -1,0 +1,183 @@
+namespace focus.app
+
+priv struct Incoming {
+    priv doors: Vec<i32> = []
+    priv files: Vec<str> = []
+    priv addresses: Vec<str> = []
+    priv turn: Turn = .Free
+    priv words: Vec<str> = []
+}
+
+priv linear struct Door {
+    priv listener: focus.link.Listener
+    priv captured: Vec<Captured>
+}
+
+priv linear struct Captured {
+    priv call: focus.link.Call
+    priv added: Added
+}
+
+@derive(Eq, Show)
+priv struct Added {
+    priv path: str
+    priv line: str
+}
+
+priv linear enum Entrance {
+    First { door: Option<Door>, unheard: str }
+    Handed
+}
+
+priv fn enter(folders: Option<focus.settings.Folders>, arrival: focus.link.Arrival) -> Entrance
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    let .Some(places) = folders else { return .First { door: .None, unheard: "" } }
+    let .Some(socket) = focus.link.socket_of_launches(places.config) else { return .First { door: .None, unheard: "" } }
+    let entered = try focus.link.enter(socket, arrival)
+    match move entered {
+        .Ok(.None) => .Handed
+        .Ok(.Some(listener)) => .First { door: .Some(Door { listener: move listener, captured: Vec.new_linear() }), unheard: "" }
+        .Err(why) => .First { door: .None, unheard: why.message() }
+    }
+}
+
+priv fn take_arrival(mut a: App, arrival: focus.link.Arrival, open: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let known = a.prefs.all.vaults.recent.clone()
+    let route = focus.arriving.Route.of(arrival.paths, known)
+    for words in move focus.view.arriving.route_words(a.texts, route, open) { a.incoming.words.push(words) }
+    for address in arrival.addresses { if a.incoming.addresses.len() < focus.link.MAX_ADDRESSES { a.incoming.addresses.push(address.clone()) } }
+    if route.vault is .None && open is .None { return home_of(arrival.addresses, known) }
+    for file in route.files { a.incoming.files.push(file.clone()) }
+    route.vault
+}
+
+priv fn home_of(addresses: [str], known: [str]) -> Option<str> {
+    if addresses.is_empty() { return .None }
+    let address = (try focus.arriving.Address.read(addresses[0])).ok()?
+    if (try address.home(.None, known)) is .Ok(.There(root)) { .Some(root) } else { .None }
+}
+
+priv fn hear_launches(mut a: App, mut r: Reach, hands: Hands, window: u64, descriptor: i32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, ui.WindowHost } {
+    let .Some(door) = std.mem.replace(mut r.door, .None) else { return }
+    for call in move door.listener.ready(descriptor) {
+        match call.request {
+            .Arrive(arrival) => {
+                let open = shown_root(a)
+                let goal = take_arrival(mut a, arrival, open)
+                if window != 0 && arrival.token is .Some(token) { let _ = ui.engine.host_activate(window, token) }
+                let _ = door.listener.answer(move call, .Done)
+                if goal is .Some(root) && goal != open { enter_vault(mut a, hands, root) }
+            }
+            .Capture(_) if r.reader is .None => { let _ = door.listener.answer(move call, .NoVault) }
+            .Capture(text) => if capture(mut a, r, hands, text, mut cmds) is .Some(added) { door.captured.push(Captured { call: move call, added }) } else { let _ = door.listener.answer(move call, .NoVault) }
+            _ => { let _ = door.listener.answer(move call, refused("the window does not do this")) }
+        }
+    }
+    put_door(mut a, mut r, move door)
+}
+
+priv fn shown_root(a: App) -> Option<str> {
+    match a.place {
+        .Open { root, .. } | .Opening(root) => .Some(root.clone())
+        .Nowhere | .Refused(_) => .None
+    }
+}
+
+priv fn answer_capture(mut a: App, mut r: Reach, added: Added, answer: focus.link.Answer) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Some(door) = std.mem.replace(mut r.door, .None) else { return }
+    let is_told = false
+    for one in move std.mem.replace(mut door.captured, Vec.new_linear()) {
+        if is_told || one.added != added {
+            door.captured.push(move one)
+            continue
+        }
+        let Captured { call, .. } = move one
+        let _ = door.listener.answer(move call, answer)
+        is_told = true
+    }
+    put_door(mut a, mut r, move door)
+}
+
+priv fn put_door(mut a: App, mut r: Reach, move door: Door) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    a.incoming.doors = door.listener.descriptors()
+    if move std.mem.replace(mut r.door, .Some(move door)) is .Some(before) { close_door(move before) }
+}
+
+priv fn close_door(move door: Door) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Door { listener, captured } = move door
+    for one in move captured {
+        let Captured { call, .. } = move one
+        let _ = listener.answer(move call, .Done)
+    }
+    hang_up(move listener)
+}
+
+priv fn settle_incoming(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, ui.WindowHost } {
+    for words in move std.mem.take(mut a.incoming.words) { say(mut a, .Warn, words, mut cmds) }
+    if std.mem.take(mut a.crash) is .Some(path) {
+        tell(mut a, .Warn, a.texts.format(.UiCrashNotice(path)), .Some(Button { label: a.texts.text(.ExportOpenFolder).to_owned(), does: .Show(path) }), mut cmds)
+    }
+    if a.incoming.files.is_empty() && a.incoming.addresses.is_empty() || a.ending != .Running { return }
+    match a.place {
+        .Opening(_) => ()
+        .Nowhere | .Refused(_) => {
+            a.incoming.files = []
+            if !std.mem.take(mut a.incoming.addresses).is_empty() { say(mut a, .Warn, a.texts.text(.UiObsidianNoVault).to_owned(), mut cmds) }
+        }
+        .Open { root, freshness, .. } => if a.prefs.awaited is .None {
+            show_given(mut a, r, hands, root, freshness, mut cmds)
+            if freshness == .Current { follow_addresses(mut a, mut r, hands, window, mut cmds) }
+        }
+    }
+}
+
+priv fn show_given(mut a: App, r: Reach, hands: Hands, root: str, freshness: focus.core.Freshness, mut cmds: ui.Cmds<Msg>) {
+    for path in move std.mem.take(mut a.incoming.files) {
+        let .Some(inside) = path_inside(root, path) else {
+            tell_loose(mut a, path, mut cmds)
+            continue
+        }
+        let found = find_file(r, inside)
+        if found == .Nothing && freshness != .Current { a.incoming.files.push(path) } else { show_found(mut a, r, hands, inside, found, mut cmds) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Found { Note(focus.core.NoteId), File, Nothing }
+
+priv fn find_file(r: Reach, path: str) -> Found {
+    let .Some(reader) = r.reader else { return .Nothing }
+    reader.read { s => if s.note_at(path) is .Some(note) { .Note(note) } else if s.file_at(path) is .Some(_) { .File } else { .Nothing } }
+}
+
+priv fn show_found(mut a: App, r: Reach, hands: Hands, path: str, found: Found, mut cmds: ui.Cmds<Msg>) {
+    hide_settings(mut a)
+    match found {
+        .Note(note) => show_opening(mut a, r, hands, focus.view.Opening { note, line: .None, place: .NewTab })
+        .File => show_place(mut a, hands, path)
+        .Nothing => say(mut a, .Warn, a.texts.format(.ArrivingMissing { count: 1, path }), mut cmds)
+    }
+}
+
+priv fn show_place(mut a: App, hands: Hands, path: str) {
+    if focus.pictures.is_picture(path) { return show_picture(mut a, hands, path, .NewTab) }
+    if is_paper(path) { return show_paper(mut a, hands, path, .None, .NewTab) }
+    if is_table(path) { return show_table(mut a, hands, path, .None, .NewTab) }
+    reveal(mut a, path)
+}
+
+priv fn reveal(mut a: App, path: str) {
+    show_drawer(mut a, .Files)
+    a.files.set_active(path)
+}
+
+priv fn tell_loose(mut a: App, path: str, mut cmds: ui.Cmds<Msg>) {
+    let folder = (try std.path.parent(path)).ok()
+    let button: Option<Button> = if folder is .Some(root) { .Some(Button { label: a.texts.text(.UiVaultOpenFolder).to_owned(), does: .Enter { root: root.clone(), file: path.clone() } }) } else { .None }
+    tell(mut a, .Warn, a.texts.format(.ArrivingLoose(path)), button, mut cmds)
+}
+
+priv fn path_inside(root: str, path: str) -> Option<str> {
+    let start = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if path.starts_with(start) { .Some(path[start.len()..].clone()) } else { .None }
+}

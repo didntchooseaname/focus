@@ -1,0 +1,144 @@
+namespace focus.app
+
+priv fn note(raw: u32) -> focus.core.NoteId { focus.core.NoteId { raw } }
+
+priv fn tab_with(text: str) -> Tab {
+    let page = focus.page.Page.new(text.clone(), .Kept, focus.page.Typesetting {}, .Write)
+    Tab { sheet: .Note(note(1)), path: "a.md", title: "a", saved: .Some(page.version()), page: .Some(page), seen: text.clone() }
+}
+
+priv fn text_of(tab: Tab) -> str { if tab.page is .Some(page) { page.text().to_owned() } else { "" } }
+
+priv fn write_over(mut tab: Tab, text: str) {
+    let .Some(page) = std.mem.take(mut tab.page) else { return }
+    page.replace(text)
+    tab.page = .Some(page)
+}
+
+test "every command that has keys can be pressed, and no key does two things" {
+    let keys = Keymap.with(focus.settings.Shortcuts {})
+    let seen: Vec<focus.kit.Stroke> = []
+    for offer in offers() { assert offer.keys == shortcut_keys(offer) }
+    for (stroke, _) in keys.binds {
+        assert !seen.contains(stroke)
+        seen.push(stroke)
+    }
+}
+
+priv fn shortcut_keys(offer: Offer) -> Vec<str> { [stroke.name() ?? "" for stroke in shortcut_of(offer).keys] }
+
+test "the keys that the reader chose take the place of those of a command" {
+    let chosen = focus.settings.Shortcuts { overrides: [focus.settings.Shortcut { command: "${focus.i18n.Text.UiCmdNewNote}", keys: ["ctrl-shift-n"] }, focus.settings.Shortcut { command: "${focus.i18n.Text.UiCmdSave}", keys: [] }] }
+    let keys = Keymap.with(chosen)
+    assert told(keys, .NewNote).1 == "ctrl-shift-n"
+    assert told(keys, .Save).1 == ""
+    assert [bind.1 for bind in keys.binds if bind.1 == .NewNote || bind.1 == .Save] == [Command.NewNote]
+}
+
+test "going back then elsewhere forgets what was ahead" {
+    let t = Trail {}
+    for raw in [1u32, 2, 3] { tread(mut t, .Note(note(raw))) }
+    tread(mut t, .Note(note(3)))
+    assert step(mut t, .Back) == .Some(Sheet.Note(note(2)))
+    assert step(mut t, .Back) == .Some(Sheet.Note(note(1)))
+    assert step(mut t, .Back) == Option<Sheet>.None
+    assert step(mut t, .Forward) == .Some(Sheet.Note(note(2)))
+    tread(mut t, .Note(note(9)))
+    assert !has_step(t, .Forward)
+    assert t.sheets == [Sheet.Note(note(1)), .Note(note(2)), .Note(note(9))]
+}
+
+test "a closed tab shows the one beside it and can be opened again" {
+    let tabs = Tabs {}
+    for raw in [1u32, 2, 3] { open_tab(mut tabs, note(raw), "$raw.md", "$raw", .NewTab) }
+    open_tab(mut tabs, note(1), "1.md", "1", .NewTab)
+    assert tabs.all.len() == 3
+    assert tabs.active == .Some(0)
+    end_tab(mut tabs, 0)
+    assert tabs.active == .Some(0)
+    assert tabs.all[0].title == "2"
+    end_tab(mut tabs, 1)
+    end_tab(mut tabs, 0)
+    assert tabs.active == Option<u64>.None
+    assert tabs.closed == ["1.md", "3.md", "2.md"]
+    assert tabs.leaving.is_empty()
+}
+
+test "a tab closed before its save keeps its text, and gives it back when it is opened again" {
+    let tabs = Tabs {}
+    let tab = tab_with("one\n")
+    write_over(mut tab, "one two\n")
+    tab.writing = .Sent(.Some(1))
+    tabs.all.push(tab)
+    tabs.active = .Some(0)
+    end_tab(mut tabs, 0)
+    assert tabs.leaving.len() == 1
+    open_tab(mut tabs, note(1), "a.md", "a", .NewTab)
+    assert tabs.leaving.is_empty()
+    assert text_of(tabs.all[0]) == "one two\n"
+}
+
+test "what the disk and the reader wrote apart is brought together" {
+    let tab = tab_with("a\n\nb\n\nc\n")
+    write_over(mut tab, "a\n\nb\n\nc mine\n")
+    meet(mut tab, "a theirs\n\nb\n\nc\n")
+    assert text_of(tab) == "a theirs\n\nb\n\nc mine\n"
+    assert tab.seen == "a theirs\n\nb\n\nc\n"
+    assert is_dirty(tab)
+}
+
+test "a note that the reader left as it was follows the disk" {
+    let tab = tab_with("a\n")
+    meet(mut tab, "b\n")
+    assert text_of(tab) == "b\n"
+    assert !is_dirty(tab)
+}
+
+test "the same line written on both sides is left to the reader, with nothing lost" {
+    let tab = tab_with("a\n")
+    write_over(mut tab, "mine\n")
+    meet(mut tab, "theirs\n")
+    assert text_of(tab) == "mine\n"
+    assert tab.writing == .Refused("theirs\n")
+    assert tab.seen == "a\n"
+}
+
+test "the palette knows what its first letter asks for" {
+    assert quest_of(">save").0 == .Commands
+    assert quest_of("@plan").0 == .Headings
+    assert quest_of("#cvss").0 == .Tags
+    assert quest_of("/a word").0 == .Lines
+    let (quest, words) = quest_of("a > b")
+    assert quest == .Notes
+    assert words.to_owned() == "a > b"
+}
+
+test "a note opened from a list takes the place of the one that shows, unless that one is pinned" {
+    let tabs = Tabs {}
+    open_tab(mut tabs, note(1), "1.md", "1", .NewTab)
+    open_tab(mut tabs, note(2), "2.md", "2", .Here)
+    assert [tab.title.clone() for tab in tabs.all] == ["2"]
+    assert tabs.closed == ["1.md"]
+    tabs.all[0].hold = .Pinned
+    open_tab(mut tabs, note(3), "3.md", "3", .Here)
+    assert [tab.title.clone() for tab in tabs.all] == ["2", "3"]
+    assert tabs.active == .Some(1)
+}
+
+test "the foot leads from one broken link to the next, and back to the first" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        with_words { mut a, mut _r, _hands, mut _cmds =>
+            with_page(mut a.tabs, 0) { mut page => page.replace("[[a]]\n\n[[b]]\n\n[[c]]\n") }
+            go_to_broken(mut a)
+            assert a.attend is .None
+            a.digest.broken = [0, 2, 4]
+            let places: Vec<u64> = []
+            for _ in 0..4 {
+                go_to_broken(mut a)
+                with_page(mut a.tabs, 0) { mut page => places.push(page.selection().caret) }
+            }
+            assert places == [0, 7, 14, 0]
+            assert a.attend == .Some(front_place(a))
+        }?
+    }
+}

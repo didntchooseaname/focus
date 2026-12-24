@@ -1,0 +1,142 @@
+namespace focus.app
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    let launch = focus.arriving.read_launch(std.os.args(), std.sys.cwd() ?? "/", VERSION) catch { usage => return cli.report(usage) }
+    let texts = focus.i18n.Messages.load(.None) catch {
+        e => { std.sys.Stdio.eprintln("The texts cannot be read: $e"); return 1 }
+    }
+    let folders = focus.settings.Folders.find()
+    let bus = focus.dbus.session_socket()
+    provide { ui.WindowHost, focus.crash.Output, focus.ops.Interfaces, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, focus.desktop_keyring.Session(bus.clone()) } {
+        match launch {
+            .Capture(source) => focus.view.arriving.run_capture(source, folders, mut texts.messages)
+            .Window(arrival) => match move enter(folders, arrival) {
+                .Handed => 0
+                .First { door, unheard } => {
+                    let data: Option<str> = if folders is .Some(found) { .Some(found.data.clone()) } else { .None }
+                    let report = focus.crash.Report.begin(data, "Focus $VERSION")
+                    focus.updating.resume(running(), std.os.args()) catch { e => std.sys.Stdio.eprintln("The version before cannot be started: $e") }
+                    if folders is .Some(found) { found.close_to_others() }
+                    let a = App.new(texts.messages)
+                    a.folders = folders
+                    if unheard != "" { a.incoming.words.push(a.texts.format(.UiLaunchUnheard(unheard))) }
+                    a.crash = report.last()
+                    let code = open_window(mut a, move door, arrival, bus, mut report)
+                    report.close()
+                    if a.ending is .Restarting(program) { focus.updating.restart(program) catch { e => std.sys.Stdio.eprintln("$program cannot be started: $e") } }
+                    code
+                }
+            }
+        }
+    }
+}
+
+priv fn open_window(mut a: App, move door: Option<Door>, arrival: focus.link.Arrival, bus: Option<str>, mut report: focus.crash.Report) -> u8
+    needs { focus.keyring.Keyring, focus.ops.Interfaces, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } {
+    a.home = std.sys.home_dir_for(std.path.host_flavor()) ?? ""
+    a.outbox = documents_in(a.home)
+    let program = std.os.self_path() ?? ""
+    let .Some(assets) = focus.settings.assets_near(program, std.sys.Env.var("FOCUS_ASSETS")) else {
+        std.sys.Stdio.eprintln("The fonts of Focus are not beside $program. FOCUS_ASSETS can name their folder.")
+        if move door is .Some(held) { close_door(move held) }
+        return 1
+    }
+    a.faces = std.path.join(assets, "fonts")
+    let hands = Hands.new(a.faces) catch {
+        e => { std.sys.Stdio.eprintln("The vault cannot be watched: $e"); if move door is .Some(held) { close_door(move held) }; return 1 }
+    }
+    defer hands.release()
+    if a.folders is .Some(folders) { a.prefs.all = hands.prefs.open(focus.settings.Settings.open(folders)) }
+    apply(mut a)
+    hands.papers.use_fonts(a.faces)
+    hands.updates.follow(update_habits(a))
+    follow_meaning(mut a, hands)
+    let _ = a.search.follow(a.prefs.all, a.density)
+    a.tabs.reading = match a.prefs.all.general.default_view { .Source => .Source, .Live => .Write, .Reading => .Read }
+    a.tabs.writes_in = if a.tabs.reading == .Source { .Source } else { .Write }
+    let last = a.prefs.all.vaults.last.clone()
+    let given = take_arrival(mut a, arrival, last)
+    if (if given is .Some(_) { given } else { last }) is .Some(folder) { begin(mut a, hands, folder) } else {
+        a.attend = .Some(welcome_place())
+        hands.prefs.look(a.prefs.all.vaults.recent)
+    }
+    let title = std.sys.Env.var("FOCUS_CAPTURE_CLASS") ?? "Focus"
+    let reach = Reach { desktop: .Some(focus.system.Desktop.open(bus)), door: move door }
+    let end: End = .Closed
+    scope {
+        let work = fork { provide { std.sys.Env.Snapshot } { hands.serve() } }
+        defer work.join_ok()
+        end = show(mut a, move reach, move focus.atspi.Bridge.open(bus), hands, title, assets, mut report)
+        hands.close()
+    }
+    if end == .NoScreen {
+        std.sys.Stdio.eprintln("There is no screen to show the window on.")
+        return 1
+    }
+    0
+}
+
+priv fn begin(mut a: App, hands: Hands, named: str) needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(named) ?? named.clone()
+    a.place = .Opening(root.clone())
+    if a.folders is .Some(folders) { take_own(mut a, hands.prefs.open_vault(focus.settings.VaultSettings.open(folders, root))) }
+    ask_vault(mut a, hands, root)
+}
+
+priv const PATIENCE_MS: u64 = 5_000
+
+@derive(Copy, Eq)
+priv enum End { Closed, NoScreen }
+
+priv fn show(mut a: App, move reach: Reach, move listeners: focus.atspi.Bridge, hands: Hands, title: str, assets: str, mut report: focus.crash.Report) -> End
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } {
+    if reach.door is .Some(door) { a.incoming.doors = door.listener.descriptors() }
+    if reach.desktop is .Some(desktop) { a.desktop = desktop.descriptor() }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    for face in focus.kit.FACES { r.font(face.slot(), std.path.join(assets, face.file()), 0u8, face.spacing()) }
+    let window = 0u64
+    let (end, asked): (End, Option<std.time.Timer>) = (.Closed, .Some(std.time.Timer.start()))
+    while r.next(mut a, { a, mut sh =>
+        let theme: ui.tokens.Theme = if a.mode == .Light { .Light } else { .Dark }
+        sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec { theme, motion: a.motion, ..ui.app.WindowSpec.standard(1280.0, 820.0) })
+        sh.on_change { info => .Room { size: ui.Size { w: info.w, h: info.h }, points: info.scale, front: if info.focused { .Here } else { .Elsewhere } } }
+        sh.on_close(.Close)
+        sh.fd(hands.desk.descriptor(), .Rang(.Desk))
+        sh.fd(hands.find.descriptor(), .Rang(.Find))
+        sh.fd(hands.prefs.descriptor(), .Rang(.Prefs))
+        sh.fd(hands.sync.descriptor(), .Rang(.Sync))
+        sh.fd(hands.versions.descriptor(), .Rang(.Versions))
+        sh.fd(hands.updates.descriptor(), .Rang(.Updates))
+        sh.fd(hands.chat.descriptor(), .Rang(.Chat))
+        sh.fd(hands.clerk.descriptor(), .Rang(.Clerk))
+        sh.fd(hands.ops.descriptor(), .Rang(.Ops))
+        sh.fd(hands.porter.descriptor(), .Rang(.Porter))
+        sh.fd(hands.exporter.descriptor(), .Rang(.Exporter))
+        sh.fd(hands.linking.descriptor(), .Rang(.Linking))
+        sh.fd(hands.pictures.descriptor(), .Rang(.Pictures))
+        sh.fd(hands.papers.descriptor(), .Rang(.Papers))
+        sh.fd(hands.tabling.descriptor(), .Rang(.Tabling))
+        sh.fd(hands.meaning.descriptor(), .Rang(.Meaning))
+        sh.fd(hands.arranger.descriptor(), .Rang(.Arranger))
+        for descriptor in a.calls.doors { sh.fd(descriptor, .Called(descriptor)) }
+        for descriptor in a.incoming.doors { sh.fd(descriptor, .Met(descriptor)) }
+        if a.desktop is .Some(descriptor) { sh.fd(descriptor, .Rang(.Desktop)) }
+        if a.arrivals.asked is .Some(question) { sh.fd(question.descriptor, .Rang(.Clipboard)) }
+        for descriptor in listeners.descriptors() { sh.fd(descriptor, .Rang(.Listeners)) }
+    }, { _, a, mut v => a.draw(mut v) }, { mut a, move msg, mut cmds => a.update(mut reach, hands, window, msg, mut cmds) }) {
+        let shown = r.window_handle(ui.app.MAIN)
+        if window == 0 && shown != 0 { hands.updates.started() }
+        if shown != 0 { asked = .None }
+        if asked is .Some(since) && since.elapsed_ms() > PATIENCE_MS { end = .NoScreen; break }
+        window = shown
+        report.keep_small()
+        for deed in attend(mut listeners, mut r, mut a, title) {
+            let keyboard = r.keyboard(ui.app.MAIN)
+            let _ = r.send(mut a, ui.app.MAIN, .Heard { deed: deed.clone(), keyboard }, { mut a, move msg, mut cmds => a.update(mut reach, hands, window, msg, mut cmds) })
+        }
+    }
+    listeners.close()
+    reach.release()
+    end
+}

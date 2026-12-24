@@ -1,0 +1,177 @@
+namespace focus.app
+
+priv fn show_settings(mut a: App, hands: Hands, page: focus.settings.Page) {
+    a.finder = .None
+    a.settings.facts = facts_of(a)
+    let own = own_settings(a)
+    let wishes = a.settings.show(page, a.prefs.all, own, a.texts)
+    a.settings_shown = .Shown
+    for wish in wishes { if wish is .Attend(spot) { a.attend = .Some(spot.id(settings_place())) } }
+    hands.clerk.survey(a.settings.facts.root)
+    hands.desk.ask(.WeighHistory)
+    hands.prefs.look(a.prefs.all.vaults.recent)
+}
+
+priv fn hide_settings(mut a: App) {
+    if a.settings_shown == .Hidden { return }
+    a.settings_shown = .Hidden
+    a.attend = .Some(front_place(a))
+}
+
+priv fn settings_place() -> ui.Id { ui.key("window").child("settings").child("panel") }
+
+priv fn own_settings(a: App) -> Option<focus.settings.VaultSettings> { if a.place is .Open { .. } { .Some(a.prefs.own.clone()) } else { .None } }
+
+priv fn facts_of(a: App) -> focus.view.settings.Facts {
+    let (root, notes): (Option<str>, Option<u64>) = if a.place is .Open { root, notes, .. } { (.Some(root.clone()), .Some(notes)) } else { (.None, .None) }
+    let about: Vec<(focus.i18n.Text, str)> = [(.SettingsAboutVersion, VERSION)]
+    if a.folders is .Some(folders) {
+        about.push((.SettingsAboutSettings, folders.config.clone()))
+        if root is .Some(folder) {
+            let own = folders.for_vault(folder)
+            about.push((.SettingsAboutCache, own.cache))
+            about.push((.SettingsAboutConversations, own.conversations))
+        }
+    }
+    about.push((.SettingsAboutFonts, a.texts.text(.SettingsAboutFontsLicense).to_owned()))
+    about.push((.SettingsAboutIcons, a.texts.text(.SettingsAboutIconsLicense).to_owned()))
+    let last: Option<str> = match a.sync.last() {
+        .Never => .None
+        .Done(words) | .Failed(words) => .Some(words)
+    }
+    focus.view.settings.Facts { last_sync: last, meaning: meaning_now(a), root, recent: a.prefs.all.vaults.recent.clone(), notes, commands: [shortcut_of(offer) for offer in offers()], about, ..a.settings.facts.clone() }
+}
+
+priv fn refresh_settings(mut a: App) {
+    if a.settings_shown == .Hidden { return }
+    a.settings.facts = facts_of(a)
+    let own = own_settings(a)
+    a.settings.refresh(a.prefs.all, own, a.texts)
+}
+
+priv fn take_settings(mut a: App, mut r: Reach, hands: Hands, move msg: focus.view.settings.Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env } {
+    let own = own_settings(a)
+    let wishes = a.settings.update(move msg, mut a.prefs.all, mut own, a.texts)
+    if move own is .Some(changed) { a.prefs.own = changed }
+    grant_settings(mut a, mut r, hands, wishes, mut cmds)
+}
+
+priv fn grant_settings(mut a: App, mut r: Reach, hands: Hands, move wishes: Vec<focus.view.settings.Wish>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env } {
+    for wish in move wishes {
+        match move wish {
+            .Close => hide_settings(mut a)
+            .Attend(spot) => a.attend = .Some(spot.id(settings_place()))
+            .Save(.Settings) => use_settings(mut a, mut r, hands)
+            .Save(.Vault) => {
+                own_changed(mut a.prefs)
+                hands.sync.follow(a.prefs.own.sync)
+            }
+            .OpenVault(root) => enter_vault(mut a, hands, root)
+            .Browse(url) => a.wants.push(.Address(url))
+            .Copy(text) => a.copied = .Some(text)
+            .Do(task) => do_task(mut a, r, hands, task, mut cmds)
+            .Keep(typed) => {
+                await_key(mut a, typed.secret)
+                hands.clerk.keep(typed)
+            }
+            .Forget(secret) => {
+                await_key(mut a, secret)
+                hands.clerk.forget(secret)
+            }
+            .Meaning(deed) => do_consent(mut a, hands, deed)
+            .Look(secret) => hands.clerk.look(secret)
+            .Move { from, to } => hands.clerk.move_secret(from, to)
+            .CheckServer(server) => hands.clerk.try_server(server)
+        }
+    }
+}
+
+priv fn use_settings(mut a: App, mut r: Reach, hands: Hands) needs { std.sys.Env } {
+    let language = a.texts.language().to_owned()
+    apply(mut a)
+    all_changed(mut a.prefs)
+    hands.updates.follow(update_habits(a))
+    follow_meaning(mut a, hands)
+    let wishes = a.search.follow(a.prefs.all, a.density)
+    grant(mut a, mut r, hands, wishes)
+    if a.place is .Open { root, .. } {
+        hands.desk.ask(.Follow { options: options_in(a, root), history: versions_in(a, root) })
+        if r.reader is .Some(reader) {
+            open_versions(a, reader, root, hands)
+            open_ops(mut a, reader, root.clone(), hands)
+        }
+    }
+    if a.texts.language() != language {
+        refresh_settings(mut a)
+        a.info.vault_changed()
+    }
+}
+
+priv fn do_task(mut a: App, r: Reach, hands: Hands, task: focus.clerk.Task, mut cmds: ui.Cmds<Msg>) {
+    match task {
+        .PickVault => a.wants.push(.Choose(.Vault))
+        .LookForUpdate => {
+            start_task(mut a, task)
+            hands.updates.look()
+        }
+        .Synchronize => {
+            start_task(mut a, task)
+            hands.sync.now()
+        }
+        .RebuildIndex => {
+            start_task(mut a, task)
+            hands.find.rebuild()
+        }
+        .EmptyHistory => {
+            start_task(mut a, task)
+            hands.desk.ask(.EmptyHistory)
+        }
+        .EmptyConversations => if conversations_of(a) is .Some(folder) {
+            start_task(mut a, task)
+            hands.clerk.empty_conversations(folder)
+        }
+        .InstallSkill => {
+            start_task(mut a, task)
+            hands.clerk.install_skill()
+        }
+        .WriteAgents => if a.place is .Open { root, .. } {
+            start_task(mut a, task)
+            hands.clerk.write_agents(root)
+        }
+        .TestProvider => if a.prefs.all.ai.provider is .Some(provider) { hands.clerk.try_provider(a.prefs.all.ai.endpoint(provider)) }
+        .CheckRepository => hands.clerk.try_repository(a.prefs.own.sync)
+        .CreateRepository => hands.clerk.create_repository(a.prefs.own.sync)
+        .ExportSettings => a.wants.push(.Choose(.SettingsOut))
+        .ImportSettings => a.wants.push(.Choose(.SettingsIn))
+        .ExportActions => a.wants.push(.Choose(.ActionsOut))
+        .ImportActions => a.wants.push(.Choose(.ActionsIn))
+        .ImportNotes => open_arriving(mut a, r, hands, "", mut cmds)
+        .ExportVault => open_leaving(mut a, r, hands, .Vault, mut cmds)
+        .ResetGraph => {
+            hands.arranger.forget()
+            start_task(mut a, task)
+            end_task(mut a, task, .Done)
+        }
+    }
+}
+
+priv fn start_task(mut a: App, task: focus.clerk.Task) {
+    if a.tasks.contains(task) { return }
+    a.tasks.push(task)
+    tell_task(mut a, task, .Running)
+}
+
+priv fn forget_task(mut a: App, task: focus.clerk.Task) { a.tasks.retain { one => one != task } }
+
+priv fn is_of_vault(task: focus.clerk.Task) -> bool { !(task is .PickVault | .LookForUpdate | .TestProvider | .InstallSkill | .ExportSettings | .ImportSettings | .ExportActions | .ImportActions) }
+
+priv fn end_task(mut a: App, task: focus.clerk.Task, move came: focus.clerk.Outcome) {
+    if !a.tasks.contains(task) { return }
+    forget_task(mut a, task)
+    tell_task(mut a, task, came)
+}
+
+priv fn tell_task(mut a: App, task: focus.clerk.Task, move outcome: focus.clerk.Outcome) {
+    let own = own_settings(a)
+    let _ = a.settings.hear(.Did { task, outcome }, mut a.prefs.all, mut own, a.texts)
+}

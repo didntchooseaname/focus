@@ -1,0 +1,133 @@
+namespace focus.app
+
+@derive(Copy)
+priv struct Carried {
+    priv from: u64
+    priv x: f32
+    priv y: f32
+    priv berth: Option<Berth>
+}
+
+@derive(Copy, Eq, Show)
+priv enum Berth {
+    Between { half: Half, at: u64 }
+    Into(Half)
+}
+
+priv const TAKEN: f32 = 6.0
+
+priv const END_PART: f32 = 0.3
+
+priv fn carry_tab(mut a: App, hands: Hands, at: u64, event: ui.DragEvent) {
+    let was_taken = a.carried is .Some(_)
+    let is_taken = was_taken || std.f32.abs(event.x - event.start_x) > TAKEN || std.f32.abs(event.y - event.start_y) > TAKEN
+    match event.kind {
+        .Start | .Cancel => a.carried = .None
+        .Move => if is_taken { a.carried = .Some(Carried { from: at, x: event.x, y: event.y, berth: berth_at(a, event.x, event.y) }) }
+        .End => {
+            let carried = std.mem.take(mut a.carried)
+            if !was_taken {
+                show_tab(mut a, hands, at)
+                a.attend = .Some(front_place(a))
+                return
+            }
+            if carried is .Some(Carried { berth: .Some(berth), .. }) { put_tab(mut a, hands, at, berth) }
+        }
+    }
+}
+
+priv fn berth_at(a: App, x: f32, y: f32) -> Option<Berth> {
+    let across = if a.texts.direction() == .Rtl { a.window.w - x } else { x } - width_of(a.left)
+    let down = y - top_of_page(a)
+    let whole = center_width(a)
+    if across < 0.0 || across > whole || down < 0.0 || down > body_height(a) - bottom_height(a) { return .None }
+    let first = width_in(a, .First)
+    let half: Half = if !shows_both(a) { keyed_half(a) } else if across < first + EDGE / 2.0 { .First } else { .Second }
+    if down <= focus.kit.TAB_BAR {
+        let inside = if half == .Second && shows_both(a) { across - first - EDGE } else { across }
+        let bar = bar_of(a, half)
+        return .Some(.Between { half, at: std.num.min(bar.first + std.f32.max((inside - bar.start) / bar.width, 0.0).round().to_u64(), bar.end) })
+    }
+    if is_split(a) { return if half == keyed_half(a) { .None } else { .Some(.Into(half)) } }
+    if !can_split(a) || whole < SMALLEST_HALF * 2.0 + EDGE { return .None }
+    if across < whole * END_PART { .Some(.Into(.First)) } else if across > whole * (1.0 - END_PART) { .Some(.Into(.Second)) } else { .None }
+}
+
+priv fn top_of_page(a: App) -> f32 { focus.kit.TITLE_BAR + TITLE_LINE + a.update.height() }
+
+priv fn bar_of(a: App, half: Half) -> focus.kit.TabRoom {
+    let (count, active) = if half == keyed_half(a) { (a.tabs.all.len(), a.tabs.active) } else { (a.beside.tabs.all.len(), a.beside.tabs.active) }
+    focus.kit.tab_room(width_in(a, half), count, active ?? 0)
+}
+
+priv fn put_tab(mut a: App, hands: Hands, from: u64, berth: Berth) {
+    if from >= a.tabs.all.len() { return }
+    match berth {
+        .Between { half, at } => {
+            let stays = half == keyed_half(a)
+            if !stays { move_tab(mut a, from) }
+            let here = if stays { from } else { a.tabs.active ?? 0 }
+            place_tab(mut a.tabs, here, at)
+            show_tab(mut a, hands, a.tabs.active ?? 0)
+        }
+        .Into(half) => {
+            let was_whole = !is_split(a)
+            a.tabs.active = .Some(from)
+            split(mut a)
+            if was_whole { a.beside.half = other_half(half) }
+        }
+    }
+    a.attend = .Some(front_place(a))
+}
+
+priv fn place_tab(mut tabs: Tabs, from: u64, to: u64) {
+    let .Some(tab) = take_tab(mut tabs, from) else { return }
+    let at = std.num.min(if to > from { to - 1 } else { to }, tabs.all.len())
+    let _ = (try tabs.all.insert(at, tab)).ok()
+    tabs.active = .Some(at)
+}
+
+priv fn shift_tab(mut a: App, way: Way) {
+    let .Some(at) = a.tabs.active else { return }
+    if way == .Back && at > 0 { place_tab(mut a.tabs, at, at - 1) } else if way == .Forward && at + 1 < a.tabs.all.len() { place_tab(mut a.tabs, at, at + 2) }
+}
+
+priv fn carried_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    let .Some(carried) = a.carried else { return }
+    if carried.from >= a.tabs.all.len() { return }
+    let over = ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.zero() }
+    v.stack("carried", ui.Box { h: .Fill, dir: .Ltr, style: v.style(over) }) { mut v =>
+        if carried.berth is .Some(berth) {
+            let place = berth_place(a, berth)
+            let look = if berth is .Between { .. } { ui.Style { blocks_input: false, bg: .Some(t.ink) } } else { ui.Style { blocks_input: false, bg: .Some(t.ink.with_alpha(0.08)), border_w: 1.0, border: .Some(t.ink_3) } }
+            v.col("berth", ui.Box { w: .Hug, ..focus.kit.box_at(place) }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), style: v.style(look) })
+                v.decorative()
+            }
+        }
+        v.col("ghost", ui.Box { w: .Hug, ..focus.kit.box_at(ui.Rect { x: carried.x + focus.kit.S2, y: carried.y + focus.kit.S2, w: focus.kit.TAB_MAX, h: focus.kit.CONTROL }) }) { mut v =>
+            v.row("card", ui.Box { w: .Hug, h: .Fixed(focus.kit.CONTROL), max_w: focus.kit.TAB_MAX, align: .Center, style: v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(focus.kit.S3, 0.0), ..focus.kit.floating(t) }) }) { mut v =>
+                v.decorative()
+                v.text("title", tab_title(a.texts, a.tabs.all[carried.from]), v.style(focus.kit.Type.Ui.ink(t.ink)))
+            }
+        }
+    }
+}
+
+priv fn berth_place(a: App, berth: Berth) -> ui.Rect {
+    let (start, w, h): (f32, f32, f32) = match berth {
+        .Between { half, at } => {
+            let bar = bar_of(a, half)
+            (half_start(a, half) + bar.start + bar.width * at.saturating_sub(bar.first).to_f32() - 1.0, 2.0, focus.kit.TAB_BAR)
+        }
+        .Into(half) => {
+            let width = if is_split(a) { width_in(a, half) } else { (center_width(a) - EDGE) / 2.0 }
+            let start = if is_split(a) { half_start(a, half) } else if half == .First { width_of(a.left) } else { width_of(a.left) + center_width(a) - width }
+            (start, width, body_height(a) - bottom_height(a) - focus.kit.TAB_BAR)
+        }
+    }
+    let y = top_of_page(a) + if berth is .Into(_) { focus.kit.TAB_BAR } else { 0.0 }
+    ui.Rect { x: if a.texts.direction() == .Rtl { a.window.w - start - w } else { start }, y, w, h }
+}
+
+priv fn half_start(a: App, half: Half) -> f32 { width_of(a.left) + if half == .Second && shows_both(a) { width_in(a, .First) + EDGE } else { 0.0 } }

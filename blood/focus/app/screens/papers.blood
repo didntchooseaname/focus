@@ -1,0 +1,212 @@
+namespace focus.app
+
+priv struct OpenPaper {
+    priv seat: u32
+    priv panel: focus.view.pdf.Panel
+    priv stamp: Option<PaperStamp> = .None
+}
+
+@derive(Copy, Eq)
+priv struct PaperStamp { priv size: u64, priv modified: std.time.Timestamp }
+
+priv struct Papers {
+    priv last: u32 = 0
+    priv facts: Vec<str> = []
+    priv told: Option<(str, u64, u64, u64)> = .None
+}
+
+priv fn is_paper(path: str) -> bool { focus.core.has_extension(path, "pdf") }
+
+priv fn shown_paper(a: App) -> Option<u64> { paper_shown_in(a.tabs) }
+
+priv fn paper_shown_in(tabs: Tabs) -> Option<u64> {
+    let at = tabs.active?
+    if tabs.all[at].paper is .Some(_) { .Some(at) } else { .None }
+}
+
+priv fn paper_place(a: App) -> ui.Id {
+    let over = half_place(keyed_half(a)).child("paper")
+    if shown_paper(a) is .Some(at) && a.tabs.all[at].paper is .Some(paper) { paper.panel.place(over, "viewer") } else { over }
+}
+
+priv fn page_named(anchor: Option<str>) -> Option<u64> {
+    let words = anchor?
+    for part in words.split("&") { if part.starts_with("page=") { return (try std.num.parse_u64(part[5..])).ok() } }
+    .None
+}
+
+priv fn show_paper(mut a: App, hands: Hands, path: str, page: Option<u64>, place: focus.view.Place) {
+    let .Open { root, .. } = a.place else { return }
+    save_all(mut a, hands)
+    let sheet: Sheet = .Paper(path.clone())
+    let there = a.tabs.all.find_index { tab => tab.sheet == sheet }
+    if there is .Some(at) { a.tabs.active = .Some(at) } else {
+        let tab = paper_tab(mut a.papers, root, path, .Free)
+        add_tab(mut a.tabs, tab, place)
+    }
+    if page is .Some(number) { with_paper(mut a, hands) { mut panel, _ => panel.go_to_page(number) } }
+    tread(mut a.tabs.trail, sheet)
+    follow_active(mut a)
+    a.attend = .Some(front_place(a))
+}
+
+priv fn paper_tab(mut papers: Papers, root: str, path: str, hold: focus.kit.Hold) -> Tab {
+    papers.last += 1
+    let paper = OpenPaper { seat: papers.last, panel: focus.view.pdf.Panel.open(root, path) }
+    Tab { sheet: .Paper(path.clone()), path: path.clone(), title: focus.core.file_name(path).to_owned(), paper: .Some(paper), hold }
+}
+
+priv fn paper_again(mut papers: Papers, root: str, kept: focus.settings.Tab, hold: focus.kit.Hold) -> Tab {
+    let tab = paper_tab(mut papers, root, kept.path, hold)
+    if kept.caret > 0 && std.mem.take(mut tab.paper) is .Some(paper) {
+        let _ = paper.panel.go_to_spot(focus.pdf.Spot { page: kept.caret - 1, top: if kept.top == 0 { .None } else { .Some(kept.top.to_f32()) } })
+        tab.paper = .Some(paper)
+    }
+    tab
+}
+
+priv fn standing_on(paper: OpenPaper) -> focus.page.Standing {
+    let spot = paper.panel.spot()
+    focus.page.Standing { top: std.f32.clamp(spot.top ?? 0.0, 0.0, 1.0e6).to_u64(), caret: spot.page + 1 }
+}
+
+priv fn with_paper(mut a: App, hands: Hands, body: (mut focus.view.pdf.Panel, focus.i18n.Messages) -> Vec<focus.view.pdf.Wish>) {
+    if shown_paper(a) is .Some(at) { on_paper(mut a, hands, at, body) }
+}
+
+priv fn on_paper(mut a: App, hands: Hands, at: u64, body: (mut focus.view.pdf.Panel, focus.i18n.Messages) -> Vec<focus.view.pdf.Wish>) {
+    let .Some(paper) = std.mem.take(mut a.tabs.all[at].paper) else { return }
+    let seat = paper.seat
+    let wishes = body(mut paper.panel, a.texts)
+    a.tabs.all[at].paper = .Some(paper)
+    for wish in move wishes {
+        match move wish {
+            .Need(want) => hands.papers.want(seat, want)
+            .Clip(words) => a.copied = .Some(words)
+            .Open(address) => open_address(mut a, address)
+            .Attend => if a.tabs.active == .Some(at) { a.attend = .Some(paper_place(a)) }
+        }
+    }
+}
+
+priv fn paper_in(tabs: Tabs, seat: u32) -> Option<u64> { tabs.all.find_index { tab => tab.paper is .Some(paper) && paper.seat == seat } }
+
+priv fn hear_papers(mut a: App, hands: Hands, window: u64, move news: focus.papers.News) needs { ui.WindowHost } {
+    let keyed = keyed_half(a)
+    let attend = a.attend
+    let seat = news.seat
+    let given: Option<focus.papers.News> = .Some(news)
+    in_halves(mut a) { mut a =>
+        if paper_in(a.tabs, seat) is .Some(at) {
+            on_paper(mut a, hands, at) { mut panel, m => if move std.mem.take(mut given) is .Some(own) { panel.take(own, window, m) } else { [] } }
+            if keyed_half(a) != keyed { a.attend = attend }
+        }
+    }
+}
+
+priv fn settle_papers(mut a: App, r: Reach, hands: Hands, window: u64) needs { ui.WindowHost } {
+    let ended = std.mem.take(mut a.tabs.ended_papers)
+    for paper in mut ended { rest_paper(mut paper, hands, window) }
+    let is_split_now = shows_both(a)
+    rest_papers(mut a.tabs, hands, window, a.tabs.active)
+    rest_papers(mut a.beside.tabs, hands, window, if is_split_now { a.beside.tabs.active } else { .None })
+    let words = if a.find is .Some(bar) { bar.words.value.clone() } else { "" }
+    settle_paper(mut a, r, hands, words)
+    if is_split_now && paper_shown_in(a.beside.tabs) is .Some(_) {
+        swap_halves(mut a)
+        settle_paper(mut a, r, hands, "")
+        swap_halves(mut a)
+    }
+    tell_paper(mut a, r)
+}
+
+priv fn settle_paper(mut a: App, r: Reach, hands: Hands, words: str) {
+    let .Some(at) = shown_paper(a) else { return }
+    let (room, points) = (room_in(a, keyed_half(a)), a.points)
+    on_paper(mut a, hands, at) { mut panel, _ => panel.resize(room, points) }
+    on_paper(mut a, hands, at) { mut panel, _ => panel.seek(words) }
+    let now = stamp_now(a.tabs.all[at].path, r)
+    let is_other = if a.tabs.all[at].paper is .Some(paper) { now is .Some(_) && paper.stamp is .Some(_) && paper.stamp != now } else { false }
+    if is_other { on_paper(mut a, hands, at) { mut panel, _ => panel.reload() } }
+    if now is .Some(_) && std.mem.take(mut a.tabs.all[at].paper) is .Some(paper) { a.tabs.all[at].paper = .Some(OpenPaper { stamp: now, ..paper }) }
+}
+
+priv fn stamp_now(path: str, r: Reach) -> Option<PaperStamp> {
+    let .Some(reader) = r.reader else { return .None }
+    reader.read { s =>
+        let file = s.file(s.file_at(path)?)?
+        .Some(PaperStamp { size: file.size, modified: file.modified })
+    }
+}
+
+priv fn tell_paper(mut a: App, r: Reach) {
+    let .Some(at) = shown_paper(a) else { return }
+    let .Some(paper) = a.tabs.all[at].paper else { return }
+    let .Some(reader) = r.reader else { return }
+    let telling = (paper.panel.path(), paper.panel.page(), paper.panel.page_count(), reader.version())
+    let is_told = if a.papers.told is .Some(before) { before == telling } else { false }
+    if is_told { return }
+    a.papers.facts = reader.read { s => paper.panel.facts(s, a.texts) }
+    a.papers.told = .Some(telling)
+}
+
+priv fn rest_papers(mut tabs: Tabs, hands: Hands, window: u64, shown: Option<u64>) needs { ui.WindowHost } {
+    for i in 0..tabs.all.len() {
+        if shown == .Some(i) { continue }
+        let .Some(paper) = std.mem.take(mut tabs.all[i].paper) else { continue }
+        rest_paper(mut paper, hands, window)
+        tabs.all[i].paper = .Some(paper)
+    }
+}
+
+priv fn rest_paper(mut paper: OpenPaper, hands: Hands, window: u64) needs { ui.WindowHost } {
+    if paper.panel.is_at_rest() { return }
+    paper.panel.close(window)
+    hands.papers.leave(paper.seat)
+}
+
+priv fn move_papers(mut a: App, hands: Hands, from: str, to: str) {
+    in_halves(mut a) { mut a =>
+        for at in 0..a.tabs.all.len() {
+            let .Paper(path) = a.tabs.all[at].sheet else { continue }
+            if !is_in(path, from) { continue }
+            let rest = path[from.len()..].clone()
+            rename_paper(mut a, hands, at, "$to$rest")
+        }
+    }
+}
+
+priv fn rename_paper(mut a: App, hands: Hands, at: u64, to: str) {
+    let from = a.tabs.all[at].sheet.clone()
+    for sheet in mut a.tabs.trail.sheets { if sheet == from { sheet = .Paper(to.clone()) } }
+    a.tabs.all[at].sheet = .Paper(to.clone())
+    a.tabs.all[at].path = to.clone()
+    a.tabs.all[at].title = focus.core.file_name(to).to_owned()
+    on_paper(mut a, hands, at) { mut panel, _ => panel.follow(to) }
+}
+
+priv fn close_papers(mut a: App, gone: str) {
+    in_halves(mut a) { mut a => close_papers_in(mut a.tabs, gone) }
+}
+
+priv fn close_papers_in(mut tabs: Tabs, gone: str) {
+    while tabs.all.find_index({ tab => tab.sheet is .Paper(path) && is_in(path, gone) }) is .Some(at) { end_tab(mut tabs, at) }
+}
+
+priv fn outline_paper(mut a: App) {
+    let .Some(at) = shown_paper(a) else { return }
+    let .Some(paper) = a.tabs.all[at].paper else { return }
+    let of: Option<(Sheet, u64)> = .Some((a.tabs.all[at].sheet.clone(), paper.panel.openings()))
+    if a.outlined != of {
+        let outline = paper.panel.outline()
+        a.outline.show(.Some("${a.tabs.all[at].sheet}"), [focus.view.outline.Entry { level: outline[i].level, text: outline[i].name.clone(), at: i } for i in 0..outline.len()])
+        a.outlined = of
+    }
+    if paper.panel.entry_in_sight() is .Some(entry) { a.outline.look_at(entry) }
+}
+
+priv fn link_to_entry(paper: OpenPaper, name: str) -> Option<str> {
+    let outline = paper.panel.outline()
+    let at = outline.find_index({ one => one.name == name })?
+    .Some("[[${paper.panel.path()}#page=${outline[at].spot?.page + 1}]]")
+}

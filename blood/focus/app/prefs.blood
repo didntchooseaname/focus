@@ -1,0 +1,259 @@
+namespace focus.app
+
+priv struct Prefs {
+    priv all: focus.settings.Settings = focus.settings.Settings {}
+    priv own: focus.settings.VaultSettings = focus.settings.VaultSettings {}
+    priv all_written: Written = .Yes
+    priv own_written: Written = .Yes
+    priv timer: Clock = .Stopped
+    priv turns: u64 = 0
+    priv awaited: Option<Awaited> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Written { Yes, No }
+
+@derive(Copy, Eq, Show)
+priv enum Clock { Stopped, Running }
+
+priv const WRITE_AFTER: std.time.Duration = std.time.seconds(1)
+
+priv fn apply(mut a: App) needs { std.sys.Env } {
+    let all = a.prefs.all
+    let look = all.appearance
+    a.mode = mode_of(look.theme, a.shade)
+    a.scale.wanted = thousandths(look.ui_scale)
+    a.density = if look.density == .Compact { .Compact } else { .Comfortable }
+    a.type = focus.page.Typesetting {
+        size: look.reading_size.to_f32(), leading: look.reading_leading.to_f32(), measure: look.measure.to_f32()
+        code: if look.code_colors == .Muted { .Colors } else { .Greys }
+        fonts: focus.page.Fonts { words: word_font(look.reading_font), code: code_font(look.code_font) }
+        margins: if all.editor.block_handles { focus.page.Margins { side: focus.page.HANDS_ROOM } } else { focus.page.Margins {} }
+    }
+    a.aids = focus.page.Aids { pairs: aid(all.editor.close_pairs), lists: aid(all.editor.continue_lists), handles: aid(all.editor.block_handles), tab: all.editor.tab_width.to_u64(), numbers: aid(all.editor.line_numbers), wraps: aid(all.editor.wrap) }
+    a.motion = if look.reduce_motion { .Reduced } else { .Full }
+    a.autosave = all.editor.autosave
+    a.habits = focus.view.files.Habits {
+        links: if all.files.update_links { .Follow } else { .Leave }
+        trash: if all.general.confirm_delete { .Ask } else { .Now }
+        place: vault_options(all).trash
+        others: if all.files.show_other { .Shown } else { .Hidden }
+    }
+    a.keys = Keymap.with(all.shortcuts)
+    let code = match all.general.language {
+        .Some(.English) => "en"
+        .Some(.French) => "fr"
+        .Some(.Arabic) => "ar"
+        .Some(.Chinese) => "zh-CN"
+        .Some(.System) | .None => a.texts.system_language()
+    }
+    let changes = a.texts.language() != code
+    if changes { a.texts.set_language(code) ?? () }
+    a.type.dir = if a.texts.direction() == .Rtl { .Rtl } else { .Ltr }
+    if changes { translate_help(mut a) }
+}
+
+priv fn mode_of(theme: focus.settings.Theme, shade: Shading) -> focus.kit.Mode {
+    match theme {
+        .Light => .Light
+        .Dark => .Dark
+        .System => if shade == .Asked(.Some(.Light)) { .Light } else { .Dark }
+    }
+}
+
+priv fn word_font(font: focus.settings.ReadingFont) -> focus.page.WordFont { match font { .Inter => .Inter, .Sora => .Sora, .System => .System } }
+
+priv fn code_font(font: focus.settings.CodeFont) -> focus.page.CodeFont { match font { .Jetbrains => .Jetbrains, .System => .System } }
+
+priv fn aid(is_on: bool) -> focus.page.Aid { if is_on { .On } else { .Off } }
+
+priv fn vault_options(all: focus.settings.Settings) -> focus.core.VaultOptions {
+    focus.core.VaultOptions { attachments: attachment_rules(all.editor), ..focus.arriving.vault_options(all.files) }
+}
+
+priv fn attachment_rules(editor: focus.settings.Editor) -> focus.core.AttachmentRules {
+    focus.core.AttachmentRules {
+        folder: editor.attachments.text().to_owned()
+        layout: if editor.attachments_per_note { .PerNote } else { .Shared }
+        names: if editor.paste_names { .OfNote } else { .AsGiven }
+        copies: if editor.attachments_shared { .Share } else { .Keep }
+        moves: if editor.attachments_follow { .Follow } else { .Stay }
+    }
+}
+
+priv fn all_changed(mut p: Prefs) { p.all_written = .No }
+
+priv fn own_changed(mut p: Prefs) { p.own_written = .No }
+
+priv fn watch_prefs(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    keep_arrangement(mut a)
+    if a.prefs.timer == .Running || (a.prefs.all_written == .Yes && a.prefs.own_written == .Yes) { return }
+    a.prefs.timer = .Running
+    cmds.after(WRITE_AFTER, .WritePrefs)
+}
+
+priv fn keep_arrangement(mut a: App) {
+    if a.place is .Open { .. } {} else { return }
+    let session = a.prefs.own.session
+    let left: Option<focus.settings.Panel> = .Some(kept_panel(a.left, key_of(a.drawer)))
+    let right: Option<focus.settings.Panel> = .Some(kept_panel(a.right, aside_key(a.aside)))
+    let bottom: Option<focus.settings.Panel> = .Some(kept_panel(a.bottom, tray_key(a.tray)))
+    let panels_kept = session.left == left && session.right == right && session.bottom == bottom
+    let tabs_kept = a.prefs.awaited is .Some(_) || are_halves_kept(a)
+    if panels_kept && tabs_kept && a.prefs.turns == a.files.turns() { return }
+    if !panels_kept {
+        a.prefs.own.session.left = left
+        a.prefs.own.session.right = right
+        a.prefs.own.session.bottom = bottom
+    }
+    if !tabs_kept { keep_halves(mut a) }
+    a.prefs.turns = a.files.turns()
+    own_changed(mut a.prefs)
+}
+
+priv fn are_kept(tabs: Tabs, group: focus.settings.TabGroup) -> bool {
+    if tabs.active != group.active || tabs.all.len() != group.tabs.len() { return false }
+    for i in 0..tabs.all.len() {
+        let (top, caret) = (group.tabs[i].top, group.tabs[i].caret)
+        if (focus.settings.Tab { top, caret, ..kept_tab(tabs.all[i]) }) != group.tabs[i] { return false }
+    }
+    true
+}
+
+priv fn write_prefs(mut a: App, hands: Hands) {
+    a.prefs.timer = .Stopped
+    keep_places(mut a)
+    if a.prefs.all_written == .No { hands.prefs.save(a.prefs.all) }
+    if a.prefs.own_written == .No {
+        a.prefs.own.open_folders = a.files.unfolded()
+        hands.prefs.save_vault(a.prefs.own)
+    }
+    a.prefs.all_written = .Yes
+    a.prefs.own_written = .Yes
+}
+
+priv fn keep_places(mut a: App) {
+    if a.place is .Open { .. } && a.prefs.awaited is .None {} else { return }
+    let (first, second) = (a.prefs.own.session.first.clone(), a.prefs.own.session.second.clone())
+    keep_halves(mut a)
+    if a.prefs.own.session.first != first || a.prefs.own.session.second != second { own_changed(mut a.prefs) }
+}
+
+priv fn tab_group(tabs: Tabs) -> focus.settings.TabGroup {
+    focus.settings.TabGroup { tabs: [kept_tab(tab) for tab in tabs.all], active: tabs.active }
+}
+
+priv const GRAPH_WORD: str = "graph"
+
+priv fn kept_tab(tab: Tab) -> focus.settings.Tab {
+    let screen: Option<str> = match tab.sheet { .Engagement(screen) => .Some(screen_word(screen)), .Graph => .Some(GRAPH_WORD), .Help(name) => .Some("$HELP$name"), .Note(_) | .Picture(_) | .Paper(_) | .Table(_) => .None }
+    let place = standing_in(tab)
+    let table: Option<str> = if tab.table is .Some(panel) { panel.view_name() } else { .None }
+    focus.settings.Tab { path: tab.path.clone(), table, pinned: tab.hold == .Pinned, screen, top: place.top, caret: place.caret }
+}
+
+priv fn standing_in(tab: Tab) -> focus.page.Standing {
+    if tab.stood is .Some(place) { return place }
+    if tab.paper is .Some(paper) { return standing_on(paper) }
+    if tab.page is .Some(page) { page.standing() } else { focus.page.Standing {} }
+}
+
+priv fn kept_panel(panel: Panel, move page: str) -> focus.settings.Panel { focus.settings.Panel { open: panel.shown == .Shown, size: panel.size.to_f64(), page: .Some(page) } }
+
+priv fn page_in(kept: Option<focus.settings.Panel>) -> str { if kept is .Some(panel) { panel.page.clone() ?? "" } else { "" } }
+
+priv fn panel_from(kept: Option<focus.settings.Panel>, now: Panel, least: f32, most: f32) -> Panel {
+    let .Some(before) = kept else { return now }
+    Panel { shown: if before.open { .Shown } else { .Hidden }, size: std.f32.clamp(before.size.to_f32(), least, most), held: 0.0 }
+}
+
+priv const HIGHEST_BOTTOM: f32 = 4000.0
+
+priv fn take_own(mut a: App, move own: focus.settings.VaultSettings) {
+    a.left = panel_from(own.session.left, a.left, focus.kit.LEFT_MIN, focus.kit.LEFT_MAX)
+    a.right = panel_from(own.session.right, a.right, focus.kit.RIGHT_MIN, focus.kit.RIGHT_MAX)
+    for (drawer, _, _) in drawers() { if key_of(drawer) == page_in(own.session.left) { a.drawer = drawer } }
+    for aside in [Aside.Outline, .Links, .Info, .Graph, .Assistant, .Ops] { if aside_key(aside) == page_in(own.session.right) { a.aside = aside } }
+    for (tray, _) in trays() { if tray_key(tray) == page_in(own.session.bottom) { a.tray = tray } }
+    a.bottom = panel_from(own.session.bottom, a.bottom, focus.kit.BOTTOM_MIN, HIGHEST_BOTTOM)
+    a.files.unfold(own.open_folders)
+    a.tags.unfold(own.open_tags)
+    a.prefs.awaited = if a.prefs.all.general.reopen_tabs { awaited_in(own.session) } else { .None }
+    a.beside.share = own.session.share.to_f32()
+    a.prefs.own = own
+    tell_bookmarks(mut a)
+    a.prefs.turns = a.files.turns()
+}
+
+priv fn tab_again(mut a: App, reader: focus.core.Reader, kept: focus.settings.Tab) -> Option<Tab> {
+    let hold: focus.kit.Hold = if kept.pinned { .Pinned } else { .Free }
+    if kept.screen is .Some(word) {
+        if word == GRAPH_WORD { return .Some(Tab { sheet: .Graph, hold }) }
+        if word.starts_with(HELP) { return manual_tab(a.texts, a.type, word[HELP.len()..].clone(), hold) }
+        let screen = screen_named(word)?
+        return if a.prefs.all.ops.enabled { .Some(Tab { sheet: .Engagement(screen), title: screen_name(a.texts, screen), hold }) } else { .None }
+    }
+    if reader.read({ s => s.file_at(kept.path) }) is .Some(_) {
+        if is_table(kept.path) { return .Some(table_tab(mut a.tables, kept.path, kept.table, hold)) }
+        if a.place is .Open { root, .. } && is_paper(kept.path) { return .Some(paper_again(mut a.papers, root, kept, hold)) }
+        if a.place is .Open { root, .. } && focus.pictures.is_picture(kept.path) { return .Some(picture_tab(root, kept.path, hold)) }
+    }
+    reader.read { s =>
+        let note = s.note_at(kept.path)?
+        let stood: Option<focus.page.Standing> = if kept.top + kept.caret > 0 { .Some(focus.page.Standing { top: kept.top, caret: kept.caret }) } else { .None }
+        .Some(Tab { sheet: .Note(note), path: kept.path.clone(), title: (s.title(note) ?? "").to_owned(), hold, stood })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Sight { Part, Whole }
+
+@derive(Copy, Eq, Show)
+priv struct Scale {
+    priv wanted: u64 = 1000
+    priv shown: u64 = 1000
+}
+
+priv fn thousandths(size: focus.settings.InterfaceScale) -> u64 { (size * 10.0).to_u64() }
+
+priv fn fit_scale(mut s: Scale, handle: u64) needs { ui.WindowHost } {
+    if s.wanted == s.shown { return }
+    let _ = ui.WindowHost.set_ui_scale(handle, s.wanted)
+    s.shown = s.wanted
+}
+
+@derive(Copy, Eq, Show)
+priv enum Zoom { In, Out, Reset }
+
+priv const ZOOM_STEP: f64 = 10.0
+
+priv fn zoom(mut a: App, by: Zoom, mut cmds: ui.Cmds<Msg>) {
+    let look = a.prefs.all.appearance
+    let now: f64 = look.ui_scale
+    let to = match by { .In => now + ZOOM_STEP, .Out => now - ZOOM_STEP, .Reset => 100.0 }
+    let size = focus.settings.InterfaceScale(std.f64.clamp(to, 90.0, 120.0))
+    a.prefs.all.appearance.ui_scale = size
+    all_changed(mut a.prefs)
+    a.scale.wanted = thousandths(size)
+    say(mut a, .Neutral, a.texts.format(.UiZoomInterfaceSize(a.texts.number((a.scale.wanted / 10).to_i64()))), mut cmds)
+}
+
+priv fn hear_scribe(mut a: App, hands: Hands, move news: focus.prefs.News, mut cmds: ui.Cmds<Msg>) {
+    match move news {
+        .NotSaved(why) => {
+            let detail = match why { .Io(error) => focus.view.system_words(a.texts, error), .Unreadable(unread) => "$unread" }
+            say(mut a, .Danger, a.texts.format(.ErrorsSettingsWrite(detail)), mut cmds)
+        }
+        .NotRead(why) => {
+            let detail = "$why"
+            say(mut a, .Danger, a.texts.format(.ErrorsSettingsRead(detail)), mut cmds)
+        }
+        .Refused(keys) => say(mut a, .Warn, a.texts.format(.ErrorsSettingsRefused(std.text.join(keys, ", "))), mut cmds)
+        .Missing(gone) => {
+            a.settings.facts.missing = gone
+            refresh_settings(mut a)
+        }
+        .Entered { named, root, settings } => take_entered(mut a, hands, named, root, settings)
+        .InClear(_) => say(mut a, .Warn, a.texts.text(.UiSecretsInClear).to_owned(), mut cmds)
+    }
+}

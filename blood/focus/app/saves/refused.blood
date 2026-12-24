@@ -1,0 +1,114 @@
+namespace focus.app
+
+priv const RETRY: std.time.Duration = std.time.seconds(10)
+
+@derive(Eq, Show)
+priv enum Stuck {
+    No
+    Asking(Ending)
+    Keeping { ending: Ending, left: u64, lost: Lost }
+    Losing(Ending)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Lost { Nothing, Something }
+
+priv fn is_at_risk(tab: Tab) -> bool { is_dirty(tab) && !(tab.page is .Some(page) && tab.let_go == .Some(page.version())) }
+
+priv fn be_refused(mut a: App, note: focus.core.NoteId, move why: str, move ending: Ending, mut cmds: ui.Cmds<Msg>) {
+    let was_told = false
+    with_tab(mut a, note) { mut tab =>
+        was_told = tab.fault == .Some(why.clone())
+        tab.fault = .Some(why.clone())
+    }
+    bring_back(mut a, note)
+    if ending != .Running {
+        a.stuck = .Asking(ending)
+        return
+    }
+    if was_told || a.stuck != .No || shown_note(a.tabs) == .Some(note) { return }
+    say(mut a, .Danger, a.texts.format(.ReadingSaveFailed(why)), mut cmds)
+}
+
+priv fn fault_words(m: focus.i18n.Messages, why: focus.core.VaultError) -> str {
+    if why is .Io(error) { return focus.view.system_words(m, error) }
+    let words = focus.view.refusal_words(m, why)
+    for stop in [".", "。"] { if words.ends_with(stop) { return words[..words.len() - stop.len()].clone() } }
+    words
+}
+
+priv fn bring_back(mut a: App, note: focus.core.NoteId) {
+    let .Some(at) = a.tabs.leaving.find_index { tab => tab.sheet == .Note(note) } else { return }
+    let .Ok(tab) = try a.tabs.leaving.remove(at) else { return }
+    add_tab(mut a.tabs, tab, .NewTab)
+}
+
+priv fn let_go(mut a: App, hands: Hands, answer: Answer) {
+    let stuck = std.mem.replace(mut a.stuck, .No)
+    if answer == .No { return }
+    match move stuck {
+        .Asking(ending) => keep_texts(mut a, hands, ending)
+        .Losing(ending) => {
+            for tab in mut a.tabs.all { give_up(mut tab) }
+            for tab in mut a.beside.tabs.all { give_up(mut tab) }
+            a.ending = ending
+        }
+        .No | .Keeping { .. } => ()
+    }
+}
+
+priv fn keep_texts(mut a: App, hands: Hands, move ending: Ending) {
+    let left: u64 = 0
+    for tab in a.tabs.all { left += keep_text(tab, hands) }
+    for tab in a.beside.tabs.all { if !is_led(a.tabs, tab) { left += keep_text(tab, hands) } }
+    if left == 0 { a.ending = ending } else { a.stuck = .Keeping { ending, left, lost: .Nothing } }
+}
+
+priv fn keep_text(tab: Tab, hands: Hands) -> u64 {
+    let .Note(note) = tab.sheet else { return 0 }
+    let .Some(page) = tab.page else { return 0 }
+    if !is_at_risk(tab) { return 0 }
+    hands.desk.ask(.Keep { note, text: page.text().to_owned() })
+    1
+}
+
+priv fn be_kept(mut a: App, note: focus.core.NoteId, text: str, outcome: Result<focus.core.InVersions, focus.core.VaultError>) {
+    let .Keeping { ending, left, lost } = std.mem.replace(mut a.stuck, .No) else { return }
+    if outcome is .Ok(.Yes) { with_tab(mut a, note) { mut tab => if tab.page is .Some(page) && page.text() == text { give_up(mut tab) } } } else { lost = .Something }
+    if left > 1 {
+        a.stuck = .Keeping { ending, left: left - 1, lost }
+    } else if lost == .Something {
+        a.stuck = .Losing(ending)
+        a.attend = .Some(ui.key("window").child("stuck").child("place").child("card").child("answers").child("no"))
+    } else {
+        a.ending = ending
+    }
+}
+
+priv fn give_up(mut tab: Tab) { if tab.page is .Some(page) { tab.let_go = .Some(page.version()) } }
+
+priv fn fault_banner(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, why: str) {
+    v.row("fault", ui.Box { h: .Fixed(BANNER), gap: focus.kit.S2, align: .Center, style: v.style(ui.Style { bg: .Some(t.card), pad: ui.Insets.xy(focus.kit.S4, 0.0) }) }) { mut v =>
+        focus.kit.icon(mut v, "sign", .Alert, focus.kit.ICON, t.danger)
+        v.text_box("words", m.format(.ReadingSaveFailed(why)), .Fill, .Fixed(focus.kit.Type.Ui.line()), v.style(focus.kit.Type.Ui.ink(t.ink)))
+        v.stands_as(ui.Standing { part: .Alert })
+        focus.kit.button(mut v, t, "again", m.text(.UiUpdateRetry), focus.kit.ButtonLook {}, .Do(.Save))
+    }
+}
+
+priv fn stuck_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    let m = a.texts
+    let question = match a.stuck {
+        .No | .Keeping { .. } => return
+        .Asking(_) => focus.kit.Question { title: m.text(.UiStuckTitle).to_owned(), detail: stuck_words(a), yes: m.text(.UiStuckKeep).to_owned(), no: m.text(.UiStuckStay).to_owned() }
+        .Losing(_) => focus.kit.Question { title: m.text(.UiStuckLostTitle).to_owned(), detail: m.text(.UiStuckLostDetail).to_owned(), yes: m.text(.UiStuckLose).to_owned(), no: m.text(.UiStuckStay).to_owned(), kind: .Danger }
+    }
+    focus.kit.question(mut v, t, "stuck", question, .LetGo(.Yes), .LetGo(.No))
+}
+
+priv fn stuck_words(a: App) -> str {
+    for tabs in [a.tabs.all.view_of(), a.beside.tabs.all.view_of()] {
+        for tab in tabs { if tab.fault is .Some(why) { return a.texts.format(.UiStuckDetail { note: tab.title, error: why }) } }
+    }
+    ""
+}

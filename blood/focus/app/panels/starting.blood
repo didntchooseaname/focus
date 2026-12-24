@@ -1,0 +1,125 @@
+namespace focus.app
+
+priv struct Making {
+    priv path: str
+    priv at: std.time.DateTime
+    priv then: Then
+    priv template: Option<focus.core.NoteId> = .None
+}
+
+@derive(Eq, Show)
+priv enum Then {
+    Show(focus.view.Place)
+    Append(str)
+    Insert(focus.core.NoteId)
+}
+
+@derive(Eq, Show)
+priv enum Starter {
+    Note(focus.core.NoteId)
+    Provided(str)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Usage { NewNote, Insert(focus.core.NoteId) }
+
+priv const PROVIDED: str = "starters/"
+
+priv fn templates_of(a: App, s: focus.core.Snapshot) -> Vec<(focus.core.NoteId, str)> {
+    let ours = names_in(s, a.prefs.all.general.templates.text())
+    if ours.is_empty() && a.obsidian.templates is .Some(other) { names_in(s, other) } else { ours }
+}
+
+priv fn names_in(s: focus.core.Snapshot, folder: view str) -> Vec<(focus.core.NoteId, str)> {
+    let named: Vec<(focus.core.NoteId, str)> = []
+    for (note, path) in focus.daily.templates(s, folder) {
+        let inside: view str = path[std.num.min(folder.len() + 1, focus.core.parent_dir(path).len() + 1)..]
+        let ending = focus.core.file_name(inside).len() - focus.core.stem(inside).len()
+        named.push((note, inside[..inside.len() - ending].clone()))
+    }
+    named
+}
+
+priv fn use_template(mut a: App, mut r: Reach, hands: Hands, starter: Starter, usage: Usage, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    match usage {
+        .NewNote => show_finder(mut a, mut r, hands, Finder { purpose: .NameNote(starter.clone()) })
+        .Insert(note) => begin_with(mut a, r, hands, starter, Making { path: path_of(r, note), at: local_now(), then: .Insert(note) }, mut cmds)
+    }
+}
+
+priv fn start_note(mut a: App, r: Reach, hands: Hands, starter: Starter, name: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let .Some(reader) = r.reader else { return }
+    let path = reader.read { s => free_path(s, new_path(a, name)) }
+    begin_with(mut a, r, hands, starter, Making { path, at: local_now(), then: .Show(.NewTab) }, mut cmds)
+}
+
+priv fn free_path(s: focus.core.Snapshot, path: str) -> str {
+    let stem: view str = path[..path.len() - ".md".len()]
+    let (free, n) = (path.clone(), 1u64)
+    while s.note_at(free) is .Some(_) {
+        n += 1
+        free = "$stem $n.md"
+    }
+    free
+}
+
+priv fn begin_with(mut a: App, r: Reach, hands: Hands, starter: Starter, move making: Making, mut cmds: ui.Cmds<Msg>) {
+    match starter {
+        .Note(note) => wait_for(mut a, r, hands, note, making)
+        .Provided(name) => make(mut a, hands, making, (a.texts.template("$PROVIDED$name") ?? "").to_owned(), mut cmds)
+    }
+}
+
+priv fn wait_for(mut a: App, r: Reach, hands: Hands, note: focus.core.NoteId, move making: Making) {
+    let .Some(reader) = r.reader else { return }
+    making.template = .Some(note)
+    a.deeds.making.push(making)
+    hands.desk.read(reader, note)
+}
+
+priv fn take_template(mut a: App, hands: Hands, note: focus.core.NoteId, text: Result<str, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    if a.deeds.making.is_empty() { return }
+    for one in move std.mem.take(mut a.deeds.making) {
+        if one.template != .Some(note) {
+            a.deeds.making.push(one)
+            continue
+        }
+        if text is .Ok(words) { make(mut a, hands, one, words, mut cmds) } else if one.then is .Append(_) { make(mut a, hands, one, "", mut cmds) }
+    }
+}
+
+priv fn make(mut a: App, hands: Hands, move making: Making, template: str, mut cmds: ui.Cmds<Msg>) {
+    let text = focus.daily.filled(template, focus.core.stem(making.path).to_owned(), making.at)
+    match making.then {
+        .Show(_) => {
+            act_on(mut a, hands, .Create { path: making.path.clone(), text, clash: .Refuse })
+            making.template = .None
+            a.deeds.making.push(making)
+        }
+        .Append(line) => act_on(mut a, hands, .Append { path: making.path.clone(), line: line.clone(), begins: text })
+        .Insert(note) => insert_template(mut a, note, text, mut cmds)
+    }
+}
+
+priv fn made(mut a: App, path: str) -> Option<focus.view.Place> {
+    let at = a.deeds.making.find_index({ one => one.path == path && one.template is .None })?
+    let .Ok(making) = (try a.deeds.making.remove(at)) else { return .None }
+    if making.then is .Show(place) { .Some(place) } else { .None }
+}
+
+priv fn insert_template(mut a: App, note: focus.core.NoteId, text: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = shown_page(a) else { return }
+    let .Some(page) = a.tabs.all[at].page else { return }
+    if a.tabs.all[at].sheet != .Note(note) { return }
+    let seen = page.text().to_owned()
+    let caret = page.selection().caret
+    let fitting = if seen[caret..] == "\n" && text.ends_with("\n") { text[..text.len() - 1].clone() } else { text.clone() }
+    let put = focus.core.inserted(seen, caret, fitting)
+    let end = seen.len() - (put.text.len() - put.end)
+    let start = std.num.min(std.bytes.common_prefix_len(seen, put.text), std.num.min(end, put.end))
+    while !seen.is_char_boundary(start) || !put.text.is_char_boundary(start) { start -= 1 }
+    let added = put.text[start..put.end].clone()
+    with_page(mut a.tabs, at) { mut page => page.fill(focus.md.Span { start, end }, added, added.len()) }
+    a.attend = .Some(front_place(a))
+    if !put.dropped.is_empty() { say(mut a, .Warn, a.texts.format(.UiMergeDropped { names: std.text.join(put.dropped, ", "), destination: focus.core.stem(a.tabs.all[at].path) }), mut cmds) }
+}

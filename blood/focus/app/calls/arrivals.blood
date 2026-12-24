@@ -1,0 +1,216 @@
+namespace focus.app
+
+priv struct Arrivals {
+    priv count: u64 = 0
+    priv wanted: Vec<Coming> = []
+    priv evidence: Vec<(str, str)> = []
+    priv asked: Option<Question> = .None
+    priv holdings: Vec<Holding> = []
+    priv last: Option<Brought> = .None
+}
+
+@derive(Eq, Show)
+priv struct Holding {
+    priv note: focus.core.NoteId
+    priv number: u64
+    priv landing: Option<focus.ops.Landing> = .None
+}
+
+@derive(Eq, Show)
+priv enum Coming {
+    Dropped { holding: Holding, paths: Vec<str> }
+    InNote { holding: Holding, text: Option<str> }
+    Evidence { holding: Holding, folder: str, prefix: str }
+    InFolder(str)
+}
+
+priv struct Question {
+    priv descriptor: i32
+    priv coming: Coming
+}
+
+priv struct Brought {
+    priv note: focus.core.NoteId
+    priv links: str
+}
+
+priv fn hold_place(mut a: App, at: u64, span: focus.md.Span) -> Option<Holding> {
+    let note = note_of(a.tabs.all[at].sheet)?
+    a.arrivals.count += 1
+    let number = a.arrivals.count
+    with_page(mut a.tabs, at) { mut page => page.hold(number, span) }
+    .Some(Holding { note, number })
+}
+
+priv fn take_pasted(mut a: App, at: u64, move text: Option<str>, span: focus.md.Span) {
+    if hold_place(mut a, at, span) is .Some(holding) { a.arrivals.wanted.push(.InNote { holding, text }) }
+}
+
+priv fn take_dropped(mut a: App, at: u64, move paths: Vec<str>, span: focus.md.Span) {
+    let .Some(holding) = hold_place(mut a, at, span) else { return }
+    a.arrivals.wanted.push(.Dropped { holding, paths })
+    a.attend = .Some(front_place(a))
+}
+
+priv fn paste_evidence(mut a: App, r: Reach, move folder: str, move prefix: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(at) = shown_page(a) else { return say(mut a, .Warn, a.texts.text(.UiInfoNoNote).to_owned(), mut cmds) }
+    let .Some(page) = a.tabs.all[at].page else { return }
+    let landing: Option<focus.ops.Landing> = if a.tabs.reading != .Read { .None } else { evidence_landing(a, r, at, page.text()) }
+    let span = if landing is .Some(there) { focus.md.Span { start: there.at, end: there.at } } else { page.selection().span() }
+    write_again(mut a.tabs)
+    if hold_place(mut a, at, span) is .Some(holding) { a.arrivals.wanted.push(.Evidence { holding: Holding { landing, ..holding }, folder, prefix }) }
+}
+
+priv fn evidence_landing(a: App, r: Reach, at: u64, text: str) -> Option<focus.ops.Landing> needs { std.sys.Fs } {
+    let note = note_of(a.tabs.all[at].sheet)?
+    .Some(focus.ops.landing_in(text, if evidence_of(a, r, note) is .Some(_) { .Some("Evidence") } else { .None }))
+}
+
+priv fn settle_arrivals(mut a: App, r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost } {
+    for (folder, prefix) in move std.mem.take(mut a.arrivals.evidence) { paste_evidence(mut a, r, move folder, move prefix, mut cmds) }
+    for coming in move std.mem.take(mut a.arrivals.wanted) {
+        if a.arrivals.asked is .Some(_) { a.arrivals.wanted.push(coming) } else { start_arrival(mut a, r, hands, window, coming, mut cmds) }
+    }
+}
+
+priv fn start_arrival(mut a: App, r: Reach, hands: Hands, window: u64, move coming: Coming, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost } {
+    let want: ui.ClipboardWant = match coming {
+        .Dropped { holding, paths } => return attach(mut a, r, hands, holding, [.File(path.clone()) for path in paths])
+        .InNote { .. } => .Any
+        .Evidence { .. } => .Picture
+        .InFolder(_) => .Files
+    }
+    if ui.engine.host_clipboard_ask(window, want) is .Some(descriptor) {
+        a.arrivals.asked = .Some(Question { descriptor, coming })
+        hear_clipboard(mut a, r, hands, window, mut cmds)
+    } else { paste_answer(mut a, r, hands, coming, .Other { types: [] }, mut cmds) }
+}
+
+priv fn hear_clipboard(mut a: App, r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost } {
+    let .Some(answer) = ui.engine.host_clipboard_answer(window) else { return }
+    if std.mem.take(mut a.arrivals.asked) is .Some(question) { paste_answer(mut a, r, hands, question.coming, answer, mut cmds) }
+}
+
+priv fn paste_answer(mut a: App, r: Reach, hands: Hands, coming: Coming, answer: ui.ClipboardAnswer, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match answer {
+        .Silent => say(mut a, .Danger, a.texts.format(.VaultPasteFailed(a.texts.text(.UiClipboardSilent).to_owned())), mut cmds)
+        .TooLarge => say(mut a, .Danger, a.texts.format(.VaultPasteFailed(a.texts.text(.UiClipboardTooLarge).to_owned())), mut cmds)
+        _ => ()
+    }
+    match coming {
+        .Dropped { .. } => ()
+        .InNote { holding, text } => match answer {
+            .Files { paths } => attach(mut a, r, hands, holding, [.File(path.clone()) for path in paths])
+            .Picture { png } => attach(mut a, r, hands, holding, [.Bytes { bytes: png.clone(), extension: "png" }])
+            .Page { html } => land(mut a, holding, words_of_page(html, text))
+            _ => land(mut a, holding, text ?? "")
+        }
+        .Evidence { holding, folder, prefix } => if answer is .Picture { png } {
+            a.arrivals.holdings.push(holding.clone())
+            act_on(mut a, hands, .Attach { note: holding.note, what: [.Bytes { bytes: png.clone(), extension: "png" }], folder: .Some(folder.clone()), prefix: .Some(prefix.clone()) })
+        } else {
+            land(mut a, holding, "")
+            if answer is .Other { .. } { say(mut a, .Warn, a.texts.text(.UiPasteNoImage).to_owned(), mut cmds) }
+        }
+        .InFolder(folder) => if answer is .Files { paths } { bring_in(mut a, hands, folder, paths) } else if answer is .Other { .. } {
+            say(mut a, .Warn, a.texts.text(.VaultPasteEmpty).to_owned(), mut cmds)
+        }
+    }
+}
+
+priv const LONGEST_PAGE: u64 = 1 << 20
+
+priv fn words_of_page(html: str, text: Option<str>) -> str {
+    let plain = if text is .Some(words) { words.clone() } else { "" }
+    if plain != "" && html.len() > LONGEST_PAGE { return plain }
+    focus.md.pasted_markdown(html) ?? plain
+}
+
+priv fn attach(mut a: App, r: Reach, hands: Hands, holding: Holding, move what: Vec<focus.core.Handed>) needs { std.sys.Fs } {
+    let (note, heading) = (holding.note, heading_of(a, holding))
+    a.arrivals.holdings.push(holding.clone())
+    act_on(mut a, hands, .Attach { note, what, heading, folder: evidence_of(a, r, note) })
+}
+
+priv fn heading_of(a: App, holding: Holding) -> Option<str> {
+    let .Some(at) = tab_of(a.tabs, holding.note) else { return .None }
+    let .Some(page) = a.tabs.all[at].page else { return .None }
+    let (caret, found): (u64, Option<str>) = (page.selection().caret, .None)
+    for heading in page.outline() { if heading.at <= caret { found = .Some(heading.text.clone()) } }
+    found
+}
+
+priv fn bring_in(mut a: App, hands: Hands, folder: str, files: [str]) {
+    act_on(mut a, hands, .BringIn { folder: folder.clone(), files: [path.clone() for path in files] })
+}
+
+priv fn evidence_of(a: App, r: Reach, note: focus.core.NoteId) -> Option<str> needs { std.sys.Fs } {
+    let .Some(works) = a.works else { return .None }
+    focus.ops.evidence_folder(works.ground.root, a.prefs.all.ops.folder.text().to_owned(), path_of(r, note))
+}
+
+priv fn land(mut a: App, holding: Holding, text: str) {
+    let landed: Option<str> = .None
+    in_halves(mut a) { mut a =>
+        for at in 0..a.tabs.all.len() {
+            if a.tabs.all[at].sheet != .Note(holding.note) { continue }
+            with_page(mut a.tabs, at) { mut page =>
+                if text.is_empty() { return page.let_go(holding.number) }
+                if page.land(holding.number, if holding.landing is .Some(landing) { landing.around(text) } else { text.clone() }) { landed = .Some(page.text().to_owned()) }
+            }
+        }
+    }
+    if landed is .Some(whole) { rewrite(mut a, holding.note, whole) }
+}
+
+priv fn rewrite(mut a: App, note: focus.core.NoteId, text: str) {
+    with_tab(mut a, note) { mut tab =>
+        let .Some(page) = std.mem.take(mut tab.page) else { return }
+        if page.text() != text { page.replace(text) }
+        tab.page = .Some(page)
+    }
+}
+
+priv fn tell_arrived(mut a: App, r: Reach, hands: Hands, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    if act is .Attach { note, .. } && (try a.arrivals.holdings.remove(0)) is .Ok(holding) {
+        let links = if outcome is .Ok(.Arrived(arrived)) { links_to(a, r, note, arrived) } else { "" }
+        land(mut a, holding, links)
+        a.arrivals.last = if links.is_empty() { .None } else { .Some(Brought { note, links }) }
+    }
+    if act is .TakeBack(_) && outcome is .Ok(done) {
+        unlink_last(mut a)
+        if done is .TakenBack(back) {
+            for one in back.gone {
+                close_pictures(mut a, one.path)
+                close_tables(mut a, one.path)
+                close_papers(mut a, one.path)
+            }
+        }
+    }
+    save_all(mut a, hands)
+    let .Some(notice) = focus.view.handing.told(a.texts, act, outcome) else { return }
+    let button: Option<Button> = if notice.undo is .Some(back) { .Some(undoing(a, .Act(back.clone()))) } else { .None }
+    tell(mut a, notice.tone, notice.words, button, mut cmds)
+}
+
+priv fn links_to(a: App, r: Reach, note: focus.core.NoteId, arrived: [focus.core.Arrived]) -> str {
+    let .Some(reader) = r.reader else { return "" }
+    let style = link_style(a)
+    let links: Vec<str> = []
+    reader.read { s =>
+        for one in arrived {
+            let .Some(path) = one.path() else { continue }
+            let is_shown = focus.pictures.is_picture(path)
+            let words = if is_shown || style.markup == .Wiki { "" } else { focus.core.file_name(path).to_owned() }
+            links.push("${if is_shown { "!" } else { "" }}${s.link_to(note, path, words, style)}")
+        }
+    }
+    std.text.join(links, "\n")
+}
+
+priv fn unlink_last(mut a: App) {
+    let .Some(brought) = std.mem.take(mut a.arrivals.last) else { return }
+    let text = ""
+    with_tab(mut a, brought.note) { mut tab => if tab.page is .Some(page) { text = page.text().to_owned() } }
+    if text.count(brought.links) == 1 { rewrite(mut a, brought.note, text.replace(brought.links, "")) }
+}

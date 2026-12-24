@@ -1,0 +1,163 @@
+namespace focus.app
+
+priv enum Turn {
+    Free
+    Elsewhere(str)
+    Reading { wanted: focus.arriving.Wanted, copied: str }
+    Asking(focus.view.arriving.Question)
+    Writing(focus.arriving.Plan)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Crossing { Go, Stay }
+
+priv fn follow_addresses(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, ui.WindowHost } {
+    for _ in 0..focus.link.MAX_ADDRESSES {
+        if !(a.incoming.turn is .Free) || is_asked(a) { return }
+        let .Some(text) = a.incoming.addresses.get_cloned(0) else { return }
+        let followed = try follow_address(mut a, mut r, hands, window, text)
+        if followed is .Err(why) { refuse_address(mut a, why, mut cmds) }
+    }
+}
+
+priv fn is_asked(a: App) -> bool {
+    a.relating.question is .Some(_) || a.handing is .Some(_) || a.history.is_open() || a.safety is .Restricted { question: .Shown, .. } || a.reptor.is_open() || a.leave.is_open() || a.arrive.is_open() || a.attachments.is_open()
+        || a.deeds.merging is .Some(_) || a.deeds.cut is .Some(_) || a.deeds.menu is .Some(_)
+}
+
+priv fn follow_address(mut a: App, mut r: Reach, hands: Hands, window: u64, text: str) needs { std.sys.Clock, ui.WindowHost } fails { focus.arriving.Refusal } {
+    let address = focus.arriving.Address.read(text)?
+    let .Open { root, .. } = a.place else { return }
+    let .Some(reader) = r.reader else { return }
+    hide_settings(mut a)
+    a.finder = .None
+    if address.home(.Some(root.clone()), a.prefs.all.vaults.recent)? is .There(other) {
+        a.incoming.turn = .Elsewhere(other)
+        a.attend = .Some(focus.view.card.foot_place(incoming_place(), "elsewhere").child("stay"))
+        return
+    }
+    let here = focus.arriving.Here.new(root, general_of(a), a.texts.text(.VaultNewNoteName).to_owned(), local_now())
+    match reader.read({ s => try address.goal(s, here) })? {
+        .Vault => ()
+        .Note { note, line, tab } => show_opening(mut a, r, hands, focus.view.Opening { note, line, place: place_of(tab) })
+        .File(path) => show_place(mut a, hands, path)
+        .Search(words) => look_for(mut a, mut r, hands, words)
+        .Ask(wanted) => return look_at(mut a, r, hands, window, wanted)?
+    }
+    end_address(mut a)
+}
+
+priv fn place_of(tab: focus.link.Tab) -> focus.view.Place { if tab == .New { .NewTab } else { .Here } }
+
+priv fn look_at(mut a: App, r: Reach, hands: Hands, window: u64, move wanted: focus.arriving.Wanted) needs { ui.WindowHost } fails { focus.arriving.Refusal } {
+    let copied = if wanted.takes_clipboard() { ui.engine.host_clipboard_read(window) ?? "" } else { "" }
+    let .Some(note) = wanted.source else { return ask_reader(mut a, wanted.plan("", copied)?) }
+    let .Some(reader) = r.reader else { return }
+    save_all(mut a, hands)
+    if written_text(a, note) is .Some(text) { return ask_reader(mut a, wanted.plan(text, copied)?) }
+    a.incoming.turn = .Reading { wanted, copied }
+    hands.desk.read(reader, note)
+}
+
+priv fn written_text(a: App, note: focus.core.NoteId) -> Option<str> {
+    if text_in(a.tabs, note) is .Some(text) { .Some(text) } else { text_in(a.beside.tabs, note) }
+}
+
+priv fn text_in(tabs: Tabs, note: focus.core.NoteId) -> Option<str> {
+    let at = tab_of(tabs, note)?
+    if tabs.all[at].page is .Some(page) { .Some(page.text().to_owned()) } else { .None }
+}
+
+priv fn ask_reader(mut a: App, plan: focus.arriving.Plan) {
+    a.incoming.turn = .Asking(focus.view.arriving.Question.of(plan, a.window))
+    a.attend = .Some(focus.view.arriving.leave_id(incoming_place(), "asked"))
+}
+
+priv fn fit_question(mut a: App) {
+    let .Asking(question) = std.mem.replace(mut a.incoming.turn, .Free) else { return }
+    question.resize(a.window)
+    a.incoming.turn = .Asking(question)
+}
+
+priv fn take_source(mut a: App, note: focus.core.NoteId, text: Result<str, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    if !(a.incoming.turn is .Reading { wanted, .. } && wanted.source == .Some(note)) { return }
+    let .Reading { wanted, copied } = std.mem.replace(mut a.incoming.turn, .Free) else { return }
+    let .Ok(words) = text else { return end_address(mut a) }
+    let planned = try wanted.plan(words, copied)
+    match planned {
+        .Ok(plan) => ask_reader(mut a, plan)
+        .Err(why) => refuse_address(mut a, why, mut cmds)
+    }
+}
+
+priv fn take_asked(mut a: App, hands: Hands, move one: focus.view.arriving.Msg) {
+    let .Asking(question) = std.mem.replace(mut a.incoming.turn, .Free) else { return }
+    match question.update(move one) {
+        .None => { a.incoming.turn = .Asking(question); return }
+        .Some(.Leave) => end_address(mut a)
+        .Some(.Write) => {
+            hands.desk.ask(question.plan.order())
+            a.incoming.turn = .Writing(question.plan)
+        }
+    }
+    a.attend = .Some(front_place(a))
+}
+
+priv fn cross(mut a: App, hands: Hands, crossing: Crossing) {
+    let .Elsewhere(root) = std.mem.replace(mut a.incoming.turn, .Free) else { return }
+    if crossing == .Go { enter_vault(mut a, hands, root) } else { end_address(mut a) }
+    a.attend = .Some(front_place(a))
+}
+
+priv fn tell_address(mut a: App, mut r: Reach, hands: Hands, note: Option<focus.core.NoteId>, failure: Option<focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    let .Writing(plan) = std.mem.replace(mut a.incoming.turn, .Free) else { return }
+    end_address(mut a)
+    let words = focus.view.arriving.outcome_words(a.texts, plan.path, failure)
+    let .Some(written) = note else { return say(mut a, .Warn, words, mut cmds) }
+    if plan.show is .Some(tab) {
+        show_note(mut a, r, hands, written, place_of(tab))
+        return say(mut a, .Ok, words, mut cmds)
+    }
+    tell(mut a, .Ok, words, .Some(Button { label: a.texts.text(.UiPaletteOpen).to_owned(), does: .Open(written) }), mut cmds)
+}
+
+priv fn is_written_for(a: App, writing: focus.desk.Writing) -> bool { a.incoming.turn is .Writing(plan) && plan.order() is .Save(mine) && mine == writing }
+
+priv fn is_made_for(a: App, act: focus.desk.Act) -> bool { a.incoming.turn is .Writing(plan) && plan.order() is .Act(mine) && mine == act }
+
+priv fn refuse_address(mut a: App, why: focus.arriving.Refusal, mut cmds: ui.Cmds<Msg>) {
+    let open = if a.place is .Open { name, .. } { name.clone() } else { "" }
+    say(mut a, .Warn, focus.view.arriving.refusal_words(a.texts, why, open), mut cmds)
+    end_address(mut a)
+}
+
+priv fn end_address(mut a: App) {
+    a.incoming.turn = .Free
+    if !a.incoming.addresses.is_empty() { let _ = (try a.incoming.addresses.remove(0)).ok() }
+}
+
+priv fn incoming_place() -> ui.Id { ui.key("window").child("incoming") }
+
+priv fn incoming_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    match a.incoming.turn {
+        .Asking(question) => v.scope("incoming", { move one => .Asked(one) }) { mut v => focus.view.arriving.question(mut v, t, a.texts, "asked", question) }
+        .Elsewhere(root) => v.scope("incoming", { move crossing => .Cross(crossing) }) { mut v => elsewhere_view(mut v, t, a.texts, root) }
+        .Free | .Reading { .. } | .Writing(_) => ()
+    }
+}
+
+priv fn elsewhere_view(mut v: ui.View<Crossing>, t: focus.kit.Tokens, m: focus.i18n.Messages, root: str) {
+    let stay = m.text(.UiActionCancel)
+    let look = focus.view.card.Look { title: m.format(.UiOtherVaultQuestion(focus.core.file_name(root))), close: stay.to_owned() }
+    focus.view.card.card(mut v, t, "elsewhere", look, .Stay, { mut v => told_elsewhere(mut v, t, m, root) }) { mut v =>
+        focus.kit.button(mut v, t, "stay", stay, focus.kit.ButtonLook {}, .Stay)
+        focus.kit.button(mut v, t, "go", m.text(.UiOtherVaultGo), focus.kit.ButtonLook { kind: .Primary }, .Go)
+    }
+}
+
+priv fn told_elsewhere(mut v: ui.View<Crossing>, t: focus.kit.Tokens, m: focus.i18n.Messages, root: str) {
+    v.text("why", m.text(.UiOtherVaultWhy), v.style(focus.kit.Type.UiSm.ink(t.ink_2)))
+    v.row("place", ui.Box { h: .Hug, dir: .Ltr }) { mut v => v.text("path", focus.arriving.shown(root), v.style(focus.kit.Type.Mono.ink(t.ink))) }
+}
+
+priv fn failure_of<T>(outcome: Result<T, focus.core.VaultError>) -> Option<focus.core.VaultError> { if outcome is .Err(why) { .Some(why.clone()) } else { .None } }

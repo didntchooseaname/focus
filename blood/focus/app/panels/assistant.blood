@@ -1,0 +1,213 @@
+namespace focus.app
+
+priv struct Asking {
+    priv manner: Option<focus.view.assistant.Manner> = .None
+    priv seen: Option<Glance> = .None
+    priv reads: Vec<focus.core.NoteId> = []
+    priv writes: Vec<Insertion> = []
+    priv question: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+priv struct Glance {
+    priv note: focus.core.NoteId
+    priv version: u64
+    priv selection: focus.page.Selection
+}
+
+priv struct Insertion {
+    priv note: focus.core.NoteId
+    priv place: focus.view.assistant.Place
+    priv text: str
+}
+
+priv fn manner_of(a: App) -> focus.view.assistant.Manner { focus.view.assistant.Manner { ai: a.prefs.all.ai.clone(), vault: if a.safety is .Trusted { .Trusted } else { .Restricted } } }
+
+priv fn settle_assistant(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, ui.WindowHost } {
+    let manner = manner_of(a)
+    if !(a.asking.manner is .Some(before) && before == manner) {
+        let wishes = a.assistant.follow(manner, a.texts)
+        a.asking.manner = .Some(manner)
+        grant_assistant(mut a, mut r, hands, wishes, mut cmds)
+    }
+    if a.typing.timer is .None { show_page(mut a, r) }
+    a.assistant.resize(ui.Size { w: a.right.size - EDGE, h: drawer_height(a) })
+    if window == 0 { return }
+    if std.mem.take(mut a.asking.question) is .Some(words) {
+        let wishes = a.assistant.update(.Ask(words), a.texts)
+        grant_assistant(mut a, mut r, hands, wishes, mut cmds)
+    }
+    let settled = a.assistant.settle(window, a.texts)
+    grant_assistant(mut a, mut r, hands, settled.wishes, mut cmds)
+}
+
+priv fn ask_notes(mut a: App, words: str, query: Option<str>) {
+    show_aside(mut a, .Assistant)
+    a.asking.question = .Some(a.texts.format(if query is .Some(written) { .UiAskNotesWith { words: words.clone(), query: written.clone() } } else { .UiAskNotes(words.clone()) }))
+}
+
+priv fn show_page(mut a: App, r: Reach) {
+    let now = glance(a)
+    if now == a.asking.seen { return }
+    a.asking.seen = now
+    let near = focus.view.assistant.Nearby {}
+    if shown_page(a) is .Some(at) && a.tabs.all[at].page is .Some(page) && a.tabs.all[at].sheet is .Note(note) {
+        let text = page.text().to_owned()
+        let span = page.selection().span()
+        near.chosen = text[span.start..span.end].clone()
+        near.note = .Some(near_note(r, note, a.tabs.all[at].path, text))
+    }
+    a.assistant.see(near, a.texts)
+}
+
+priv fn glance(a: App) -> Option<Glance> {
+    let at = shown_page(a)?
+    let page = a.tabs.all[at].page?
+    .Some(Glance { note: note_of(a.tabs.all[at].sheet)?, version: page.version(), selection: page.selection() })
+}
+
+priv fn near_note(r: Reach, note: focus.core.NoteId, path: str, text: str) -> focus.view.assistant.NearNote {
+    let tags: Vec<str> = if r.reader is .Some(reader) { reader.read { s => if s.parsed(note) is .Some(meta) { meta.tags.clone() } else { [] } } } else { [] }
+    focus.view.assistant.NearNote { path: path.clone(), title: focus.core.stem(path).to_owned(), tags, text: text.clone() }
+}
+
+priv fn hear_chat(mut a: App, mut r: Reach, hands: Hands, move news: focus.chat.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let .Some(reader) = r.reader else { return }
+    let before = a.assistant.work()
+    let wishes = a.assistant.hear(news, { path => reader.read { s => s.note_at(path) is .Some(_) } }, a.texts)
+    notice_assistant(mut a, before)
+    grant_assistant(mut a, mut r, hands, wishes, mut cmds)
+}
+
+priv fn open_chat(a: App, r: Reach, hands: Hands) {
+    let .Some(reader) = r.reader else { return }
+    let .Some(index) = r.index else { return }
+    if a.place is .Open { root, .. } { hands.chat.open(focus.chat.Ground { reader: reader.share(), index: index.share(), root: root.clone(), engagements: a.prefs.all.ops.folder.text().to_owned(), fonts: a.faces.clone() }) }
+}
+
+priv fn conversations_of(a: App) -> Option<str> {
+    let folders = a.folders?
+    if a.place is .Open { root, .. } { .Some(folders.for_vault(root).conversations) } else { .None }
+}
+
+priv fn grant_assistant(mut a: App, mut r: Reach, hands: Hands, wishes: [focus.view.assistant.Wish], mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    for wish in wishes {
+        match wish {
+            .Ask(question) => {
+                save_all(mut a, hands)
+                a.assistant.wait_for(hands.chat.ask(question))
+            }
+            .Stop => hands.chat.stop_turn()
+            .Decide { question, decision } => hands.chat.decide(question, decision)
+            .FindKey(provider) => hands.chat.find_key(provider)
+            .KeepKey { provider, key } => hands.chat.keep_key(provider, key)
+            .ListModels(config) => hands.chat.list_models(config)
+            .Choose(endpoint) => {
+                a.prefs.all.ai.provider = .Some(endpoint.provider)
+                a.prefs.all.ai.provider_reviewed = true
+                a.prefs.all.ai.set_endpoint(endpoint)
+                all_changed(mut a.prefs)
+            }
+            .ChooseEffort(effort) => {
+                a.prefs.all.ai.effort = effort
+                all_changed(mut a.prefs)
+            }
+            .Names(words) => a.assistant.name(words, notes_named(a, r, words))
+            .Read(path) => read_for_assistant(mut a, r, hands, path)
+            .List => if conversations_of(a) is .Some(folder) { hands.chat.list(folder) }
+            .Open(id) => if conversations_of(a) is .Some(folder) { hands.chat.read(folder, id) }
+            .Keep(conversation) => if a.prefs.all.ai.history && conversations_of(a) is .Some(folder) { hands.chat.keep(folder, conversation) }
+            .Remove(id) => if conversations_of(a) is .Some(folder) { hands.chat.remove(folder, id) }
+            .Settings => show_settings(mut a, hands, .Ai)
+            .Follow(errand) => follow_said(mut a, mut r, hands, errand, mut cmds)
+            .Copy(text) => a.copied = .Some(text.clone())
+            .Write { path, place, text } => write_said(mut a, r, hands, path, place, text)
+            .Create { name, text } => create_said(mut a, r, hands, name, text)
+            .Say(notice) => tell(mut a, notice.tone, notice.words, if notice.act is .Some((label, does)) { .Some(Button { label: label.clone(), does: .Assistant(does.clone()) }) } else { .None }, mut cmds)
+            .Attend(spot) => a.attend = .Some(spot.id(aside_place(.Assistant)))
+        }
+    }
+}
+
+priv fn notes_named(a: App, r: Reach, words: str) -> Vec<focus.view.assistant.Candidate> {
+    let .Some(reader) = r.reader else { return [] }
+    let .Some(index) = r.index else { return [] }
+    reader.read { s =>
+        let found = index.named(words, recent_notes(a, s), MOST_NAMED)
+        [focus.view.assistant.Candidate { path: (s.path(focus.core.NoteId { raw }) ?? "").to_owned(), title: one.text.clone(), marks: marks_of(one) } for one in found if one.note is .Some(raw)]
+    }
+}
+
+priv const MOST_NAMED: u64 = 8
+
+priv fn read_for_assistant(mut a: App, r: Reach, hands: Hands, path: str) {
+    let .Some(reader) = r.reader else { return }
+    let .Some(note) = reader.read({ s => s.note_at(path) }) else { return }
+    if tab_of(a.tabs, note) is .Some(at) && a.tabs.all[at].page is .Some(page) { return a.assistant.give(near_note(r, note, path, page.text().to_owned())) }
+    a.asking.reads.push(note)
+    hands.desk.read(reader, note)
+}
+
+priv fn take_for_assistant(mut a: App, r: Reach, hands: Hands, note: focus.core.NoteId, text: Result<str, focus.core.VaultError>) {
+    if a.asking.reads.is_empty() && a.asking.writes.is_empty() { return }
+    let is_read = a.asking.reads.contains(note)
+    a.asking.reads.retain { one => one != note }
+    let writes = std.mem.take(mut a.asking.writes)
+    let .Ok(seen) = text else {
+        writes.retain { one => one.note != note }
+        a.asking.writes = writes
+        return
+    }
+    if is_read { a.assistant.give(near_note(r, note, path_of(r, note), seen)) }
+    let written = seen.clone()
+    for one in move writes {
+        if one.note != note {
+            a.asking.writes.push(one)
+            continue
+        }
+        let (span, words) = put_said(written, focus.page.Selection.at(written.len()), one.place, one.text)
+        written = "${written[..span.start]}$words${written[span.end..]}"
+    }
+    if written != seen { hands.desk.ask(.Save(focus.desk.Writing { note, change: focus.core.TextChange { seen: seen.clone(), text: written } })) }
+}
+
+priv fn write_said(mut a: App, r: Reach, hands: Hands, path: str, place: focus.view.assistant.Place, text: str) {
+    let .Some(reader) = r.reader else { return }
+    let .Some(note) = reader.read({ s => s.note_at(path) }) else { return }
+    if a.tabs.reading != .Read && tab_of(a.tabs, note) is .Some(at) && a.tabs.all[at].page is .Some(page) {
+        let (span, words) = put_said(page.text().to_owned(), page.selection(), place, text)
+        return with_page(mut a.tabs, at) { mut page => page.fill(span, words, words.len()) }
+    }
+    save_all(mut a, hands)
+    a.asking.writes.push(Insertion { note, place: place.clone(), text: text.clone() })
+    hands.desk.read(reader, note)
+}
+
+priv fn put_said(text: str, selection: focus.page.Selection, place: focus.view.assistant.Place, said: str) -> (focus.md.Span, str) {
+    match place {
+        .Instead(old) => if old != "" && (try text.find(old)).ok() is .Some(at) { return (focus.md.Span { start: at, end: at + old.len() }, said.clone()) }
+        .Caret => return (selection.span(), said.clone())
+        .Under(old) => if old != "" && (try text.find(old)).ok() is .Some(at) {
+            let end = at + old.len()
+            return (focus.md.Span { start: end, end }, "\n\n${said.trim_end()}${if text[end..].starts_with("\n") || end == text.len() { "" } else { "\n\n" }}")
+        }
+    }
+    let body = text.trim_end_view().len()
+    (focus.md.Span { start: body, end: text.len() }, "${if body == 0 { "" } else { "\n\n" }}${said.trim_end()}\n")
+}
+
+priv fn create_said(mut a: App, r: Reach, hands: Hands, name: str, text: str) needs { std.sys.Clock } {
+    let .Some(reader) = r.reader else { return }
+    let path = reader.read { s => free_path(s, new_path(a, name)) }
+    a.deeds.making.push(Making { path: path.clone(), at: local_now(), then: .Show(.NewTab) })
+    act_on(mut a, hands, .Create { path, text: text.clone(), clash: .Refuse })
+}
+
+priv fn follow_said(mut a: App, mut r: Reach, hands: Hands, errand: focus.page.Errand, mut cmds: ui.Cmds<Msg>) {
+    match errand {
+        .Tag(name) => look_for(mut a, mut r, hands, "tag:$name")
+        .Follow { form, target, beside } => follow_link(mut a, r, hands, shown_note(a.tabs), destination(form, target), if beside { .NewTab } else { .Here }, mut cmds)
+        .Secret(text) => a.copied_secret = .Some(text.clone())
+        .Menu { .. } | .Paste { .. } | .Drop { .. } | .FollowIn { .. } => ()
+    }
+}

@@ -1,0 +1,148 @@
+namespace focus.app
+
+priv struct Relating {
+    priv state: focus.semantic.State = .Off
+    priv account: focus.semantic.Account = focus.semantic.Account {}
+    priv question: Option<focus.semantic.Proposal> = .None
+    priv asks: Resting = .No
+    priv last: focus.ai.EmbedService = .Here
+    priv typed: Option<focus.ai.Secret> = .None
+}
+
+priv const LEDGER: str = "meaning-sent.json"
+
+priv fn meaning_setup(a: App) -> focus.meaning.Setup {
+    let all = a.prefs.all
+    if !all.search.semantic { return .Off }
+    if !all.ai.enabled { return .AiOff }
+    if !all.search.semantic_service.is_online() { return .On { address: all.search.semantic_url.text().to_owned(), model: all.search.semantic_model.text().to_owned() } }
+    let online = online_setup(a)
+    .Online(focus.meaning.Online { standing: standing_of(a, online), ..online.clone() })
+}
+
+priv fn online_setup(a: App) -> focus.meaning.Online {
+    let all = a.prefs.all
+    focus.meaning.Online {
+        service: all.search.semantic_service, address: all.search.online_address(all.ai), model: all.search.online_model()
+        root: if a.place is .Open { root, .. } { root.clone() } else { "" }
+        standing: .Untrusted, words_a_day: all.search.semantic_daily_words.to_u64(), engagements: all.ops.folder.text().to_owned()
+        ledger: if a.folders is .Some(folders) { .Some(std.path.join(folders.data, LEDGER)) } else { .None }
+        hides: focus.redact.Redactor.Options { ip_addresses: all.ai.redact_ips, hostnames: all.ai.redact_ips }
+    }
+}
+
+priv fn standing_of(a: App, online: focus.meaning.Online) -> focus.meaning.Standing {
+    if !(a.place is .Open { .. }) || !(a.safety is .Trusted) { return .Untrusted }
+    let said: Option<focus.settings.Said> = if online.reader() is .Some(reader) { a.prefs.own.said_to(reader) } else { .None }
+    match said {
+        .Some(.Yes) => .Agreed
+        .Some(.No) => .Declined
+        .None => .Unasked
+    }
+}
+
+priv fn follow_meaning(mut a: App, hands: Hands) {
+    let search = a.prefs.all.search
+    let service = if search.semantic { search.semantic_service } else { focus.ai.EmbedService.Here }
+    if std.mem.replace(mut a.relating.last, service) != service { a.relating.asks = if a.settings_shown == .Shown && service.needs_key() { .Soon } else { .No } }
+    hands.meaning.set_up(meaning_setup(a))
+}
+
+priv fn hear_state(mut a: App, state: focus.semantic.State) {
+    a.relating.state = state.clone()
+    if state is .Unasked(proposal) {
+        let is_shown = a.relating.question is .Some(shown) && shown.reader == proposal.reader
+        if is_shown { a.relating.question = .Some(proposal.clone()) } else if a.relating.asks == .Soon { ask_consent(mut a, proposal) } else { hide_consent(mut a) }
+    } else { hide_consent(mut a) }
+    refresh_settings(mut a)
+}
+
+priv fn hear_account(mut a: App, account: focus.semantic.Account) {
+    if a.relating.account == account { return }
+    a.relating.account = account
+    refresh_settings(mut a)
+}
+
+priv fn ask_consent(mut a: App, proposal: focus.semantic.Proposal) {
+    a.relating.asks = .No
+    a.relating.question = .Some(proposal.clone())
+    a.attend = .Some(ui.key("window").child("consent").child("place").child("card").child("answers").child("no"))
+}
+
+priv fn hide_consent(mut a: App) {
+    if std.mem.take(mut a.relating.question) is .Some(_) { a.attend = .Some(place_before(a)) }
+}
+
+priv fn place_before(a: App) -> ui.Id {
+    if a.settings_shown == .Shown { return focus.view.settings.Spot.Page(.Search).id(settings_place()) }
+    if is_opened(a.left) && a.drawer == .Search { focus.view.search.Spot.Query.id(drawer_place(.Search)) } else { front_place(a) }
+}
+
+priv fn do_consent(mut a: App, hands: Hands, deed: focus.view.settings.MeaningDeed) {
+    match deed {
+        .Ask => if a.relating.state.clone() is .Unasked(proposal) { ask_consent(mut a, proposal) } else if online_setup(a).reader() is .Some(reader) {
+            a.prefs.own.ask_about(reader)
+            own_changed(mut a.prefs)
+            a.relating.asks = .Soon
+            follow_meaning(mut a, hands)
+        }
+        .Stop => refuse_service(mut a, hands)
+        .Discard => {
+            refuse_service(mut a, hands)
+            hands.meaning.discard()
+        }
+    }
+}
+
+priv fn refuse_service(mut a: App, hands: Hands) {
+    if a.place is .Open { .. } && online_setup(a).reader() is .Some(reader) { answer_service(mut a, hands, reader, .No) }
+}
+
+priv fn answer_service(mut a: App, hands: Hands, reader: str, said: focus.settings.Said) {
+    a.prefs.own.say_to(reader, said)
+    own_changed(mut a.prefs)
+    follow_meaning(mut a, hands)
+}
+
+priv fn take_consent(mut a: App, hands: Hands, answer: Answer) {
+    let .Some(proposal) = a.relating.question.clone() else { return }
+    hide_consent(mut a)
+    answer_service(mut a, hands, proposal.reader, if answer == .Yes { .Yes } else { .No })
+}
+
+priv fn withdraw_consent(mut a: App, hands: Hands, reader: str) {
+    if a.prefs.own.said_to(reader) != .Some(.Yes) { return }
+    a.prefs.own.ask_about(reader)
+    own_changed(mut a.prefs)
+    follow_meaning(mut a, hands)
+}
+
+priv fn await_key(mut a: App, secret: focus.ai.Secret) { if a.prefs.all.search.key_place(a.prefs.all.ai) == .Some(secret.clone()) { a.relating.typed = .Some(secret.clone()) } }
+
+priv fn find_key(mut a: App, hands: Hands, secret: focus.ai.Secret) {
+    if a.relating.typed != .Some(secret.clone()) { return }
+    a.relating.typed = .None
+    hands.meaning.key_changed()
+}
+
+priv fn meaning_now(a: App) -> Option<focus.view.settings.MeaningNow> {
+    if a.prefs.all.search.semantic_service.is_online() { .Some(focus.view.settings.MeaningNow { state: a.relating.state.clone(), account: a.relating.account }) } else { .None }
+}
+
+priv fn consent_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    let .Some(proposal) = a.relating.question else { return }
+    let (m, search): (view focus.i18n.Messages, view focus.settings.Search) = (a.texts, a.prefs.all.search)
+    let address = search.semantic_service.address(search.online_address(a.prefs.all.ai))
+    let (notes, words) = (m.number(proposal.notes.to_i64()), m.number(rounded(proposal.words).to_i64()))
+    let question = focus.kit.Question {
+        title: m.format(.SearchConsentTitle(proposal.service)), detail: m.format(.SearchConsentDetail { address, notes, words })
+        yes: m.text(.SearchConsentYes).to_owned(), no: m.text(.SearchConsentNo).to_owned()
+    }
+    focus.kit.question(mut v, t, "consent", question, .Consent(.Yes), .Consent(.No))
+}
+
+priv fn rounded(words: u64) -> u64 {
+    let step: u64 = 1
+    while words / step >= 100 { step *= 10 }
+    (words + step / 2) / step * step
+}

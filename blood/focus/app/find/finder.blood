@@ -1,0 +1,365 @@
+namespace focus.app
+
+priv struct Finder {
+    priv field: ui.TextField = ui.TextField {}
+    priv found: Vec<Finding> = []
+    priv cursor: u64 = 0
+    priv purpose: Purpose = .Go
+    priv awaited: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+priv enum Purpose {
+    Go
+    MoveFile(str)
+    MergeNote { source: focus.core.NoteId, title: str }
+    Template(Usage)
+    NameNote(Starter)
+    Extract
+    Capture
+    Vault
+}
+
+@derive(Eq, Show)
+priv struct Finding {
+    priv text: str
+    priv marks: Vec<focus.kit.Marked> = []
+    priv aside: str = ""
+    priv goal: Goal
+}
+
+@derive(Copy, Eq, Show)
+priv enum Goal {
+    Note(focus.core.NoteId)
+    Do(Command)
+    Place(u64)
+    Page(u64)
+    Entry(u64)
+    Line { note: focus.core.NoteId, line: u64 }
+    File
+    Tag
+    Folder
+    Root
+    Provided
+    Create
+    Capture
+    Vault(u64)
+    OtherVault
+}
+
+@derive(Copy, Eq, Show)
+priv enum Quest { Notes, Commands, Headings, Tags, Lines, Pages }
+
+@derive(Copy, Eq, Show)
+priv enum Steering { Next, Previous, Take, TakeBeside, Close }
+
+priv const MOST_FOUND: u64 = 50
+
+priv const MOST_FILES: u64 = 20
+
+priv fn quest_of(typed: str) -> (Quest, view str) from { typed } {
+    let quest: Quest = if typed.starts_with(">") { .Commands } else if typed.starts_with("@") { .Headings } else if typed.starts_with("#") { .Tags } else if typed.starts_with("/") { .Lines } else if typed.starts_with(":") { .Pages } else { .Notes }
+    (quest, if quest == .Notes { typed[..] } else { typed[1..] })
+}
+
+priv fn open_finder(mut a: App, mut r: Reach, hands: Hands, typed: str) needs { std.sys.Clock } {
+    if a.finder is .Some(finder) && finder.field.value == typed { return close_finder(mut a) }
+    let finder = Finder {}
+    finder.field.set(typed)
+    finder.field.select(typed.len(), typed.len())
+    show_finder(mut a, mut r, hands, finder)
+}
+
+priv fn choose_folder(mut a: App, mut r: Reach, hands: Hands, path: str) needs { std.sys.Clock } { show_finder(mut a, mut r, hands, Finder { purpose: .MoveFile(path.clone()) }) }
+
+priv fn choose_vault(mut a: App, mut r: Reach, hands: Hands) needs { std.sys.Clock } {
+    hands.prefs.look(a.prefs.all.vaults.recent)
+    show_finder(mut a, mut r, hands, Finder { purpose: .Vault })
+}
+
+priv fn choose_note(mut a: App, mut r: Reach, hands: Hands, source: focus.core.NoteId) needs { std.sys.Clock } {
+    let title = focus.core.stem(path_of(r, source)).to_owned()
+    show_finder(mut a, mut r, hands, Finder { purpose: .MergeNote { source, title } })
+}
+
+priv fn show_finder(mut a: App, mut r: Reach, hands: Hands, move finder: Finder) needs { std.sys.Clock } {
+    a.finder = .Some(finder)
+    find(mut a, mut r, hands)
+    a.attend = .Some(finder_field())
+}
+
+priv fn close_finder(mut a: App) {
+    a.finder = .None
+    a.attend = .Some(front_place(a))
+}
+
+priv fn ask(mut a: App, mut r: Reach, hands: Hands, change: ui.FieldChange) needs { std.sys.Clock } {
+    let .Some(finder) = std.mem.take(mut a.finder) else { return }
+    let before = finder.field.value.clone()
+    let _ = finder.field.apply_change(change)
+    let same = before == finder.field.value
+    a.finder = .Some(finder)
+    if !same { find(mut a, mut r, hands) }
+}
+
+priv fn find(mut a: App, mut r: Reach, hands: Hands) needs { std.sys.Clock } {
+    let .Some(finder) = std.mem.take(mut a.finder) else { return }
+    if finder.purpose == .Go { find_all(a, mut finder, mut r, hands) } else { finder.found = choices(a, r, finder.purpose, finder.field.value) }
+    finder.cursor = 0
+    a.finder = .Some(finder)
+}
+
+priv fn find_all(a: App, mut finder: Finder, mut r: Reach, hands: Hands) {
+    let (quest, words) = quest_of(finder.field.value)
+    let sought = words.to_owned()
+    if quest == .Lines { return find_lines(mut finder, mut r, hands, sought, a.prefs.all.search.exact()) }
+    finder.awaited = .None
+    finder.found = match quest {
+        .Commands => find_commands(a, sought)
+        .Headings => if shown_paper(a) is .Some(at) && a.tabs.all[at].paper is .Some(paper) { find_entries(paper.panel.outline(), sought) } else { find_headings(a.digest.headings, sought) }
+        .Pages => if shown_paper(a) is .Some(at) && a.tabs.all[at].paper is .Some(paper) { find_page(a.texts, paper.panel.page_count(), sought) } else { find_by_name(a, r, finder.field.value) }
+        .Tags => find_tags(r, sought)
+        .Notes | .Lines => find_by_name(a, r, sought)
+    }
+}
+
+priv fn choices(a: App, r: Reach, purpose: Purpose, words: str) -> Vec<Finding> needs { std.sys.Clock } {
+    match purpose {
+        .Go => []
+        .MoveFile(_) => find_folders(a.texts, r, words)
+        .MergeNote { source, .. } => {
+            let found = find_notes(a, r, words)
+            found.retain { one => one.goal != .Note(source) }
+            found
+        }
+        .Template(_) => find_templates(a, r, words)
+        .NameNote(starter) => [name_finding(a, r, starter, words)]
+        .Extract => if a.deeds.part is .Some(part) { [part_finding(a, r, part, words)] } else { [] }
+        .Capture => if words.trim().is_empty() { [] } else { [capture_finding(a, words)] }
+        .Vault => find_vaults(a, words)
+    }
+}
+
+priv fn find_vaults(a: App, words: str) -> Vec<Finding> {
+    let recent = a.prefs.all.vaults.recent
+    let here = if a.place is .Open { root, .. } { root.clone() } else { "" }
+    let items = [
+        focus.search.Item { text: focus.core.file_name(recent[i]).to_owned(), note: .None, line: .Some(i.to_u32()) }
+        for i in 0..recent.len() if recent[i] != here && !a.settings.facts.missing.contains(recent[i])
+    ]
+    let found = [vault_finding(one, recent) for one in focus.search.find_items(items, words, MOST_FOUND)]
+    found.push(Finding { text: a.texts.text(.UiVaultOpenFolder).to_owned(), goal: .OtherVault })
+    found
+}
+
+priv fn vault_finding(found: focus.search.Found, recent: [str]) -> Finding {
+    let i = (found.line ?? 0).to_u64()
+    Finding { text: found.text.clone(), marks: marks_of(found), aside: focus.core.parent_dir(recent[i]).to_owned(), goal: .Vault(i) }
+}
+
+priv fn find_templates(a: App, r: Reach, words: str) -> Vec<Finding> {
+    let .Some(reader) = r.reader else { return [] }
+    let items = reader.read { s => [focus.search.Item { text: name.clone(), note: .Some(note.raw), line: .None } for (note, name) in templates_of(a, s)] }
+    for name in a.texts.templates_in(PROVIDED) { items.push(focus.search.Item { text: name.clone(), note: .None, line: .None }) }
+    [template_finding(a.texts, one) for one in focus.search.find_items(items, words, MOST_FOUND)]
+}
+
+priv fn template_finding(m: focus.i18n.Messages, found: focus.search.Found) -> Finding {
+    let (goal, aside): (Goal, str) = if found.note is .Some(raw) { (.Note(focus.core.NoteId { raw }), "") } else { (.Provided, m.text(.UiTemplateProvided).to_owned()) }
+    Finding { text: found.text.clone(), marks: marks_of(found), aside, goal }
+}
+
+priv fn name_finding(a: App, r: Reach, starter: Starter, typed: str) -> Finding {
+    let name = if !typed.trim().is_empty() { typed.trim() } else {
+        match starter {
+            .Provided(name) => name.clone()
+            .Note(note) => focus.core.stem(path_of(r, note)).to_owned()
+        }
+    }
+    let folder = focus.core.parent_dir(new_path(a, name)).to_owned()
+    Finding { text: name, aside: if folder == "" { a.texts.text(.VaultRoot).to_owned() } else { folder }, goal: .Create }
+}
+
+priv fn capture_finding(a: App, typed: str) -> Finding needs { std.sys.Clock } {
+    let now = local_now()
+    let general = a.prefs.all.general
+    let path = focus.arriving.capture_path(general, days_of(a), now.date)
+    Finding { text: focus.arriving.capture_line(general, path, typed, now), aside: focus.core.stem(path).to_owned(), goal: .Capture }
+}
+
+priv fn find_notes(a: App, r: Reach, words: str) -> Vec<Finding> {
+    let .Some(reader) = r.reader else { return [] }
+    let .Some(index) = r.index else { return [] }
+    reader.read { s =>
+        let found = index.named(words, recent_notes(a, s), MOST_FOUND)
+        [note_finding(s, one) for one in found if one.note is .Some(_)]
+    }
+}
+
+priv fn find_by_name(a: App, r: Reach, words: str) -> Vec<Finding> {
+    let name = words.trim()
+    if name == "" { return find_notes(a, r, words) }
+    let .Some(reader) = r.reader else { return [] }
+    let .Some(index) = r.index else { return [] }
+    reader.read { s =>
+        let files = index.files_named(words, MOST_FILES)
+        let found: Vec<Finding> = []
+        let next: u64 = 0
+        for one in index.named(words, recent_notes(a, s), MOST_FOUND) {
+            if one.note is .None { continue }
+            while next < files.len() && files[next].found.score > one.score {
+                found.push(file_finding(files[next]))
+                next += 1
+            }
+            found.push(if is_canvas(s, one) { canvas_finding(s, one) } else { note_finding(s, one) })
+        }
+        for i in next..files.len() { found.push(file_finding(files[i])) }
+        if s.resolve_from_root(name) is .Missing { found.push(Finding { text: a.texts.format(.UiPaletteCreateNamed(name)), goal: .Create }) }
+        found
+    }
+}
+
+priv fn is_canvas(s: focus.core.Snapshot, found: focus.search.Found) -> bool {
+    focus.core.has_extension(s.path(focus.core.NoteId { raw: found.note ?? 0 }) ?? "", "canvas")
+}
+
+priv fn file_finding(file: focus.index.NamedFile) -> Finding {
+    let aside = if file.found.text == file.path { "" } else { focus.core.parent_dir(file.path).to_owned() }
+    Finding { text: file.found.text.clone(), marks: marks_of(file.found), aside, goal: .File }
+}
+
+priv fn canvas_finding(s: focus.core.Snapshot, found: focus.search.Found) -> Finding {
+    let path = s.path(focus.core.NoteId { raw: found.note ?? 0 }) ?? ""
+    let text = focus.core.file_name(path).to_owned()
+    let marks = if text.starts_with(found.text) { marks_of(found) } else { [] }
+    Finding { text, marks, aside: focus.core.parent_dir(path).to_owned(), goal: .File }
+}
+
+priv fn recent_notes(a: App, s: focus.core.Snapshot) -> Vec<u32> {
+    let recent: Vec<u32> = []
+    for i in 0..a.tabs.trail.sheets.len() {
+        if a.tabs.trail.sheets[a.tabs.trail.sheets.len() - 1 - i] is .Note(note) { recent.push(note.raw) }
+    }
+    for path in a.prefs.own.recent_notes {
+        if s.note_at(path) is .Some(note) && !recent.contains(note.raw) { recent.push(note.raw) }
+    }
+    recent
+}
+
+priv fn find_folders(m: focus.i18n.Messages, r: Reach, words: str) -> Vec<Finding> {
+    let .Some(reader) = r.reader else { return [] }
+    let items = reader.read { s =>
+        let folders = [s.node_path(node).to_owned() for node in s.tree() if node.kind == .Folder]
+        [focus.search.Item { text: folder.clone(), note: .None, line: .None } for folder in folders]
+    }
+    let found = [Finding { text: one.text.clone(), marks: marks_of(one), goal: .Folder } for one in focus.search.find_items(items, words, MOST_FOUND)]
+    if words.trim().is_empty() { found.insert(0, Finding { text: m.text(.VaultRoot).to_owned(), goal: .Root }) ?? () }
+    found
+}
+
+priv fn find_tags(r: Reach, words: str) -> Vec<Finding> {
+    let .Some(reader) = r.reader else { return [] }
+    let tags = reader.read { s => s.tags() }
+    let items = [focus.search.Item { text: tags[i].tag.clone(), note: .None, line: .Some(i.to_u32()) } for i in 0..tags.len()]
+    let found = focus.search.find_items(items, words, MOST_FOUND)
+    [Finding { text: one.text.clone(), marks: marks_of(one), aside: "${tags[(one.line ?? 0).to_u64()].notes}", goal: .Tag } for one in found]
+}
+
+priv fn find_lines(mut f: Finder, mut r: Reach, hands: Hands, words: str, exact: focus.text.Exact) {
+    f.awaited = .None
+    let query = focus.search.parse_query(words)
+    if query.is_empty() {
+        r.finding.cancel()
+        f.found = []
+        return
+    }
+    f.awaited = .Some(r.finding.ask(hands.find, query, focus.search.Options { exact, max_files: MOST_FOUND, max_matches_per_file: 3 }, .AtOnce))
+}
+
+priv fn marks_of(found: focus.search.Found) -> Vec<focus.kit.Marked> { focus.kit.Marked.runs(found.text, found.positions) }
+
+priv fn note_finding(s: focus.core.Snapshot, found: focus.search.Found) -> Finding {
+    let note = focus.core.NoteId { raw: found.note ?? 0 }
+    let path = s.path(note) ?? ""
+    Finding { text: found.text.clone(), marks: marks_of(found), aside: focus.core.parent_dir(path).to_owned(), goal: .Note(note) }
+}
+
+priv fn find_commands(a: App, words: str) -> Vec<Finding> {
+    let items = [
+        focus.search.Item { text: a.texts.text(name_now(a, a.keys.offers[i].command, a.keys.offers[i].name)).to_owned(), note: .None, line: .Some(i.to_u32()) }
+        for i in 0..a.keys.offers.len() if a.keys.offers[i].listing == .Listed && is_there(a, a.keys.offers[i].command)
+    ]
+    let found = focus.search.find_items(items, words, MOST_FOUND)
+    [command_finding(a.texts, a.keys.offers[(one.line ?? 0).to_u64()], one) for one in found]
+}
+
+priv fn command_finding(texts: focus.i18n.Messages, offer: Offer, found: focus.search.Found) -> Finding {
+    Finding { text: found.text.clone(), marks: marks_of(found), aside: texts.keys(first_keys(offer)), goal: .Do(offer.command) }
+}
+
+priv fn find_headings(headings: [focus.page.Heading], words: str) -> Vec<Finding> {
+    let items = [focus.search.Item { text: headings[i].text.clone(), note: .None, line: .Some(i.to_u32()) } for i in 0..headings.len()]
+    let found = focus.search.find_items(items, words, MOST_FOUND)
+    [Finding { text: one.text.clone(), marks: marks_of(one), goal: .Place(headings[(one.line ?? 0).to_u64()].at) } for one in found]
+}
+
+priv fn find_entries(outline: [focus.pdf.Entry], words: str) -> Vec<Finding> {
+    let items = [focus.search.Item { text: outline[i].name.clone(), note: .None, line: .Some(i.to_u32()) } for i in 0..outline.len()]
+    let found = focus.search.find_items(items, words, MOST_FOUND)
+    [Finding { text: one.text.clone(), marks: marks_of(one), goal: .Entry((one.line ?? 0).to_u64()) } for one in found]
+}
+
+priv fn find_page(m: focus.i18n.Messages, count: u64, words: str) -> Vec<Finding> {
+    let page = std.num.parse_u64(words.trim()) ?? return []
+    if page == 0 || page > count { return [] }
+    [Finding { text: m.format(.UiPalettePage { page: m.number(page.to_i64()), count: count.to_i64() }), goal: .Page(page) }]
+}
+
+priv fn steer(mut a: App, mut r: Reach, hands: Hands, to: Steering, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(finder) = std.mem.take(mut a.finder) else { return }
+    let count = finder.found.len()
+    let at = finder.cursor
+    if count > 0 { finder.cursor = match to { .Next => (at + 1) % count, .Previous => (at + count - 1) % count, .Take | .TakeBeside | .Close => at } }
+    a.finder = .Some(finder)
+    match to {
+        .Next | .Previous => ()
+        .Take => if at < count { take_found(mut a, mut r, hands, at, .Here, mut cmds) }
+        .TakeBeside => if at < count { take_found(mut a, mut r, hands, at, .NewTab, mut cmds) }
+        .Close => close_finder(mut a)
+    }
+}
+
+priv fn take_found(mut a: App, mut r: Reach, hands: Hands, at: u64, place: focus.view.Place, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(finder) = std.mem.take(mut a.finder) else { return }
+    if at >= finder.found.len() {
+        a.finder = .Some(finder)
+        return
+    }
+    close_finder(mut a)
+    let (goal, text) = (finder.found[at].goal, finder.found[at].text.clone())
+    match goal {
+        .Note(note) => match finder.purpose {
+            .MergeNote { source, .. } => ask_merge(mut a, r, source, note)
+            .Template(usage) => use_template(mut a, mut r, hands, .Note(note), usage, mut cmds)
+            _ => show_note(mut a, r, hands, note, place)
+        }
+        .Line { note, line } => show_opening(mut a, r, hands, focus.view.Opening { note, line: .Some(line), place })
+        .Tag => look_for(mut a, mut r, hands, "tag:$text")
+        .Do(command) => run(mut a, mut r, hands, command, mut cmds)
+        .Place(heading) => go_to(mut a, heading)
+        .Page(page) => with_paper(mut a, hands) { mut panel, _ => panel.go_to_page(page) }
+        .Entry(entry) => with_paper(mut a, hands) { mut panel, _ => panel.go_to_entry(entry) }
+        .Folder => if finder.purpose is .MoveFile(path) { move_file(mut a, hands, path, text) }
+        .Root => if finder.purpose is .MoveFile(path) { move_file(mut a, hands, path, "") }
+        .Provided => if finder.purpose is .Template(usage) { use_template(mut a, mut r, hands, .Provided(text), usage, mut cmds) }
+        .File => show_file(mut a, r, hands, if finder.found[at].aside == "" { text } else { "${finder.found[at].aside}/$text" }, place)
+        .Create => match finder.purpose {
+            .NameNote(starter) => start_note(mut a, r, hands, starter, text, mut cmds)
+            .Extract => extract(mut a, r, hands, text)
+            _ => make_named(mut a, hands, finder.field.value.trim(), place)
+        }
+        .Vault(i) => if i < a.prefs.all.vaults.recent.len() { enter_vault(mut a, hands, a.prefs.all.vaults.recent[i].clone()) }
+        .OtherVault => a.wants.push(.Choose(.Vault))
+        .Capture => { let _ = capture(mut a, r, hands, finder.field.value, mut cmds) }
+    }
+}

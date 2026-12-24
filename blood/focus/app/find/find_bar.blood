@@ -1,0 +1,182 @@
+namespace focus.app
+
+priv struct FindBar {
+    priv words: ui.TextField = ui.TextField {}
+    priv with: ui.TextField = ui.TextField {}
+    priv case: CaseRule = .Smart
+    priv second: Shown = .Hidden
+}
+
+@derive(Copy, Eq, Show)
+priv enum CaseRule {
+    Smart
+    AsTyped
+}
+
+priv enum FindTurn {
+    Words(ui.FieldChange)
+    With(ui.FieldChange)
+    Case
+    Go(focus.page.Way)
+    PutOne
+    PutAll
+    Close
+}
+
+priv const FIND_ROW: f32 = 40.0
+priv const FIND_FIELD: f32 = 320.0
+
+priv fn find_bar_height(a: App) -> f32 {
+    let .Some(bar) = a.find else { return 0.0 }
+    if has_second(a, bar) { FIND_ROW * 2.0 } else { FIND_ROW }
+}
+
+priv fn has_second(a: App, bar: FindBar) -> bool { bar.second == .Shown && a.tabs.reading != .Read && shown_paper(a) is .None }
+
+priv fn open_find(mut a: App, second: Shown) {
+    let at = shown_page(a) ?? shown_paper(a) ?? return
+    let bar = std.mem.take(mut a.find) ?? FindBar {}
+    if second == .Shown { bar.second = .Shown }
+    if a.tabs.all[at].page is .Some(page) {
+        let span = page.selection().span()
+        let chosen: view str = page.text()[span.start..span.end]
+        if chosen != "" && !chosen.contains("\n") { bar.words.set(chosen.to_owned()) }
+    }
+    if a.tabs.all[at].paper is .Some(paper) && paper.panel.chosen() is .Some(chosen) && chosen != "" && !chosen.contains("\n") { bar.words.set(chosen) }
+    bar.words.select(0, bar.words.value.len())
+    let to_second = has_second(a, bar) && bar.words.value != ""
+    a.find = .Some(bar)
+    a.attend = .Some(if to_second { find_field(a, "second", "with") } else { find_field(a, "first", "words") })
+}
+
+priv fn turn_find(mut a: App, hands: Hands, move turn: FindTurn, mut cmds: ui.Cmds<Msg>) {
+    let .Some(bar) = std.mem.take(mut a.find) else { return }
+    let with = bar.with.value.clone()
+    match move turn {
+        .Words(change) => {
+            let before = bar.words.value.clone()
+            let _ = bar.words.apply_change(change)
+            let is_same = before == bar.words.value
+            a.find = .Some(bar)
+            if !is_same { look_in_page(mut a) }
+        }
+        .With(change) => {
+            let _ = bar.with.apply_change(change)
+            a.find = .Some(bar)
+        }
+        .Case => {
+            bar.case = if bar.case == .Smart { .AsTyped } else { .Smart }
+            a.find = .Some(bar)
+            look_in_page(mut a)
+        }
+        .Go(way) => {
+            a.find = .Some(bar)
+            seek_beside(mut a, hands, way)
+        }
+        .PutOne => {
+            a.find = .Some(bar)
+            on_page(mut a) { mut page => page.put_found(with) }
+        }
+        .PutAll => {
+            a.find = .Some(bar)
+            let count: u64 = 0
+            on_page(mut a) { mut page => count = page.put_all_found(with) }
+            say(mut a, .Neutral, a.texts.format(.UiFindReplaced(count.to_i64())), mut cmds)
+        }
+        .Close => a.attend = .Some(front_place(a))
+    }
+}
+
+priv fn seek_beside(mut a: App, hands: Hands, way: focus.page.Way) {
+    if shown_paper(a) is .Some(_) { with_paper(mut a, hands) { mut panel, _ => panel.seek_beside(if way == .Up { .Previous } else { .Next }) } } else {
+        on_page(mut a) { mut page => page.seek_beside(way) }
+    }
+}
+
+priv fn take_find_key(mut a: App, event: ui.InputEvent) -> bool {
+    if a.find is .None || event.mods != (ui.Mods {}) || !(event.kind is .Key { key: .Escape, .. }) { return false }
+    a.find = .None
+    true
+}
+
+priv fn look_in_page(mut a: App) {
+    let quest = quest_in(a)
+    on_page(mut a) { mut page =>
+        page.seek(quest)
+        page.seek_first()
+    }
+}
+
+priv fn quest_in(a: App) -> Option<focus.page.Quest> {
+    let .Some(bar) = a.find else { return .None }
+    let words = bar.words.value.clone()
+    let exact = focus.text.Exact { case: bar.case == .AsTyped, accents: has_second(a, bar) }
+    let mode = focus.text.FoldMode.for_term(words, exact)
+    .Some(focus.page.Quest { words, mode })
+}
+
+priv fn find_field(a: App, row: str, key: str) -> ui.Id { half_place(keyed_half(a)).child("find").child(row).child("room-$key").child(key).child("box").child("field") }
+
+priv fn find_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App, bar: FindBar) {
+    let m = a.texts
+    let found: Option<focus.view.pdf.Found> = if shown_paper(a) is .Some(at) && a.tabs.all[at].paper is .Some(paper) { paper.panel.found() } else { .None }
+    let tally = if found is .Some(there) { focus.page.Tally { at: there.at ?? 0, total: there.count } } else if shown_page(a) is .Some(at) && a.tabs.all[at].page is .Some(page) { page.tally() } else { focus.page.Tally { at: 0, total: 0 } }
+    let is_looking = found is .Some(there) && !there.is_all && there.count == 0
+    let access: focus.kit.Use = if tally.total == 0 { .Disabled } else { .Enabled }
+    v.col("find", ui.Box { h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_2) }) }) { mut v =>
+        find_row(mut v, "first") { mut v =>
+            find_words(mut v, t, m, "words", m.text(.UiCmdFind), bar.words, { move change => .Find(.Words(change)) }) { mut v =>
+                v.on_key(.Enter, ui.Mods {}, .Find(.Go(.Down)))
+                v.on_key(.Enter, ui.Mods { shift: true }, .Find(.Go(.Up)))
+                shut_on_escape(mut v)
+            }
+            if bar.words.value != "" && !is_looking { find_count(mut v, t, m, tally) }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            let case = focus.kit.IconLook { icon: .CaseSensitive, mark: if bar.case == .AsTyped { .On } else { .Rest } }
+            if shown_paper(a) is .None {
+                focus.kit.icon_button(mut v, t, "case", m.text(.UiFindCase), case, .Find(.Case))
+                shut_on_escape(mut v)
+            }
+            focus.kit.icon_button(mut v, t, "previous", m.text(.UiFindPrevious), focus.kit.IconLook { icon: .ArrowUp, access, keys: m.keys("shift-enter") }, .Find(.Go(.Up)))
+            shut_on_escape(mut v)
+            focus.kit.icon_button(mut v, t, "next", m.text(.UiFindNext), focus.kit.IconLook { icon: .ArrowDown, access, keys: m.keys("enter") }, .Find(.Go(.Down)))
+            shut_on_escape(mut v)
+            focus.kit.icon_button(mut v, t, "close", m.text(.UiFindClose), focus.kit.IconLook { icon: .Close, keys: m.keys("escape"), tip: .BelowEnd }, .Find(.Close))
+            shut_on_escape(mut v)
+        }
+        if has_second(a, bar) {
+            find_row(mut v, "second") { mut v =>
+                find_words(mut v, t, m, "with", m.text(.UiFindReplace), bar.with, { move change => .Find(.With(change)) }) { mut v =>
+                    v.on_key(.Enter, ui.Mods {}, .Find(.PutOne))
+                    v.on_key(.Enter, ui.Mods { cmd: true }, .Find(.PutAll))
+                    shut_on_escape(mut v)
+                }
+                focus.kit.button(mut v, t, "one", m.text(.UiFindReplace), focus.kit.ButtonLook { access }, .Find(.PutOne))
+                shut_on_escape(mut v)
+                focus.kit.button(mut v, t, "all", m.text(.UiFindReplaceAll), focus.kit.ButtonLook { access }, .Find(.PutAll))
+                shut_on_escape(mut v)
+            }
+        }
+        line_under(mut v, t, "find-line")
+    }
+}
+
+priv fn shut_on_escape(mut v: ui.View<Msg>) { v.on_key(.Escape, ui.Mods {}, .Find(.Close)) }
+
+priv fn find_row(mut v: ui.View<Msg>, key: str, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { h: .Fixed(FIND_ROW - (if key == "first" { 1.0 } else { 0.0 })), gap: focus.kit.S2, align: .Center, pad: ui.Insets.xy(focus.kit.S3, 0.0) }) { mut v => body(mut v) }
+}
+
+priv fn find_words(
+    mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, key: str, label: view str, state: ui.TextField,
+    send: (move ui.FieldChange) -> Msg, keys: (mut ui.View<Msg>) -> (),
+) {
+    let look = focus.kit.FieldLook { icon: .Some(if key == "words" { .Search } else { .Replace }) }
+    v.col("room-$key", ui.Box { w: .Fixed(FIND_FIELD), h: .Hug }) { mut v => focus.kit.keyed_field(mut v, t, key, label, state, "", look, send, keys) { mut _v => } }
+}
+
+priv fn find_count(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, tally: focus.page.Tally) {
+    if tally.total == 0 { return v.text("count", m.text(.UiFindNone), v.style(focus.kit.Type.UiSm.ink(t.danger))) }
+    let (current, total) = (m.number(tally.at.to_i64()), m.number(tally.total.to_i64()))
+    v.text("count", m.format(.UiFindCount { current, total }), v.style(focus.kit.Type.UiSm.ink(t.ink_3)))
+}

@@ -1,0 +1,63 @@
+namespace focus.app
+
+@derive(Copy, Eq, Show)
+priv enum Due { No, Yes }
+
+priv fn sync_line() -> ui.Id { ui.key("window").child("main").child("status").child("sync").child("line") }
+
+priv fn sync_card() -> ui.Id { ui.key("window").child("sync-over") }
+
+priv fn open_sync(mut a: App, hands: Hands, reader: focus.core.Reader, root: str) {
+    a.syncs += 1
+    hands.sync.open(focus.syncing.Opening.new(root, reader.share(), a.prefs.own.sync, versions_in(a, root)))
+}
+
+priv fn is_in_step(a: App) -> bool { a.place is .Open { .. } && a.prefs.own.sync.enabled }
+
+priv fn hear_sync(mut a: App, r: Reach, hands: Hands, news: focus.syncing.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    if news is .Opened { a.syncs = std.num.max(a.syncs, 1) - 1 }
+    if a.syncs > 0 || !(a.place is .Open { .. }) { return }
+    let wishes = a.sync.hear(news, a.texts)
+    if news is .Ended(_) | .Rested {
+        let came: focus.clerk.Outcome = if a.sync.last() is .Failed(why) { .Failed { why } } else { .Done }
+        end_task(mut a, .Synchronize, came)
+        refresh_settings(mut a)
+    }
+    grant_sync(mut a, r, hands, wishes, mut cmds)
+}
+
+priv fn grant_sync(mut a: App, r: Reach, hands: Hands, wishes: [focus.view.sync.Wish], mut cmds: ui.Cmds<Msg>) {
+    for wish in wishes {
+        match wish {
+            .SaveNotes => {
+                save_all(mut a, hands)
+                a.due = .Yes
+                tell_saved(mut a, hands)
+            }
+            .Sync => hands.sync.now()
+            .Answer(answer) => hands.sync.answer(answer)
+            .OpenSettings => show_settings(mut a, hands, .Sync)
+            .Compare { note, copy } => if r.reader is .Some(reader) && reader.read({ s => s.note_at(note) }) is .Some(id) { show_history(mut a, r, hands, id, copy, mut cmds) }
+            .Fill(found) => {
+                a.prefs.own.sync = filled(a.prefs.own.sync, found)
+                own_changed(mut a.prefs)
+                hands.sync.follow(a.prefs.own.sync)
+            }
+            .Say(notice) => tell(mut a, notice.tone, notice.words, if notice.act is .Some(act) { .Some(Button { label: act.label.clone(), does: .Sync(act.msg) }) } else { .None }, mut cmds)
+            .Attend(spot) => a.attend = .Some(spot.id(sync_line(), sync_card()))
+        }
+    }
+}
+
+priv fn tell_saved(mut a: App, hands: Hands) {
+    if a.due == .No || is_saving(a) { return }
+    a.due = .No
+    hands.sync.ready()
+}
+
+priv fn is_saving(a: App) -> bool { any_tab(a, { tab => tab.writing is .Sent(_) }) || a.tabs.leaving.any({ tab => tab.writing is .Sent(_) }) }
+
+priv fn filled(settings: focus.settings.Sync, found: focus.sync.Detected) -> focus.settings.Sync {
+    let server = try focus.settings.Checked.parse<focus.settings.ServerAddress>(found.server)
+    focus.settings.Sync { service: found.forge ?? .Other, server: server.ok(), repository: "${found.repository}", ..settings.clone() }
+}

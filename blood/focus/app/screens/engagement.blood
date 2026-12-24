@@ -1,0 +1,243 @@
+namespace focus.app
+
+@derive(Eq)
+priv struct Works {
+    priv ground: focus.operating.Ground
+    priv library: Vec<str>
+}
+
+priv const SECOND: std.time.Duration = std.time.seconds(1)
+
+priv fn screens() -> Vec<(focus.view.ops.Screen, str, focus.i18n.Text)> {
+    [
+        (.Overview, "overview", .OpsSectionOverview), (.Hosts, "hosts", .OpsSectionHosts), (.Findings, "findings", .OpsSectionFindings)
+        (.Credentials, "credentials", .OpsSectionCredentials), (.Journal, "journal", .OpsSectionJournal)
+        (.Commands, "commands", .OpsSectionCommands), (.Report, "report", .OpsSectionReport)
+    ]
+}
+
+priv fn screen_word(screen: focus.view.ops.Screen) -> str {
+    for (one, word, _) in screens() { if one == screen { return word.clone() } }
+    "overview"
+}
+
+priv fn screen_name(m: focus.i18n.Messages, screen: focus.view.ops.Screen) -> str {
+    for (one, _, name) in screens() { if one == screen { return m.text(name).to_owned() } }
+    m.text(.OpsTitle).to_owned()
+}
+
+priv fn screen_named(word: str) -> Option<focus.view.ops.Screen> {
+    for (screen, one, _) in screens() { if one == word { return .Some(screen) } }
+    .None
+}
+
+priv fn ops_places(a: App) -> focus.view.ops.Places {
+    let window = ui.key("window")
+    focus.view.ops.Places {
+        side: aside_place(.Ops)
+        screen: half_place(screen_half(a)).child("ops").child("screen")
+        over: window.child("ops-over")
+    }
+}
+
+priv fn screen_place(a: App, screen: focus.view.ops.Screen) -> ui.Id {
+    let spot: focus.view.ops.Spot = match screen {
+        .Overview => .Entry
+        .Hosts => .Hosts
+        .Findings => .Findings
+        .Credentials => .Credentials
+        .Journal => .Journal
+        .Commands => .CommandQuery
+        .Report => .Report
+    }
+    spot.id(ops_places(a))
+}
+
+priv fn screen_half(a: App) -> Half { if screen_tab(a.beside.tabs) is .Some(_) { a.beside.half } else { keyed_half(a) } }
+
+priv fn screen_tab(tabs: Tabs) -> Option<u64> { tabs.all.find_index { tab => tab.sheet is .Engagement(_) } }
+
+priv fn shown_screen(tabs: Tabs) -> Option<focus.view.ops.Screen> { if tabs.all[tabs.active?].sheet is .Engagement(screen) { .Some(screen) } else { .None } }
+
+priv fn show_screen(mut a: App, hands: Hands, screen: focus.view.ops.Screen) {
+    if !a.prefs.all.ops.enabled { return }
+    save_all(mut a, hands)
+    if screen_tab(a.beside.tabs) is .Some(_) { change_half(mut a) }
+    if screen_tab(a.tabs) is .Some(there) { a.tabs.active = .Some(there) } else { add_tab(mut a.tabs, Tab { sheet: .Engagement(screen) }, .NewTab) }
+    if a.tabs.active is .Some(shown) {
+        a.tabs.all[shown].sheet = .Engagement(screen)
+        a.tabs.all[shown].title = screen_name(a.texts, screen)
+    }
+    tread(mut a.tabs.trail, .Engagement(screen))
+    a.find = .None
+    a.attend = .Some(screen_place(a, screen))
+}
+
+priv fn open_ops(mut a: App, reader: focus.core.Reader, root: str, hands: Hands) {
+    let ops = a.prefs.all.ops.clone()
+    if !ops.enabled { return close_ops(mut a) }
+    a.ops.follow(ops)
+    a.ops.set_trash(a.prefs.all.files.trash)
+    a.ops_turn += 1
+    let history: Option<focus.operating.Versions> = if versions_in(a, root) is .Some(kept) { .Some(focus.operating.Versions { folder: kept.folder.clone(), config: kept.config }) } else { .None }
+    let habits = focus.operating.Habits { interface: ops.interface.text().to_owned(), variables: [(one.name.clone(), one.value.clone()) for one in ops.variables] }
+    let works = Works {
+        ground: focus.operating.Ground { root: root.clone(), folder: std.path.join(root, ops.folder.text().to_owned()), history, habits }
+        library: [folder.text().to_owned() for folder in ops.library_folders]
+    }
+    if a.works is .Some(last) && last == works { return }
+    let last: Option<str> = if a.prefs.own.engagement is .Some(path) { .Some(std.path.join(root, path)) } else { .None }
+    hands.ops.open(works.ground, last)
+    hands.ops.read_commands(reader.share(), works.library)
+    a.works = .Some(works)
+}
+
+priv fn close_ops(mut a: App) {
+    if a.works is .None { return }
+    a.works = .None
+    a.ops_turn += 1
+    a.ops = focus.view.ops.Panel.new(a.prefs.all.ops)
+    in_halves(mut a) { mut a => if screen_tab(a.tabs) is .Some(at) { end_tab(mut a.tabs, at) } }
+}
+
+priv fn settle_ops(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+    if a.works is .None { return }
+    if a.ticking == .No && a.ops.is_ticking() {
+        a.ticking = .Soon
+        a.ops.tick(std.sys.Clock.wall())
+        notice_exam(mut a, mut cmds)
+        cmds.after(SECOND, .Tick)
+    }
+    let half = screen_half(a)
+    a.ops.set_screen(if half == keyed_half(a) { shown_screen(a.tabs) } else if shows_both(a) { shown_screen(a.beside.tabs) } else { .None })
+    a.ops.resize(room_in(a, half))
+    if a.ending != .Running && a.ops.unsaved() == .Refused {
+        a.ending = .Running
+        let wishes = a.ops.show_refused()
+        grant_ops(mut a, mut r, hands, wishes, mut cmds)
+    }
+    if window == 0 { return }
+    let settled = a.ops.settle(window)
+    grant_ops(mut a, mut r, hands, settled.wishes, mut cmds)
+    if std.mem.take(mut a.pasting) is .Some(errand) && ui.engine.host_clipboard_read(window) is .Some(text) {
+        let wishes = a.ops.take_source(errand, .Text(text))
+        grant_ops(mut a, mut r, hands, wishes, mut cmds)
+    }
+}
+
+priv fn hear_ops(mut a: App, mut r: Reach, hands: Hands, move news: focus.operating.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if a.works is .None { return }
+    match news {
+        .NoHistory(why) => return say(mut a, .Warn, a.texts.format(.ErrorsCoreIo { detail: focus.view.system_words(a.texts, why), path: why.path }), mut cmds)
+        .Open(board) => keep_engagement(mut a, board.engagement.folder)
+        _ => ()
+    }
+    a.ops.tick(std.sys.Clock.wall())
+    a.ops_turn += 1
+    let wishes = a.ops.hear(news, a.texts)
+    grant_ops(mut a, mut r, hands, wishes, mut cmds)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Valued { priv version: u64, priv turn: u64 }
+
+priv fn settle_values(mut a: App) {
+    in_halves(mut a) { mut a =>
+        let .Some(at) = shown_page(a) else { return }
+        let .Some(page) = std.mem.take(mut a.tabs.all[at].page) else { return }
+        let now = Valued { version: page.version(), turn: a.ops_turn }
+        if a.tabs.all[at].valued != .Some(now) {
+            page.tell_values(now.version, a.ops.values_in(page.text()))
+            a.tabs.all[at].valued = .Some(now)
+        }
+        a.tabs.all[at].page = .Some(page)
+    }
+}
+
+priv fn keep_engagement(mut a: App, folder: str) {
+    let .Some(path) = path_in_vault(a, folder) else { return }
+    let kept: Option<str> = .Some(path)
+    if a.prefs.own.engagement == kept { return }
+    a.prefs.own.engagement = kept
+    own_changed(mut a.prefs)
+}
+
+priv fn path_in_vault(a: App, file: str) -> Option<str> {
+    let .Open { root, .. } = a.place else { return .None }
+    let path = std.path.relative(root, file)
+    if path.starts_with("/") || path == "" || path == "." || path == ".." || path.starts_with("../") { .None } else { .Some(path) }
+}
+
+priv fn grant_ops(mut a: App, mut r: Reach, hands: Hands, move wishes: Vec<focus.view.ops.Wish>, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
+    for wish in move wishes {
+        match move wish {
+            .Do { deed, about } => {
+                save_all(mut a, hands)
+                a.ops.wait_for(about, hands.ops.do(deed))
+            }
+            .Create { new, steps } => a.ops.wait_for(.Create, hands.ops.create(new, steps))
+            .Choose(folder) => hands.ops.choose(folder)
+            .Trash { folder, .. } => if path_in_vault(a, folder) is .Some(path) { act_on(mut a, hands, .Trash(path)) }
+            .Show(screen) => show_screen(mut a, hands, screen)
+            .Open(file) => if path_in_vault(a, file) is .Some(path) { show_path(mut a, r, hands, path, .Here) }
+            .OpenLine { path, line } => show_line(mut a, r, hands, path, line)
+            .Find { words, context } => a.ops.wait_for(.Commands, hands.ops.find(words, context))
+            .Follow(.Follow { form, target, beside }) => follow_link(mut a, r, hands, .None, destination(form, target), if beside { .NewTab } else { .Here }, mut cmds)
+            .Follow(.Tag(name)) => look_for(mut a, mut r, hands, "tag:$name")
+            .Follow(.Menu { .. } | .FollowIn { .. }) => ()
+            .Copy { text, kind } => if kind == .Secret { a.copied_secret = .Some(text) } else { a.copied = .Some(text) }
+            .ExportReport { path, paper } => {
+                if path_in_vault(a, path) is .Some(note) { a.leaving = .Some(Leaving { path: note, format: if paper == .Pdf { .Pdf } else { .Page } }) }
+                send_report(mut a, r, hands, mut cmds)
+            }
+            .SysReptor { folder, options } => {
+                let asked = a.reptor.open(folder, focus.sysreptor.ExportOptions { author: options.author.clone(), credentials: options.credentials, secrets: options.secrets })
+                grant_reptor(mut a, hands, asked, mut cmds)
+            }
+            .Export { name, text } => {
+                a.draft = .Some(Draft { name, text })
+                a.wants.push(.Choose(.TextOut))
+            }
+            .PasteEvidence { folder, name } => a.arrivals.evidence.push((path_in_vault(a, folder) ?? folder, name))
+            .ChooseFile(errand) => a.wants.push(.Choose(.OpsIn(errand)))
+            .ReadClipboard(errand) => a.pasting = .Some(errand)
+            .FindSteps(words) => a.ops.offer_steps(words, notes_with_steps(a, r, words))
+            .Keep(ops) => {
+                a.prefs.all.ops = ops
+                all_changed(mut a.prefs)
+                refresh_settings(mut a)
+            }
+            .Say(notice) => say(mut a, notice.tone, notice.words, mut cmds)
+            .Follow(errand) => follow_said(mut a, mut r, hands, errand, mut cmds)
+            .Attend(spot) => a.attend = .Some(spot.id(ops_places(a)))
+        }
+    }
+}
+
+priv fn export_engagement(mut a: App, hands: Hands, mut cmds: ui.Cmds<Msg>) {
+    let .Some(folder) = a.ops.folder() else { return }
+    let ops = a.prefs.all.ops
+    let wishes = a.reptor.open(folder, focus.sysreptor.ExportOptions { author: ops.author.clone(), secrets: if ops.mask { .Hidden } else { .Shown } })
+    grant_reptor(mut a, hands, wishes, mut cmds)
+}
+
+priv fn show_line(mut a: App, r: Reach, hands: Hands, path: str, line: u64) {
+    let .Some(reader) = r.reader else { return }
+    if reader.read({ s => s.note_at(path) }) is .Some(note) { show_opening(mut a, r, hands, focus.view.Opening { note, line: .Some(std.num.max(line, 1) - 1), place: .Here }) }
+}
+
+priv fn notes_with_steps(a: App, r: Reach, words: str) -> Vec<focus.view.ops.StepsNote> needs { std.tasks.Tasks } {
+    let .Some(reader) = r.reader else { return [] }
+    if words == "" { return [] }
+    let named = find_notes(a, r, words)
+    let notes: Vec<focus.core.NoteId> = []
+    for one in named { if one.goal is .Note(note) { notes.push(note) } }
+    reader.read { s =>
+        let out: Vec<focus.view.ops.StepsNote> = []
+        for (note, tasks) in s.tasks_in(notes) {
+            if tasks.is_empty() { continue }
+            if names_of(s, note) is .Some((path, title)) && whole_path(a, path) is .Some(file) { out.push(focus.view.ops.StepsNote { path: file, title }) }
+        }
+        out
+    }
+}

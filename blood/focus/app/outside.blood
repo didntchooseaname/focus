@@ -1,0 +1,198 @@
+namespace focus.app
+
+@derive(Eq, Show)
+priv enum Want {
+    File(str)
+    Address(str)
+    Elsewhere(str)
+    Show(str)
+    Choose(Choosing)
+    Notice { title: str, about: Aside }
+    Withdraw(focus.system.Ask)
+}
+
+@derive(Eq, Show)
+priv enum Choosing {
+    Vault
+    SettingsIn
+    SettingsOut
+    ActionsIn
+    ActionsOut
+    Outbox(str)
+    Arrival(Kind)
+    OpsIn(focus.view.ops.Errand)
+    TextOut
+    IntoNote
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind { File, Folder }
+
+priv fn meet_desktop(mut a: App, mut r: Reach, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, ui.WindowHost } {
+    let .Some(desktop) = std.mem.replace(mut r.desktop, .None) else { return }
+    if a.shade == .Unasked && a.prefs.all.appearance.theme == .System {
+        a.shade = .Asked(.None)
+        desktop.follow_theme()
+    }
+    if a.films.wish == .Unasked && !(a.films.pages.is_empty() && a.films.viewers.is_empty()) {
+        a.films.wish = .Told(.Full)
+        desktop.follow_motion()
+    }
+    for want in std.mem.take(mut a.wants) {
+        match want {
+            .File(path) => match (try desktop.open_file(path)) {
+                .Ok(.Itself) => ()
+                .Ok(.Folder) => say(mut a, .Neutral, a.texts.format(.UiFileInFolder(focus.core.file_name(path))), mut cmds)
+                .Err(why) => say_unopened(mut a, path, why, mut cmds)
+            }
+            .Address(url) => if (try desktop.open_address(url)) is .Err(why) { say(mut a, .Danger, why.text(a.texts), mut cmds) }
+            .Elsewhere(url) => if (try desktop.open_elsewhere(url)) is .Err(why) { say_unopened(mut a, url, why, mut cmds) }
+            .Show(path) => if (try desktop.show_file(path)) is .Err(why) { say_unopened(mut a, path, why, mut cmds) }
+            .Choose(what) => if (try choose(mut a, mut desktop, what)) is .Err(why) { say(mut a, .Danger, why.text(a.texts), mut cmds) }
+            .Notice { title, about } => post_notice(mut a, mut desktop, title, about)
+            .Withdraw(ask) => desktop.withdraw(ask)
+        }
+    }
+    for news in desktop.news() {
+        match news {
+            .NotOpened { target, error } => say_unopened(mut a, target, error, mut cmds)
+            .Failed { ask, .. } if is_notice(a, ask) => a.noticed = .None
+            .Failed { error, .. } => say(mut a, .Danger, error.text(a.texts), mut cmds)
+            .Chosen { ask, paths } => if a.choosing is .Some((asked, what)) && asked == ask { cmds.send(.Chose { what: what.clone(), paths: paths.clone() }); a.choosing = .None }
+            .Cancelled { ask } => if a.choosing is .Some((asked, _)) && asked == ask { a.choosing = .None; a.draft = .None }
+            .Theme(shade) => {
+                a.shade = .Asked(shade)
+                a.mode = mode_of(a.prefs.all.appearance.theme, a.shade)
+            }
+            .Motion(motion) => {
+                a.films.wish = .Told(if motion == .Less { .Still } else { .Full })
+                cmds.send(.Rang(.Desktop))
+            }
+            .Pressed { ask, token, .. } => if is_notice(a, ask) { come_back(mut a, window, token) }
+            .Closed { ask } => if is_notice(a, ask) { a.noticed = .None }
+        }
+    }
+    a.desktop = desktop.descriptor()
+    if move std.mem.replace(mut r.desktop, .Some(desktop)) is .Some(before) { before.close() }
+}
+
+priv fn say_unopened(mut a: App, target: str, why: focus.system.Error, mut cmds: ui.Cmds<Msg>) {
+    let name: view str = if target.starts_with("/") { focus.core.file_name(target) } else { target }
+    say(mut a, .Danger, a.texts.format(.UiFileUnopened { name, why: why.text(a.texts) }), mut cmds)
+}
+
+priv fn choose(mut a: App, mut desktop: focus.system.Desktop, what: Choosing) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { focus.system.Error } {
+    let m = a.texts
+    let choice = match what {
+        .Vault => focus.system.Choice { what: .Folder, title: m.text(.UiVaultOpenFolder).to_owned() }
+        .SettingsIn => json_file(m.text(.SettingsTransferSettingsImportLabel))
+        .ActionsIn => json_file(m.text(.SettingsAiActionsLabel))
+        .ActionsOut => focus.system.Choice { what: .NewFile { name: "focus-actions.json" }, title: m.text(.SettingsAiActionsLabel).to_owned() }
+        .SettingsOut => focus.system.Choice { what: .NewFile { name: "focus-settings.json" }, title: m.text(.SettingsTransferSettingsExportLabel).to_owned() }
+        .Outbox(from) => focus.system.Choice { what: .Folder, title: m.text(.ExportTitle).to_owned(), start: .Some(from.clone()) }
+        .Arrival(.File) => focus.system.Choice { what: .Files {}, title: m.text(.ImportTitle).to_owned() }
+        .Arrival(.Folder) => focus.system.Choice { what: .Folder, title: m.text(.ImportTitle).to_owned() }
+        .OpsIn(_) => focus.system.Choice { what: .Files {}, title: m.text(.OpsHostsImportNmap).to_owned() }
+        .IntoNote => focus.system.Choice { what: .Files { several: true }, title: m.text(.UiCmdAttachFiles).to_owned() }
+        .TextOut => focus.system.Choice { what: .NewFile { name: if a.draft is .Some(draft) { draft.name.clone() } else { "" } }, title: m.text(.ExportTitle).to_owned() }
+    }
+    a.choosing = .Some((desktop.choose(choice)?, what.clone()))
+}
+
+priv fn json_file(title: view str) -> focus.system.Choice {
+    focus.system.Choice { what: .Files { kinds: [focus.system.Kind { label: "JSON", patterns: ["*.json"] }] }, title: title.to_owned() }
+}
+
+priv fn take_chosen(mut a: App, mut r: Reach, hands: Hands, what: Choosing, paths: [str], mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
+    if paths.is_empty() { return }
+    match what {
+        .Vault => enter_vault(mut a, hands, paths[0])
+        .SettingsIn => {
+            start_task(mut a, .ImportSettings)
+            hands.clerk.import_settings(paths[0])
+        }
+        .SettingsOut => {
+            start_task(mut a, .ExportSettings)
+            hands.clerk.export_settings(paths[0], a.prefs.all, own_settings(a))
+        }
+        .ActionsIn => {
+            start_task(mut a, .ImportActions)
+            hands.clerk.import_actions(paths[0])
+        }
+        .ActionsOut => {
+            start_task(mut a, .ExportActions)
+            hands.clerk.export_actions(paths[0], a.prefs.all.ai.actions)
+        }
+        .Outbox(_) => {
+            let wishes = a.leave.choose(paths[0])
+            grant_leaving(mut a, r, hands, wishes, mut cmds)
+        }
+        .Arrival(_) => {
+            let wishes = a.arrive.choose(paths[0])
+            grant_arriving(mut a, r, hands, wishes, mut cmds)
+        }
+        .OpsIn(errand) => {
+            let wishes = a.ops.take_source(errand, .File(paths[0].clone()))
+            grant_ops(mut a, mut r, hands, wishes, mut cmds)
+        }
+        .IntoNote => if shown_page(a) is .Some(at) && a.tabs.all[at].page is .Some(page) {
+            write_again(mut a.tabs)
+            take_dropped(mut a, at, [path.clone() for path in paths], page.selection().span())
+        }
+        .TextOut => if std.mem.take(mut a.draft) is .Some(draft) { hands.clerk.write_text(paths[0], draft.text) }
+    }
+}
+
+priv fn whole_path(a: App, path: str) -> Option<str> { if a.place is .Open { root, .. } { .Some(std.path.join(root, path)) } else { .None } }
+
+priv fn follow(mut a: App, mut r: Reach, hands: Hands, from: u64, errand: focus.page.Errand, mut cmds: ui.Cmds<Msg>) {
+    match errand {
+        .Follow { form, target, beside } => follow_from(mut a, r, hands, from, destination(form, target), if beside { .NewTab } else { .Here }, mut cmds)
+        .FollowIn { note, form, target, beside } => {
+            let own: Option<focus.core.NoteId> = if r.reader is .Some(reader) { reader.read { s => s.note_at(note) } } else { .None }
+            follow_link(mut a, r, hands, own, destination(form, target), if beside { .NewTab } else { .Here }, mut cmds)
+        }
+        .Tag(name) => look_for(mut a, mut r, hands, "tag:$name")
+        .Secret(text) => a.copied_secret = .Some(text.clone())
+        .Menu { x, y, link } => open_page_menu(mut a, ui.Rect { x, y, w: 0.0, h: 0.0 }, link)
+        .Paste { text, span } => take_pasted(mut a, from, text.clone(), span)
+        .Drop { paths, span } => take_dropped(mut a, from, paths.clone(), span)
+    }
+}
+
+priv fn follow_link(mut a: App, r: Reach, hands: Hands, from: Option<focus.core.NoteId>, to: focus.core.Destination, place: focus.view.Place, mut cmds: ui.Cmds<Msg>) {
+    let .Some(reader) = r.reader else { return }
+    let goal: Goal.Link = reader.read { s =>
+        match if from is .Some(note) { s.resolve(note, to.target) } else { s.resolve_from_root(to.target) } {
+            .Note(id) => {
+                let line: Option<u64> = if to.anchor is .Some(anchor) && s.parsed(id) is .Some(meta) { meta.anchor_line(anchor) } else { .None }
+                .Note(focus.view.Opening { note: id, line, place })
+            }
+            .File(file) => .File(s.file_path(file).to_owned())
+            .External => .Address
+            .Missing => .Nowhere
+        }
+    }
+    match goal {
+        .Note(opening) => show_opening(mut a, r, hands, opening)
+        .File(path) => if is_table(path) { show_table(mut a, hands, path, to.anchor, place) } else if is_paper(path) { show_paper(mut a, hands, path, page_named(to.anchor), place) } else { show_file(mut a, r, hands, path, place) }
+        .Address => open_address(mut a, to.target)
+        .Nowhere => {
+            let name = to.target.clone()
+            let words = a.texts.format(.ReadingLinkUnresolved(name))
+            let path = new_path(a, if name.ends_with(".md") { name[..name.len() - 3].clone() } else { name.clone() })
+            propose(mut a, words, a.texts.text(.VaultBrokenCreate), .Create { path, text: "", clash: .Refuse }, mut cmds)
+        }
+    }
+}
+
+priv fn destination(form: focus.md.LinkForm, written: str) -> focus.core.Destination {
+    if form == .Markdown { focus.core.Destination.from_path(written) } else { focus.core.Destination.from_name(written) }
+}
+
+priv enum Goal.Link {
+    Note(focus.view.Opening)
+    File(str)
+    Address
+    Nowhere
+}

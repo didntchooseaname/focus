@@ -1,0 +1,178 @@
+namespace focus.app
+
+@derive(Eq, Show)
+priv enum Sheet {
+    Note(focus.core.NoteId)
+    Picture(str)
+    Table(str)
+    Paper(str)
+    Engagement(focus.view.ops.Screen)
+    Graph
+    Help(str)
+}
+
+priv fn is_screen(sheet: Sheet) -> bool { sheet is .Engagement(_) | .Graph | .Help(_) }
+
+priv fn is_list(sheet: Sheet) -> bool { is_screen(sheet) || sheet is .Table(_) }
+
+priv struct Tab {
+    priv sheet: Sheet
+    priv key: u64 = 0
+    priv path: str = ""
+    priv title: str = ""
+    priv page: Option<focus.page.Page> = .None
+    priv number: u64 = 0
+    priv viewer: Option<focus.view.picture.Panel> = .None
+    priv paper: Option<OpenPaper> = .None
+    priv table: Option<focus.view.bases.Panel> = .None
+    priv props: focus.view.props.Panel = focus.view.props.Panel.new()
+    priv blocks: focus.view.bases.Blocks = focus.view.bases.Blocks.new()
+    priv queries: focus.view.search.Queries = focus.view.search.Queries.new()
+    priv valued: Option<Valued> = .None
+    priv early: Vec<ui.InputEvent> = []
+    priv asked: Asked = .No
+    priv aim: Option<u64> = .None
+    priv stood: Option<focus.page.Standing> = .None
+    priv seen: str = ""
+    priv writing: Writing = .Nothing
+    priv fault: Option<str> = .None
+    priv let_go: Option<u64> = .None
+    priv hold: focus.kit.Hold = .Free
+    priv saved: Option<u64> = .Some(0)
+    priv follows: Option<u64> = .None
+    priv copies: Copies = Copies {}
+}
+
+@derive(Eq, Show)
+priv struct Copies {
+    priv looked: Option<u64> = .None
+    priv paths: Vec<str> = []
+    priv hushed: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Asked { No, Yes }
+
+@derive(Eq, Show)
+priv enum Writing {
+    Nothing
+    Sent(Option<u64>)
+    Refused(str)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way { Forward, Back }
+
+priv struct Tabs {
+    priv all: Vec<Tab> = []
+    priv active: Option<u64> = .None
+    priv reading: focus.page.Mode = .Write
+    priv writes_in: focus.page.Mode = .Write
+    priv leaving: Vec<Tab> = []
+    priv ended: Vec<focus.view.picture.Panel> = []
+    priv ended_tables: Vec<focus.view.bases.Panel> = []
+    priv ended_papers: Vec<OpenPaper> = []
+    priv closed: Vec<str> = []
+    priv trail: Trail = Trail {}
+    priv width: f32 = 0.0
+    priv moves: focus.kit.Moves = .AtOnce
+}
+
+@derive(Eq, Show)
+priv struct Trail {
+    priv sheets: Vec<Sheet> = []
+    priv at: u64 = 0
+}
+
+priv const LONGEST_TRAIL: u64 = 200
+
+priv fn tread(mut t: Trail, move sheet: Sheet) {
+    if !t.sheets.is_empty() && t.sheets[t.at] == sheet { return }
+    if !t.sheets.is_empty() { t.sheets.truncate(t.at + 1) }
+    t.sheets.push(sheet)
+    if t.sheets.len() > LONGEST_TRAIL { let _ = (try t.sheets.remove(0)).ok() }
+    t.at = t.sheets.len() - 1
+}
+
+priv fn step(mut t: Trail, way: Way) -> Option<Sheet> {
+    if way == .Back && t.at > 0 { t.at -= 1 } else if way == .Forward && t.at + 1 < t.sheets.len() { t.at += 1 } else { return .None }
+    .Some(t.sheets[t.at].clone())
+}
+
+priv fn has_step(t: Trail, way: Way) -> bool { if way == .Back { t.at > 0 } else { t.at + 1 < t.sheets.len() } }
+
+priv fn note_of(sheet: Sheet) -> Option<focus.core.NoteId> { if sheet is .Note(note) { .Some(note) } else { .None } }
+
+priv fn note_tab(tabs: Tabs) -> Option<u64> {
+    let at = tabs.active?
+    if tabs.all[at].sheet is .Note(_) { .Some(at) } else { .None }
+}
+
+priv fn file_tab(tabs: Tabs) -> Option<u64> {
+    let at = tabs.active?
+    if is_screen(tabs.all[at].sheet) { .None } else { .Some(at) }
+}
+
+priv fn shown_note(tabs: Tabs) -> Option<focus.core.NoteId> { note_of(tabs.all[tabs.active?].sheet) }
+
+priv fn is_dirty(tab: Tab) -> bool { if tab.page is .Some(page) { tab.saved != .Some(page.version()) } else { false } }
+
+priv fn tab_of(tabs: Tabs, note: focus.core.NoteId) -> Option<u64> { tabs.all.find_index { tab => tab.sheet == .Note(note) } }
+
+priv fn open_tab(mut tabs: Tabs, note: focus.core.NoteId, path: str, title: str, place: focus.view.Place) {
+    if tab_of(tabs, note) is .Some(at) { tabs.active = .Some(at); return }
+    let waiting = tabs.leaving.find_index { tab => tab.sheet == .Note(note) }
+    let tab: Option<Tab> = if waiting is .Some(i) { (try tabs.leaving.remove(i)).ok() } else { .None }
+    add_tab(mut tabs, tab ?? Tab { sheet: .Note(note), path: path[..].clone(), title: title[..].clone() }, place)
+}
+
+priv fn add_tab(mut tabs: Tabs, move tab: Tab, place: focus.view.Place) {
+    let leaving = tabs.active
+    let at = if tabs.active is .Some(shown) { shown + 1 } else { tabs.all.len() }
+    let _ = (try tabs.all.insert(at, tab)).ok()
+    tabs.active = .Some(at)
+    if place == .Here && leaving is .Some(before) && tabs.all[before].hold == .Free && !is_list(tabs.all[before].sheet) {
+        tabs.all[at].key = tabs.all[before].key
+        end_tab(mut tabs, before)
+    }
+}
+
+priv fn settle_bar(mut tabs: Tabs, mut last_key: u64, width: f32) {
+    for tab in mut tabs.all {
+        if tab.key != 0 { continue }
+        last_key += 1
+        tab.key = last_key
+    }
+    tabs.moves = if tabs.width == width { .Slowly } else { .AtOnce }
+    tabs.width = width
+}
+
+priv fn end_tab(mut tabs: Tabs, at: u64) {
+    let .Some(tab) = take_tab(mut tabs, at) else { return }
+    if tab.path != "" { tabs.closed.push(tab.path.clone()) }
+    put_away(mut tabs, mut tab)
+    if is_dirty(tab) || tab.writing is .Sent(_) { tabs.leaving.push(tab) }
+}
+
+priv fn put_away(mut tabs: Tabs, mut tab: Tab) {
+    if std.mem.take(mut tab.viewer) is .Some(viewer) { tabs.ended.push(viewer) }
+    if std.mem.take(mut tab.table) is .Some(table) { tabs.ended_tables.push(table) }
+    if std.mem.take(mut tab.paper) is .Some(paper) { tabs.ended_papers.push(paper) }
+    tab.blocks.end_all()
+    tabs.ended_tables.append_move(tab.blocks.ended())
+}
+
+priv fn take_tab(mut tabs: Tabs, at: u64) -> Option<Tab> {
+    if at >= tabs.all.len() { return .None }
+    let .Ok(tab) = try tabs.all.remove(at) else { return .None }
+    tabs.active = if tabs.all.is_empty() { .None } else if tabs.active is .Some(shown) && shown > at { .Some(shown - 1) }
+        else if tabs.active is .Some(shown) { .Some(std.num.min(shown, tabs.all.len() - 1)) } else { .None }
+    .Some(tab)
+}
+
+priv fn turn_mode(mut tabs: Tabs, mode: focus.page.Mode) {
+    if tabs.reading != .Read { tabs.writes_in = tabs.reading }
+    tabs.reading = mode
+}
+
+priv fn write_again(mut tabs: Tabs) { if tabs.reading == .Read { tabs.reading = tabs.writes_in } }

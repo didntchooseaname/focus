@@ -1,0 +1,123 @@
+namespace focus.app
+
+priv struct Graphs {
+    priv whole: focus.view.graph.Panel = focus.view.graph.Panel.new(.Whole)
+    priv near: focus.view.graph.Panel = focus.view.graph.Panel.new(.Near)
+    priv habits: Option<GraphHabits> = .None
+    priv quest: Option<GraphQuest> = .None
+}
+
+@derive(Copy, Eq)
+priv struct GraphHabits {
+    priv options: focus.settings.Graph
+    priv files: focus.graph.Extra
+    priv motion: focus.view.graph.Motion
+}
+
+@derive(Copy)
+priv struct GraphQuest {
+    priv chart: focus.arrange.Chart
+    priv asked: u64
+    priv number: u64
+}
+
+priv const GRAPH_FRAME: std.time.Duration = std.time.millis(16)
+
+priv fn graph_tab(tabs: Tabs) -> Option<u64> { tabs.all.find_index { tab => tab.sheet == .Graph } }
+
+priv fn graph_place(a: App, chart: focus.arrange.Chart) -> ui.Id {
+    if chart == .Near { return aside_place(.Graph) }
+    half_place(if graph_tab(a.beside.tabs) is .Some(_) { a.beside.half } else { keyed_half(a) }).child("graph").child("panel")
+}
+
+priv fn show_graph(mut a: App, hands: Hands) {
+    save_all(mut a, hands)
+    if graph_tab(a.beside.tabs) is .Some(_) { change_half(mut a) }
+    if graph_tab(a.tabs) is .Some(at) { a.tabs.active = .Some(at) } else { add_tab(mut a.tabs, Tab { sheet: .Graph }, .NewTab) }
+    tread(mut a.tabs.trail, .Graph)
+    a.find = .None
+    a.attend = .Some(front_place(a))
+}
+
+priv fn take_graph(mut a: App, mut r: Reach, hands: Hands, chart: focus.arrange.Chart, move one: focus.view.graph.Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let wishes = if chart == .Whole { a.graphs.whole.update(move one) } else { a.graphs.near.update(move one) }
+    for wish in move wishes { grant_graph(mut a, mut r, hands, chart, wish, mut cmds) }
+}
+
+priv fn with_graph(mut a: App, mut r: Reach, hands: Hands, chart: focus.arrange.Chart, mut cmds: ui.Cmds<Msg>, body: (mut focus.view.graph.Panel) -> Vec<focus.view.graph.Wish>) {
+    let wishes = if chart == .Whole { body(mut a.graphs.whole) } else { body(mut a.graphs.near) }
+    for wish in move wishes { grant_graph(mut a, mut r, hands, chart, wish, mut cmds) }
+}
+
+priv fn grant_graph(mut a: App, mut r: Reach, hands: Hands, chart: focus.arrange.Chart, move wish: focus.view.graph.Wish, mut cmds: ui.Cmds<Msg>) {
+    match move wish {
+        .Arrange(order) => hands.arranger.ask(chart, order)
+        .Again => cmds.after(GRAPH_FRAME, graph_msg(chart, .Frame))
+        .Open(opening) => show_opening(mut a, r, hands, opening)
+        .OpenFile(path) => show_file(mut a, r, hands, path, .NewTab)
+        .Create(name) => act_on(mut a, hands, .Create { path: new_path(a, name), text: "", clash: .Refuse })
+        .SearchTag(name) => look_for(mut a, mut r, hands, "tag:$name")
+        .Reveal(note) => reveal(mut a, path_of(r, note))
+        .CopyLink(note) => {
+            let path = path_of(r, note)
+            a.copied = .Some("[[${path[..path.len() - (focus.core.file_name(path).len() - focus.core.stem(path).len())]}]]")
+        }
+        .Look { number, query } => {
+            let options = focus.search.Options { exact: a.prefs.all.search.exact(), max_files: std.u64.MAX, max_matches_per_file: 0 }
+            let asked = r.tracing.ask(hands.find, focus.search.parse_query(query), options, .Whole)
+            a.graphs.quest = .Some(GraphQuest { chart, asked, number })
+        }
+        .Keep(options) => {
+            a.prefs.all.graph = options
+            all_changed(mut a.prefs)
+            refresh_settings(mut a)
+        }
+        .ShowWhole => show_graph(mut a, hands)
+        .Attend(spot) => a.attend = .Some(spot.id(graph_place(a, chart)))
+    }
+}
+
+priv fn graph_msg(chart: focus.arrange.Chart, move one: focus.view.graph.Msg) -> Msg { if chart == .Whole { .Graph(one) } else { .Near(one) } }
+
+priv fn take_quest(mut a: App, mut r: Reach, hands: Hands, number: u64, results: focus.search.Results, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let .Some(quest) = a.graphs.quest else { return }
+    if quest.asked != number { return }
+    a.graphs.quest = .None
+    let notes = [hit.note for hit in results.hits]
+    with_graph(mut a, mut r, hands, quest.chart, mut cmds) { mut graph => graph.found(quest.number, notes) }
+}
+
+priv fn hear_arranger(mut a: App, mut r: Reach, hands: Hands, move news: focus.arrange.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let .Of { chart, told } = move news else { return }
+    let wishes = if chart == .Whole { a.graphs.whole.hear(told) } else { a.graphs.near.hear(told) }
+    for wish in move wishes { grant_graph(mut a, mut r, hands, chart, wish, mut cmds) }
+}
+
+priv fn settle_graphs(mut a: App, mut r: Reach, hands: Hands, mut cmds: ui.Cmds<Msg>) {
+    let habits = GraphHabits {
+        options: a.prefs.all.graph, files: if a.prefs.all.files.show_other { .Shown } else { .Hidden }
+        motion: if a.motion == .Full { .Full } else { .Reduced }
+    }
+    let (shown, told) = (shown_note(a.tabs), note_told(a))
+    let is_new = !(a.graphs.habits is .Some(last) && last == habits)
+    for chart in [focus.arrange.Chart.Whole, .Near] {
+        let is_seen = a.place is .Open { .. } && graph_shows(a, chart)
+        with_graph(mut a, mut r, hands, chart, mut cmds) { mut graph =>
+            let wishes = if is_new { graph.configure(habits.options, habits.files, habits.motion) } else { [] }
+            if chart == .Near { wishes.append_move(graph.set_note(told)) } else if shown is .Some(_) { wishes.append_move(graph.set_note(shown)) }
+            wishes.append_move(if is_seen { graph.show() } else { graph.hide() })
+            wishes
+        }
+    }
+    if is_new { a.graphs.habits = .Some(habits) }
+    let mode = a.mode
+    if a.graphs.whole.is_shown() { a.graphs.whole.settle(room_in(a, if graph_tab(a.beside.tabs) is .Some(_) { a.beside.half } else { keyed_half(a) }), mode) }
+    if a.graphs.near.is_shown() { a.graphs.near.settle(aside_room(a), mode) }
+}
+
+priv fn graph_shows(a: App, chart: focus.arrange.Chart) -> bool {
+    if chart == .Near { return is_opened(a.right) && aside_of(a) == .Graph }
+    shows_graph(a.tabs) || shows_both(a) && shows_graph(a.beside.tabs)
+}
+
+priv fn shows_graph(tabs: Tabs) -> bool { tabs.active is .Some(at) && tabs.all[at].sheet == .Graph }

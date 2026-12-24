@@ -1,0 +1,172 @@
+namespace focus.app
+
+priv struct Helping {
+    priv list: focus.view.suggest.Suggestions = focus.view.suggest.Suggestions.new()
+    priv note: Option<focus.core.NoteId> = .None
+}
+
+priv fn take_list_key(mut a: App, mut r: Reach, hands: Hands, event: ui.InputEvent, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if !a.helping.list.is_open() || event.mods.cmd || event.mods.opt || event.mods.shift { return false }
+    let .Key { key, .. } = event.kind else { return false }
+    match key {
+        .Down => a.helping.list.step(.Next)
+        .Up => a.helping.list.step(.Previous)
+        .PageDown => a.helping.list.step(.PageDown)
+        .PageUp => a.helping.list.step(.PageUp)
+        .Enter | .Tab => take_suggestion(mut a, mut r, hands, .None, mut cmds)
+        .Escape => a.helping.list.dismiss()
+        _ => return false
+    }
+    true
+}
+
+priv fn follow_writing(mut a: App, r: Reach, at: u64, change: focus.view.suggest.Change) {
+    let .Note(note) = a.tabs.all[at].sheet else { return }
+    if a.helping.note != .Some(note) {
+        a.helping.note = .Some(note)
+        a.helping.list.leave()
+    }
+    if change == .Moved && !a.helping.list.is_open() { return }
+    let .Some(page) = a.tabs.all[at].page else { return }
+    let need = a.helping.list.follow(page.text(), page.ground(), change, a.texts)
+    let list = std.mem.replace(mut a.helping.list, focus.view.suggest.Suggestions.new())
+    answer_need(a, r, note, page, need, mut list)
+    a.helping.list = list
+}
+
+priv fn answer_need(a: App, r: Reach, note: focus.core.NoteId, page: focus.page.Page, need: focus.view.suggest.Need, mut list: focus.view.suggest.Suggestions) {
+    match need {
+        .Nothing => ()
+        .Lent => list.give_lent(lent_by(a), a.texts)
+        .Targets(words) => {
+            let .Some(reader) = r.reader else { return }
+            let .Some(index) = r.index else { return }
+            reader.read { s =>
+                let found = index.named(words, recent_notes(a, s), MOST_FOUND)
+                list.give_targets(found, files_by_date(s), a.texts) { one => focus.core.parent_dir(s.path(one) ?? "").to_owned() }
+            }
+        }
+        .Headings { of } => {
+            let .Some(reader) = r.reader else { return }
+            let meant: Option<focus.core.NoteId> = if of.trim_view() == "" { .Some(note) } else { reader.read { s => note_meant(r, s, note, of) } }
+            let .Some(target) = meant else { return }
+            let headings: Vec<focus.core.Heading> = if target == note {
+                [focus.core.Heading { level: one.level, text: one.text.clone(), line: 0 } for one in page.outline()]
+            } else { reader.read { s => if s.parsed(target) is .Some(meta) { meta.headings.clone() } else { [] } } }
+            list.give_headings(target, headings)
+        }
+        .Tags(words) => {
+            let .Some(reader) = r.reader else { return }
+            let tags = reader.read { s => s.tags() }
+            let items = [focus.search.Item { text: tag.tag.clone(), note: .None, line: .None } for tag in tags]
+            list.give_tags(focus.search.find_items(items, words, MOST_FOUND))
+        }
+    }
+}
+
+priv fn lent_by(a: App) -> focus.view.suggest.Lent {
+    let assistant: focus.view.suggest.AssistantHere = if !a.prefs.all.ai.enabled { .Off } else if a.assistant.offered(a.texts) is .Some(offered) {
+        .Ready([focus.view.suggest.Act { id: one.id.clone(), label: one.label.clone(), about: one.about.clone(), on: if one.scope == .Note { .Note } else { .Block } } for one in offered])
+    } else { .Unready }
+    let engagement: focus.view.suggest.EngagementHere = if a.works is .None { .Off } else if a.ops.folder() is .None { .Closed } else {
+        let hosts: Vec<focus.view.suggest.HostHere> = []
+        for one in a.ops.host_lines() { if path_in_vault(a, one.path) is .Some(path) { hosts.push(focus.view.suggest.HostHere { path, address: one.address.clone(), name: one.name.clone() }) } }
+        .Open { hosts, variables: a.ops.variable_lines() }
+    }
+    focus.view.suggest.Lent { assistant, engagement }
+}
+
+priv fn files_by_date(s: focus.core.Snapshot) -> Vec<str> {
+    let files = s.files()
+    files.sort_by { a, b => b.modified.cmp(a.modified) }
+    [file.path.clone() for file in files]
+}
+
+priv fn note_meant(r: Reach, s: focus.core.Snapshot, from: focus.core.NoteId, name: str) -> Option<focus.core.NoteId> {
+    if s.resolve(from, name) is .Note(note) { return .Some(note) }
+    let found = r.index?.named(name, [], 1)
+    if found.is_empty() { return .None }
+    .Some(focus.core.NoteId { raw: found[0].note? })
+}
+
+priv fn take_suggestion(mut a: App, mut r: Reach, hands: Hands, line: Option<u64>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(at) = shown_page(a) else { return }
+    let .Some(from) = shown_note(a.tabs) else { return }
+    let .Some(page) = a.tabs.all[at].page else { return }
+    let .Some(chosen) = a.helping.list.choose(line, page.text()) else { return }
+    a.attend = .Some(front_place(a))
+    match chosen {
+        .Text { span, text, caret } => with_page(mut a.tabs, at) { mut page => page.fill(span, text, caret) }
+        .Link { span, to, words, shows } => {
+            let text = link_to(a, r, from, to, words, shows)
+            with_page(mut a.tabs, at) { mut page => page.fill(span, text, text.len()) }
+        }
+        .Language(language) => with_page(mut a.tabs, at) { mut page => page.set_language(language.id()) }
+        .Errand { span, what } => {
+            with_page(mut a.tabs, at) { mut page => page.fill(span, "", 0) }
+            run_errand(mut a, mut r, hands, at, what, mut cmds)
+        }
+        .Told { span, what: .Template, before } => {
+            with_page(mut a.tabs, at) { mut page => page.fill(span, before, before.len()) }
+            show_finder(mut a, mut r, hands, Finder { purpose: .Template(.Insert(from)) })
+        }
+        .Told { span, what, before } => {
+            let told = told_text(page, what)
+            if told == "" { say(mut a, .Neutral, a.texts.text(.UiSlashTocEmpty).to_owned(), mut cmds) }
+            let text = "$before$told"
+            with_page(mut a.tabs, at) { mut page => page.fill(span, text, text.len()) }
+        }
+    }
+}
+
+priv fn run_errand(mut a: App, mut r: Reach, hands: Hands, at: u64, what: focus.view.suggest.Errand, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    match what {
+        .Act { id, on } => {
+            if on is .Some(block) { with_page(mut a.tabs, at) { mut page => page.select(focus.page.Selection { anchor: block.start, caret: block.end }) } }
+            show_aside(mut a, .Assistant)
+            show_page(mut a, r)
+            let wishes = a.assistant.update(.Action(id.clone()), a.texts)
+            grant_assistant(mut a, mut r, hands, wishes, mut cmds)
+        }
+        .Ask => show_aside(mut a, .Assistant)
+        .Files => a.wants.push(.Choose(.IntoNote))
+        .Property => add_property(mut a, mut r, hands, mut cmds)
+        .Begin(begin) => {
+            let note = if a.place is .Open { root, .. } { std.path.join(root, a.tabs.all[at].path) } else { "" }
+            if begin is .Journal | .Variable { show_aside(mut a, .Ops) }
+            let wishes = a.ops.begin(begin, note)
+            grant_ops(mut a, mut r, hands, wishes, mut cmds)
+        }
+        .Engagements => if a.works is .None { show_settings(mut a, hands, .Ops) } else { show_aside(mut a, .Ops) }
+    }
+}
+
+priv fn link_to(a: App, r: Reach, from: focus.core.NoteId, to: focus.view.suggest.Target, words: str, shows: focus.view.suggest.Shows) -> str {
+    link_in(r, from, to, words, shows, link_style(a))
+}
+
+priv fn link_in(r: Reach, from: focus.core.NoteId, to: focus.view.suggest.Target, words: str, shows: focus.view.suggest.Shows, style: focus.core.LinkStyle) -> str {
+    let .Some(reader) = r.reader else { return "" }
+    let shown = if shows == .Content { "" } else { words[..].clone() }
+    let link = reader.read { s =>
+        match to {
+            .Note(note) => s.link_to(from, s.path(note) ?? "", shown, style)
+            .Heading { note, text } => s.link_to_heading(from, s.path(note) ?? "", text, style)
+            .File(path) => s.link_to(from, path, if style.markup == .Wiki { "" } else { shown }, style)
+            .New(name) => style.link_to_new(name)
+        }
+    }
+    if shows == .Content { "!$link" } else { link }
+}
+
+priv fn told_text(page: focus.page.Page, what: focus.view.suggest.Told) -> str needs { std.sys.Clock } {
+    if what == .Contents {
+        let lines = ["${"  ".repeat(heading.level.to_u64() - 1)}- [[#${heading.text}]]" for heading in page.outline()]
+        return std.text.join(lines, "\n")
+    }
+    let at = std.sys.Clock.wall()
+    let now = std.time.local(at) ?? std.time.utc(at)
+    let time = "${now.time}"
+    let minute = time[..5]
+    match what { .Date => "${now.date}", .Time => minute.clone(), .DateTime | .Contents | .Template => "${now.date} $minute" }
+}

@@ -1,0 +1,90 @@
+namespace focus.app
+
+@derive(Copy, Eq)
+priv enum HeardPage {
+    Nothing
+    Note(u64)
+    Question
+    Setting(ui.Id)
+}
+
+priv fn question_place() -> ui.Id { focus.view.assistant.Spot.Composer.id(aside_place(.Assistant)) }
+
+priv fn heard_page(mut a: App, keyboard: ui.Id) -> HeardPage {
+    if a.settings_shown == .Shown && a.settings.on_text(settings_place(), keyboard, { mut page => page.version() }) is .Some(_) { return .Setting(keyboard) }
+    if keyboard == question_place() { return .Question }
+    if shown_page(a) is .Some(at) { .Note(at) } else { .Nothing }
+}
+
+priv fn on_heard<T>(mut a: App, which: HeardPage, body: (mut focus.page.Page) -> T) -> Option<T> {
+    match which {
+        .Nothing => .None
+        .Note(at) => {
+            let page = std.mem.take(mut a.tabs.all[at].page)?
+            let got = body(mut page)
+            a.tabs.all[at].page = .Some(page)
+            .Some(got)
+        }
+        .Question => .Some(a.assistant.on_question(body))
+        .Setting(node) => a.settings.on_text(settings_place(), node, body)
+    }
+}
+
+priv fn paper_of(mut a: App, which: HeardPage, window: u64) -> focus.atspi.Paper needs { ui.WindowHost } {
+    let (node, name): (ui.Id, str) = match which {
+        .Nothing => return focus.atspi.Paper {}
+        .Note(at) => (page_place(a), a.tabs.all[at].path.clone())
+        .Question => (question_place(), "")
+        .Setting(node) => (node, "")
+    }
+    let is_written = match which { .Question | .Setting(_) => true, .Note(at) => mode_in(a.tabs, at) == .Write, .Nothing => false }
+    let writes: focus.atspi.Writes = if is_written { .Yes } else { .No }
+    let paper = on_heard(mut a, which) { mut page =>
+        let caret = page.heard_caret(window)
+        focus.atspi.Paper {
+            node: node.bits, note: std.hash.wyhash(name, node.bits), sizes: page.heard_sizes(), look: page.heard_look(), version: page.version()
+            caret, selected: page.heard_selection(window), writes
+        }
+    }
+    paper ?? focus.atspi.Paper {}
+}
+
+priv fn attend(mut listeners: focus.atspi.Bridge, mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App, title: str) -> Vec<focus.atspi.Deed>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, ui.WindowHost }
+{
+    listeners.receive()
+    if !listeners.is_busy() { return [] }
+    let (window, keyboard) = (r.window_handle(ui.app.MAIN), r.keyboard(ui.app.MAIN))
+    let info = r.window(ui.app.MAIN) ?? return []
+    let which = heard_page(mut a, keyboard)
+    let look = on_heard(mut a, which, { mut page => page.heard_look() }) ?? 0
+    let stamp = std.hash.wyhash("${r.heard_stamp(ui.app.MAIN)} $look ${info.focused}", 0)
+    if listeners.wants(stamp) && r.heard(ui.app.MAIN) is .Some(heard) {
+        let stand: focus.atspi.Stand = if info.focused { .Active } else { .Behind }
+        listeners.show(stamp, stand, focus.atspi.Scene.read(heard, title, ui.Size { w: info.w, h: info.h }, stand), paper_of(mut a, which, window))
+    }
+    let deeds: Vec<focus.atspi.Deed> = []
+    loop {
+        for deed in move listeners.work() {
+            match deed {
+                .Press(node) => r.act(ui.app.MAIN, .Press, ui.Id { bits: node })
+                .Focus(node) => r.act(ui.app.MAIN, .Focus, ui.Id { bits: node })
+                .Write { node, from, to, text } => r.write(ui.app.MAIN, ui.Id { bits: node }, ui.FieldSelection { anchor: from, caret: to }, text.clone())
+                .PressPiece { .. } | .Select { .. } => deeds.push(move deed)
+            }
+        }
+        let .Some(passage) = listeners.awaited() else { return deeds }
+        listeners.tell(on_heard(mut a, which) { mut page => page.heard(passage, window) } ?? .None)
+    }
+}
+
+priv fn do_heard(mut a: App, window: u64, deed: focus.atspi.Deed, keyboard: ui.Id) needs { ui.WindowHost } {
+    let which = heard_page(mut a, keyboard)
+    let _ = on_heard(mut a, which) { mut page =>
+        match deed {
+            .PressPiece { passage, piece } => page.press_heard(focus.heard.Spot { passage, piece, at: 0 }, window)
+            .Select { from, to } => page.select_heard(from, to, window)
+            .Press(_) | .Focus(_) | .Write { .. } => ()
+        }
+    }
+}

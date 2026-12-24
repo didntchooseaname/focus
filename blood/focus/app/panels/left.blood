@@ -1,0 +1,125 @@
+namespace focus.app
+
+@derive(Copy, Eq, Show)
+priv enum Drawer { Files, Search, Tags, Bookmarks, Days }
+
+priv fn drawers() -> Vec<(Drawer, focus.i18n.Text, focus.kit.Icon)> {
+    [(.Files, .UiLeftFiles, .Folder), (.Search, .UiLeftSearch, .Search), (.Tags, .UiLeftTags, .Hash), (.Bookmarks, .UiLeftBookmarks, .Bookmark), (.Days, .UiLeftCalendar, .Calendar)]
+}
+
+priv fn drawer_place(drawer: Drawer) -> ui.Id { body_place().child("left").child("drawer").child(key_of(drawer)).child("panel") }
+
+priv fn key_of(drawer: Drawer) -> str { match drawer { .Files => "files", .Search => "search", .Tags => "tags", .Bookmarks => "bookmarks", .Days => "days" } }
+
+priv fn search_field() -> ui.Id { drawer_place(.Search).child("head").child("query").child("box").child("field") }
+
+priv fn show_drawer(mut a: App, drawer: Drawer) {
+    open_wing(mut a, .Left)
+    a.drawer = drawer
+    let place = drawer_place(drawer)
+    a.attend = .Some(match drawer {
+        .Files => focus.view.files.Spot.Rows.id(place)
+        .Search => search_field()
+        .Tags => focus.view.tags.Spot.Filter.id(place)
+        .Bookmarks => focus.view.bookmarks.Spot.Rows.id(place)
+        .Days => focus.view.calendar.Spot.Days.id(place)
+    })
+}
+
+priv fn settle_drawer(mut a: App, r: Reach) needs { std.sys.Clock } {
+    let (height, habits, density) = (drawer_height(a), a.habits, a.density)
+    if a.files.is_stale() && r.reader is .Some(reader) { reader.read { s => a.files.list_files(s, habits, density) } }
+    a.files.resize(height, density)
+    a.search.resize(height, density)
+    a.search.widen(a.left.size)
+    a.tags.resize(height, density)
+    a.bookmarks.resize(height, density)
+    if !is_opened(a.left) { return }
+    let .Some(reader) = r.reader else { return }
+    match a.drawer {
+        .Files | .Search => ()
+        .Tags => if a.tags.is_stale() { reader.read { s => a.tags.list_tags(s) } }
+        .Bookmarks => if a.bookmarks.is_stale() {
+            for wish in reader.read({ s => a.bookmarks.look(s) }) { if wish is .Keep(paths) { keep_paths(mut a, paths) } }
+        }
+        .Days => settle_days(mut a, reader)
+    }
+}
+
+priv fn left_panel(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    let m = a.texts
+    v.row("left", ui.Box { w: .Fixed(width_of(a.left)), h: .Fill, justify: .End, style: v.style(cut_of(a.left)) }) { mut v =>
+        v.col("drawer", ui.Box { w: .Fixed(a.left.size - EDGE), h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_2) }) }) { mut v =>
+            v.stands_as(ui.Standing { part: .Region })
+            let shown = drawers().find_index { one => one.0 == a.drawer } ?? 0
+            v.describe(0, m.text(drawers()[shown].1))
+            let tabs = [focus.kit.StripTab { label: m.text(name).to_owned(), icon: .Some(icon), keys: m.keys(told(a.keys, .Show(drawer)).1) } for (drawer, name, icon) in drawers()]
+            focus.kit.strip(mut v, t, "tabs", tabs, shown, { i => .Do(.Show(drawers()[i].0)) })
+            let key = key_of(a.drawer)
+            match a.drawer {
+                .Files => v.scope(key, { move one => .Files(one) }) { mut v => focus.view.files.panel(mut v, t, m, "panel", a.files, a.density) }
+                .Search => v.scope(key, { move one => .Search(one) }) { mut v => focus.view.search.panel(mut v, t, m, "panel", a.search, a.density) }
+                .Tags => v.scope(key, { move one => .Tags(one) }) { mut v => focus.view.tags.panel(mut v, t, m, "panel", a.tags) }
+                .Bookmarks => v.scope(key, { move one => .Bookmarks(one) }) { mut v => focus.view.bookmarks.panel(mut v, t, m, "panel", a.bookmarks) }
+                .Days => if a.days is .Some(days) { v.scope(key, { move one => .Days(one) }) { mut v => focus.view.calendar.panel(mut v, t, m, "panel", days, a.density) } }
+            }
+        }
+        edge(mut v, t, .Left)
+    }
+}
+
+priv fn drawer_menus(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    v.scope("files-over", { move one => .Files(one) }) { mut v => focus.view.files.over(mut v, t, a.texts, a.files) }
+    v.scope("tags-over", { move one => .Tags(one) }) { mut v => focus.view.tags.over(mut v, t, a.texts, a.tags) }
+    v.scope("bookmarks-over", { move one => .Bookmarks(one) }) { mut v => focus.view.bookmarks.over(mut v, t, a.texts, a.bookmarks) }
+}
+
+priv fn grant_tags(mut a: App, mut r: Reach, hands: Hands, wishes: [focus.view.tags.Wish], mut cmds: ui.Cmds<Msg>) {
+    let open_ = a.tags.unfolded()
+    if open_ != a.prefs.own.open_tags {
+        a.prefs.own.open_tags = open_
+        own_changed(mut a.prefs)
+    }
+    for wish in wishes {
+        match wish {
+            .Search(tag) => look_for(mut a, mut r, hands, "tag:$tag")
+            .Act(act) => act_on(mut a, hands, act)
+            .Copy(text) => a.copied = .Some(text.clone())
+            .Say(notice) => tell(mut a, notice.tone, notice.words, if notice.undo is .Some(act) { .Some(undoing(a, .Act(act.clone()))) } else { .None }, mut cmds)
+            .Preview { from, to } => a.tags.wait_for_notes(hands.linking.renaming(from, to))
+            .Attend(spot) => a.attend = .Some(spot.id(drawer_place(.Tags)))
+        }
+    }
+}
+
+priv fn grant_bookmarks(mut a: App, r: Reach, hands: Hands, wishes: [focus.view.bookmarks.Wish], mut cmds: ui.Cmds<Msg>) {
+    for wish in wishes {
+        match wish {
+            .Open(opening) => show_opening(mut a, r, hands, opening)
+            .OpenSystem(path) => show_file(mut a, r, hands, path, .Here)
+            .Keep(paths) => keep_paths(mut a, paths)
+            .Copy(text) => a.copied = .Some(text.clone())
+            .Say(notice) => tell(mut a, .Neutral, notice.words, if notice.undo is .Some(paths) { .Some(undoing(a, .Keep(paths.clone()))) } else { .None }, mut cmds)
+            .Attend(spot) => a.attend = .Some(spot.id(drawer_place(.Bookmarks)))
+        }
+    }
+}
+
+priv fn keep_paths(mut a: App, kept: focus.view.bookmarks.Paths) {
+    match kept.kind {
+        .Bookmarks => a.prefs.own.bookmarks = .Some(kept.paths.clone())
+        .Recent => a.prefs.own.recent_notes = kept.paths.clone()
+    }
+    own_changed(mut a.prefs)
+}
+
+priv fn tell_bookmarks(mut a: App) {
+    let marked = a.prefs.own.bookmarks ?? a.obsidian.bookmarks
+    a.bookmarks.set_lists(marked, a.prefs.own.recent_notes)
+}
+
+priv fn turn_bookmark(mut a: App, r: Reach, hands: Hands, path: str, mut cmds: ui.Cmds<Msg>) {
+    let wishes = a.bookmarks.toggle(path, a.texts)
+    if a.bookmarks.is_marked(path) { say(mut a, .Neutral, a.texts.format(.VaultBookmarkAdded { name: focus.core.stem(path) }), mut cmds) }
+    grant_bookmarks(mut a, r, hands, wishes, mut cmds)
+}

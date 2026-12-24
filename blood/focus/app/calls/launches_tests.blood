@@ -1,0 +1,66 @@
+namespace focus.app
+
+priv fn with_folders(body: (mut App, Hands, str) -> ()) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("focus-launches")?
+    defer { let _ = try dir.close() }
+    let base = std.sys.Fs.resolve(dir.path())?
+    for name in ["vault", "other"] {
+        std.sys.Fs.create_dir("$base/$name")?
+        std.sys.Fs.write("$base/$name/Note.md", std.bytes.of_str("# Note\n"))?
+    }
+    std.sys.Fs.write("$base/loose.md", std.bytes.of_str("# Loose\n"))?
+    with_words { mut a, _r, hands, mut _cmds =>
+        a.place = .Open { root: "$base/vault", name: "vault", notes: 1, freshness: .Current }
+        a.prefs.all.vaults.recent = ["$base/vault", "$base/other"]
+        body(mut a, hands, base)
+    }?
+}
+
+test "a launch goes to the vault around its files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        with_folders { mut a, _hands, base =>
+            let open: Option<str> = .Some("$base/vault")
+            let given = take_arrival(mut a, focus.link.Arrival { paths: ["$base/other/Note.md"] }, open)
+            assert given == .Some("$base/other")
+            assert a.incoming.files == ["$base/other/Note.md"]
+            a.incoming.files = []
+            let loose = take_arrival(mut a, focus.link.Arrival { paths: ["$base/loose.md"] }, open)
+            assert loose is .None
+            assert a.incoming.files == ["$base/loose.md"]
+            assert a.incoming.words.is_empty()
+            let gone = take_arrival(mut a, focus.link.Arrival { paths: ["$base/gone.md"] }, open)
+            assert gone is .None
+            assert a.incoming.words.len() == 1
+        }?
+    }
+}
+
+test "the first launch opens the vault that its address names" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        with_folders { mut a, _hands, base =>
+            let given = take_arrival(mut a, focus.link.Arrival { addresses: ["obsidian://open?vault=other&file=Note"] }, .None)
+            assert given == .Some("$base/other")
+            assert a.incoming.addresses.len() == 1
+            for _ in 0..40 { let _ = take_arrival(mut a, focus.link.Arrival { addresses: ["obsidian://open?vault=vault"] }, given) }
+            assert a.incoming.addresses.len() == focus.link.MAX_ADDRESSES
+        }?
+    }
+}
+
+test "an address of another vault asks to go there, and is forgotten when the reader stays" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        with_folders { mut a, hands, base =>
+            a.incoming.addresses = ["obsidian://open?vault=other&file=Note", "obsidian://open?vault=vault"]
+            a.incoming.turn = .Elsewhere("$base/other")
+            assert is_covered(a)
+            cross(mut a, hands, .Stay)
+            assert a.incoming.addresses == ["obsidian://open?vault=vault"]
+            assert !is_covered(a)
+            assert a.ending == .Running
+            a.incoming.turn = .Elsewhere("$base/other")
+            cross(mut a, hands, .Go)
+            assert a.incoming.addresses.len() == 1
+            assert a.ending == .Entering("$base/other")
+        }?
+    }
+}

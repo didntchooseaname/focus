@@ -1,0 +1,251 @@
+namespace focus.app
+
+priv fn hear(mut a: App, mut r: Reach, hands: Hands, move news: focus.desk.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if a.openings > 0 && is_of_notes(news) { return news.release() }
+    match move news {
+        .Opened(reader) => {
+            if is_late(mut a) { return reader.release() }
+            let root = if a.place is .Opening(path) { path.clone() } else { "" }
+            let met: Met = if a.prefs.all.vaults.recent.contains(root) { .Known } else { .New }
+            if root != "" { a.prefs.all.vaults.open(root); all_changed(mut a.prefs) }
+            hands.find.open(reader.share(), index_place(a.folders, root))
+            let cache: Option<str> = if a.folders is .Some(folders) { .Some(folders.for_vault(root).cache) } else { .None }
+            hands.meaning.open(reader.share(), root, cache.clone())
+            hands.arranger.open(reader.share(), root, cache)
+            open_sync(mut a, hands, reader, root)
+            open_versions(a, reader, root, hands)
+            if move std.mem.replace(mut r.reader, .Some(reader)) is .Some(before) { before.release() }
+            a.place = .Open { root: root.clone(), name: focus.core.file_name(root).to_owned(), notes: 0, freshness: .Cached }
+            refresh_settings(mut a)
+            hands.clerk.survey(.Some(root.clone()))
+            if r.reader is .Some(shown) {
+                open_ops(mut a, shown, root, hands)
+                open_porter(a, shown, root, hands)
+            }
+            look_over(mut a, hands, root, met)
+            follow_meaning(mut a, hands)
+        }
+        .NotOpened { why, .. } => if !is_late(mut a) {
+            a.place = .Refused(focus.view.refusal_words(a.texts, why))
+            a.attend = .Some(welcome_place())
+            hands.prefs.look(a.prefs.all.vaults.recent)
+        }
+        .NoCache(why) | .Unwatched(why) => say(mut a, .Warn, focus.view.refusal_words(a.texts, why), mut cmds)
+        .NoHistory(why) => say(mut a, .Warn, a.texts.format(.ErrorsCoreIo { detail: focus.view.system_words(a.texts, why), path: why.path }), mut cmds)
+        .Changed(change) => take_change(mut a, r, hands, change, mut cmds)
+        .Scanned { recovered, .. } => {
+            reopen_tabs(mut a, r, hands, .Whole)
+            for found in recovered { say(mut a, .Warn, found.note.clone(), mut cmds) }
+        }
+        .Obsidian(told) => {
+            a.obsidian = told
+            tell_bookmarks(mut a)
+        }
+        .Read { note, text } => {
+            take_template(mut a, hands, note, text, mut cmds)
+            take_for_assistant(mut a, r, hands, note, text)
+            take_source(mut a, note, text, mut cmds)
+            let _ = a.plates.album.take_text(note, text)
+            take_text(mut a, note, text, mut cmds)
+        }
+        .Saved { writing, outcome } => take_saved(mut a, mut r, hands, writing, outcome, mut cmds)
+        .Kept { note, text, outcome } => be_kept(mut a, note, text, outcome)
+        .Going(steps) => a.deeds.going = .Some(.Through(steps))
+        .Copying(sum) => a.deeds.going = .Some(.Copying(sum))
+        .Ended => a.deeds.going = .None
+        .Unfinished(cut) => a.deeds.cut = if cut.is_empty() { .None } else { .Some(cut[0].clone()) }
+        .HistoryEmptied(outcome) => {
+            let came: focus.clerk.Outcome = match outcome {
+                .Ok(report) => .Freed { bytes: report.bytes }
+                .Err(why) => .Failed { why: focus.view.system_words(a.texts, why) }
+            }
+            if a.settings_shown == .Hidden { say_failed(mut a, .EmptyHistory, came, mut cmds) }
+            end_task(mut a, .EmptyHistory, came)
+        }
+        .HistoryTakes(bytes) => {
+            a.settings.facts.history = .Some(bytes)
+            refresh_settings(mut a)
+        }
+        .Acted { act, outcome } => take_acted(mut a, mut r, hands, act, outcome, mut cmds)
+    }
+}
+
+priv fn is_of_notes(news: focus.desk.News) -> bool { !(news is .Opened(_) | .NotOpened { .. } | .NoCache(_) | .Unwatched(_) | .NoHistory(_)) }
+
+priv struct Button {
+    priv label: str
+    priv does: Press
+}
+
+priv enum Press {
+    Act(focus.desk.Act)
+    Keep(focus.view.bookmarks.Paths)
+    Write(focus.desk.Writing)
+    Open(focus.core.NoteId)
+    Enter { root: str, file: str }
+    Show(str)
+    Arrived(str)
+    Assistant(focus.view.assistant.Msg)
+    Sync(focus.view.sync.Msg)
+    Update(focus.view.update.Msg)
+}
+
+priv fn tell(mut a: App, tone: focus.kit.Tone, words: str, move button: Option<Button>, mut cmds: ui.Cmds<Msg>) {
+    let label = if button is .Some(offer) { offer.label.clone() } else { "" }
+    let id = a.toasts.show(tone, words.clone(), label)
+    if move button is .Some(offer) { a.offers.push((id, offer.does.clone())) }
+    cmds.after(focus.kit.TOAST_STAYS, .EndToast(id))
+}
+
+priv fn undoing(a: App, move does: Press) -> Button { Button { label: a.texts.text(.UiFixedUndo).to_owned(), does } }
+
+priv fn say(mut a: App, tone: focus.kit.Tone, move words: str, mut cmds: ui.Cmds<Msg>) { tell(mut a, tone, words, .None, mut cmds) }
+
+priv fn propose(mut a: App, move words: str, label: view str, act: focus.desk.Act, mut cmds: ui.Cmds<Msg>) {
+    tell(mut a, .Neutral, words, .Some(Button { label: label.to_owned(), does: .Act(act.clone()) }), mut cmds)
+}
+
+priv fn end_toast(mut a: App, id: u64) {
+    a.toasts.end(id)
+    a.offers.retain { offer => offer.0 != id }
+}
+
+priv fn take_offer(mut a: App, mut r: Reach, hands: Hands, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let taken: Option<Press> = if a.offers.find({ offer => offer.0 == id }) is .Some((_, does)) { .Some(does.clone()) } else { .None }
+    end_toast(mut a, id)
+    match taken {
+        .Some(.Act(act)) => act_on(mut a, hands, act)
+        .Some(.Open(note)) => show_note(mut a, r, hands, note, .Here)
+        .Some(.Enter { root, file }) => {
+            a.incoming.files.push(file)
+            enter_vault(mut a, hands, root)
+        }
+        .Some(.Show(path)) => a.wants.push(.Show(path))
+        .Some(.Arrived(path)) => show_arrived(mut a, r, hands, path)
+        .Some(.Write(writing)) => hands.desk.ask(.Save(writing))
+        .Some(.Keep(paths)) => {
+            let wishes = a.bookmarks.take_back(paths)
+            grant_bookmarks(mut a, r, hands, wishes, mut cmds)
+        }
+        .Some(.Assistant(msg)) => {
+            let wishes = a.assistant.update(msg, a.texts)
+            grant_assistant(mut a, mut r, hands, wishes, mut cmds)
+        }
+        .Some(.Sync(msg)) => {
+            let wishes = a.sync.update(msg)
+            grant_sync(mut a, r, hands, wishes, mut cmds)
+        }
+        .Some(.Update(msg)) => {
+            let wishes = a.update.update(msg, a.texts)
+            grant_update(mut a, mut r, hands, wishes, mut cmds)
+        }
+        .None => ()
+    }
+}
+
+priv fn take_change(mut a: App, r: Reach, hands: Hands, change: focus.core.Change, mut cmds: ui.Cmds<Msg>) {
+    let .Some(reader) = r.reader else { return }
+    if !change.notes.is_empty() {
+        hands.find.catch_up()
+        hands.meaning.catch_up()
+        hands.arranger.catch_up()
+    }
+    reader.read { s =>
+        if a.place is .Open { root, name, .. } { a.place = .Open { root: root.clone(), name: name.clone(), notes: written_notes(s), freshness: s.freshness } }
+        rename_tabs(mut a.tabs, s)
+        rename_tabs(mut a.beside.tabs, s)
+    }
+    if change.tree == .Changed || !change.notes.is_empty() { tell_panels(mut a, hands, mut cmds) }
+    reopen_tabs(mut a, r, hands, .Part)
+    follow_active(mut a)
+    refresh_settings(mut a)
+    hands.sync.changed()
+    if a.works is .Some(_) {
+        hands.ops.look()
+        hands.ops.catch_up()
+    }
+    send_report(mut a, r, hands, mut cmds)
+    for one in change.notes {
+        let note = match one {
+            .Edited(id) | .Moved(id) => id
+            .Removed(id) => { close_gone(mut a, id); continue }
+            .Added(_) => continue
+        }
+        if is_open(a, note) { hands.desk.read(reader, note) }
+    }
+}
+
+priv fn written_notes(s: focus.core.Snapshot) -> u64 {
+    let count: u64 = 0
+    for note in s.notes() { if !focus.core.has_extension(s.path(note) ?? "", "canvas") { count += 1 } }
+    count
+}
+
+priv fn tell_panels(mut a: App, hands: Hands, mut cmds: ui.Cmds<Msg>) {
+    a.files.vault_changed()
+    a.tags.vault_changed()
+    a.bookmarks.vault_changed()
+    a.todo.vault_changed()
+    a.broken.vault_changed()
+    a.links.vault_changed()
+    a.info.vault_changed()
+    if std.mem.take(mut a.days) is .Some(days) {
+        days.vault_changed()
+        a.days = .Some(days)
+    }
+    let wishes = a.history.refresh()
+    grant_history(mut a, hands, wishes, mut cmds)
+}
+
+priv fn rename_tabs(mut tabs: Tabs, s: focus.core.Snapshot) {
+    for tab in mut tabs.all {
+        let .Note(note) = tab.sheet else { continue }
+        let .Some((path, title)) = names_of(s, note) else { continue }
+        tab.path = path
+        tab.title = title
+    }
+}
+
+priv fn take_text(mut a: App, note: focus.core.NoteId, text: Result<str, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    match text {
+        .Err(why) => say(mut a, .Danger, focus.view.refusal_words(a.texts, why), mut cmds)
+        .Ok(words) => {
+            let (type, reading) = (a.type, a.tabs.reading)
+            with_tab(mut a, note) { mut tab =>
+                if tab.page is .Some(_) { meet(mut tab, words); return }
+                let page = focus.page.Page.new(words.clone(), .Kept, type, reading)
+                tab.seen = words.clone()
+                tab.saved = .Some(page.version())
+                for event in move std.mem.take(mut tab.early) { page.take(event) }
+                tab.page = .Some(page)
+            }
+        }
+    }
+}
+
+priv fn take_saved(
+    mut a: App, mut r: Reach, hands: Hands, writing: focus.desk.Writing, outcome: Result<focus.core.Saved, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>,
+) {
+    if writing.kind == .Restore { return take_restored(mut a, hands, writing, outcome, mut cmds) }
+    let is_for_address = is_written_for(a, writing)
+    if is_for_address {
+        tell_address(mut a, mut r, hands, if outcome is .Ok(_) { .Some(writing.note) } else { .None }, failure_of(outcome), mut cmds)
+        if outcome is .Err(_) { return }
+    }
+    match outcome {
+        .Ok(_) => was_saved(mut a, hands, writing.note, writing.change.text)
+        .Err(why) => {
+            with_tab(mut a, writing.note) { mut tab => tab.writing = .Nothing }
+            let ending = std.mem.replace(mut a.ending, .Running)
+            if why is .Conflict { .. } { if r.reader is .Some(reader) { hands.desk.read(reader, writing.note) } }
+            else { be_refused(mut a, writing.note, fault_words(a.texts, why), ending, mut cmds) }
+        }
+    }
+    tell_saved(mut a, hands)
+}
+
+priv fn take_restored(mut a: App, hands: Hands, writing: focus.desk.Writing, outcome: Result<focus.core.Saved, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    let wishes = a.history.saved(writing, outcome, a.texts)
+    if wishes.is_empty() && outcome is .Err(why) { say(mut a, .Danger, focus.view.refusal_words(a.texts, why), mut cmds) }
+    grant_history(mut a, hands, wishes, mut cmds)
+}

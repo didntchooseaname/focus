@@ -1,0 +1,261 @@
+namespace focus.app
+
+priv struct Deeds {
+    priv merging: Option<Merging> = .None
+    priv menu: Option<PageMenu> = .None
+    priv going: Option<Going> = .None
+    priv cut: Option<focus.core.Unfinished> = .None
+    priv making: Vec<Making> = []
+    priv part: Option<Part> = .None
+    priv apart: Option<Apart> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Going {
+    Through(focus.core.Steps)
+    Copying(focus.core.ImportProgress)
+}
+
+priv fn going_words(m: focus.i18n.Messages, going: Going) -> str {
+    match going {
+        .Through(steps) => m.format(.VaultGoing { done: m.number(steps.done.to_i64()), total: m.number(steps.total.to_i64()) })
+        .Copying(sum) => focus.view.handing.copying_words(m, sum)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Resuming { Now, Later, Never }
+
+priv fn grant_files(mut a: App, mut r: Reach, hands: Hands, wishes: [focus.view.files.Wish], mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    for wish in wishes {
+        match wish {
+            .Open(opening) => show_opening(mut a, r, hands, opening)
+            .Act(act) => act_on(mut a, hands, act)
+            .MoveTo(path) => choose_folder(mut a, mut r, hands, path)
+            .Copy(text) => a.copied = .Some(text.clone())
+            .CopyFile(path) => a.copied_file = .Some(path.clone())
+            .Paste(folder) => a.arrivals.wanted.push(.InFolder(folder.clone()))
+            .Attend(spot) => a.attend = .Some(spot.id(drawer_place(.Files)))
+            .NewTable(folder) => create_table(mut a, r, hands, folder)
+            .Import(folder) => open_arriving(mut a, r, hands, folder, mut cmds)
+            .Export { path, note } => open_file_leaving(mut a, r, hands, path, note, mut cmds)
+            .OpenFile { path, place } => show_file(mut a, r, hands, path, place)
+            .OpenSystem(path) => open_in_system(mut a, path)
+            .Merge(note) => choose_note(mut a, mut r, hands, note)
+            .Versions(note) => show_history(mut a, r, hands, note, "", mut cmds)
+            .Bookmark(path) => turn_bookmark(mut a, r, hands, path, mut cmds)
+        }
+    }
+}
+
+priv fn act_on(mut a: App, hands: Hands, act: focus.desk.Act) {
+    save_all(mut a, hands)
+    hands.desk.ask(.Act(act.clone()))
+}
+
+priv fn make_note(mut a: App, hands: Hands) {
+    let path = new_path(a, a.texts.text(.VaultNewNoteName))
+    act_on(mut a, hands, .Create { path, text: "", clash: .Number })
+}
+
+priv fn make_named(mut a: App, hands: Hands, name: str, place: focus.view.Place) needs { std.sys.Clock } {
+    let path = new_path(a, name)
+    a.deeds.making.push(Making { path: path.clone(), at: local_now(), then: .Show(place) })
+    act_on(mut a, hands, .Create { path, text: "", clash: .Refuse })
+}
+
+priv fn new_path(a: App, name: str) -> str {
+    let given = a.prefs.all.general.new_note_folder.text()
+    let folder = if given != "" { given.to_owned() } else if file_tab(a.tabs) is .Some(at) { focus.core.parent_dir(a.tabs.all[at].path).to_owned() } else { "" }
+    if folder == "" || name.contains("/") { "$name.md" } else { "$folder/$name.md" }
+}
+
+priv fn move_file(mut a: App, hands: Hands, path: str, folder: str) {
+    if focus.view.files.moved_to(path, folder) is .Some(to) {
+        a.files.will_have(path, to)
+        a.files.unfold(focus.view.folders_of(to))
+        act_on(mut a, hands, .Rename { from: path.clone(), to, links: a.habits.links })
+    }
+}
+
+priv fn take_acted(mut a: App, mut r: Reach, hands: Hands, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    a.deeds.going = .None
+    if answer_panels(mut a, mut r, hands, act, outcome, mut cmds) == .Told { return }
+    match outcome {
+        .Err(why) => {
+            if act is .Create { path, .. } { let _ = made(mut a, path) }
+            say(mut a, .Danger, focus.view.refusal_words(a.texts, why), mut cmds)
+        }
+        .Ok(.Note(note)) => {
+            let path = path_of(r, note)
+            if made(mut a, path) is .Some(place) { return show_note(mut a, r, hands, note, place) }
+            show_note(mut a, r, hands, note, .NewTab)
+            if act is .Create { clash: .Refuse, .. } { return }
+            if act is .Duplicate(_) { say(mut a, .Ok, a.texts.format(.VaultDuplicated(focus.core.stem(path))), mut cmds) } else { name_file(mut a, r, path) }
+        }
+        .Ok(.Folder(path)) => name_file(mut a, r, path)
+        .Ok(.Made(made)) => {
+            show_table(mut a, hands, made.path, .None, .NewTab)
+            let undo = undoing(a, .Act(.TakeBack([made.clone()])))
+            tell(mut a, .Ok, a.texts.format(.BasesMade(focus.core.stem(made.path))), .Some(undo), mut cmds)
+        }
+        .Ok(.Rewritten(report)) => tell_rewritten(mut a, act, report, mut cmds)
+        .Ok(.Merged(report)) => tell_merged(mut a, r, hands, act, report, mut cmds)
+        .Ok(.Trashed(trashed)) => {
+            say(mut a, .Ok, a.texts.format(.VaultTrashed(file_said(act))), mut cmds)
+            if trashed.unfollowed is .Some(why) { say(mut a, .Warn, a.texts.format(.ErrorsCoreIo { detail: focus.view.system_words(a.texts, why), path: why.path }), mut cmds) }
+        }
+        .Ok(.Toggled(_) | .Arrived(_) | .TakenBack(_) | .Saved(_) | .Forgotten) => ()
+        .Ok(.Extracted(report)) => tell_extracted(mut a, report, mut cmds)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Told { Told, Untold }
+
+priv fn answer_panels(mut a: App, mut r: Reach, hands: Hands, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) -> Told needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match act {
+        .Trash(path) => {
+            if outcome is .Ok(_) {
+                close_pictures(mut a, path)
+                close_tables(mut a, path)
+                close_papers(mut a, path)
+            }
+            let wishes = a.history.acted(act, outcome, a.texts)
+            let is_told = !wishes.is_empty()
+            grant_history(mut a, hands, wishes, mut cmds)
+            let swept = a.attachments.acted(act, outcome, a.texts)
+            if !is_told && swept.is_empty() { return .Untold }
+            grant_attachments(mut a, hands, swept, mut cmds)
+            .Told
+        }
+        .SetProperty(_) | .WriteBase { .. } => tell_table(mut a, mut r, hands, act, outcome, mut cmds)
+        .Tidy(_) => {
+            let wishes = a.attachments.acted(act, outcome, a.texts)
+            grant_attachments(mut a, hands, wishes, mut cmds)
+            .Told
+        }
+        .Attach { .. } | .BringIn { .. } | .TakeBack(_) => {
+            tell_arrived(mut a, r, hands, act, outcome, mut cmds)
+            .Told
+        }
+        .LinkWords { .. } | .PointLinks { .. } => {
+            tell_mended(mut a, act, outcome, mut cmds)
+            .Told
+        }
+        .Replace { .. } => {
+            tell_replaced(mut a, mut r, hands, act, outcome, mut cmds)
+            .Told
+        }
+        .RenameTag { .. } => {
+            let wishes = a.tags.acted(act, outcome, a.texts)
+            grant_tags(mut a, mut r, hands, wishes, mut cmds)
+            if wishes.is_empty() { .Untold } else { .Told }
+        }
+        .ToggleTask { .. } => {
+            let wishes = a.todo.acted(act, outcome, a.texts)
+            grant_todo(mut a, r, hands, wishes, mut cmds)
+            .Told
+        }
+        .Append { .. } => {
+            tell_captured(mut a, mut r, act, outcome, mut cmds)
+            .Told
+        }
+        .Create { path, .. } if a.deeds.apart is .Some(apart) && apart.path == path => {
+            tell_apart(mut a, hands, outcome, mut cmds)
+            .Told
+        }
+        .Create { .. } if is_made_for(a, act) => {
+            tell_address(mut a, mut r, hands, if outcome is .Ok(.Note(note)) { .Some(note) } else { .None }, failure_of(outcome), mut cmds)
+            .Told
+        }
+        .Rename { from, to, .. } => {
+            if outcome is .Ok(_) {
+                move_pictures(mut a, hands, from, to)
+                move_tables(mut a, from, to)
+                move_papers(mut a, hands, from, to)
+                let wishes = a.bookmarks.moved(from, to)
+                grant_bookmarks(mut a, r, hands, wishes, mut cmds)
+            }
+            .Untold
+        }
+        _ => .Untold
+    }
+}
+
+priv fn file_said(act: focus.desk.Act) -> str {
+    match act {
+        .Trash(path) | .Rename { to: path, .. } => (if focus.core.is_markdown(path) { focus.core.stem(path) } else { focus.core.file_name(path) }).to_owned()
+        _ => ""
+    }
+}
+
+priv fn tell_rewritten(mut a: App, act: focus.desk.Act, report: focus.core.BulkReport, mut cmds: ui.Cmds<Msg>) {
+    let count = report.rewritten.len().to_i64()
+    if act is .Rename { from, to, .. } {
+        let name = file_said(act)
+        let is_moved = focus.core.file_name(from) == focus.core.file_name(to)
+        say(mut a, .Ok, if is_moved { a.texts.format(.VaultMoved { count, name }) } else { a.texts.format(.VaultRenamed { count, name }) }, mut cmds)
+    }
+    tell_failed(mut a, report, mut cmds)
+}
+
+priv fn tell_failed(mut a: App, report: focus.core.BulkReport, mut cmds: ui.Cmds<Msg>) {
+    if !report.failed.is_empty() { say(mut a, .Warn, a.texts.format(.VaultPartly { failed: report.failed.len().to_i64(), path: report.failed[0].path }), mut cmds) }
+    let lost = 0u64
+    for note in report.rewritten { lost += note.lost }
+    if lost > 0 { say(mut a, .Warn, a.texts.format(.VaultLinksLost { count: lost.to_i64(), shown: a.texts.number(lost.to_i64()) }), mut cmds) }
+}
+
+priv fn path_of(r: Reach, note: focus.core.NoteId) -> str {
+    let .Some(reader) = r.reader else { return "" }
+    reader.read { s => (s.path(note) ?? "").to_owned() }
+}
+
+priv fn name_file(mut a: App, r: Reach, path: str) {
+    let .Some(reader) = r.reader else { return }
+    show_drawer(mut a, .Files)
+    let (habits, density) = (a.habits, a.density)
+    let wishes = reader.read { s => a.files.name_new(path, s, habits, density) }
+    for wish in wishes { if wish is .Attend(spot) { a.attend = .Some(spot.id(drawer_place(.Files))) } }
+}
+
+priv fn close_gone(mut a: App, note: focus.core.NoteId) {
+    in_halves(mut a) { mut a =>
+        let .Some(at) = tab_of(a.tabs, note) else { return }
+        if !is_dirty(a.tabs.all[at]) { end_tab(mut a.tabs, at) }
+    }
+    follow_active(mut a)
+}
+
+priv fn resume(mut a: App, hands: Hands, when: Resuming) {
+    let .Some(cut) = std.mem.take(mut a.deeds.cut) else { return }
+    match when {
+        .Now => act_on(mut a, hands, .Finish(cut))
+        .Never => act_on(mut a, hands, .Forget(cut))
+        .Later => ()
+    }
+}
+
+priv fn resume_view(mut v: ui.View<Msg>, t: focus.kit.Tokens, m: focus.i18n.Messages, cut: focus.core.Unfinished) {
+    let left = cut.left.len().to_i64()
+    let (title, detail) = match cut.what {
+        .Rename { from, to } | .Merge { source: from, into: to } => (m.format(.VaultCutQuestion { from, to }), m.format(.VaultCutDetail(left)))
+        .TagRename { from, to } => {
+            let (old, new) = ("#$from", "#$to")
+            (m.format(.VaultCutQuestion { from: old, to: new }), m.format(.VaultCutDetail(left)))
+        }
+        .Extract { from, to } => (m.format(.ExtractCutQuestion { from, to }), m.format(.VaultCutTextsDetail(left)))
+        .Tidy { files } => (m.text(.VaultCutTidyQuestion).to_owned(), m.format(.VaultCutTidyDetail(files.to_i64())))
+        .Links { to } => (m.format(.VaultCutLinksQuestion(to)), m.format(.VaultCutTextsDetail(left)))
+        .Replace { words, with } => (m.format(.PanelsReplaceCutQuestion { words, with }), m.format(.VaultCutTextsDetail(left)))
+        .Undo => (m.text(.VaultCutUndoQuestion).to_owned(), m.format(.VaultCutTextsDetail(left)))
+    }
+    let q = focus.kit.Question {
+        title
+        detail
+        yes: m.text(.VaultCutFinish).to_owned()
+        no: m.text(.VaultCutLater).to_owned()
+    }
+    focus.kit.question_or(mut v, t, "cut", q, .Resume(.Now), .Resume(.Later), (m.text(.VaultCutLeave).to_owned(), .Resume(.Never)))
+}

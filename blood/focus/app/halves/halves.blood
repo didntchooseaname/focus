@@ -1,0 +1,199 @@
+namespace focus.app
+
+@derive(Copy, Eq, Show)
+priv enum Half { First, Second }
+
+priv struct Beside {
+    priv half: Half = .Second
+    priv tabs: Tabs = Tabs {}
+    priv share: f32 = 0.5
+    priv held: f32 = 0.5
+}
+
+priv const SMALLEST_HALF: f32 = 240.0
+
+priv fn other_half(half: Half) -> Half { if half == .First { .Second } else { .First } }
+
+priv fn is_split(a: App) -> bool { !a.beside.tabs.all.is_empty() }
+
+priv fn keyed_half(a: App) -> Half { other_half(a.beside.half) }
+
+priv fn center_width(a: App) -> f32 { std.f32.max(a.window.w - width_of(a.left) - width_of(a.right), SMALLEST_PAGE) }
+
+priv fn shows_both(a: App) -> bool { is_split(a) && center_width(a) >= SMALLEST_HALF * 2.0 + EDGE }
+
+priv fn width_in(a: App, half: Half) -> f32 {
+    let whole = center_width(a)
+    if !shows_both(a) { return if half == keyed_half(a) { whole } else { 0.0 } }
+    let first = std.f32.clamp(((whole - EDGE) * a.beside.share).round(), SMALLEST_HALF, whole - EDGE - SMALLEST_HALF)
+    if half == .First { first } else { whole - EDGE - first }
+}
+
+priv fn room_in(a: App, half: Half) -> ui.Size {
+    let banner = if (if half == keyed_half(a) { has_banner(a.tabs) } else { has_banner(a.beside.tabs) }) { BANNER } else { 0.0 }
+    let seek = if half == keyed_half(a) && (note_tab(a.tabs) is .Some(_) || shown_paper(a) is .Some(_)) { find_bar_height(a) } else { 0.0 }
+    ui.Size { w: width_in(a, half), h: std.f32.max(body_height(a) - focus.kit.TAB_BAR - banner - seek - bottom_height(a), 0.0) }
+}
+
+priv fn stand_in(a: App, half: Half, mut page: focus.page.Page) {
+    let (x, y) = corner_in(a, half)
+    page.put_at(x, y)
+}
+
+priv fn corner_in(a: App, half: Half) -> (f32, f32) {
+    let room = room_in(a, half)
+    let start = width_of(a.left) + if half == .Second && shows_both(a) { width_in(a, .First) + EDGE } else { 0.0 }
+    (if a.texts.direction() == .Rtl { a.window.w - start - room.w } else { start }, a.window.h - focus.kit.STATUS_BAR - bottom_height(a) - room.h)
+}
+
+priv fn has_banner(tabs: Tabs) -> bool { tabs.active is .Some(at) && (tabs.all[at].writing is .Refused(_) || tabs.all[at].fault is .Some(_) || tells_copies(tabs.all[at])) }
+
+priv fn half_place(half: Half) -> ui.Id { body_place().child("center").child("halves").child(half_key(half)).child("half") }
+
+priv fn half_key(half: Half) -> str { if half == .First { "first" } else { "second" } }
+
+priv fn change_half(mut a: App) {
+    swap_halves(mut a)
+    a.entered = .None
+    a.find = .None
+    a.helping = Helping {}
+    follow_active(mut a)
+}
+
+priv fn swap_halves(mut a: App) {
+    mirror(mut a)
+    let tabs = std.mem.replace(mut a.beside.tabs, Tabs {})
+    tabs.leaving = std.mem.take(mut a.tabs.leaving)
+    tabs.ended = std.mem.take(mut a.tabs.ended)
+    tabs.ended_tables = std.mem.take(mut a.tabs.ended_tables)
+    tabs.ended_papers = std.mem.take(mut a.tabs.ended_papers)
+    tabs.closed = std.mem.take(mut a.tabs.closed)
+    let resting = std.mem.replace(mut a.tabs, tabs)
+    for tab in mut resting.all {
+        let .Note(note) = tab.sheet else { continue }
+        if tab_of(a.tabs, note) is .Some(at) { hand_over(mut tab, mut a.tabs.all[at]) }
+    }
+    a.beside.tabs = resting
+    a.beside.half = other_half(a.beside.half)
+}
+
+priv fn in_halves(mut a: App, body: (mut App) -> ()) {
+    body(mut a)
+    if !is_split(a) { return }
+    swap_halves(mut a)
+    body(mut a)
+    swap_halves(mut a)
+}
+
+priv fn join_halves(mut a: App) {
+    if a.tabs.all.is_empty() && is_split(a) {
+        change_half(mut a)
+        a.attend = .Some(front_place(a))
+    }
+    if is_split(a) { return }
+    a.beside.tabs = Tabs {}
+    a.beside.half = .Second
+}
+
+priv fn settle_bars(mut a: App) {
+    let (here, there) = (width_in(a, keyed_half(a)), width_in(a, other_half(keyed_half(a))))
+    settle_bar(mut a.tabs, mut a.last_tab, here)
+    settle_bar(mut a.beside.tabs, mut a.last_tab, there)
+}
+
+priv fn split(mut a: App) {
+    let .Some(at) = a.tabs.active else { return }
+    if a.tabs.all.len() == 1 && !is_split(a) { return open_twice(mut a, at) }
+    move_tab(mut a, at)
+}
+
+priv fn can_split(a: App) -> bool {
+    let .Some(at) = a.tabs.active else { return false }
+    a.tabs.all.len() > 1 || is_split(a) || !is_screen(a.tabs.all[at].sheet)
+}
+
+priv fn open_twice(mut a: App, at: u64) {
+    let from = a.tabs.all[at]
+    let twin = Tab { sheet: from.sheet.clone(), path: from.path.clone(), title: from.title.clone() }
+    if from.viewer is .Some(_) {
+        let .Open { root, .. } = a.place else { return }
+        twin = picture_tab(root, from.path, .Free)
+    }
+    if from.table is .Some(table) { twin = table_tab(mut a.tables, from.path, table.view_name(), .Free) }
+    if from.paper is .Some(_) && a.place is .Open { root, .. } { twin = paper_again(mut a.papers, root, kept_tab(from), .Free) }
+    let reading = a.tabs.reading
+    change_half(mut a)
+    a.tabs.reading = reading
+    tread(mut a.tabs.trail, twin.sheet.clone())
+    add_tab(mut a.tabs, twin, .NewTab)
+    a.attend = .Some(front_place(a))
+}
+
+priv fn move_tab(mut a: App, at: u64) {
+    let sheet = a.tabs.all[at].sheet.clone()
+    if a.beside.tabs.all.find_index({ tab => tab.sheet == sheet }) is .Some(there) {
+        change_half(mut a)
+        if take_tab(mut a.beside.tabs, at) is .Some(twin) { put_away(mut a.tabs, mut twin) }
+        a.tabs.active = .Some(there)
+    } else {
+        let reading = a.tabs.reading
+        let was_whole = !is_split(a)
+        let .Some(tab) = take_tab(mut a.tabs, at) else { return }
+        change_half(mut a)
+        if was_whole { a.tabs.reading = reading }
+        add_tab(mut a.tabs, tab, .NewTab)
+    }
+    tread(mut a.tabs.trail, sheet)
+    follow_active(mut a)
+    a.attend = .Some(front_place(a))
+}
+
+priv fn act_in(mut a: App, mut r: Reach, hands: Hands, window: u64, half: Half, move what: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } {
+    if half == keyed_half(a) || !is_split(a) { return act(mut a, mut r, hands, window, what, mut cmds) }
+    let passes = match what {
+        .Page(event) | .Picture(.Input(event)) | .Paper(.Input(event)) | .Table(.Input(event, _)) => is_passing(event.kind)
+        .EndTab(_) => true
+        _ => false
+    }
+    if !passes {
+        change_half(mut a)
+        return act(mut a, mut r, hands, window, what, mut cmds)
+    }
+    if what is .Page(event) { return pass_over(mut a, event) }
+    swap_halves(mut a)
+    act(mut a, mut r, hands, window, what, mut cmds)
+    swap_halves(mut a)
+    follow_active(mut a)
+}
+
+priv fn is_passing(kind: ui.InputKind) -> bool { kind is .Move | .Up { .. } | .Cancel | .Leave | .Wheel { .. } | .KeyUp { .. } | .Mods | .Blur }
+
+priv fn pass_over(mut a: App, event: ui.InputEvent) {
+    let .Some(at) = a.beside.tabs.active else { return }
+    with_page(mut a.beside.tabs, at) { mut page => page.take(event.clone()) }
+}
+
+priv fn settle_beside(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, ui.WindowHost } {
+    if !shows_both(a) { return }
+    let .Some(at) = a.beside.tabs.active else { return }
+    let room = room_in(a, a.beside.half)
+    let .Some(page) = std.mem.take(mut a.beside.tabs.all[at].page) else { return }
+    page.resize(room)
+    stand_in(a, a.beside.half, mut page)
+    page.set_mode(mode_in(a.beside.tabs, at))
+    page.leave()
+    page.set_type(a.type)
+    page.set_aids(a.aids)
+    page.set_prompt(a.texts.text(.NotePrompt).to_owned())
+    let manner = props_manner(a)
+    if window != 0 { let _ = settle_housing(mut a.beside.tabs.all[at], mut page, manner, a.density, a.texts, mut a.tables.last, window) }
+    let errands = page.errands()
+    let asked = if r.reader is .Some(_) { a.beside.tabs.all[at].blocks.ask(page) } else { [] }
+    a.beside.tabs.all[at].page = .Some(page)
+    if errands.is_empty() && asked.is_empty() { return }
+    swap_halves(mut a)
+    grant_blocks(mut a, mut r, hands, asked, mut cmds)
+    for errand in errands { follow(mut a, mut r, hands, at, errand, mut cmds) }
+    swap_halves(mut a)
+}

@@ -1,0 +1,119 @@
+namespace focus.app
+
+priv struct Calls {
+    priv vault: Option<str> = .None
+    priv doors: Vec<i32> = []
+    priv count: u64 = 0
+    priv presence: Shown = .Hidden
+}
+
+priv const PRESENT_FOR: std.time.Duration = std.time.seconds(30)
+
+priv fn meet_callers(mut a: App, mut r: Reach, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let vault: Option<str> = if a.place is .Open { root, .. } && a.prefs.all.ai.agent_socket { .Some(root.clone()) } else { .None }
+    if vault == a.calls.vault { return }
+    if move std.mem.take(mut r.link) is .Some(link) { hang_up(move link) }
+    a.calls = Calls { vault }
+    let .Some(root) = a.calls.vault else { return }
+    let .Some(socket) = focus.link.socket_of(root) else { return }
+    let opened = try focus.link.Listener.open(socket)
+    match move opened {
+        .Ok(link) => {
+            a.calls.doors = link.descriptors()
+            if move std.mem.replace(mut r.link, .Some(move link)) is .Some(before) { hang_up(move before) }
+        }
+        .Err(.AlreadyOpen) => ()
+        .Err(why) => {
+            let reason = why.message()
+            say(mut a, .Warn, a.texts.format(.UiAgentUnheard(reason)), mut cmds)
+        }
+    }
+}
+
+priv fn hang_up(move link: focus.link.Listener) needs { std.sys.Fs, std.sys.Net } { link.close() ?? () }
+
+priv fn hear_callers(mut a: App, mut r: Reach, hands: Hands, descriptor: i32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    let .Some(link) = std.mem.replace(mut r.link, .None) else { return }
+    for call in move link.ready(descriptor) {
+        let answer = serve_caller(mut a, mut r, hands, call.request, mut cmds)
+        let _ = link.answer(move call, answer)
+    }
+    a.calls.doors = link.descriptors()
+    if move std.mem.replace(mut r.link, .Some(move link)) is .Some(before) { hang_up(move before) }
+}
+
+priv fn serve_caller(mut a: App, mut r: Reach, hands: Hands, request: focus.link.Request, mut cmds: ui.Cmds<Msg>) -> focus.link.Answer {
+    a.calls.count += 1
+    a.calls.presence = .Shown
+    cmds.after(PRESENT_FOR, .CallerLeft(a.calls.count))
+    match request {
+        .CurrentNote => note_for_caller(a)
+        .OpenNote { path, line, tab } => {
+            let found: Option<focus.core.NoteId> = if r.reader is .Some(reader) { reader.read { s => s.note_at(path) } } else { .None }
+            let .Some(note) = found else { return refused("no note at $path") }
+            show_opening(mut a, r, hands, focus.view.Opening { note, line: if line is .Some(at) { .Some(std.num.max(at.to_u64(), 1) - 1) } else { .None }, place: if tab == .New { .NewTab } else { .Here } })
+            .Done
+        }
+        .ShowSearch(query) => {
+            look_for(mut a, mut r, hands, query)
+            .Done
+        }
+        .InsertAtCursor(text) => insert_for_caller(mut a, text, mut cmds)
+        .Notify { text, level } => {
+            say(mut a, match level { .Info => .Neutral, .Warning => .Warn, .Error => .Danger }, text.clone(), mut cmds)
+            .Done
+        }
+        .ShowGraph(note) => {
+            let .Some(path) = note else {
+                show_graph(mut a, hands)
+                return .Done
+            }
+            let .Note(found) = find_file(r, path) else { return refused("no note at $path") }
+            show_note(mut a, r, hands, found, .Here)
+            show_aside(mut a, .Graph)
+            .Done
+        }
+        .Reload => {
+            hands.desk.ask(.Scan)
+            .Done
+        }
+        _ => refused("the window does not do this")
+    }
+}
+
+priv fn refused(move message: str) -> focus.link.Answer { .Failed { message } }
+
+priv fn note_for_caller(a: App) -> focus.link.Answer {
+    let .Some(at) = note_tab(a.tabs) else { return .CurrentNote { path: .None, line: 1, column: 1 } }
+    let tab = a.tabs.all[at]
+    let .Some(page) = tab.page else { return .CurrentNote { path: .Some(tab.path.clone()), line: 1, column: 1 } }
+    let (text, chosen) = (page.text(), page.selection())
+    let before = text[..chosen.caret]
+    let line_start = if (try before.rfind("\n")).ok() is .Some(end) { end + 1 } else { 0 }
+    let line: u32 = 1
+    for c in before.chars() { if c == '\n' { line += 1 } }
+    let span = chosen.span()
+    .CurrentNote { path: .Some(tab.path.clone()), selection: text[span.start..span.end].clone(), line, column: std.text.char_count(before[line_start..]).to_u32() + 1 }
+}
+
+priv fn insert_for_caller(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) -> focus.link.Answer {
+    if !(a.safety is .Trusted) { return refused("Focus does not trust this vault yet: the reader has to answer the question in the window") }
+    let .Some(at) = shown_page(a) else { return refused("no note is open") }
+    if a.tabs.reading == .Read { return refused("the note is only read: the reader has to switch it to Live first") }
+    if !(a.tabs.all[at].page is .Some(page) && page.is_written()) { return refused("the caret is in no note: the reader has to put it where the text goes") }
+    with_page(mut a.tabs, at) { mut page => page.insert(text) }
+    let note = a.tabs.all[at].title.clone()
+    say(mut a, .Warn, a.texts.format(.UiAgentInserted { count: std.text.char_count(text).to_i64(), note }), mut cmds)
+    .Done
+}
+
+priv fn agent_mark(mut v: ui.View<Msg>, t: focus.kit.Tokens, a: App) {
+    if a.calls.presence == .Hidden { return }
+    let look = ui.Style { radius: focus.kit.RADIUS, hover_bg: .Some(t.card_2), pressed_bg: .Some(t.card_3), pad: ui.Insets.xy(focus.kit.S1, 0.0) }
+    v.row("agent", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: focus.kit.S2, style: v.style(look) }) { mut v =>
+        v.on_click(.ShowAgents)
+        v.describe(0, "")
+        focus.kit.dot(mut v, "dot", t.ok)
+        v.text("words", a.texts.text(.UiStatusAgent), v.style(focus.kit.Type.UiXs.ink(t.ink_2)))
+    }
+}

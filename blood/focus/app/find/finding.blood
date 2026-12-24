@@ -1,0 +1,137 @@
+namespace focus.app
+
+priv fn grant(mut a: App, mut r: Reach, hands: Hands, wishes: [focus.view.search.Wish]) {
+    for wish in wishes {
+        match wish {
+            .Ask => {
+                let (query, how) = a.search.question()
+                a.search.wait_for(r.searching.ask(hands.find, query, how, .ThenAll))
+            }
+            .AskAgain => {
+                let (query, how) = a.search.question()
+                a.search.wait_for(r.searching.ask(hands.find, query, how, .Whole))
+            }
+            .Forget => r.searching.cancel()
+            .AskChanges => {
+                let (query, with, how) = a.search.replacing()
+                a.search.wait_for_changes(r.searching.ask_replacing(hands.find, query, with, how))
+            }
+            .Act(act) => act_on(mut a, hands, act)
+            .Attend(spot) => a.attend = .Some(spot.id(drawer_place(.Search)))
+            .Say(_) => ()
+            .Open(opening) => show_opening(mut a, r, hands, opening)
+            .AskMeaning => a.search.wait_for_meaning(hands.meaning.ask(a.search.meaning_question().to_owned(), focus.view.search.MOST_NEAR))
+            .ForgetMeaning => hands.meaning.cancel()
+            .AskAssistant { words, query } => ask_notes(mut a, words, query)
+            .Remedy(.TryAgain) => hands.meaning.try_again()
+            .Remedy(.FetchModel) => hands.meaning.fetch_model()
+            .Remedy(.StopFetching) => hands.meaning.stop_fetching()
+            .Remedy(.Ask) => do_consent(mut a, hands, .Ask)
+            .Remedy(.Stop) => do_consent(mut a, hands, .Stop)
+            .Remedy(.Trust) => ask_trust(mut a, .Shown)
+            .Remedy(.OpenSettings(page)) => show_settings(mut a, hands, if page == .Ai { .Ai } else { .Search })
+        }
+    }
+}
+
+priv fn settle_search(mut a: App, mut r: Reach, hands: Hands) {
+    let wishes = a.search.show(if is_opened(a.left) && a.drawer == .Search { .Shown } else { .Hidden })
+    grant(mut a, mut r, hands, wishes)
+}
+
+priv fn tell_replaced(mut a: App, mut r: Reach, hands: Hands, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    let wishes = a.search.acted(act, outcome, a.texts)
+    for wish in wishes {
+        if wish is .Say(notice) { tell(mut a, notice.tone, notice.words, if notice.undo is .Some(back) { .Some(undoing(a, .Act(back.clone()))) } else { .None }, mut cmds) }
+    }
+    grant(mut a, mut r, hands, wishes)
+}
+
+priv fn hear_meaning(mut a: App, mut r: Reach, hands: Hands, news: focus.meaning.News) {
+    let density = a.density
+    match news {
+        .State(state) => {
+            let wishes = a.search.hear_meaning(state, density)
+            grant(mut a, mut r, hands, wishes)
+            hear_state(mut a, state)
+        }
+        .Changed => {
+            let wishes = a.search.refresh_meaning()
+            grant(mut a, mut r, hands, wishes)
+        }
+        .Found { number, found } => if r.reader is .Some(reader) { reader.read { s => a.search.answer_meaning(number, found, s, density) } }
+        .NotFound { number, failure } => a.search.miss_meaning(number, failure, density)
+        .Account(account) => hear_account(mut a, account)
+        .Withdrawn { reader } => withdraw_consent(mut a, hands, reader)
+        .NotKept => ()
+    }
+}
+
+priv fn index_place(folders: Option<focus.settings.Folders>, root: str) -> Option<focus.index.Place> {
+    let .Some(all) = folders else { return .None }
+    .Some(focus.index.Place { root: root.clone(), file: std.path.join(all.for_vault(root).cache, "index") })
+}
+
+priv fn look_for(mut a: App, mut r: Reach, hands: Hands, text: str) {
+    show_drawer(mut a, .Search)
+    let wishes = a.search.look_for(text)
+    grant(mut a, mut r, hands, wishes)
+}
+priv fn hear_finder(mut a: App, mut r: Reach, hands: Hands, move news: focus.find.News, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    match move news {
+        .Ready(index) => {
+            hands.linking.open(index.share())
+            if a.place is .Open { root, .. } { hands.tabling.open(index.share(), root) }
+            each_table(mut a) { mut table => table.vault_changed() }
+            each_queries(mut a) { mut queries => queries.ask_again(); queries.vault_changed() }
+            if move std.mem.replace(mut r.index, .Some(index)) is .Some(last) { last.release() }
+            open_chat(a, r, hands)
+        }
+        .CaughtUp => {
+            each_queries(mut a) { mut queries => queries.vault_changed() }
+            let wishes = a.search.refresh()
+            grant(mut a, mut r, hands, wishes)
+            if a.finder is .Some(finder) && quest_of(finder.field.value).0 == .Notes { find(mut a, mut r, hands) }
+        }
+        .Found { number, results } => {
+            take_quest(mut a, mut r, hands, number, results, mut cmds)
+            let .Some(reader) = r.reader else { return }
+            let density = a.density
+            reader.read { s =>
+                take_lines(mut a, number, results, s)
+                a.search.answer(number, results, s, density)
+                each_queries(mut a) { mut queries => queries.answer(number, results, s) }
+            }
+        }
+        .FoundMore { number, results } => if r.reader is .Some(reader) {
+            let density = a.density
+            reader.read { s => a.search.answer_more(number, results, s, density) }
+        }
+        .Planned { number, changes } => {
+            let .Some(reader) = r.reader else { return }
+            let (density, planned) = (a.density, changes)
+            reader.read { s => a.search.answer_changes(number, std.mem.replace(mut planned, focus.search.Replacements {}), s, density) }
+        }
+        .Rebuilt => end_task(mut a, .RebuildIndex, .Done)
+        .NotKept => ()
+    }
+}
+
+priv fn take_lines(mut a: App, number: u64, results: focus.search.Results, s: focus.core.Snapshot) {
+    let .Some(finder) = std.mem.take(mut a.finder) else { return }
+    if finder.awaited == .Some(number) {
+        finder.awaited = .None
+        finder.found = []
+        for hit in results.hits {
+            let title = (s.title(hit.note) ?? "").to_owned()
+            for line in hit.matches { if finder.found.len() < MOST_FOUND { finder.found.push(line_finding(hit.note, title, line)) } }
+        }
+        finder.cursor = 0
+    }
+    a.finder = .Some(finder)
+}
+
+priv fn line_finding(note: focus.core.NoteId, title: str, found: focus.search.LineMatch) -> Finding {
+    let excerpt = focus.view.search.Excerpt.of(found)
+    Finding { text: excerpt.text, marks: excerpt.marks, aside: title.clone(), goal: .Line { note, line: excerpt.line } }
+}

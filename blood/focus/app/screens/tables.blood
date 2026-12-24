@@ -1,0 +1,266 @@
+namespace focus.app
+
+priv struct Tables {
+    priv last: u64 = 0
+    priv seats: Vec<u64> = []
+    priv unmade: Vec<u64> = []
+    priv vault: u64 = 0
+    priv acts: Vec<TableAct> = []
+}
+
+@derive(Eq, Show)
+priv struct TableAct {
+    priv seat: u64
+    priv act: focus.desk.Act
+}
+
+priv const COVER_SEATS: u32 = 16
+
+priv fn is_table(path: str) -> bool { focus.core.has_extension(path, "base") }
+
+priv fn shown_table(a: App) -> Option<u64> {
+    let at = a.tabs.active?
+    if a.tabs.all[at].table is .Some(_) { .Some(at) } else { .None }
+}
+
+priv fn table_place(a: App) -> ui.Id { half_place(keyed_half(a)).child("table").child("panel") }
+
+priv fn create_table(mut a: App, r: Reach, hands: Hands, folder: str) needs { std.tasks.Tasks } {
+    let .Some(reader) = r.reader else { return }
+    let view_ = a.texts.text(.BasesFirstView)
+    let text = reader.read { s => focus.bases.first_text(s, folder, view_) }
+    act_on(mut a, hands, .CreateBase { path: if folder == "" { view_.to_owned() } else { "$folder/${focus.core.file_name(folder)}" }, text, clash: .Number })
+}
+
+priv fn folder_shown(a: App) -> str { if file_tab(a.tabs) is .Some(at) { focus.core.parent_dir(a.tabs.all[at].path).to_owned() } else { "" } }
+
+priv fn is_making(a: App) -> bool {
+    let .Some(at) = shown_table(a) else { return false }
+    let place = front_place(a)
+    a.attend == .Some(place) && a.tabs.all[at].table is .Some(table) && a.tables.unmade.contains(table.seat())
+}
+
+priv fn show_table(mut a: App, hands: Hands, path: str, view_: Option<str>, place: focus.view.Place) {
+    save_all(mut a, hands)
+    let sheet: Sheet = .Table(path.clone())
+    let there = a.tabs.all.find_index { tab => tab.sheet == sheet }
+    if there is .Some(at) { a.tabs.active = .Some(at) } else {
+        let tab = table_tab(mut a.tables, path, view_, .Free)
+        add_tab(mut a.tabs, tab, place)
+    }
+    tread(mut a.tabs.trail, sheet)
+    follow_active(mut a)
+    a.find = .None
+    a.attend = .Some(front_place(a))
+}
+
+priv fn table_tab(mut tables: Tables, path: str, view_: Option<str>, hold: focus.kit.Hold) -> Tab {
+    tables.last += 1
+    tables.unmade.push(tables.last)
+    let table = focus.view.bases.Panel.new(tables.last, .File(path.clone()), view_)
+    Tab { sheet: .Table(path.clone()), path: path.clone(), title: focus.core.stem(path).to_owned(), table: .Some(table), hold }
+}
+
+priv fn take_table(mut a: App, mut r: Reach, hands: Hands, move one: focus.view.bases.Msg, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = shown_table(a) else { return }
+    let .Some(table) = std.mem.take(mut a.tabs.all[at].table) else { return }
+    let seat = table.seat()
+    let wishes = table.update(one, a.texts)
+    a.tabs.all[at].table = .Some(table)
+    for wish in move wishes { grant_table(mut a, mut r, hands, seat, wish, mut cmds) }
+}
+
+priv fn with_table(mut a: App, mut r: Reach, hands: Hands, at: u64, mut cmds: ui.Cmds<Msg>, body: (mut focus.view.bases.Panel, focus.i18n.Messages) -> Vec<focus.view.bases.Wish>) {
+    let .Some(table) = std.mem.take(mut a.tabs.all[at].table) else { return }
+    let seat = table.seat()
+    let wishes = body(mut table, a.texts)
+    a.tabs.all[at].table = .Some(table)
+    for wish in move wishes { grant_table(mut a, mut r, hands, seat, wish, mut cmds) }
+}
+
+priv fn grant_table(mut a: App, mut r: Reach, hands: Hands, seat: u64, move wish: focus.view.bases.Wish, mut cmds: ui.Cmds<Msg>) {
+    match move wish {
+        .Make(question) => {
+            let number = hands.tabling.ask(question)
+            on_table(mut a.tabs, seat, a.texts) { mut table, _m => table.wait_for(number) }
+        }
+        .Open(opening) => show_opening(mut a, r, hands, opening)
+        .OpenFile { path, place } => show_file(mut a, r, hands, path, place)
+        .Browse(address) => open_address(mut a, address)
+        .Act(act) => {
+            a.tables.acts.push(TableAct { seat, act: act.clone() })
+            act_on(mut a, hands, act)
+        }
+        .Rewrite { .. } => ()
+        .ShowCode => a.attend = .Some(page_place(a))
+        .Copy(text) => a.copied = .Some(text)
+        .Say(words) => say(mut a, .Warn, words, mut cmds)
+        .Attend(spot) => a.attend = table_spot(a, seat, spot)
+    }
+}
+
+priv fn seat_in(tabs: Tabs, seat: u64) -> Option<u64> { tabs.all.find_index { tab => tab.table is .Some(table) && table.seat() == seat } }
+
+priv fn on_table(mut tabs: Tabs, seat: u64, m: focus.i18n.Messages, body: (mut focus.view.bases.Panel, focus.i18n.Messages) -> ()) {
+    if block_in(tabs, seat) is .Some(at) { return tabs.all[at].blocks.each { mut table => if table.seat() == seat { body(mut table, m) } } }
+    let .Some(at) = seat_in(tabs, seat) else { return }
+    let .Some(table) = std.mem.take(mut tabs.all[at].table) else { return }
+    body(mut table, m)
+    tabs.all[at].table = .Some(table)
+}
+
+priv fn each_table(mut a: App, body: (mut focus.view.bases.Panel) -> ()) {
+    in_halves(mut a) { mut a =>
+        for tab in mut a.tabs.all {
+            tab.blocks.each { mut table => body(mut table) }
+            let .Some(table) = std.mem.take(mut tab.table) else { continue }
+            body(mut table)
+            tab.table = .Some(table)
+        }
+    }
+}
+
+priv fn hear_tabling(mut a: App, move news: focus.tabling.News) {
+    match move news {
+        .Table(answer) => {
+            let (seat, given): (u64, Option<focus.tabling.Answer>) = (answer.seat, .Some(answer))
+            a.tables.unmade.retain { one => one != seat }
+            in_halves(mut a) { mut a =>
+                on_table(mut a.tabs, seat, a.texts) { mut table, m => if move std.mem.take(mut given) is .Some(one) { table.take(one, m) } }
+            }
+        }
+    }
+}
+
+priv fn tell_table(mut a: App, mut r: Reach, hands: Hands, act: focus.desk.Act, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) -> Told {
+    let .Some(i) = a.tables.acts.find_index({ one => one.act == act }) else { return .Untold }
+    let .Ok(asked) = try a.tables.acts.remove(i) else { return .Untold }
+    let told: Told = .Untold
+    in_halves(mut a) { mut a =>
+        if seat_in(a.tabs, asked.seat) is .Some(at) {
+            told = .Told
+            with_table(mut a, mut r, hands, at, mut cmds) { mut table, m => table.acted(act, outcome, m) }
+        } else if block_in(a.tabs, asked.seat) is .Some(at) {
+            told = .Told
+            let wanted = a.tabs.all[at].blocks.with(asked.seat, a.texts) { mut table, m => table.acted(act, outcome, m) }
+            grant_blocks(mut a, mut r, hands, wanted, mut cmds)
+        }
+    }
+    told
+}
+
+priv fn settle_tables(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    leave_tables(mut a, hands, window)
+    if a.tables.seats.is_empty() { return }
+    let vault = if r.reader is .Some(reader) { reader.version() } else { 0 }
+    if vault != a.tables.vault {
+        a.tables.vault = vault
+        each_table(mut a) { mut table => table.vault_changed() }
+    }
+    settle_table(mut a, mut r, hands, window, mut cmds)
+    if !is_split(a) { return }
+    let shows = shows_both(a)
+    swap_halves(mut a)
+    if shows { settle_table(mut a, mut r, hands, window, mut cmds) } else { rest_tables(mut a.tabs, hands, window, .None) }
+    swap_halves(mut a)
+}
+
+priv fn settle_table(mut a: App, mut r: Reach, hands: Hands, window: u64, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    rest_tables(mut a.tabs, hands, window, a.tabs.active)
+    tend_blocks(mut a, hands, window)
+    let .Some(at) = shown_table(a) else { return }
+    let (room, density) = (room_in(a, keyed_half(a)), a.density)
+    let is_ready = r.reader is .Some(_)
+    let types = property_types(a)
+    with_table(mut a, mut r, hands, at, mut cmds) { mut table, m =>
+        table.resize(room, density, m)
+        table.know(types)
+        if is_ready && table.is_stale() { table.ask() } else { [] }
+    }
+    let .Some(place) = cover_place(a, window) else { return }
+    if a.tabs.all[at].table is .Some(table) {
+        let seat = table.seat()
+        on_table(mut a.tabs, seat, a.texts) { mut table, _m => bring_covers(mut table, hands, place) }
+    }
+}
+
+priv fn cover_seat(seat: u64) -> u32 { COVER_SEATS + (seat % (std.u32.MAX - COVER_SEATS).to_u64()).to_u32() }
+
+priv fn cover_place(a: App, window: u64) -> Option<focus.view.bases.CoverPlace> {
+    let .Open { root, .. } = a.place else { return .None }
+    if window == 0 { return .None }
+    .Some(focus.view.bases.CoverPlace { root: root.clone(), remote: a.prefs.all.appearance.remote_images == .Always, scale: a.points, seat: 0, window })
+}
+
+priv fn bring_covers(mut table: focus.view.bases.Panel, hands: Hands, place: focus.view.bases.CoverPlace) needs { ui.WindowHost } {
+    let seat = cover_seat(table.seat())
+    for wish in table.tend_covers(focus.view.bases.CoverPlace { root: place.root.clone(), remote: place.remote, scale: place.scale, seat, window: place.window }) { wish.grant(hands.pictures, seat) }
+}
+
+priv fn rest_tables(mut tabs: Tabs, hands: Hands, window: u64, shown: Option<u64>) needs { ui.WindowHost } {
+    for i in 0..tabs.all.len() {
+        if shown == .Some(i) { continue }
+        tabs.all[i].blocks.each { mut table => rest_table(mut table, hands, window) }
+        let .Some(table) = std.mem.take(mut tabs.all[i].table) else { continue }
+        rest_table(mut table, hands, window)
+        tabs.all[i].table = .Some(table)
+    }
+}
+
+priv fn rest_table(mut table: focus.view.bases.Panel, hands: Hands, window: u64) needs { ui.WindowHost } {
+    if !table.has_covers() { return }
+    table.rest_covers(window)
+    hands.pictures.keep([], cover_seat(table.seat()))
+}
+
+priv fn property_types(a: App) -> Map<str, focus.core.PropertyType> {
+    let types = a.obsidian.property_types.clone()
+    for (name, kind) in a.prefs.own.property_types.entries() { let _ = types.insert(name.clone(), kind) }
+    types
+}
+
+priv fn leave_tables(mut a: App, hands: Hands, window: u64) needs { ui.WindowHost } {
+    let ended: Vec<focus.view.bases.Panel> = []
+    let seats: Vec<u64> = []
+    in_halves(mut a) { mut a =>
+        ended.append_move(std.mem.take(mut a.tabs.ended_tables))
+        for tab in mut a.tabs.all {
+            ended.append_move(tab.blocks.ended())
+            seats.append_move(tab.blocks.seats())
+            if tab.table is .Some(table) { seats.push(table.seat()) }
+        }
+    }
+    for table in mut ended { rest_table(mut table, hands, window) }
+    if seats == a.tables.seats { return }
+    for seat in a.tables.seats { if !seats.contains(seat) { hands.tabling.leave(seat) } }
+    a.tables.seats = seats
+}
+
+priv fn move_tables(mut a: App, from: str, to: str) {
+    in_halves(mut a) { mut a =>
+        for at in 0..a.tabs.all.len() {
+            let .Table(path) = a.tabs.all[at].sheet else { continue }
+            if !is_in(path, from) { continue }
+            let rest = path[from.len()..].clone()
+            rename_table(mut a, at, "$to$rest")
+        }
+    }
+}
+
+priv fn rename_table(mut a: App, at: u64, to: str) {
+    let (from, hold, key) = (a.tabs.all[at].sheet.clone(), a.tabs.all[at].hold, a.tabs.all[at].key)
+    let view_: Option<str> = if a.tabs.all[at].table is .Some(table) { table.view_name() } else { .None }
+    for sheet in mut a.tabs.trail.sheets { if sheet == from { sheet = .Table(to.clone()) } }
+    if std.mem.take(mut a.tabs.all[at].table) is .Some(table) { a.tabs.ended_tables.push(table) }
+    a.tabs.all[at] = Tab { key, ..table_tab(mut a.tables, to, view_, hold) }
+}
+
+priv fn close_tables(mut a: App, gone: str) {
+    in_halves(mut a) { mut a =>
+        let at = a.tabs.all.len()
+        while at > 0 {
+            at -= 1
+            if a.tabs.all[at].sheet is .Table(path) && is_in(path, gone) { end_tab(mut a.tabs, at) }
+        }
+    }
+}

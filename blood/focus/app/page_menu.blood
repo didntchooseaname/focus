@@ -1,0 +1,237 @@
+namespace focus.app
+
+priv struct PageMenu {
+    priv menu: focus.kit.Menu
+    priv rows: Vec<PageRow>
+}
+
+@derive(Eq, Show)
+priv enum PageRow {
+    Break
+    Open { form: focus.md.LinkForm, target: str, place: focus.view.Place }
+    CopyTarget(str)
+    CopyPicture(str)
+    Clip(focus.page.Clip)
+    Do(Command)
+    Table(focus.page.TableAct)
+    Aligned { to: focus.md.Align, now: focus.md.Align }
+    Kinds { now: str }
+    Languages { now: str }
+    Kind { kind: str, name: focus.i18n.Text, now: str }
+    Language { language: focus.md.Language, now: str }
+    Become { to: focus.page.BlockShape, now: Option<focus.page.BlockShape> }
+    Wide { to: Option<u16>, name: focus.i18n.Text, now: Option<u16> }
+}
+
+@derive(Eq, Show)
+priv enum MenuTurn {
+    Steer(focus.kit.MenuMove)
+    Pick(u64)
+    Close
+}
+
+priv fn open_page_menu(mut a: App, from: ui.Rect, link: Option<(focus.md.LinkForm, str)>) {
+    let .Some(at) = shown_page(a) else { return }
+    let .Some(page) = a.tabs.all[at].page else { return }
+    let rows: Vec<PageRow> = []
+    if link is .Some((form, target)) {
+        for place in [focus.view.Place.Here, .NewTab] { rows.push(.Open { form, target: target.clone(), place }) }
+        rows.push(.CopyTarget(target.clone()))
+        rows.push(.Break)
+    } else if page.picture_here() is .Some(picture) {
+        rows.push(.Open { form: picture.form, target: picture.target.clone(), place: .NewTab })
+        if a.plates.album.source_of(a.tabs.all[at].number, picture.target) is .Some(_) { rows.push(.CopyPicture(picture.target.clone())) }
+        rows.push(.Break)
+    }
+    let selects = !page.selection().is_empty()
+    if mode_in(a.tabs, at) == .Read {
+        if selects { rows.push(.Clip(.Copy)) }
+        rows.push(.Clip(.SelectAll))
+    } else {
+        write_rows(mut rows, page, if page.picture_here() is .Some(_) { .Picture } else if selects { .Words } else { .Block })
+    }
+    a.deeds.menu = .Some(PageMenu { menu: focus.kit.Menu { from }, rows })
+    turn_menu(mut a, .Next)
+}
+
+priv fn open_tab_menu(mut a: App, hands: Hands, at: u64, from: ui.Rect) {
+    show_tab(mut a, hands, at)
+    let rows: Vec<PageRow> = []
+    let groups: [[Command]] = [[.Split, .PinTab], [.Bookmark, .History, .OpenSystem], [.CloseTab, .CloseOthers]]
+    for commands in groups {
+        let there = [PageRow.Do(command) for command in commands if is_there(a, command)]
+        if !there.is_empty() && !rows.is_empty() { rows.push(.Break) }
+        for row in move there { rows.push(row) }
+    }
+    a.deeds.menu = .Some(PageMenu { menu: focus.kit.Menu { from }, rows })
+    turn_menu(mut a, .Next)
+}
+
+@derive(Copy, Eq)
+priv enum About { Words, Picture, Block }
+
+priv fn write_rows(mut rows: Vec<PageRow>, page: focus.page.Page, about: About) {
+    if about != .Block { for what in [focus.page.Clip.Cut, .Copy] { rows.push(.Clip(what)) } }
+    for what in [focus.page.Clip.Paste, .PastePlain, .SelectAll] { rows.push(.Clip(what)) }
+    let commands: Vec<Command> = match about {
+        .Words => [.Mark(.Strong), .Mark(.Emphasis), .Mark(.Strike), .Mark(.Highlight), .Mark(.Code), .Link]
+        .Picture => []
+        .Block => if page.can_shape() { [.Shape(.Heading), .Shape(.Bullets), .Shape(.Numbers), .Shape(.Tasks), .Shape(.Quote)] } else { [] }
+    }
+    if !commands.is_empty() { rows.push(.Break) }
+    for command in commands { rows.push(.Do(command)) }
+    let elements = page.elements()
+    if !elements.is_empty() { element_rows(mut rows, elements[0]) }
+    if page.picture_here() is .Some(picture) && picture.sizing == .Free {
+        rows.push(.Break)
+        for (to, name) in PLATE_WIDTHS { rows.push(.Wide { to, name, now: picture.width }) }
+    }
+    rows.push(.Break)
+    for command in [Command.Carry(.Up), .Carry(.Down), .InsertBlock, .BlockSource, .Extract] { rows.push(.Do(command)) }
+    rows.push(.Break)
+    rows.push(.Do(.History))
+}
+
+priv fn element_rows(mut rows: Vec<PageRow>, element: focus.page.Element) {
+    rows.push(.Break)
+    match element {
+        .Table { align, acts } => {
+            for act in acts { rows.push(.Table(act)) }
+            rows.push(.Break)
+            for to in [focus.md.Align.Left, .Center, .Right, .None] { rows.push(.Aligned { to, now: align }) }
+        }
+        .Callout(now) => rows.push(.Kinds { now: now.clone() })
+        .Quote => rows.push(.Kinds { now: "" })
+        .Code { language } => rows.push(.Languages { now: language.clone() })
+    }
+}
+
+priv fn rows_under(row: PageRow) -> Option<Vec<PageRow>> {
+    match row {
+        .Kinds { now } => .Some([.Kind { kind: kind.clone(), name, now: now.clone() } for (kind, name) in focus.view.suggest.CALLOUTS])
+        .Languages { now } => .Some([.Language { language, now: now.clone() } for language in focus.md.LANGUAGES])
+        _ => .None
+    }
+}
+
+priv fn turn_menu(mut a: App, move to: focus.kit.MenuMove) {
+    let .Some(open) = std.mem.take(mut a.deeds.menu) else { return }
+    open.menu.move_by(items_of(a, open.rows), to)
+    a.deeds.menu = .Some(open)
+}
+
+priv fn take_menu(mut a: App, mut r: Reach, hands: Hands, move turn: MenuTurn, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let row: u64 = match move turn {
+        .Steer(to) => return turn_menu(mut a, to)
+        .Close => { a.deeds.menu = .None; a.attend = .Some(front_place(a)); return }
+        .Pick(at) => at
+    }
+    let .Some(open) = std.mem.take(mut a.deeds.menu) else { return }
+    a.attend = .Some(front_place(a))
+    if row >= open.rows.len() { return }
+    if rows_under(open.rows[row]) is .Some(rows) {
+        a.deeds.menu = .Some(PageMenu { menu: focus.kit.Menu { from: open.menu.from }, rows })
+        a.attend = .None
+        return turn_menu(mut a, .Next)
+    }
+    match open.rows[row] {
+        .Break | .Kinds { .. } | .Languages { .. } => ()
+        .Table(act) => on_page(mut a) { mut page => page.change_table(act) }
+        .Aligned { to, .. } => on_page(mut a) { mut page => page.change_table(.Align(to)) }
+        .Kind { kind, .. } => on_page(mut a) { mut page => page.set_callout(kind) }
+        .Language { language, .. } => on_page(mut a) { mut page => page.set_language(language.id()) }
+        .Wide { to, .. } => on_page(mut a) { mut page => page.size_picture(to) }
+        .Become { to, .. } => on_page(mut a) { mut page => page.turn_into(to) }
+        .Open { form, target, place } => if shown_page(a) is .Some(at) { follow_from(mut a, r, hands, at, destination(form, target), place, mut cmds) }
+        .CopyTarget(link) => a.copied = .Some(link.clone())
+        .CopyPicture(target) => copy_plate(mut a, hands, target)
+        .Clip(what) => on_page(mut a) { mut page => page.clip(what) }
+        .Do(command) => run(mut a, mut r, hands, command, mut cmds)
+    }
+}
+
+priv fn items_of(a: App, rows: [PageRow]) -> Vec<focus.kit.MenuItem> {
+    let m = a.texts
+    let items: Vec<focus.kit.MenuItem> = []
+    for row in rows {
+        items.push(match row {
+            .Break => .Line
+            .Open { place, .. } => row_named(m.text(if place == .Here { .UiAddressOpen } else { .UiMenuOpenNewTab }), if place == .Here { .External } else { .FilePlus }, "")
+            .CopyTarget(_) => row_named(m.text(.UiMenuCopyLink), .Link, "")
+            .CopyPicture(_) => row_named(m.text(.UiCmdCopyImage), .Copy, "")
+            .Clip(what) => clip_row(m, what)
+            .Table(act) => table_row(m, act)
+            .Aligned { to, now } => align_row(m, to, now)
+            .Kinds { .. } => row_named("${m.text(.ReadingMenuCalloutType)}…", .Message, "")
+            .Languages { .. } => row_named("${m.text(.SettingsGeneralLanguageLabel)}…", .Code, "")
+            .Kind { kind, name, now } => choice_row(m.text(name), if kind == std.text.lower(now) { .On } else { .Off })
+            .Language { language, now } => choice_row(language.label(), if focus.md.language_named(now) == .Some(language) { .On } else { .Off })
+            .Wide { to, name, now } => choice_row(m.text(name), if to == now { .On } else { .Off })
+            .Become { to, now } => .Row(focus.kit.MenuRow { label: focus.view.marking.kind_name(m, to), icon: .Some(focus.view.marking.kind_icon(to)), kind: .Choice(if now == .Some(to) { .On } else { .Off }) })
+            .Do(command) => {
+                let (name, keys) = told(a.keys, command)
+                row_named(m.text(name_now(a, command, name)), command_icon(command), m.keys(keys))
+            }
+        })
+    }
+    items
+}
+
+priv fn row_named(label: view str, icon: focus.kit.Icon, keys: str) -> focus.kit.MenuItem { .Row(focus.kit.MenuRow { label: label.to_owned(), icon: .Some(icon), keys: keys.clone() }) }
+
+priv fn choice_row(label: view str, check: focus.kit.Check) -> focus.kit.MenuItem { .Row(focus.kit.MenuRow { label: label.to_owned(), kind: .Choice(check) }) }
+
+priv fn table_row(m: focus.i18n.Messages, act: focus.page.TableAct) -> focus.kit.MenuItem {
+    let (name, icon): (focus.i18n.Text, focus.kit.Icon) = match act {
+        .RowAbove => (.ReadingTableRowAbove, .ArrowUp)
+        .RowBelow => (.ReadingTableRowBelow, .ArrowDown)
+        .ColumnLeft => (.ReadingTableColumnLeft, .ArrowLeft)
+        .ColumnRight => (.ReadingTableColumnRight, .ArrowRight)
+        .DeleteRow => (.ReadingTableDeleteRow, .Trash)
+        .DeleteColumn => (.ReadingTableDeleteColumn, .Trash)
+        .Tidy | .Align(_) => (.ReadingTableAlignTable, .Table)
+    }
+    let kind: focus.kit.RowKind = if act is .DeleteRow | .DeleteColumn { .Danger } else { .Plain }
+    .Row(focus.kit.MenuRow { label: m.text(name).to_owned(), icon: .Some(icon), kind })
+}
+
+priv fn align_row(m: focus.i18n.Messages, to: focus.md.Align, now: focus.md.Align) -> focus.kit.MenuItem {
+    let name: focus.i18n.Text = match to { .Left => .ReadingTableAlignLeft, .Center => .ReadingTableAlignCenter, .Right => .ReadingTableAlignRight, .None => .ReadingTableAlignNone }
+    choice_row(m.text(name), if to == now { .On } else { .Off })
+}
+
+priv fn clip_row(m: focus.i18n.Messages, what: focus.page.Clip) -> focus.kit.MenuItem {
+    match what {
+        .Cut => row_named(m.text(.UiEditorCut), .Scissors, m.keys("ctrl-x"))
+        .Copy => row_named(m.text(.UiActionCopy), .Copy, m.keys("ctrl-c"))
+        .Paste => row_named(m.text(.UiEditorPaste), .ClipboardPaste, m.keys("ctrl-v"))
+        .PastePlain => row_named(m.text(.UiCmdPastePlain), .FileText, m.keys("ctrl-shift-v"))
+        .SelectAll => row_named(m.text(.UiEditorSelectAll), .Maximize, m.keys("ctrl-a"))
+    }
+}
+
+priv fn command_icon(command: Command) -> focus.kit.Icon {
+    match command {
+        .Mark(.Strong) => .Bold
+        .Mark(.Emphasis) => .Italic
+        .Mark(.Strike) => .Strikethrough
+        .Mark(.Highlight) => .Highlighter
+        .Mark(.Code) => .Code
+        .Link => .Link
+        .Shape(.Heading) => .Heading
+        .Shape(.Bullets) => .List
+        .Shape(.Numbers) => .ListOrdered
+        .Shape(.Tasks) => .ListTodo
+        .Shape(.Quote) => .TextQuote
+        .InsertBlock => .Plus
+        .Carry(_) => .ArrowUpDown
+        .BlockSource => .Braces
+        .History => .History
+        .Split => .PanelRight
+        .PinTab => .Pin
+        .Bookmark => .Bookmark
+        .OpenSystem => .External
+        .CloseTab | .CloseOthers => .Close
+        _ => .Command
+    }
+}

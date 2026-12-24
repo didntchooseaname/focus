@@ -1,0 +1,146 @@
+namespace focus.app
+
+priv const MOST_WAITS: u64 = 6
+
+@derive(Copy, Eq, Show)
+priv struct Typing {
+    priv count: u64 = 0
+    priv timer: Option<Timer> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct Timer {
+    priv typed: u64
+    priv waits: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Side { Mine, Theirs }
+
+priv fn autosave(mut a: App, hands: Hands, mut cmds: ui.Cmds<Msg>) {
+    let .Some(timer) = a.typing.timer else { return }
+    if timer.typed != a.typing.count && timer.waits < MOST_WAITS {
+        a.typing.timer = .Some(Timer { typed: a.typing.count, waits: timer.waits + 1 })
+        cmds.after(a.autosave, .Autosave)
+        return
+    }
+    a.typing.timer = .None
+    save_all(mut a, hands)
+}
+
+priv fn save_all(mut a: App, hands: Hands) {
+    for tab in mut a.tabs.all { save(mut tab, hands) }
+    for tab in mut a.beside.tabs.all { if !is_led(a.tabs, tab) { save(mut tab, hands) } }
+}
+
+priv fn save(mut tab: Tab, hands: Hands) {
+    let .Note(note) = tab.sheet else { return }
+    let .Some(page) = tab.page else { return }
+    if !is_dirty(tab) || tab.writing != .Nothing { return }
+    let change = focus.core.TextChange { seen: tab.seen.clone(), text: page.text().to_owned() }
+    let version = page.version()
+    hands.desk.ask(.Save(focus.desk.Writing { note, change }))
+    tab.writing = .Sent(.Some(version))
+}
+
+priv fn with_tab(mut a: App, note: focus.core.NoteId, body: (mut Tab) -> ()) {
+    let leads = tab_of(a.tabs, note) is .Some(_)
+    for tab in mut a.tabs.all { if tab.sheet == .Note(note) { body(mut tab) } }
+    for tab in mut a.tabs.leaving { if tab.sheet == .Note(note) { body(mut tab) } }
+    for tab in mut a.beside.tabs.all {
+        if tab.sheet != .Note(note) { continue }
+        if leads { tab.follows = .None } else { body(mut tab) }
+    }
+}
+
+priv fn was_saved(mut a: App, hands: Hands, note: focus.core.NoteId, text: str) {
+    with_tab(mut a, note) { mut tab =>
+        let .Sent(version) = tab.writing else { return meet(mut tab, text) }
+        tab.writing = .Nothing
+        tab.fault = .None
+        tab.seen = text.clone()
+        tab.saved = if version is .None && tab.page is .Some(page) && page.text() == text { .Some(page.version()) } else { version }
+    }
+    if a.ending != .Running { save_all(mut a, hands) }
+    a.tabs.leaving.retain { tab => is_dirty(tab) || tab.writing != .Nothing }
+}
+
+priv fn meet(mut tab: Tab, disk: str) {
+    if tab.writing is .Sent(_) { return }
+    let .Some(page) = std.mem.take(mut tab.page) else { return }
+    if disk != tab.seen {
+        let mine = tab.saved != .Some(page.version())
+        let both: Option<str> = if mine { focus.history.merge(tab.seen, page.text().to_owned(), disk) } else { .Some(disk.clone()) }
+        tab.writing = .Nothing
+        match both {
+            .Some(text) => {
+                page.replace(text)
+                tab.seen = disk.clone()
+                tab.saved = if text == disk { .Some(page.version()) } else { .None }
+            }
+            .None => tab.writing = .Refused(disk.clone())
+        }
+    }
+    tab.page = .Some(page)
+}
+
+priv fn settle_sides(mut a: App, hands: Hands, note: focus.core.NoteId, side: Side) {
+    with_tab(mut a, note) { mut tab =>
+        let .Refused(disk) = std.mem.replace(mut tab.writing, .Nothing) else { return }
+        tab.seen = disk.clone()
+        if side == .Theirs {
+            let .Some(page) = std.mem.take(mut tab.page) else { return }
+            page.replace(disk)
+            tab.saved = .Some(page.version())
+            tab.page = .Some(page)
+        }
+    }
+    a.attend = .Some(front_place(a))
+    save_all(mut a, hands)
+}
+
+@derive(Eq, Show)
+priv struct Apart {
+    priv note: focus.core.NoteId
+    priv path: str
+}
+
+priv fn keep_both(mut a: App, hands: Hands, note: focus.core.NoteId) needs { std.sys.Clock } {
+    let given: Option<(str, str)> = .None
+    with_tab(mut a, note) { mut tab => if tab.writing is .Refused(_) && tab.page is .Some(page) { given = .Some((tab.path.clone(), page.text().to_owned())) } }
+    let .Some((of, text)) = given else { return }
+    let name = focus.history.copy_name(focus.core.file_name(of).to_owned(), std.sys.Clock.wall())
+    let folder = focus.core.parent_dir(of)
+    let path = if folder == "" { name } else { "$folder/$name" }
+    hands.desk.ask(.Act(.Create { path: path.clone(), text, clash: .Refuse }))
+    a.deeds.apart = .Some(Apart { note, path })
+}
+
+priv fn tell_apart(mut a: App, hands: Hands, outcome: Result<focus.desk.Acted, focus.core.VaultError>, mut cmds: ui.Cmds<Msg>) {
+    let .Some(apart) = std.mem.take(mut a.deeds.apart) else { return }
+    if outcome is .Err(why) { return say(mut a, .Danger, focus.view.refusal_words(a.texts, why), mut cmds) }
+    settle_sides(mut a, hands, apart.note, .Theirs)
+    say(mut a, .Ok, a.texts.format(.UiConflictBothKept(focus.core.stem(apart.path))), mut cmds)
+}
+
+priv fn leave(mut a: App, hands: Hands, move ending: Ending) {
+    if a.stuck != .No { return }
+    if waiting_tab(a.tabs) is .None && waiting_tab(a.beside.tabs) is .Some(_) { change_half(mut a) }
+    if waiting_tab(a.tabs) is .Some(at) { return show_tab(mut a, hands, at) }
+    a.ending = ending
+    save_all(mut a, hands)
+    a.ops.leave()
+    write_prefs(mut a, hands)
+}
+
+priv fn waiting_tab(tabs: Tabs) -> Option<u64> { tabs.all.find_index { tab => tab.writing is .Refused(_) } }
+
+priv fn end_if_saved(mut a: App, mut r: Reach, hands: Hands, mut cmds: ui.Cmds<Msg>) {
+    if a.ending == .Running || a.ops.unsaved() != .Nothing { return }
+    if !a.tabs.leaving.is_empty() || any_tab(a, { tab => is_at_risk(tab) || tab.writing is .Sent(_) }) { return }
+    match a.ending {
+        .Closing | .Restarting(_) => return cmds.quit()
+        .Running | .Entering(_) => ()
+    }
+    if std.mem.replace(mut a.ending, .Running) is .Entering(named) { change_vault(mut a, mut r, hands, named) }
+}

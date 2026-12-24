@@ -1,0 +1,136 @@
+namespace focus.app
+
+priv const EDGE: f32 = 5.0
+
+@derive(Copy, Eq, Show)
+priv struct Panel {
+    priv shown: Shown = .Shown
+    priv room: Room = .Enough
+    priv size: f32
+    priv held: f32 = 0.0
+    priv slide: Option<ui.motion.Value> = .None
+    priv was: Option<Shown> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum Room { Enough, Short }
+
+@derive(Copy, Eq, Show)
+priv struct LastWing { priv wing: Wing, priv width: f32 }
+
+@derive(Copy, Eq, Show)
+priv enum Wing { Left, Right }
+
+priv const LEAST_PAGE: f32 = 320.0
+
+priv const FIRST_PART: f32 = 0.1
+
+priv const FIRST_HEIGHT: f32 = 132.0
+
+priv const SLIDE_STEP: std.time.Duration = std.time.millis(8)
+
+priv const LONGEST_STEP: f32 = 0.05
+
+priv fn is_opened(panel: Panel) -> bool { panel.shown == .Shown && panel.room == .Enough }
+
+priv fn is_on_screen(panel: Panel) -> bool { is_opened(panel) || panel.slide is .Some(_) }
+
+priv fn part_of(panel: Panel, size: f32) -> f32 {
+    if panel.slide is .Some(slide) { (size * std.f32.clamp(slide.x, 0.0, 1.0)).round() } else if is_opened(panel) { size } else { 0.0 }
+}
+
+priv fn width_of(panel: Panel) -> f32 { part_of(panel, panel.size) }
+
+priv fn cut_of(panel: Panel) -> ui.Style { ui.Style { clip_children: panel.slide is .Some(_) } }
+
+priv fn open_wing(mut a: App, wing: Wing) {
+    match wing { .Left => a.left.shown = .Shown, .Right => a.right.shown = .Shown }
+    a.last_wing = .Some(LastWing { wing, width: a.window.w })
+}
+
+priv fn turn_wing(mut a: App, wing: Wing) {
+    let there = if wing == .Left { a.left } else { a.right }
+    if !is_opened(there) { return open_wing(mut a, wing) }
+    if a.left.room == .Short || wing == .Left { a.left.shown = .Hidden }
+    if a.right.room == .Short || wing == .Right { a.right.shown = .Hidden }
+}
+
+priv fn make_room(mut a: App) {
+    if a.window.w == 0.0 { return }
+    let (left, right) = rooms(a.window.w, a.left, a.right, a.last_wing)
+    a.left.room = left
+    a.right.room = right
+    let gone = (a.left.was == .Some(.Shown) && !is_opened(a.left) && a.stop == .Left) || (a.right.was == .Some(.Shown) && !is_opened(a.right) && a.stop == .Right)
+    if gone && a.keyboard != .OnPage && a.attend is .None { a.attend = .Some(front_place(a)) }
+}
+
+priv fn rooms(width: f32, left: Panel, right: Panel, asked: Option<LastWing>) -> (Room, Room) {
+    if wanted_width(left) + wanted_width(right) + LEAST_PAGE <= width { return (.Enough, .Enough) }
+    let first: Wing = if left.shown == .Hidden { .Right } else if right.shown == .Hidden { .Left } else if asked is .Some(last) { last.wing } else { .Left }
+    let size = if first == .Left { left.size } else { right.size }
+    let is_asked = asked is .Some(last) && last.wing == first && width >= last.width
+    let room: Room = if is_asked || size + SMALLEST_PAGE <= width { .Enough } else { .Short }
+    if first == .Left { (room, .Short) } else { (.Short, room) }
+}
+
+priv fn wanted_width(panel: Panel) -> f32 { if panel.shown == .Shown { panel.size } else { 0.0 } }
+
+priv fn room_beside(a: App, there: Panel) -> f32 { a.window.w - if is_opened(there) { there.size + LEAST_PAGE } else { SMALLEST_PAGE } }
+
+priv fn start_slide(mut p: Panel, first: f32, motion: ui.MotionPref) {
+    let now: Shown = if is_opened(p) { .Shown } else { .Hidden }
+    if p.was == .Some(now) { return }
+    let goal: f32 = if now == .Shown { 1.0 } else { 0.0 }
+    p.slide = if p.was is .None || motion != .Full { .None } else {
+        let slide = p.slide ?? ui.motion.rest(if now == .Shown { first } else { 1.0 })
+        ui.motion.retarget(mut slide, goal)
+        .Some(slide)
+    }
+    p.was = .Some(now)
+}
+
+priv fn slide_panel(mut p: Panel, seconds: f32) {
+    let .Some(slide) = p.slide else { return }
+    p.slide = if ui.motion.advance(mut slide, focus.kit.SLIDE, seconds, 0.002) { .Some(slide) } else { .None }
+}
+
+priv fn settle_slides(mut a: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    make_room(mut a)
+    start_slide(mut a.left, FIRST_PART, a.motion)
+    start_slide(mut a.right, FIRST_PART, a.motion)
+    let lowest = std.f32.clamp(FIRST_HEIGHT / std.f32.max(whole_bottom(a), 1.0), FIRST_PART, 1.0)
+    start_slide(mut a.bottom, lowest, a.motion)
+    if a.slid is .Some(_) || (a.left.slide is .None && a.right.slide is .None && a.bottom.slide is .None) { return }
+    a.slid = .Some(std.sys.Clock.now())
+    cmds.after(SLIDE_STEP, .Slide)
+}
+
+priv fn slide_on(mut a: App) needs { std.sys.Clock } {
+    let .Some(last) = std.mem.take(mut a.slid) else { return }
+    let seconds = std.f32.min((std.sys.Clock.now() - last).to_f32() / 1e9, LONGEST_STEP)
+    slide_panel(mut a.left, seconds)
+    slide_panel(mut a.right, seconds)
+    slide_panel(mut a.bottom, seconds)
+}
+
+priv fn edge(mut v: ui.View<Msg>, t: focus.kit.Tokens, which: Edge) {
+    let line = v.style(ui.Style { bg: .Some(t.line), hover_bg: .Some(t.ink_3), pressed_bg: .Some(t.ink), inherit_hover: true })
+    if which == .Bottom {
+        v.col("edge", ui.Box { h: .Fixed(EDGE), style: v.style(ui.Style { bg: .Some(t.bg_2) }) }) { mut v =>
+            v.on_drag { event => .Some(.Pull { edge: which, event }) }
+            v.skip_tab()
+            v.cursor(.ResizeNS)
+            v.decorative()
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+        }
+        return
+    }
+    let (side, ground): (ui.Justify, ui.Color) = match which { .Left => (.End, t.bg_2), .Middle => (.Center, t.bg), _ => (.Start, t.bg_2) }
+    v.row("edge", ui.Box { w: .Fixed(EDGE), h: .Fill, justify: side, style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v =>
+        v.on_drag { event => .Some(.Pull { edge: which, event }) }
+        v.skip_tab()
+        v.cursor(.ResizeEW)
+        v.decorative()
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+    }
+}
