@@ -25,8 +25,9 @@ Tous les mots doivent être dans la note. Les majuscules et les accents ne compt
 | `task:`, `task-todo:`, `task-done:` | les tâches, à faire, faites | `task-todo:rapport` |
 | `prop:` | les propriétés | `prop:statut=prêt` |
 | `content:` | le texte seulement | `content:budget` |
+| `line:`, `block:`, `section:` | des mots dans la même ligne, le même bloc, la même section | `line:(golden ticket)` |
 
-Un opérateur vaut pour le mot qui le suit. Un opérateur qui n'existe pas est cherché comme du texte, et le panneau le dit.
+Un opérateur vaut pour le mot qui le suit, ou pour tout ce que contiennent les parenthèses qui le suivent. Un opérateur qui n'existe pas est cherché comme du texte, et le panneau le dit. Un bloc est un paragraphe, une liste, un tableau ou un morceau de code ; une section va d'un titre au suivant.
 
 ## Recherche par le sens
 

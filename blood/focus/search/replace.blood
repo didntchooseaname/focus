@@ -39,6 +39,7 @@ pub fn has_words(query: Node) -> bool {
     match query {
         .And(items) | .Or(items) => items.any { item => has_words(item) }
         .Term { field, .. } => is_in_text(field)
+        .Within { what, .. } => has_words(what.view())
         .Not(_) | .Empty => false
     }
 }
@@ -50,7 +51,8 @@ pub fn replacements(postings: Postings, catalog: Catalog, query: Node, with: str
     let timer = std.time.Timer.start()
     let count: u64 = 0
     let clause = compile(query, options, .Wanted, mut count)
-    let target = target_of(query, options)
+    let numbered: u64 = 0
+    let target = target_of(query, options, mut numbered)
     let order = order_of(clause, postings, catalog, options)?
     sort_places(mut order, catalog, options.sort)
     let turns = turns_until(Until { timer, budget: options.budget, cancel })
@@ -119,32 +121,39 @@ priv enum Target {
     All(Vec<Target>)
     Any(Vec<Target>)
     Not(Box<Target>)
+    Within { passage: Passage, what: Box<Target> }
     Term(Term)
     Row(Vec<Term>)
     Nothing
 }
 
-priv fn target_of(query: Node, options: Options) -> Target {
+priv fn target_of(query: Node, options: Options, mut next: u64) -> Target {
     match query {
         .And(items) => {
             let out: Vec<Target> = []
             let row: Vec<Term> = []
             for item in items {
                 if item is .Term { field: .Any, pattern: .Text(text) } {
-                    row.push(term_of(.Any, .Text(text.clone()), options, .Wanted, 0))
+                    row.push(term_of(.Any, .Text(text.clone()), options, .Wanted, number_of(mut next)))
                     continue
                 }
                 end_row(mut out, std.mem.take(mut row))
-                out.push(target_of(item, options))
+                out.push(target_of(item, options, mut next))
             }
             end_row(mut out, row)
             .All(out)
         }
-        .Or(items) => .Any([target_of(item, options) for item in items])
-        .Not(inner) => .Not(Box.new(target_of(inner.view(), options)))
-        .Term { field, pattern } => .Term(term_of(field, pattern, options, .Wanted, 0))
+        .Or(items) => .Any([target_of(item, options, mut next) for item in items])
+        .Not(inner) => .Not(Box.new(target_of(inner.view(), options, mut next)))
+        .Within { passage, what } => .Within { passage, what: Box.new(target_of(what.view(), options, mut next)) }
+        .Term { field, pattern } => .Term(term_of(field, pattern, options, .Wanted, number_of(mut next)))
         .Empty => .Nothing
     }
+}
+
+priv fn number_of(mut next: u64) -> u64 {
+    next += 1
+    next - 1
 }
 
 priv fn end_row(mut out: Vec<Target>, move row: Vec<Term>) {
@@ -172,6 +181,16 @@ priv fn finds(mut r: Reading, card: Catalog.Card, target: Target, with: str, mut
         .Any(items) => {
             let any = false
             for item in items { any = finds(mut r, card, item, with, mut out) || any }
+            any
+        }
+        .Within { passage, what } => {
+            let outer = r.within
+            let any = false
+            for one in passages(r, passage) {
+                r.within = .Some(one)
+                any = finds(mut r, card, what.view(), with, mut out) || any
+            }
+            r.within = outer
             any
         }
         .Row(terms) => {

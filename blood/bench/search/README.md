@@ -24,3 +24,16 @@ program executes does not depend on the load:
 - A search that finds nothing takes 0.04 ms against 0.3: one scan goes over the names of all the notes.
 - This program holds every parsed note unpacked, and every text while it indexes: that is where its
   memory goes. The application will read them from the packed snapshot of `focus.core`.
+
+## Passages
+
+The Blood half then times what the first version did not have: words in the same line, block or section.
+On 5,000 other notes, 18 MB, 25 December 2026, load 4 on 14 cores, the median of
+nine:
+
+| Search | Time |
+|---|---:|
+| `golden ticket` | 24 ms |
+| `line:(golden ticket)` | 18 ms |
+| `block:(golden ticket)` | 20 ms |
+| `section:(golden ticket)` | 21 ms |

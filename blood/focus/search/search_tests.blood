@@ -110,6 +110,84 @@ test "a query finds the notes that satisfy it" {
     }
 }
 
+priv fn passages_told(text: str, passage: Passage) -> Vec<str> {
+    let r = Reading { text: text.clone(), parsed: focus.core.parse(text), lines: line_starts(text), folds: [], hits: [], title_hits: [], file_terms: [], tag_terms: [] }
+    [span.of(text).to_owned() for span in passages(r, passage)]
+}
+
+test "a text is cut into its lines, its blocks and its sections" {
+    let text = "---\na: 1\n\nb: 2\n---\nabove\r\nsame\n\n# One\nright under\n- item\n  more\n- other\n```\ncode\n\n# not a heading\n```\nafter\n   \n## Two\nlast"
+    assert passages_told(text, .Block) == ["---\na: 1\n\nb: 2\n---", "above\r\nsame", "# One", "right under\n- item\n  more\n- other", "```\ncode\n\n# not a heading\n```", "after", "## Two", "last"]
+    assert passages_told(text, .Section) == ["---\na: 1\n\nb: 2\n---\nabove\r\nsame\n", "# One\nright under\n- item\n  more\n- other\n```\ncode\n\n# not a heading\n```\nafter\n   ", "## Two\nlast"]
+    assert passages_told("a\r\n\n b\n", .Line) == ["a", " b"]
+    for passage in [Passage.Line, .Block, .Section] {
+        assert passages_told("", passage).is_empty()
+        assert passages_told("\n \n", passage).is_empty()
+        assert passages_told("a", passage) == ["a"]
+        assert passages_told("~~~\nnever closed\n", passage).len() > 0
+    }
+}
+
+test "words are looked for in the same line, the same block or the same section" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("line.md", "red and blue\n")
+            ("block.md", "red\nblue\n")
+            ("section.md", "# Red\n\ngreen\n\nblue\n")
+            ("apart.md", "# One\nred\n# Two\nblue\n")
+            ("red blue.md", "nothing\n")
+        ]
+        let cases: Vec<(str, Vec<str>)> = [
+            ("line:(red blue)", ["line.md"])
+            ("block:(red blue)", ["block.md", "line.md"])
+            ("section:(red blue)", ["block.md", "line.md", "section.md"])
+            ("content:red content:blue", ["apart.md", "block.md", "line.md", "section.md"])
+            ("line:blue", ["apart.md", "block.md", "line.md", "section.md"])
+            ("line:(blue -red)", ["apart.md", "block.md", "section.md"])
+            ("section:(blue -red)", ["apart.md"])
+            ("line:\"red and\"", ["line.md"])
+            ("line:(/^r/ blue)", ["line.md"])
+            ("block:/red\\sblue/", ["block.md"])
+            ("line:/red\\sblue/", [])
+            ("section:(heading:red green)", ["section.md"])
+            ("section:(line:(red blue))", ["line.md"])
+            ("line:(red blue) OR heading:two", ["apart.md", "line.md"])
+            ("section:(red blue) -line:(red blue)", ["block.md", "section.md"])
+            ("block:(red OR green)", ["apart.md", "block.md", "line.md", "section.md"])
+            ("section:(blue path:section)", ["section.md"])
+            ("line:(red bl)", [])
+            ("line:(red blu)", ["line.md"])
+            ("line:(red an)", [])
+        ]
+        for (query, expected) in cases {
+            let found = paths_of(look(files, query, patient())?, files)
+            assert "$query: $found" == "$query: $expected"
+        }
+        let one = look([("a.md", "red\nred blue\nblue\nblue red red")], "line:(red blue)", patient())?.hits[0].clone()
+        assert [(line.line, line.spans.len()) for line in one.matches] == [(1u64, 2u64), (3, 3)]
+    }
+}
+
+test "the lines that a search in a line finds are those that hold every word" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { trials: 60 }) { tape =>
+            let lines: Vec<str> = []
+            for _ in 0..1 + tape.pick(12) {
+                let line = ""
+                for _ in 0..tape.pick(5) { line.push("${WORDS[tape.pick(WORDS.len())]} ") }
+                lines.push(line)
+            }
+            let word = WORDS[tape.pick(WORDS.len())]
+            let other = WORDS[tape.pick(WORDS.len())]
+            tape.show("words", "$word, $other in $lines")
+            let both = [at for at in 0..lines.len() if holds_word(lines[at], word) && holds_word(lines[at], other)]
+            let found: Option<Results> = try look([("a.md", std.text.join(lines, "\n"))], "line:($word $other)", patient())
+            let .Some(results) = found else { return false }
+            if results.hits.is_empty() { both.is_empty() } else { [line.line for line in results.hits[0].matches] == both }
+        }
+    }
+}
+
 test "the options narrow what matches" {
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let files = four_notes()

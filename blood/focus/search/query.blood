@@ -28,8 +28,12 @@ pub enum Node {
     Or(Vec<Node>)
     Not(Box<Node>)
     Term { field: Field, pattern: Pattern }
+    Within { passage: Passage, what: Box<Node> }
     Empty
 }
+
+@derive(Copy, Eq, Show)
+pub enum Passage { Line, Block, Section }
 
 @derive(Copy, Eq, Show)
 pub enum Field {
@@ -60,6 +64,8 @@ priv enum Token {
     Close
     Or
     Not
+    Each(Field)
+    Within(Passage)
     Term { field: Field, pattern: Pattern }
 }
 
@@ -70,11 +76,9 @@ priv struct Spanned {
 }
 
 pub fn parse_query(source: str) -> Query {
-    let lexer = Lexer { source: source.clone(), at: 0, diagnostics: [] }
-    let tokens: Vec<Spanned> = []
-    while lexer.next() is .Some(token) { tokens.push(token) }
+    let (tokens, diagnostics) = tokens_of(source)
     tokens.reverse()
-    let parser = Parser { left: move tokens, diagnostics: move lexer.diagnostics }
+    let parser = Parser { left: move tokens, diagnostics: move diagnostics }
     let root = parser.any_of()
     while (try parser.left.pop()).ok() is .Some(stray) {
         if stray.token is .Close {
@@ -84,7 +88,14 @@ pub fn parse_query(source: str) -> Query {
     }
     let diagnostics = move parser.diagnostics
     diagnostics.sort_by { a, b => a.from.cmp(b.from) }
-    Query { source: move lexer.source, root: move root, diagnostics: move diagnostics }
+    Query { source: source.clone(), root: move root, diagnostics: move diagnostics }
+}
+
+priv fn tokens_of(source: str) -> (Vec<Spanned>, Vec<Diagnostic>) {
+    let lexer = Lexer { source: source.clone(), at: 0, diagnostics: [] }
+    let tokens: Vec<Spanned> = []
+    while lexer.next() is .Some(token) { tokens.push(token) }
+    (move tokens, move lexer.diagnostics)
 }
 
 priv fn both(move a: Node, move b: Node) -> Node {
@@ -199,7 +210,7 @@ priv fn field_named(name: str) -> Option<Field> {
     match name.ascii_lower_str() {
         "content" => .Some(.Content)
         "title" => .Some(.Title)
-        "heading" | "section" => .Some(.Heading)
+        "heading" => .Some(.Heading)
         "tag" => .Some(.Tag)
         "path" => .Some(.Path)
         "file" => .Some(.File)
@@ -207,6 +218,15 @@ priv fn field_named(name: str) -> Option<Field> {
         "task-todo" => .Some(.Task(.Todo))
         "task-done" => .Some(.Task(.Done))
         "prop" => .Some(.Prop)
+        _ => .None
+    }
+}
+
+priv fn passage_named(name: str) -> Option<Passage> {
+    match name.ascii_lower_str() {
+        "line" => .Some(.Line)
+        "block" => .Some(.Block)
+        "section" => .Some(.Section)
         _ => .None
     }
 }
@@ -248,7 +268,8 @@ priv fn Lexer.token(mut l: Lexer) -> Option<Token> {
     let colon = l.source.find_byte_in(from, end, ':')
     if colon < end {
         let name = l.source[from..colon].clone()
-        if field_named(name) is .Some(field) { return l.operator(move name, field) }
+        if field_named(name) is .Some(field) { return l.operator(name, field) }
+        if passage_named(name) is .Some(passage) { return if l.comes_to_value(name) { .Some(.Within(passage)) } else { .None } }
         if looks_like_operator(name, l.source[colon + 1..]) {
             l.diagnostics.push(Diagnostic { problem: .UnknownOperator(move name), from, to: colon + 1 })
         }
@@ -263,25 +284,40 @@ priv fn key_value(text: str) -> Pattern {
     .KeyValue(text[..equals].clone(), text[equals + 1..].clone())
 }
 
-priv fn Lexer.operator(mut l: Lexer, move name: str, field: Field) -> Option<Token> {
+priv fn Lexer.comes_to_value(mut l: Lexer, name: str) -> bool {
     let from = l.at
     l.at += name.len() + 1
-    if l.at >= l.source.len() || l.source.byte(l.at) == ')' || space_at(l.source, l.at) {
-        l.diagnostics.push(Diagnostic { problem: .MissingValue(move name), from, to: l.at })
-        return .None
-    }
-    let value = l.value()
-    let pattern: Pattern = match move value {
+    if l.at < l.source.len() && l.source.byte(l.at) != ')' && !space_at(l.source, l.at) { return true }
+    l.diagnostics.push(Diagnostic { problem: .MissingValue(name.clone()), from, to: l.at })
+    false
+}
+
+priv fn Lexer.operator(mut l: Lexer, name: str, field: Field) -> Option<Token> {
+    if !l.comes_to_value(name) { return .None }
+    if l.source.byte(l.at) == '(' { return .Some(.Each(field)) }
+    .Some(.Term { field, pattern: read_as(field, l.value()) })
+}
+
+priv fn read_as(field: Field, move pattern: Pattern) -> Pattern {
+    match move pattern {
         .Text(text) if field is .Prop => key_value(text)
         .Text(text) if field is .Tag => .Text(text[text.skip_bytes(0) { b => b == '#' }..].clone())
         other => move other
     }
-    .Some(.Term { field, pattern: move pattern })
 }
 
 priv struct Parser {
     priv left: Vec<Spanned>
     priv diagnostics: Vec<Diagnostic>
+    priv field: Field = .Any
+}
+
+priv fn Parser.one_in(mut p: Parser, field: Field) -> Node {
+    let outer = p.field
+    p.field = field
+    let node = p.one()
+    p.field = outer
+    move node
 }
 
 priv fn Parser.next_is(p: Parser, wanted: fn(Token) -> bool) -> bool {
@@ -333,7 +369,13 @@ priv fn Parser.one(mut p: Parser) -> Node {
                 .Text(t) | .Phrase(t) | .Regex(t) => t.is_empty()
                 .KeyValue(k, _) => k.is_empty()
             }
-            if empty { .Empty } else { .Term { field, pattern: move pattern } }
+            if empty { return .Empty }
+            if field is .Any { .Term { field: p.field, pattern: read_as(p.field, move pattern) } } else { .Term { field, pattern: move pattern } }
+        }
+        .Each(field) => p.one_in(field)
+        .Within(passage) => {
+            let what = p.one_in(if p.field is .Any { .Content } else { p.field })
+            if what is .Empty { .Empty } else { .Within { passage, what: Box.new(move what) } }
         }
         .Or | .Close => .Empty
     }

@@ -25,8 +25,9 @@ All the words have to be in the note. Capitals and accents only count once you t
 | `task:`, `task-todo:`, `task-done:` | tasks, those to do, those done | `task-todo:report` |
 | `prop:` | the properties | `prop:status=ready` |
 | `content:` | the text only | `content:budget` |
+| `line:`, `block:`, `section:` | words in the same line, the same block, the same section | `line:(golden ticket)` |
 
-An operator is for the word that follows it. One that does not exist is searched as text, and the panel says so.
+An operator is for the word that follows it, or for all that is in the parentheses that follow it. One that does not exist is searched as text, and the panel says so. A block is a paragraph, a list, a table or a piece of code; a section goes from one heading to the next.
 
 ## Search by meaning
 
