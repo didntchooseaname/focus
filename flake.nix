@@ -32,6 +32,7 @@
       devShells.${system} = {
         default = shell;
         blood = shell;
+        windows = pkgs.callPackage ./nix/windows-shell.nix { };
         software = shell.overrideAttrs {
           VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
           FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.noto-fonts-cjk-sans ]; };
