@@ -176,6 +176,19 @@ nix run github:didntchooseaname/focus#focus-mcp -- --vault <path>
 
 No binary cache serves it. `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: update with `nix profile upgrade --all`.
 
+In a NixOS configuration, the tag of a release keeps to that release, and `github:didntchooseaname/focus` follows `main`:
+
+```nix
+{
+  inputs.focus.url = "github:didntchooseaname/focus/v0.7.1";
+  inputs.focus.inputs.nixpkgs.follows = "nixpkgs";
+}
+```
+
+```nix
+environment.systemPackages = [ inputs.focus.packages.x86_64-linux.default ];
+```
+
 ### What it needs
 
 A desktop on Wayland or X11, xkbcommon, fontconfig, FreeType, HarfBuzz, D-Bus and a Vulkan driver, with glibc 2.34 or later for a packaged build. `curl` and `git` carry what goes over the network. A browser of the Chromium family prints the PDF exports with the layout of the HTML page; without one, Focus writes them itself.
@@ -317,7 +330,7 @@ On a new clone, `tools/fetch.sh` brings the packages of `blood/package.lock`; `t
 | `page`, `desk`, `kit`, `view/*`, `app` | the page where notes are written, the panels and the window |
 | `system`, `dbus`, `atspi`, `keyring`, `heard` | the desktop, screen readers, the keyring |
 
-A release is published from `main` when its CI is green and the commits since the last one hold a feature, a fix, a performance change or a breaking change. Its number comes from the types of those commits (`tools/release.py next`). The same files can be made here:
+A release is published from `main` when its CI is green and the commits since the last one hold a feature, a fix, a performance change or a breaking change. Its number comes from the types of those commits (`tools/release.py next`). Write that number into the sources before the push (`tools/release.py stamp VERSION`): the flake takes its version from them, at the tag too. The same files can be made here:
 
 ```sh
 tools/build.sh
