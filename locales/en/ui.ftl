@@ -14,6 +14,7 @@ ui-updates-yes = Yes, offer me updates
 
 ui-action-close = Close
 ui-action-copy = Copy
+ui-action-copied = Copied
 ui-action-cancel = Cancel
 ui-action-stop = Stop
 ui-action-reload = Reload

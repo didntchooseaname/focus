@@ -14,6 +14,7 @@ ui-updates-yes = نعم، اقترح عليّ التحديثات
 
 ui-action-close = إغلاق
 ui-action-copy = نسخ
+ui-action-copied = تم النسخ
 ui-action-cancel = إلغاء
 ui-action-stop = إيقاف
 ui-action-reload = إعادة التحميل

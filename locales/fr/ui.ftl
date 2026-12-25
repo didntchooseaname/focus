@@ -14,6 +14,7 @@ ui-updates-yes = Oui, me proposer les mises à jour
 
 ui-action-close = Fermer
 ui-action-copy = Copier
+ui-action-copied = Copié
 ui-action-cancel = Annuler
 ui-action-stop = Arrêter
 ui-action-reload = Recharger
