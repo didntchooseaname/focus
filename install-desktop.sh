@@ -55,7 +55,7 @@ if [ "$remove" = 1 ]; then
     for name in focus focus-mcp; do
         if [ -L "$bin/$name" ] && ours "$bin/$name"; then rm -f "$bin/$name"; fi
     done
-    if [ "$tree" = "$copy" ] && [ -x "$copy/bin/focus" ]; then rm -rf "$copy"; fi
+    if [ "$tree" != "$root" ] && [ -x "$copy/bin/focus" ]; then rm -rf "$copy"; fi
     if [ -e "$entry" ]; then echo "The Focus of the menu is another one, and stays: $(sed -n 's/^TryExec=//p' "$entry")"; else echo "Focus is out of the menu"; fi
     exit 0
 fi
@@ -69,7 +69,7 @@ done
 had_links=0
 if [ -f "$entry" ] && ours "$entry" && grep -q "^MimeType=.*$scheme;" "$entry"; then had_links=1; fi
 
-if [ "$tree" = "$copy" ]; then
+if [ "$tree" != "$root" ]; then
     built=$root/target/focus
     [ -x "$built/bin/focus" ] || { echo "Focus is not built: run tools/build.sh first" >&2; exit 1; }
     if [ -e "$copy" ] && [ ! -x "$copy/bin/focus" ]; then echo "$copy holds something else" >&2; exit 1; fi
