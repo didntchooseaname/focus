@@ -1596,9 +1596,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     uint32_t button = bp->detail == 1 ? 0u : (bp->detail == 3 ? 1u : 2u);
                     push_button(s, type == XCB_BUTTON_PRESS, button, mods, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
-                    push_scroll(s, mods, 0.0, bp->detail == 4 ? 24.0 : -24.0, false);
+                    push_scroll(s, mods, 0.0, bp->detail == 4 ? UI_WHEEL_NOTCH_PT : -UI_WHEEL_NOTCH_PT, false);
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 6 || bp->detail == 7)) {
-                    push_scroll(s, mods, bp->detail == 6 ? 24.0 : -24.0, 0.0, false);
+                    push_scroll(s, mods, bp->detail == 6 ? UI_WHEEL_NOTCH_PT : -UI_WHEEL_NOTCH_PT, 0.0, false);
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {

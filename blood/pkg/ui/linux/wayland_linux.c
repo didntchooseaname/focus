@@ -716,11 +716,12 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     if (button == 0x110u) s->ptr_down = down;
     push_button(s, down, button - 0x110u, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Wayland scrolls down by positive points; the Mac's deltas run the other way. A notch is 15 there, times
+// the scroll factor of the compositor.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    double by = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+    double by = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : UI_WHEEL_NOTCH_PT / 15.0);
     uint32_t mods = xkb_mods(s->xkb_st);
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) push_scroll(s, mods, 0.0, by, s->axis_fine);
     else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) push_scroll(s, mods, by, 0.0, s->axis_fine);

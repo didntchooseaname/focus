@@ -1384,7 +1384,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_MOUSEWHEEL: {
             short delta = (short)HIWORD(wp);
-            double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
+            double dy = ((double)delta / (double)WHEEL_DELTA) * UI_WHEEL_NOTCH_PT;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
                 .mods = win_current_mods(),
@@ -1397,7 +1397,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_MOUSEHWHEEL: {
             short delta = (short)HIWORD(wp);
-            double dx = -((double)delta / (double)WHEEL_DELTA) * 24.0;
+            double dx = -((double)delta / (double)WHEEL_DELTA) * UI_WHEEL_NOTCH_PT;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
                 .mods = win_current_mods(),
