@@ -46,7 +46,8 @@ A note that is reached by a link inside the vault has its title masked where it 
 
 ## Where nothing goes out
 
-A path is from the root of the vault, without `..`, and no link takes it elsewhere. `export_note` writes
+A path is from the root of the vault, without `..`, and no link takes it elsewhere. On Windows it may have `\` between
+its names, and the folder of the engagements is guarded whatever the case that it is written in. `export_note` writes
 in one folder, and never over a file. The package has neither `.Process` nor `.Net`: a tool can run no
 program and reach no network.
 
