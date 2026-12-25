@@ -24,7 +24,11 @@ priv struct Counted {
 
 priv const NUMBER_GAP: f32 = 12.0
 
-priv fn has_numbers(p: Page) -> bool { p.mode == .Source && p.aids.numbers == .On }
+priv const HANDS_GAP: f32 = GRIP_OUT + GRIP_W + 4.0
+
+priv fn has_numbers(p: Page) -> bool { p.aids.numbers == .On }
+
+priv fn gap_beside(p: Page) -> f32 { if p.mode == .Write && p.aids.handles == .On { HANDS_GAP } else { NUMBER_GAP } }
 
 priv fn number_voice(type: Typesetting) -> Voice {
     let voice = code_voice(type)
@@ -44,10 +48,11 @@ priv fn lines_above(mut p: Page, at: u64) -> u64 {
 priv fn mind_numbers(mut p: Page) needs { Ruler } {
     let gutter: f32 = 0.0
     if has_numbers(p) {
-        if p.numbered == .Some(p.version) { return }
+        let gap = gap_beside(p)
+        if p.numbered == .Some((p.version, gap)) { return }
         let count = lines_above(mut p, p.draft.text().len()) + 1
-        gutter = std.f32.ceil(number_width(p, count)) + NUMBER_GAP + 4.0
-        p.numbered = .Some(p.version)
+        gutter = std.f32.ceil(number_width(p, count)) + gap + 4.0
+        p.numbered = .Some((p.version, gap))
     } else {
         p.numbered = .None
     }
@@ -61,21 +66,58 @@ priv fn number_width(p: Page, number: u64) -> f32 needs { Ruler } { measured_all
 priv fn mark_numbers(mut p: Page, mut marks: Marks) needs { Ruler } {
     if !has_numbers(p) { return }
     marks.digit = number_width(p, 1)
+    let voice = number_voice(p.press.type)
     let shown = p.rows.shown()
     let top = row_top(p, shown.first)
     for row in shown.first..std.num.min(shown.end, p.note.len() + 1) {
-        let above = lines_above(mut p, part_span(p.note, p.draft.text(), row).0)
+        let (from, to) = part_span(p.note, p.draft.text(), row)
+        let above = lines_above(mut p, from)
         let caret: Option<ui.Rect> = if marks.line is .Some(line) && line.row == row { .Some(line.at) } else { .None }
         let .Some(sheet) = p.leaves[row].sheet else { continue }
-        for i in 0..sheet.starts.len() {
-            let start = sheet.starts[i]
+        let starts = if p.mode == .Source { sheet.starts.clone() } else { starts_shown(sheet, p.draft.text()[from..to], if row == 0 { .None } else { .Some(body_voice(p.press.type)) }) }
+        for i in 0..starts.len() {
+            let start = starts[i]
             if top + start.y + start.h < 0.0 || top + start.y > p.room.h { continue }
-            let below = if i + 1 < sheet.starts.len() { sheet.starts[i + 1].y } else { sheet.height }
+            let below = if i + 1 < starts.len() { starts[i + 1].y } else { sheet.height }
             let place: NumberPlace = if caret is .Some(at) && at.y >= start.y && at.y < below { .AtCaret } else { .Beside }
-            marks.numbers.push(LineNumber { row, number: above + start.line.to_u64() + 1, y: start.y, h: start.h, place })
+            let (over, under) = height_of(mut p.press.measures, voice)
+            marks.numbers.push(LineNumber { row, number: above + start.line.to_u64() + 1, y: baseline_of(mut p.press.measures, start) - over, h: over + under, place })
         }
         top += p.leaves[row].height
     }
+}
+
+priv fn height_of(mut m: Measures, voice: Voice) -> (f32, f32) needs { Ruler } {
+    let own = metrics_in(mut m, voice)
+    (ui.engine.points(own.ascent), ui.engine.points(own.descent))
+}
+
+priv fn baseline_of(mut m: Measures, start: LineStart) -> f32 needs { Ruler } {
+    let (over, under) = height_of(mut m, start.voice)
+    start.y + (std.f32.min(start.h, start.voice.line) + over - under) / 2.0
+}
+
+priv fn starts_shown(s: Sheet, text: view str, body: Option<Voice>) -> Vec<LineStart> {
+    let starts = line_starts(s, text)
+    let .Some(voice) = body else { return starts }
+    let opening = text.len() - text.trim_start_view().len()
+    if opening == text.len() { return starts }
+    let first = std.bytes.count_byte(text[..opening], '\n').to_u32()
+    let top = top_shown(s)
+    let has_room = starts.is_empty() || (starts[0].line > first && starts[0].y - top >= voice.line)
+    let out: Vec<LineStart> = if has_room { [LineStart { y: top, h: voice.line, line: first, voice }] } else { [] }
+    out.append_move(starts)
+    out
+}
+
+priv fn top_shown(s: Sheet) -> f32 {
+    let top = s.height
+    for one in s.pictures { top = std.f32.min(top, one.at.y) }
+    for one in s.formulas { top = std.f32.min(top, one.at.y) }
+    for one in s.drawings { top = std.f32.min(top, one.at.y) }
+    for one in s.shapes { top = std.f32.min(top, one.at.y) }
+    for one in s.runs { top = std.f32.min(top, one.y) }
+    if top == s.height { 0.0 } else { top }
 }
 
 priv fn paint_numbers<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, row: u64, left: f32) {
@@ -84,8 +126,9 @@ priv fn paint_numbers<Msg>(mut v: ui.View<Msg>, t: focus.kit.Tokens, p: Page, ro
         if one.row != row { continue }
         let words = "${one.number}"
         let w = p.marks.digit * words.len().to_f32()
-        let x = if p.start == .Left { left - NUMBER_GAP - w } else { left + text_width(p) + NUMBER_GAP }
+        let gap = gap_beside(p)
+        let x = if p.start == .Left { left - gap - w } else { left + text_width(p) + gap }
         let own = if one.place == .AtCaret { Voice { ink: .Body, ..voice } } else { voice }
-        paint_words(mut v, t, words, Voice { line: one.h, ..own }, ui.Rect { x, y: one.y, w: w + 1.0, h: one.h }, .Left, 1.0)
+        paint_words(mut v, t, words, own, ui.Rect { x, y: one.y, w: w + 1.0, h: one.h }, .Left, 1.0)
     }
 }

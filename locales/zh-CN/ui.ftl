@@ -104,6 +104,7 @@ ui-cmd-tab-8 = 转到标签页 8
 ui-cmd-tab-last = 转到最后一个标签页
 ui-cmd-next-region = 聚焦下一个区域
 ui-cmd-prev-region = 聚焦上一个区域
+ui-cmd-line-numbers = 显示或隐藏行号
 ui-cmd-zoom-in = 放大
 ui-cmd-zoom-out = 缩小
 ui-cmd-zoom-reset = 重置缩放

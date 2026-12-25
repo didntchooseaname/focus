@@ -104,6 +104,7 @@ ui-cmd-tab-8 = Go to tab 8
 ui-cmd-tab-last = Go to the last tab
 ui-cmd-next-region = Focus the next area
 ui-cmd-prev-region = Focus the previous area
+ui-cmd-line-numbers = Show or hide line numbers
 ui-cmd-zoom-in = Zoom in
 ui-cmd-zoom-out = Zoom out
 ui-cmd-zoom-reset = Reset zoom

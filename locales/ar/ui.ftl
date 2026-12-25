@@ -104,6 +104,7 @@ ui-cmd-tab-8 = الانتقال إلى علامة التبويب 8
 ui-cmd-tab-last = الانتقال إلى آخر علامة تبويب
 ui-cmd-next-region = المنطقة التالية
 ui-cmd-prev-region = المنطقة السابقة
+ui-cmd-line-numbers = إظهار أرقام الأسطر أو إخفاؤها
 ui-cmd-zoom-in = تكبير
 ui-cmd-zoom-out = تصغير
 ui-cmd-zoom-reset = إعادة ضبط التكبير

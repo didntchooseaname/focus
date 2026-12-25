@@ -104,6 +104,7 @@ ui-cmd-tab-8 = Aller à l'onglet 8
 ui-cmd-tab-last = Aller au dernier onglet
 ui-cmd-next-region = Zone suivante
 ui-cmd-prev-region = Zone précédente
+ui-cmd-line-numbers = Afficher ou masquer les numéros de ligne
 ui-cmd-zoom-in = Zoom avant
 ui-cmd-zoom-out = Zoom arrière
 ui-cmd-zoom-reset = Réinitialiser le zoom
