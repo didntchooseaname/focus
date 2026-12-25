@@ -27,6 +27,7 @@ pub linear struct Desktop {
     priv programs: Vec<Program>
     priv news: Vec<News> = []
     priv opener: str = "xdg-open"
+    priv bell: Option<focus.wire.Bell> = .None
 }
 
 priv struct Waiting {
@@ -44,8 +45,11 @@ priv enum About {
 }
 
 pub fn Desktop.open(bus: Option<str>) -> Desktop
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    needs { focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.ProcSys }
 {
+    if std.os.target() is .Windows {
+        return Desktop { bus: Vec.new_linear(), lost: Vec.new_linear(), programs: Vec.new_linear(), bell: (try focus.wire.Bell.new()).ok() }
+    }
     if bus is .Some(socket) && move (try desktop_at(socket)).ok() is .Some(d) { return move d }
     Desktop { bus: Vec.new_linear(), lost: Vec.new_linear(), programs: Vec.new_linear() }
 }
@@ -64,8 +68,9 @@ priv fn desktop_on(move bus: focus.dbus.Bus) -> Desktop needs { std.sys.Clock, s
     d
 }
 
-pub fn Desktop.close(move d: Desktop) needs { std.sys.Net, std.sys.Process } {
-    let Desktop { bus, lost, programs, .. } = move d
+pub fn Desktop.close(move d: Desktop) needs { focus.wire.Events, std.os.Libc, std.sys.Net, std.sys.Process } {
+    let Desktop { bus, lost, programs, bell, .. } = move d
+    if bell is .Some(bell) { bell.close() }
     for bus in move bus { focus.dbus.Bus.close(move bus) }
     for bus in move lost { focus.dbus.Bus.close(move bus) }
     for program in move programs {
@@ -74,11 +79,16 @@ pub fn Desktop.close(move d: Desktop) needs { std.sys.Net, std.sys.Process } {
     }
 }
 
-pub fn Desktop.descriptor(d: Desktop) -> Option<i32> { if d.bus.is_empty() { .None } else { .Some(d.bus[0].descriptor()) } }
+pub fn Desktop.descriptor(d: Desktop) -> Option<i32> { if d.bell is .Some(bell) { .Some(bell.descriptor()) } else if d.bus.is_empty() { .None } else { .Some(d.bus[0].descriptor()) } }
 
 pub fn Desktop.news(mut d: Desktop) -> Vec<News>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
 {
+    if d.bell is .Some(bell) {
+        bell.answer()
+        follow_windows(mut d)
+        return std.mem.take(mut d.news)
+    }
     for message in receive(mut d) { take_message(mut d, message) }
     part_with_programs(mut d)
     std.mem.take(mut d.news)
@@ -106,7 +116,7 @@ priv fn ask_service(mut d: Desktop, call: focus.dbus.Call, about: About, missing
     d.waiting.push(Waiting { serial, about: about.clone() })
 }
 
-priv fn receive(mut d: Desktop) -> Vec<focus.dbus.Message> needs { std.sys.Net, std.sys.Process } {
+priv fn receive(mut d: Desktop) -> Vec<focus.dbus.Message> needs { focus.windows.System, std.sys.Net, std.sys.Process } {
     if d.bus.is_empty() { return [] }
     match move (try d.bus[0].receive()) {
         .Ok(came) => came
@@ -119,7 +129,7 @@ priv fn receive(mut d: Desktop) -> Vec<focus.dbus.Message> needs { std.sys.Net, 
 }
 
 priv fn take_message(mut d: Desktop, m: focus.dbus.Message)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+    needs { focus.windows.System, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
 {
     match m.purpose {
         .Reply(to) | .Refusal { to, .. } => {
@@ -137,7 +147,7 @@ priv fn take_message(mut d: Desktop, m: focus.dbus.Message)
 }
 
 priv fn hear_answer(mut d: Desktop, about: About, m: focus.dbus.Message)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
+    needs { focus.windows.System, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process }
 {
     let refused = refusal_in(m)
     match about {
@@ -168,7 +178,7 @@ priv fn number_at(m: focus.dbus.Message, at: u64) -> Option<u32> { (m.body.get_v
 
 priv fn text_at(m: focus.dbus.Message, at: u64) -> Option<str> { .Some(((m.body.get_view(at)?).as_str()?).to_owned()) }
 
-priv fn give_up(mut d: Desktop) needs { std.sys.Process } {
+priv fn give_up(mut d: Desktop) needs { focus.windows.System, std.sys.Process } {
     for waited in std.mem.take(mut d.waiting) {
         match waited.about {
             .Dialog(subject) => fail_dialog(mut d, subject, missing_for(subject))

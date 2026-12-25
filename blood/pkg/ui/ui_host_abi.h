@@ -5,6 +5,9 @@
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
+#ifdef small // rpcndr.h of Windows
+#undef small
+#endif
 #include "ui_host_abi_gen.h"
 
 // blood_ui_open's kind (pkg/ui/host_abi.blood's SurfaceMode.open_bits()): a titled, resizable

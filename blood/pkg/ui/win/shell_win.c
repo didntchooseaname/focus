@@ -199,6 +199,7 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1)); // the icon of the program, if it has one
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
     wc.lpszClassName = L"BloodUiWindowClass";
@@ -2054,6 +2055,102 @@ static DWORD ms_until(uint64_t when, uint64_t now) {
     return ms > 2000uLL ? 2000u : (DWORD)ms;
 }
 
+// Watches own a duplicate of an event handle (its low 32 bits, which Windows keeps significant), never the
+// caller's. The pool waits for it once, and a rearm waits again.
+#define UI_FD_WATCH_CAP 256u
+typedef struct {
+    uint64_t host, handle;
+    HANDLE   signal, wait;
+    int32_t  original;
+    uint32_t kind;
+    bool     armed;
+    uint64_t pending_ns;
+} WinFdWatch;
+
+static SRWLOCK g_fd_mu = SRWLOCK_INIT;
+static WinFdWatch g_fd_watches[UI_FD_WATCH_CAP];
+static uint32_t g_fd_next;
+
+static WinFdWatch *fd_watch_locked(uint64_t handle) {
+    uint32_t slot = (uint32_t)(handle & 0xffffu);
+    if (!slot || slot > UI_FD_WATCH_CAP) return NULL;
+    WinFdWatch *w = &g_fd_watches[slot - 1u];
+    return w->host && w->handle == handle ? w : NULL;
+}
+
+static VOID CALLBACK fd_watch_rang(PVOID ctx, BOOLEAN timed_out) {
+    (void)timed_out;
+    uint64_t host = 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked((uint64_t)(uintptr_t)ctx);
+    if (w && w->armed) {
+        w->armed = false;
+        if (w->kind) w->pending_ns = mono_ns();
+        host = w->host;
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (!host) return;
+    BORROW_SHELL(s, host);
+    if (s) signal_wake(s);
+}
+
+static bool fd_watch_wait_locked(WinFdWatch *w) {
+    if (w->wait) (void)UnregisterWaitEx(w->wait, NULL);
+    w->wait = NULL;
+    w->armed = true;
+    w->pending_ns = 0uLL;
+    if (RegisterWaitForSingleObject(&w->wait, w->signal, fd_watch_rang, (PVOID)(uintptr_t)w->handle,
+                                    INFINITE, WT_EXECUTEONLYONCE)) return true;
+    w->wait = NULL;
+    w->armed = false;
+    return false;
+}
+
+static void fd_watch_drop_locked(WinFdWatch *w) {
+    if (w->wait) (void)UnregisterWaitEx(w->wait, NULL);
+    if (w->signal) (void)CloseHandle(w->signal);
+    w->wait = NULL;
+    w->signal = NULL;
+    w->armed = false;
+    w->pending_ns = 0uLL;
+    w->host = 0uLL;
+}
+
+static void reset_fd_watches(uint64_t host) {
+    AcquireSRWLockExclusive(&g_fd_mu);
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP; i++) {
+        if (g_fd_watches[i].host == host) fd_watch_drop_locked(&g_fd_watches[i]);
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+}
+
+static uint64_t drain_fd_events(uint64_t host, HostEvent *out, uint64_t cap) {
+    uint64_t written = 0uLL;
+    if (!host || !out) return 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    uint32_t start = g_fd_next;
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP && written < cap; i++) {
+        uint32_t idx = (start + i) % UI_FD_WATCH_CAP;
+        WinFdWatch *w = &g_fd_watches[idx];
+        if (w->host != host || !w->pending_ns) continue;
+        out[written++] = (HostEvent){ .kind = w->kind, .a = w->original, .t_ns = w->pending_ns };
+        w->pending_ns = 0uLL;
+        g_fd_next = idx + 1u;
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    return written;
+}
+
+static bool has_fd_events(uint64_t host) {
+    bool has = false;
+    AcquireSRWLockShared(&g_fd_mu);
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP && !has; i++) {
+        has = g_fd_watches[i].host == host && g_fd_watches[i].pending_ns != 0uLL;
+    }
+    ReleaseSRWLockShared(&g_fd_mu);
+    return has;
+}
+
 static uint64_t drain_inbox(WinShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0uLL;
     AcquireSRWLockExclusive(&s->mu);
@@ -2066,8 +2163,9 @@ static uint64_t drain_inbox(WinShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
+    uint64_t host = s->self_handle;
     ReleaseSRWLockExclusive(&s->mu);
-    return written;
+    return written + drain_fd_events(host, ev_buf ? ev_buf + written : NULL, ev_cap - written);
 }
 
 UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_ok, int rc, const uint16_t *wbuf, int wbuf_len) {
@@ -2366,6 +2464,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
+    reset_fd_watches(host);
     for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
         if (s->hotkeys[i].used) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
@@ -2648,7 +2747,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     if (s->headless) {
         AcquireSRWLockExclusive(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = (s->head == s->tail) && !s->quit_pending;
+        bool empty = (s->head == s->tail) && !s->quit_pending && !has_fd_events(s->self_handle);
         bool explicit_wake = s->wake_signaled;
         s->wake_signaled = false;
         if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
@@ -2668,7 +2767,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
 
     uint64_t now = mono_ns();
     AcquireSRWLockExclusive(&s->mu);
-    bool empty = (s->head == s->tail) && !s->quit_pending;
+    bool empty = (s->head == s->tail) && !s->quit_pending && !has_fd_events(s->self_handle);
     bool explicit_wake = s->wake_signaled;
     s->wake_signaled = false;
     if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
@@ -3808,22 +3907,48 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return n;
 }
 
-// 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)
+// 44. blood_ui_watch_fd
 uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || fd <= 0) return 0uLL;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)fd, GetCurrentProcess(), &copy,
+                         SYNCHRONIZE, FALSE, 0u)) return 0uLL;
+    uint64_t handle = 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP; i++) {
+        WinFdWatch *w = &g_fd_watches[i];
+        if (w->host) continue;
+        uint32_t gen = (uint32_t)(w->handle >> 16) + 1u;
+        if (!gen) gen = 1u;
+        *w = (WinFdWatch){ .host = host, .handle = ((uint64_t)gen << 16) | (i + 1u), .signal = copy,
+                           .original = fd, .kind = event_kind };
+        if (fd_watch_wait_locked(w)) handle = w->handle;
+        else fd_watch_drop_locked(w);
+        copy = NULL;
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (copy) (void)CloseHandle(copy);
+    return handle;
 }
 
-// 45. blood_ui_rearm_fd (unsupported on Windows; returns 0 cleanly)
+// 45. blood_ui_rearm_fd
 uint64_t blood_ui_rearm_fd(uint64_t watch) {
-    (void)watch;
-    return 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked(watch);
+    bool ok = w && (w->armed || fd_watch_wait_locked(w));
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    return ok ? 1uLL : 0uLL;
 }
 
-// 46. blood_ui_unwatch_fd (unsupported on Windows; returns 0 cleanly)
+// 46. blood_ui_unwatch_fd
 uint64_t blood_ui_unwatch_fd(uint64_t watch) {
-    (void)watch;
-    return 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked(watch);
+    if (w) fd_watch_drop_locked(w);
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    return w ? 1uLL : 0uLL;
 }
 
 // 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)
