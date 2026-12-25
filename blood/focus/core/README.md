@@ -78,6 +78,8 @@ v.undo(report.files.undo, { _ => true })?                                       
 - `take_back` leaves what was changed since it came.
 - Nothing is read or written through a link that leaves the vault, unless `OutsideLinks` allows
   reading.
+- On Windows a name with a sign that it refuses is refused before anything is opened: `a\..\..\b.md` would leave the
+  vault, `a.md:b` would hide in another file, and `nul.md` is a device.
 
 - A file that a note names without a link is no orphan. When in doubt it counts as used.
 - A move writes the new path in a `src` or a `href` when it can be read in one way only: between quotes,
