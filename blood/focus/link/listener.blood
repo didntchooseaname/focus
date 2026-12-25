@@ -7,7 +7,8 @@ pub linear struct Listener {
     priv socket: str
     priv inode: u64
     priv longest: u64
-    priv door: std.os.Fd
+    priv door: Option<std.os.Fd>
+    priv pipe: Option<Pipe>
     priv callers: Vec<Caller>
     priv next: u64 = 0
     priv over: Vec<std.os.Fd>
@@ -27,16 +28,23 @@ pub linear struct Call {
 }
 
 pub fn Listener.open(socket: str) -> Listener
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.ProcSys, std.sys.Unix }
     fails { Error }
 {
     listen_at(socket, MAX_LINE)?
 }
 
 priv fn listen_at(socket: str, longest: u64) -> Listener
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.ProcSys, std.sys.Unix }
     fails { Error }
 {
+    if std.os.target() is .Windows {
+        let pipe = move open_pipe(socket, longest)?
+        return Listener {
+            socket: socket.clone(), inode: 0, longest, door: .None, pipe: .Some(move pipe)
+            callers: Vec.new_linear(), over: Vec.new_linear(), over_before: Vec.new_linear()
+        }
+    }
     take_folder(socket)?
     if (try std.sys.Fs.lstat(socket)).ok() is .Some(entry) {
         if !is_socket(entry) { fail .InTheWay { path: socket.clone() } }
@@ -51,13 +59,15 @@ priv fn listen_at(socket: str, longest: u64) -> Listener
     system(try std.sys.Net.set_nonblocking(door, true))?
     let inode = system(try std.sys.Fs.lstat(socket))?.inode
     Listener {
-        socket: socket.clone(), inode, longest, door
+        socket: socket.clone(), inode, longest, door: .Some(move door), pipe: .None
         callers: Vec.new_linear(), over: Vec.new_linear(), over_before: Vec.new_linear()
     }
 }
 
 pub fn Listener.descriptors(l: Listener) -> Vec<i32> {
-    let open = [l.door.borrow().raw_fd()]
+    if l.pipe is .Some(pipe) { return [pipe.bell.descriptor()] }
+    let .Some(door) = l.door else { return [] }
+    let open = [door.borrow().raw_fd()]
     for caller in l.callers {
         if caller.line is .Some { open.push(caller.socket.borrow().raw_fd()) }
     }
@@ -65,11 +75,12 @@ pub fn Listener.descriptors(l: Listener) -> Vec<i32> {
 }
 
 pub fn Listener.ready(mut l: Listener, descriptor: i32) -> Vec<Call>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
 {
+    if l.pipe is .Some(pipe) { return calls_through(pipe) }
     let calls: Vec<Call> = Vec.new_linear()
     let now = std.sys.Clock.now()
-    if descriptor == l.door.borrow().raw_fd() {
+    if l.door is .Some(door) && descriptor == door.borrow().raw_fd() {
         l.close_what_is_over()
         l.part_with_the_late(now)
         for _ in 0..MAX_CALLERS {
@@ -83,21 +94,24 @@ pub fn Listener.ready(mut l: Listener, descriptor: i32) -> Vec<Call>
 }
 
 pub fn Listener.answer(mut l: Listener, move call: Call, answer: Answer) -> Option<Error>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll }
 {
     let Call { caller, .. } = move call
+    if l.pipe is .Some(pipe) { return reply_through(pipe, caller, answer) }
     l.reply(caller, answer)
 }
 
-pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.sys.Net } fails { Error } {
-    let Listener { socket, inode, door, callers, over, over_before, .. } = move l
-    std.sys.Net.close_quiet(move door)
+pub fn Listener.close(move l: Listener) needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Fs, std.sys.Net } fails { Error } {
+    let Listener { socket, inode, door, pipe, callers, over, over_before, .. } = move l
+    if move pipe is .Some(pipe) { close_pipe(move pipe) }
+    if move door is .Some(door) { std.sys.Net.close_quiet(move door) }
     for caller in move callers {
         let Caller { socket: line, .. } = move caller
         std.sys.Net.close_quiet(move line)
     }
     close_all(move over)
     close_all(move over_before)
+    if std.os.target() is .Windows { return }
     if (try std.sys.Fs.lstat(socket)).ok() is .Some(entry) && entry.inode == inode {
         system(try std.sys.Fs.remove(socket))?
     }
@@ -119,7 +133,8 @@ priv fn Listener.place_of(l: Listener, number: u64) -> Option<u64> {
 priv fn Listener.let_in(mut l: Listener, now: u64) -> Option<u64>
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
 {
-    let .Ok(socket) = move (try std.sys.Unix.accept(l.door)) else { return .None }
+    let .Some(door) = l.door else { return .None }
+    let .Ok(socket) = move (try std.sys.Unix.accept(door)) else { return .None }
     let number = l.next
     l.next += 1
     let welcome = try {

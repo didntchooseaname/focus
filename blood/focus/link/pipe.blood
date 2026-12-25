@@ -1,0 +1,64 @@
+namespace focus.link
+
+priv linear struct Pipe {
+    priv door: focus.windows.Door
+    priv bell: focus.wire.Bell
+}
+
+priv fn open_pipe(name: str, longest: u64) -> Pipe
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
+    let bell = focus.wire.Bell.new() catch { e => fail .System { reason: "$e" } }
+    let door = try focus.windows.Door.open(name, bell.descriptor(), longest)
+    match move door {
+        .Ok(door) => Pipe { door: move door, bell }
+        .Err(why) => {
+            bell.close()
+            fail error_of(why)
+        }
+    }
+}
+
+priv fn calls_through(p: Pipe) -> Vec<Call> needs { focus.windows.System, focus.wire.Events, std.os.Libc } {
+    let calls: Vec<Call> = Vec.new_linear()
+    p.bell.answer()
+    let asked = p.door.take() ?? return calls
+    let read = try std.json.decode_bytes<Request>(asked.text)
+    let request: Result<Request, str> = match read {
+        .Ok(request) => request.within_limits()
+        .Err(bad) => .Err("unreadable request: ${fault_of(bad)}")
+    }
+    match request {
+        .Ok(request) => calls.push(move Call { request, caller: asked.number })
+        .Err(message) => { let _ = reply_through(p, asked.number, .Failed { message }) }
+    }
+    calls
+}
+
+priv fn reply_through(p: Pipe, number: u64, answer: Answer) -> Option<Error> needs { focus.windows.System } {
+    if (try p.door.answer(number, std.json.encode(answer))) is .Err(why) { .Some(error_of(why)) } else { .None }
+}
+
+priv fn close_pipe(move p: Pipe) needs { focus.windows.System, focus.wire.Events, std.os.Libc } {
+    let Pipe { door, bell } = move p
+    door.close()
+    bell.close()
+}
+
+priv fn ask_through_pipe(name: str, request: Request) -> Answer needs { focus.windows.System } fails { Error } {
+    let patience = (patience_for(request).ns / 1_000_000).to_u32()
+    let answer = focus.windows.ask(name, std.json.encode(request), patience, MAX_LINE) catch { why => fail error_of(why) }
+    std.json.decode_bytes<Answer>(answer) catch { bad => fail .Unreadable { reason: fault_of(bad) } }
+}
+
+priv fn error_of(why: focus.windows.Unheard) -> Error {
+    match why {
+        .NotOpen => .NotOpen
+        .AlreadyOpen => .AlreadyOpen
+        .NotPrivate => .NotPrivate
+        .Silent => .Silent
+        .HungUp => .HungUp
+        .TooLong => .TooLong
+        .Refused => .System { reason: "Windows refused the pipe of the application" }
+    }
+}
