@@ -48,9 +48,11 @@ printf '# Alpha\n\nUn bis.\n\n## Plan\n\nDeux. Trois. Quatre. Cinq.\n' > "$vault
 rm -f "$vault"/Projets/Alpha\ \(*.md
 sleep 1.5
 
-type_in -M ctrl -M shift -k f -m shift -m ctrl -s 200 -s 20 trois -s 300
+type_in -M ctrl -M shift -k f -m shift -m ctrl -s 200 -s 20 trios -s 1000
+look misspelt
+type_in -k Return -s 400
 look search
 type_in -k Down -k Down -s 50 -k Return -s 400 -s 20 'Bref. '
 sleep 1.5
-is "a line found in the panel is written in where it was" Projets/Alpha.md '# Alpha\n\nUn bis.\n\n## Plan\n\nBref. Deux. Trois. Quatre. Cinq.\n'
+is "a word mistyped in the panel is mended, and its line is written in where it was" Projets/Alpha.md '# Alpha\n\nUn bis.\n\n## Plan\n\nBref. Deux. Trois. Quatre. Cinq.\n'
 end

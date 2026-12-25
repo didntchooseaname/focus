@@ -7,6 +7,7 @@ priv struct Heard {
     priv found: Vec<(u64, u64)> = []
     priv more: Vec<(u64, u64)> = []
     priv planned: Vec<(u64, str)> = []
+    priv meant: Vec<(u64, str)> = []
 }
 
 priv fn hear(mut h: Heard, f: Finder) needs { std.os.Libc } {
@@ -17,6 +18,7 @@ priv fn hear(mut h: Heard, f: Finder) needs { std.os.Libc } {
             .Found { number, results } => h.found.push((number, results.total_files))
             .FoundMore { number, results } => h.more.push((number, results.total_files))
             .Planned { number, changes } => for note in changes.notes { for line in note.lines { h.planned.push((number, line.after.text.clone())) } }
+            .Meant { number, words } => h.meant.push((number, words))
             .Rebuilt => h.rebuilt += 1
             .NotKept => ()
         }
@@ -112,6 +114,45 @@ test "what an answer had no time for is read once the questions rest, and never 
         assert found[3].1 == MANY
     }
 }
+
+test "a search that finds nothing says what was meant, once the questions rest" {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("find")?
+        defer temp.close_quiet()
+        let root = temp.join("vault")?
+        std.sys.Fs.make_dir_all(root)?
+        for name in ["One", "Two"] { std.sys.Fs.write("$root/$name.md", std.bytes.of_str("# $name\n\nzebra crossing\n"))? }
+        let vault = focus.core.Vault.open(root, focus.core.VaultOptions {})?
+        defer vault.release()
+        let _ = vault.scan()
+        let f = Finder.new()?
+        defer f.release()
+        let (heard, asking, others) = (Heard {}, Asking {}, Asking {})
+        scope {
+            let task = fork { f.serve() }
+            f.open(vault.reader(), .None)
+            wait(mut heard, f) { h => h.caught_up == 1 }
+            let _ = asking.ask(f, focus.search.parse_query("zbera"), focus.search.Options {}, .ThenAll)
+            let found = asking.ask(f, focus.search.parse_query("zebra"), focus.search.Options {}, .ThenAll)
+            wait(mut heard, f) { h => has_answer(h, found) }
+            let quick = asking.ask(f, focus.search.parse_query("zbera"), focus.search.Options {}, .AtOnce)
+            wait(mut heard, f) { h => has_answer(h, quick) }
+            let far = asking.ask(f, focus.search.parse_query("(zbera corssing) tag:none"), focus.search.Options {}, .ThenAll)
+            wait(mut heard, f) { h => has_answer(h, far) }
+            let last = others.ask(f, focus.search.parse_query("line:(zbera corssing)"), focus.search.Options {}, .ThenAll)
+            wait(mut heard, f) { h => was_meant(h, last) }
+            f.close()
+            task.join_ok()
+        }
+        asking.release()
+        others.release()
+        let Heard { index, meant, .. } = move heard
+        if move index is .Some(names) { names.release() }
+        assert meant == [(5, "line:(zebra crossing)")]
+    }
+}
+
+priv fn was_meant(h: Heard, number: u64) -> bool { h.meant.any { one => one.0 == number } }
 
 priv fn has_answer(h: Heard, number: u64) -> bool { h.found.any { one => one.0 == number } }
 

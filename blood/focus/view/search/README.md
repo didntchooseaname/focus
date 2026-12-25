@@ -20,7 +20,7 @@ The search in every note: what has the words of the query, then what is close to
 
 | Wish | What the window does |
 |---|---|
-| `Ask` | `focus.find`, for `question()` with the pace `ThenAll`, then `wait_for(number)`; the answer goes to `answer`, and what is found later to `answer_more` |
+| `Ask` | `focus.find`, for `question()` with the pace `ThenAll`, then `wait_for(number)`; the answer goes to `answer`, what is found later to `answer_more`, and the nearest words, when there was nothing, to `hear_meant` |
 | `AskAgain` | the same with the pace `Whole`: a list that shows is brought up to date once, and keeps its order |
 | `Forget` | stops the search by words |
 | `AskChanges` | `focus.find`, `ask_replacing` for what `replacing()` gives, then `wait_for_changes(number)`; the answer goes to `answer_changes` |

@@ -26,6 +26,7 @@ search-empty-hint = Type words, or a phrase in quotes. Operators such as tag: an
 search-none-hint = Try fewer words, or turn off match case and whole word.
 search-clear = Clear the search
 search-hint-open = Open
+search-meant = Did you mean “{ $words }”?
 search-ask = Ask the assistant about “{ $words }”
 search-diag-unclosed-quote = Unclosed quotation mark
 search-diag-invalid-regex = Invalid regular expression: { $detail }

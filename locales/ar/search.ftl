@@ -66,6 +66,7 @@ search-empty-hint = اكتب كلمات أو عبارة بين علامتي اق
 search-none-hint = جرّب كلمات أقل، أو عطّل مطابقة الحالة والكلمة الكاملة.
 search-clear = مسح البحث
 search-hint-open = فتح
+search-meant = هل تقصد «{ $words }»؟
 search-ask = اسأل المساعد عن «{ $words }»
 search-diag-unclosed-quote = علامة اقتباس غير مغلقة
 search-diag-invalid-regex = تعبير نمطي غير صالح: { $detail }

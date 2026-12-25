@@ -1,0 +1,167 @@
+namespace focus.search
+
+priv struct Misspelt {
+    priv from: u64
+    priv to: u64
+    priv words: str
+    priv mode: focus.text.FoldMode
+    priv plain: str
+    priv digits: str
+    priv most: u64
+}
+
+priv struct Glance {
+    priv known: Vec<u64> = []
+    priv near: Vec<NearWord> = []
+}
+
+@derive(Eq)
+priv struct NearWord {
+    priv of: u64
+    priv word: str
+    priv slips: u64
+}
+
+pub fn nearest(catalog: Catalog, source: str, options: Options, cancel: std.tasks.CancelToken) -> Option<str>
+    needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    let typed = words_in(source, options.exact)
+    if typed.is_empty() { return .None }
+    let order: Vec<u64> = [place for place in 0..catalog.cards.len()]
+    let turns = turns_until(Until { timer: std.time.Timer.start(), budget: options.budget, cancel })
+    let known: Vec<bool> = Vec.filled(typed.len(), false)
+    let near: Map<(u64, str), (u64, u64)> = Map.new()
+    while next_turn(mut turns, order) is .Some(part) {
+        let read = std.tasks.par_map(part) { (place: u64) -> Look<Glance> =>
+            if is_over(turns) { return .Left }
+            .Found(glance(catalog.cards[place], typed, known))
+        }
+        let glances: Vec<Glance> = []
+        keep_found(mut turns, move read, mut glances)
+        for one in move glances {
+            for at in one.known { known[at] = true }
+            for word in one.near {
+                let (slips, notes) = near.get_cloned((word.of, word.word.clone())) ?? (word.slips, 0)
+                let _ = near.insert((word.of, word.word.clone()), (slips, notes + 1))
+            }
+        }
+        if (known.all { is_known => is_known }) { return .None }
+    }
+    if turns.extent is .Cancelled { return .None }
+    mended(source, typed, known, near)
+}
+
+priv fn mended(source: str, typed: [Misspelt], known: [bool], near: Map<(u64, str), (u64, u64)>) -> Option<str> {
+    let best: Vec<Option<(str, u64, u64)>> = [.None for _ in typed]
+    for ((at, word), (slips, notes)) in near.entries() {
+        if known[at] { continue }
+        let is_better = best[at] is .Some((held, least, most))
+            && (slips > least || slips == least && (notes < most || notes == most && word > held))
+        if !is_better { best[at] = .Some((word.clone(), slips, notes)) }
+    }
+    let out = ""
+    let end: u64 = 0
+    for at in 0..typed.len() {
+        let .Some((word, _, _)) = best[at] else { continue }
+        out.push("${source[end..typed[at].from]}$word")
+        end = typed[at].to
+    }
+    if end == 0 { .None } else { .Some("$out${source[end..]}") }
+}
+
+priv fn words_in(source: str, exact: focus.text.Exact) -> Vec<Misspelt> {
+    let out: Vec<Misspelt> = []
+    let is_left_out = false
+    let groups: Vec<bool> = []
+    for one in tokens_of(source).0 {
+        let is_out = is_left_out || !groups.is_empty() && groups[groups.len() - 1]
+        match one.token {
+            .Not => is_left_out = true
+            .Each(field) => is_left_out = is_left_out || !can_be_mended(field)
+            .Within(_) => ()
+            .Open => {
+                groups.push(is_out)
+                is_left_out = false
+            }
+            .Close => { let _ = (try groups.pop()).ok() }
+            .Or => is_left_out = false
+            .Term { field, pattern } => {
+                is_left_out = false
+                let .Text(words) = pattern else { continue }
+                if is_out || !can_be_mended(field) || !is_a_word(words) { continue }
+                out.push(misspelt(words, one.to, exact))
+            }
+        }
+    }
+    out
+}
+
+priv fn can_be_mended(field: Field) -> bool { field is .Any | .Content | .Heading | .Title | .File | .Task { .. } }
+
+priv fn is_a_word(text: str) -> bool {
+    end_of_word(text, 0) == text.len() && digits_in(text).len() < text.len()
+}
+
+priv fn misspelt(words: str, to: u64, exact: focus.text.Exact) -> Misspelt {
+    let mode = focus.text.FoldMode.for_term(words, exact)
+    let plain = NAME_FOLD.str(words)
+    let count = words.char_count()
+    Misspelt { from: to - words.len(), to, words: mode.str(words), mode, digits: digits_in(plain), plain, most: if count < 4 { 0 } else if count < 8 { 1 } else if count < 14 { 2 } else { 3 } }
+}
+
+priv fn digits_in(word: str) -> str {
+    let out = ""
+    for i in 0..word.len() { if std.text.is_ascii_digit(word.byte(i)) { out.push(word[i..i + 1]) } }
+    out
+}
+
+priv fn glance(card: Catalog.Card, typed: [Misspelt], known: [bool]) -> Glance needs { Notes } {
+    let out = Glance {}
+    let text = Notes.text(card.note) ?? return out
+    for part in [card.title.clone(), card.path.clone(), text] {
+        let plain = NAME_FOLD.str(part)
+        for at in 0..typed.len() {
+            if known[at] || out.known.contains(at) { continue }
+            let word = typed[at]
+            let is_there = if word.mode == NAME_FOLD { plain.contains(word.words) } else { word.mode.str(part).contains(word.words) }
+            if is_there { out.known.push(at) }
+        }
+        add_near(AS_WRITTEN.str(part), typed, known, mut out)
+    }
+    out
+}
+
+priv const AS_WRITTEN: focus.text.FoldMode = focus.text.FoldMode { accents: false }
+
+priv fn add_near(text: str, typed: [Misspelt], known: [bool], mut out: Glance) {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = end_of_word(text, from)
+        if end == from {
+            from += text.decode_char(from).len
+            continue
+        }
+        let word: view str = text[from..end]
+        from = end
+        if word.len() > LONGEST { continue }
+        let plain = NAME_FOLD.str(word)
+        for at in 0..typed.len() {
+            let wanted = typed[at]
+            if known[at] || plain.len() + wanted.most * 4 < wanted.plain.len() || plain.len() > wanted.plain.len() + wanted.most * 4 { continue }
+            let .Some(slips) = std.text.damerau_levenshtein(plain, wanted.plain, wanted.most) else { continue }
+            if digits_in(plain) != wanted.digits || (out.near.any { one => one.of == at && one.word == word }) { continue }
+            out.near.push(NearWord { of: at, word: word.to_owned(), slips })
+        }
+    }
+}
+
+priv const LONGEST: u64 = 200
+
+priv fn end_of_word(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = text.decode_char(at)
+        if !is_word_char(std.text.Char(c.c)) { break }
+        at += c.len
+    }
+    at
+}

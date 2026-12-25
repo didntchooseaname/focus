@@ -29,6 +29,8 @@ Tous les mots doivent être dans la note. Les majuscules et les accents ne compt
 
 Un opérateur vaut pour le mot qui le suit, ou pour tout ce que contiennent les parenthèses qui le suivent. Un opérateur qui n'existe pas est cherché comme du texte, et le panneau le dit. Un bloc est un paragraphe, une liste, un tableau ou un morceau de code ; une section va d'un titre au suivant.
 
+Quand aucune note ne correspond, le panneau propose le mot le plus proche parmi ceux de vos notes.
+
 ## Recherche par le sens
 
 Sous les notes qui ont les mots viennent celles dont le sens est proche, quels que soient leurs mots. Il faut un modèle. Avec un modèle de votre propre machine, par exemple avec Ollama, aucune note n'en sort. Un service en ligne convient aussi : il reçoit le texte de vos notes, secrets masqués, et ce que vous cherchez. Focus vous le demande d'abord, pour chaque coffre, et dit combien partirait. Les réglages, section Recherche, ont ce choix, la limite de mots par jour, et les boutons qui l'arrêtent et jettent l'index.

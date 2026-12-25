@@ -25,10 +25,10 @@ program executes does not depend on the load:
 - This program holds every parsed note unpacked, and every text while it indexes: that is where its
   memory goes. The application will read them from the packed snapshot of `focus.core`.
 
-## Passages
+## Passages and misspelt words
 
-The Blood half then times what the first version did not have: words in the same line, block or section.
-On 5,000 other notes, 18 MB, 25 December 2026, load 4 on 14 cores, the median of
+The Blood half then times what the first version did not have: words in the same line, block or section,
+and the nearest word. On 5,000 other notes, 18 MB, 25 December 2026, load 4 on 14 cores, the median of
 nine:
 
 | Search | Time |
@@ -37,3 +37,6 @@ nine:
 | `line:(golden ticket)` | 18 ms |
 | `block:(golden ticket)` | 20 ms |
 | `section:(golden ticket)` | 21 ms |
+| The nearest to `kerberso` | 121 ms |
+
+The nearest word is looked for by a second task, once a search has found nothing and the typing rests.

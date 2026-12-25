@@ -21,6 +21,7 @@ search-empty-hint = 输入词语，或引号中的短语。用 tag:、path: 等�
 search-none-hint = 减少关键词，或关闭区分大小写和全词匹配。
 search-clear = 清除搜索
 search-hint-open = 打开
+search-meant = 是否想搜索“{ $words }”？
 search-ask = 就“{ $words }”询问助手
 search-diag-unclosed-quote = 引号未闭合
 search-diag-invalid-regex = 正则表达式无效：{ $detail }

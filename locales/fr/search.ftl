@@ -26,6 +26,7 @@ search-empty-hint = Saisissez des mots, ou une phrase entre guillemets. Des opé
 search-none-hint = Essayez moins de mots, ou désactivez la casse et le mot entier.
 search-clear = Effacer la recherche
 search-hint-open = Ouvrir
+search-meant = Vouliez-vous dire « { $words } » ?
 search-ask = Interroger l'assistant sur « { $words } »
 search-diag-unclosed-quote = Guillemet non fermé
 search-diag-invalid-regex = Expression régulière invalide : { $detail }

@@ -29,9 +29,10 @@ priv fn answer(f: Finder, index: focus.index.Index, move question: Question) nee
     let options = focus.search.Options { unread, ..question.options }
     let results = provide { focus.search.Notes.OnDisk(index.reader()) } { index.search(question.query.root, options, question.stop.token()) }
     let rest = std.mem.take(mut results.rest)
+    let has_found = results.total_files > 0
     if pace != .Whole || rest is .None { tell(f, question, .Found { number, results }) }
-    let .Some(rest) = move rest else { return drop_question(question) }
-    match move f.unfinished.try_send(Unfinished { question, rest, reader: index.reader() }) {
+    if rest is .None && (has_found || pace == .AtOnce) { return drop_question(question) }
+    match move f.unfinished.try_send(Unfinished { question, rest, index: index.share(), has_found }) {
         .Ok(_) => ()
         .Err(.Full { item } | .Closed { item }) => drop_unfinished(item)
     }
@@ -51,11 +52,29 @@ priv fn read_on(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.t
 }
 
 priv fn finish(f: Finder, move one: Unfinished) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    let Unfinished { question, rest, reader } = move one
-    let results = provide { focus.search.Notes.OnDisk(reader) } { rest.read(question.stop.token()) }
+    let Unfinished { question, rest, index, has_found } = move one
+    defer index.release()
     let number = question.number
-    tell(f, question, if question.about is .Lines(.Whole) { .Found { number, results } } else { .FoundMore { number, results } })
+    if rest is .Some(left) {
+        let results = provide { focus.search.Notes.OnDisk(index.reader()) } { left.read(question.stop.token()) }
+        has_found = has_found || results.total_files > 0
+        tell(f, question, if question.about is .Lines(.Whole) { .Found { number, results } } else { .FoundMore { number, results } })
+    }
+    if !has_found && words_meant(index, question) is .Some(words) { tell(f, question, .Meant { number, words }) }
     drop_question(question)
+}
+
+priv const PATIENCE: std.time.Duration = std.time.seconds(2)
+
+priv fn words_meant(index: focus.index.Index, question: Question) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let stop = question.stop.token()
+    if question.query.root is .Term { pattern: .Regex(_), .. } { return .None }
+    let options = focus.search.Options { budget: PATIENCE, max_files: 1, ..question.options }
+    provide { focus.search.Notes.OnDisk(index.reader()) } {
+        let words = index.nearest(question.query.source, Map.new(), options, stop)?
+        let found = index.search(focus.search.parse_query(words).root, options, stop)
+        if found.total_files > 0 { .Some(words) } else { .None }
+    }
 }
 
 priv fn keep_index(f: Finder) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {

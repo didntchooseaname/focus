@@ -29,6 +29,8 @@ All the words have to be in the note. Capitals and accents only count once you t
 
 An operator is for the word that follows it, or for all that is in the parentheses that follow it. One that does not exist is searched as text, and the panel says so. A block is a paragraph, a list, a table or a piece of code; a section goes from one heading to the next.
 
+When no note matches, the panel offers the nearest word that your notes have.
+
 ## Search by meaning
 
 Under the notes that have the words come those that are close in meaning, whatever words they use. This needs a model. With one on your own machine, such as one that Ollama runs, no note leaves it. An online service works too: it gets the text of your notes, with the secrets hidden, and what you search. Focus asks you first, for each vault, and says how much would go. Settings, section Search, has the choice, the limit of words per day, and the buttons that stop it and discard the index.
