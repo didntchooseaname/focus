@@ -33,6 +33,7 @@ SECTIONS = (("breaking", "Breaking changes"), ("feat", "Features"), ("fix", "Fix
 SYSTEMS = (
     (".AppImage", "Linux x86_64, AppImage"),
     ("-linux-x86_64.tar.gz", "Linux x86_64, archive"),
+    ("-windows-x86_64.zip", "Windows x86_64, archive"),
 )
 
 
@@ -181,8 +182,8 @@ def notes(version, assets, repository):
                 "`SHA256SUMS.txt` holds the same sums: `sha256sum --check --ignore-missing SHA256SUMS.txt`.",
                 "",
                 *signature_note(),
-                "They run on Linux with glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35) and a "
-                "desktop on Wayland or X11.",
+                "The Linux ones ask for glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35) and a "
+                "desktop on Wayland or X11, the Windows one for Windows 11.",
                 "",
             ]
     if previous and repository:
