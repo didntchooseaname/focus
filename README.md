@@ -337,7 +337,10 @@ tools/build.sh
 tools/package.sh archive       # dist/focus-VERSION-linux-x86_64.tar.gz
 tools/package.sh appimage      # dist/Focus-VERSION-x86_64.AppImage
 tools/try-package.sh           # starts them without a window
+tools/windows.sh               # dist/focus-VERSION-windows-x86_64.zip
 ```
+
+`tools/windows.sh` builds for Windows from Linux. The first time, xwin brings the SDK and the C runtime of Microsoft into `target/windows/sdk`, under the [license of Microsoft](https://visualstudio.microsoft.com/license-terms/) that the script accepts; `FOCUS_WINDOWS_SDK` names a folder that has them already.
 
 ## Languages
 
