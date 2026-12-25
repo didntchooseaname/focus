@@ -1,8 +1,10 @@
 set -euo pipefail
 focus=$1 pointer=$2 pictures=${3:-}
+[ -z "$pictures" ] || mkdir -p "$pictures"
 run=$(mktemp -d "${XDG_RUNTIME_DIR:?}/focus-check.XXXXXX")
 cleanup() {
     trap '' INT TERM
+    exec 3>&- || true
     kill "${app:-}" 2>/dev/null || true
     kill "${sway:-}" 2>/dev/null || true
     kill "${daemon:-}" 2>/dev/null || true
