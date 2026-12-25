@@ -53,6 +53,8 @@ typedef struct {
     float      descent_px;
     float      line_px;
     float      cap_px;
+    // How much smaller than in its file a drawing in colour is, 0 for a face of outlines.
+    float      shrink;
     uint32_t   weight;
     uint64_t   last_use;
     bool       used;
@@ -62,8 +64,15 @@ typedef struct {
     uint64_t key;
     uint16_t x, y, w, h;
     int16_t  bx, by;
-    bool     used;
+    bool     used, drawn;
 } GlyphEntry;
+
+// Glyphs on shelves, and the rows that were written and not taken yet.
+typedef struct {
+    uint8_t *texels;
+    uint32_t shelf_x, shelf_y, shelf_h;
+    uint32_t dirty_y0, dirty_y1;
+} Atlas;
 
 // One cached shaped run: keyed by (font_key, dir, byte_len, bytes[0..byte_len]).
 // `buf` holds a single allocation: the `UiGlyph` records of `line` followed by `byte_len` UTF-8 bytes.
@@ -94,9 +103,8 @@ struct UiText {
     SizedFont    fonts[FONT_CACHE];
     uint64_t     clock;
     GlyphEntry   glyphs[GLYPH_CAP];
-    uint8_t     *atlas;
-    uint32_t     shelf_x, shelf_y, shelf_h;
-    uint32_t     dirty_y0, dirty_y1;
+    // One byte a texel, and four for the drawings, which are there from the first one on.
+    Atlas        letters, drawings;
     // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     UiLineFaces  line_faces;
@@ -113,12 +121,48 @@ static float srgb_to_lin(uint8_t c) {
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
 }
 
+static uint8_t lin_to_srgb(float l) {
+    float s = l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f;
+    return (uint8_t)(fminf(fmaxf(s, 0.0f), 1.0f) * 255.0f + 0.5f);
+}
+
+static void wipe(Atlas *a, uint32_t texel) {
+    if (!a->texels) return;
+    memset(a->texels, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * texel);
+    *a = (Atlas){ .texels = a->texels, .shelf_x = 1u, .shelf_y = 1u, .dirty_y1 = UI_ATLAS_DIM };
+}
+
 static void forget_glyphs(UiText *t) {
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
-    t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
+    wipe(&t->letters, 1u);
+    wipe(&t->drawings, 4u);
     t->atlas_full = false;
+}
+
+// Never wipes: glyphs this frame already placed name texels of it.
+static bool find_room(Atlas *a, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y) {
+    if (a->shelf_x + w + 1u >= UI_ATLAS_DIM) {
+        a->shelf_x = 1u;
+        a->shelf_y += a->shelf_h + 1u;
+        a->shelf_h = 0u;
+    }
+    if (a->shelf_y + h + 1u >= UI_ATLAS_DIM) return false;
+    *x = a->shelf_x;
+    *y = a->shelf_y;
+    a->shelf_x += w + 1u;
+    if (h > a->shelf_h) a->shelf_h = h;
+    if (*y < a->dirty_y0) a->dirty_y0 = *y;
+    if (*y + h > a->dirty_y1) a->dirty_y1 = *y + h;
+    return true;
+}
+
+static bool take_dirty(Atlas *a, uint32_t *y0, uint32_t *y1) {
+    if (a->dirty_y1 <= a->dirty_y0) return false;
+    *y0 = a->dirty_y0;
+    *y1 = a->dirty_y1 > UI_ATLAS_DIM ? UI_ATLAS_DIM : a->dirty_y1;
+    a->dirty_y0 = UI_ATLAS_DIM;
+    a->dirty_y1 = 0u;
+    return true;
 }
 
 static void forget_shapes(UiText *t) {
@@ -147,9 +191,9 @@ static bool has_face(UiText *t, uint32_t slot) {
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
-    t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
+    t->letters.texels = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
     t->line_faces = (UiLineFaces){ .buf = hb_buffer_create(), .owner = t, .open = open_fallback };
-    if (!t->atlas || !hb_buffer_allocation_successful(t->line_faces.buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+    if (!t->letters.texels || !hb_buffer_allocation_successful(t->line_faces.buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
         ui_text_destroy(t);
         return NULL;
     }
@@ -170,7 +214,8 @@ void ui_text_destroy(UiText *t) {
     }
     if (t->line_faces.buf) hb_buffer_destroy(t->line_faces.buf);
     if (t->ft) FT_Done_FreeType(t->ft);
-    free(t->atlas);
+    free(t->letters.texels);
+    free(t->drawings.texels);
     forget_shapes(t);
     free(t);
 }
@@ -266,11 +311,8 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     if (f->used) drop_font(f);
     FT_Face face = open_slot(t, slot);
     if (!face) return NULL;
-    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
-        FT_Done_Face(face);
-        return NULL;
-    }
-    hb_font_t *hb = hb_ft_font_create_referenced(face);
+    float shrink = 0.0f;
+    hb_font_t *hb = ui_line_size(face, px_q4, &shrink);
     if (!hb) {
         FT_Done_Face(face);
         return NULL;
@@ -278,15 +320,17 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     f->key = key;
     f->ft = face;
     f->hb = hb;
-    f->ascent_px = (float)face->size->metrics.ascender / 64.0f;
-    f->descent_px = -(float)face->size->metrics.descender / 64.0f;
-    f->line_px = fmaxf((float)face->size->metrics.height / 64.0f, f->ascent_px + f->descent_px);
+    f->shrink = shrink;
+    float unit = (shrink > 0.0f ? shrink : 1.0f) / 64.0f;
+    f->ascent_px = (float)face->size->metrics.ascender * unit;
+    f->descent_px = -(float)face->size->metrics.descender * unit;
+    f->line_px = fmaxf((float)face->size->metrics.height * unit, f->ascent_px + f->descent_px);
     float cap_px = 0.0f;
     const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     if (os2 && os2->version >= 2u && os2->version != 0xFFFFu && os2->sCapHeight > 0 && face->units_per_EM > 0u) {
         cap_px = (float)FT_MulFix(os2->sCapHeight, face->size->metrics.y_scale) / 64.0f;
     }
-    if (!(cap_px > 0.0f)) {
+    if (!(cap_px > 0.0f) && shrink == 0.0f) {
         FT_UInt h_gid = FT_Get_Char_Index(face, 'H');
         if (h_gid != 0u && FT_Load_Glyph(face, h_gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
             if (face->glyph->metrics.horiBearingY > 0) {
@@ -334,6 +378,62 @@ static bool open_fallback(void *owner, uint32_t number, uint32_t px_q4, UiLineFo
     return true;
 }
 
+// The part of [at, at + 1) that is before 'end' and after 'from'.
+static float shared(float from, float end, uint32_t at) {
+    return fmaxf(fminf(end, (float)at + 1.0f) - fmaxf(from, (float)at), 0.0f);
+}
+
+// Draws the glyph 'gid' of a face of drawings in *e, which has its key. Each texel is the mean, in linear
+// light, of what it covers in the bitmap of the file. False when the atlas is full.
+static bool draw_small(UiText *t, SizedFont *f, uint32_t gid, GlyphEntry *e) {
+    if (FT_Load_Glyph(f->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_COLOR) != 0) return true;
+    const FT_GlyphSlot slot = f->ft->glyph;
+    const FT_Bitmap *bm = &slot->bitmap;
+    if (slot->format != FT_GLYPH_FORMAT_BITMAP || bm->pixel_mode != FT_PIXEL_MODE_BGRA || !bm->buffer || bm->width == 0u || bm->rows == 0u ||
+        bm->pitch < (int)(bm->width * 4u)) return true;
+    uint32_t w = (uint32_t)fmaxf(roundf((float)bm->width * f->shrink), 1.0f), h = (uint32_t)fmaxf(roundf((float)bm->rows * f->shrink), 1.0f);
+    if (w > GLYPH_MAX_PX || h > GLYPH_MAX_PX) return true;
+    Atlas *a = &t->drawings;
+    if (!a->texels) {
+        a->texels = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 4u);
+        if (!a->texels) return true;
+        wipe(a, 4u);
+    }
+    uint32_t ax, ay;
+    if (!find_room(a, w, h, &ax, &ay)) return false;
+    float lin[256];
+    for (uint32_t i = 0; i < 256u; i++) lin[i] = srgb_to_lin((uint8_t)i);
+    float sx = (float)bm->width / (float)w, sy = (float)bm->rows / (float)h;
+    for (uint32_t y = 0; y < h; y++) {
+        float top = (float)y * sy, bottom = top + sy;
+        for (uint32_t x = 0; x < w; x++) {
+            float left = (float)x * sx, right = left + sx, sum[4] = { 0.0f };
+            for (uint32_t v = (uint32_t)top; v < bm->rows && (float)v < bottom; v++) {
+                const uint8_t *row = bm->buffer + (size_t)v * (size_t)bm->pitch;
+                float tall = shared(top, bottom, v);
+                for (uint32_t u = (uint32_t)left; u < bm->width && (float)u < right; u++) {
+                    const uint8_t *px = row + (size_t)u * 4u;
+                    if (px[3] == 0u) continue;
+                    float part = tall * shared(left, right, u) * (float)px[3] / 255.0f;
+                    for (uint32_t c = 0; c < 3u; c++) {
+                        uint32_t plain = ((uint32_t)px[2u - c] * 255u + px[3] / 2u) / px[3];
+                        sum[c] += lin[plain > 255u ? 255u : plain] * part;
+                    }
+                    sum[3] += part;
+                }
+            }
+            uint8_t *to = a->texels + ((size_t)(ay + y) * UI_ATLAS_DIM + ax + x) * 4u;
+            for (uint32_t c = 0; c < 3u; c++) to[c] = lin_to_srgb(sum[c] / (sx * sy));
+            to[3] = (uint8_t)(fminf(sum[3] / (sx * sy), 1.0f) * 255.0f + 0.5f);
+        }
+    }
+    e->x = (uint16_t)ax; e->y = (uint16_t)ay; e->w = (uint16_t)w; e->h = (uint16_t)h;
+    e->bx = (int16_t)roundf((float)slot->bitmap_left * f->shrink);
+    e->by = (int16_t)roundf((float)slot->bitmap_top * f->shrink);
+    e->drawn = true;
+    return true;
+}
+
 static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t subbin) {
     // slot and size 25 bits | glyph 24 | subpixel bin 2.
     uint64_t key = ((uint64_t)f->key << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
@@ -347,6 +447,12 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     // 64 occupied probes is a saturated map, not a missing glyph: start over.
     if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
     GlyphEntry *e = &t->glyphs[ix];
+    if (f->shrink > 0.0f) {
+        GlyphEntry drawing = { .key = key, .used = true };
+        if (!draw_small(t, f, gid, &drawing)) { t->atlas_full = true; return NULL; }
+        *e = drawing;
+        return e;
+    }
 
     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
     FT_Set_Transform(f->ft, NULL, &delta);
@@ -362,27 +468,14 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
-    if (t->shelf_x + gw + 1u >= UI_ATLAS_DIM) {
-        t->shelf_x = 1u;
-        t->shelf_y += t->shelf_h + 1u;
-        t->shelf_h = 0u;
-    }
-    if (t->shelf_y + gh + 1u >= UI_ATLAS_DIM) {
-        // Never wipe here: glyphs this frame already placed name these texels.
-        t->atlas_full = true;
-        return NULL;
-    }
-    uint32_t ax = t->shelf_x, ay = t->shelf_y;
+    uint32_t ax, ay;
+    if (!find_room(&t->letters, gw, gh, &ax, &ay)) { t->atlas_full = true; return NULL; }
     for (uint32_t r = 0; r < gh; r++) {
         // A negative pitch is FreeType's bottom-up flow: the buffer holds the last row first, so
         // top row r sits (gh - 1 - r) rows of |pitch| bytes past the buffer, never before it.
         size_t row = (size_t)(bm->pitch >= 0 ? r : gh - 1u - r) * stride;
-        memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bm->buffer + row, gw);
+        memcpy(t->letters.texels + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bm->buffer + row, gw);
     }
-    t->shelf_x += gw + 1u;
-    if (gh > t->shelf_h) t->shelf_h = gh;
-    if (ay < t->dirty_y0) t->dirty_y0 = ay;
-    if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
@@ -485,7 +578,7 @@ typedef struct {
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
     float fl = floorf(gx);
-    uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    uint32_t subbin = f->shrink > 0.0f ? 0u : (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
     const GlyphEntry *e = raster(t, f, gid, subbin);
     if (!e || e->w == 0 || e->h == 0) return;
     float inv = 1.0f / (float)UI_ATLAS_DIM;
@@ -507,7 +600,7 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     g->color = em->color;
     g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
-    g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
+    g->uv_size = (blood_f16x2){ (_Float16)((e->drawn ? -(float)e->w : (float)e->w) * inv), (_Float16)((float)e->h * inv) };
     g->clip_ix = em->clip_ix;
 }
 
@@ -797,16 +890,19 @@ uint32_t ui_text_shape_band(
 }
 
 bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
-    if (!t || t->dirty_y1 <= t->dirty_y0) return false;
-    *y0 = t->dirty_y0;
-    *y1 = t->dirty_y1 > UI_ATLAS_DIM ? UI_ATLAS_DIM : t->dirty_y1;
-    t->dirty_y0 = UI_ATLAS_DIM;
-    t->dirty_y1 = 0;
-    return true;
+    return t && take_dirty(&t->letters, y0, y1);
 }
 
 const uint8_t *ui_text_atlas(const UiText *t) {
-    return t ? t->atlas : NULL;
+    return t ? t->letters.texels : NULL;
+}
+
+bool ui_text_take_drawn(UiText *t, uint32_t *y0, uint32_t *y1) {
+    return t && t->drawings.texels && take_dirty(&t->drawings, y0, y1);
+}
+
+const uint8_t *ui_text_drawings(const UiText *t) {
+    return t ? t->drawings.texels : NULL;
 }
 
 // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
@@ -911,6 +1007,9 @@ const uint8_t *ui_text_atlas(const UiText *t) {
     errno = ENOSYS;
     return NULL;
 }
+
+bool ui_text_take_drawn(UiText *t, uint32_t *y0, uint32_t *y1) { (void)t; (void)y0; (void)y1; return false; }
+const uint8_t *ui_text_drawings(const UiText *t) { (void)t; return NULL; }
 
 void ui_text_space_face(UiText *t, uint32_t face, UiSpacing spacing) { (void)t; (void)face; (void)spacing; }
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {

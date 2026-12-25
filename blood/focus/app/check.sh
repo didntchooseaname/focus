@@ -4,7 +4,7 @@ here=$(dirname "$0")/check out=$(mktemp -d) failed=0 most=${FOCUS_CHECK_PARTS:-$
 parts=(
     notes files writing handles settings syncing panels templates assistant trust engagement links pictures agents accents
     halves tabs slides launches graph images handing outline formulas source drawings copies vaults arrivals drops refused replace undo pinned window-keys merge rights assistant-off films
-    tables blocks queries properties manual meaning at-rest menus crash no-screen theme notices exam choosing languages readers composing composing-x11 fonts reading embeds marking pdf
+    tables blocks queries properties manual meaning at-rest menus crash no-screen theme notices exam choosing languages readers composing composing-x11 fonts reading embeds marking pdf emoji
 )
 trap 'rm -rf "$out"' EXIT
 for part in "${parts[@]}"; do

@@ -26,6 +26,7 @@ typedef struct {
     uint32_t       weight;
     uint32_t       slot;      // where the app put it, 0 for a font of the system
     uint32_t       answers;   // for which weights Fontconfig gave it, a bit each
+    bool           drawn;     // its letters are drawings in colour
 } Fallback;
 
 typedef struct { uint32_t cp, weight; } Asked;
@@ -67,15 +68,16 @@ static bool set_bit(uint8_t **set, uint32_t cp) {
 }
 
 // The nearest in weight of the faces with 'cp', those of the app before those of the system. Among
-// the system's, only what Fontconfig gave for this weight, unless 'any'.
+// the system's, only what Fontconfig gave for this weight, unless 'any'. A drawing is the last resort.
 static int32_t best_face(uint32_t cp, uint32_t with, uint32_t weight, bool any) {
     int32_t best = UI_FALLBACK_NONE;
     uint32_t best_cost = UINT32_MAX;
     for (uint32_t i = 0; i < g_faces.n; i++) {
         const Fallback *f = &g_faces.faces[i];
         if (!f->letters || !FcCharSetHasChar(f->letters, cp)) continue;
+        if (f->drawn && !any) continue;
         if (f->slot == 0u && !any && (f->answers & (1u << weight_step(weight))) == 0u) continue;
-        uint32_t cost = apart(f->weight, weight) + (f->slot == 0u ? 10000u : 0u) + (FcCharSetHasChar(f->letters, with) ? 0u : 1000u);
+        uint32_t cost = apart(f->weight, weight) + (f->slot == 0u ? 10000u : 0u) + (f->drawn ? 20000u : 0u) + (FcCharSetHasChar(f->letters, with) ? 0u : 1000u);
         if (cost < best_cost) {
             best = (int32_t)i;
             best_cost = cost;
@@ -230,6 +232,17 @@ int32_t ui_fallback_for(uint32_t cp, uint32_t with, uint32_t weight) {
     return face;
 }
 
+int32_t ui_fallback_drawn(uint32_t cp) {
+    int32_t face = UI_FALLBACK_NONE;
+    pthread_mutex_lock(&g_faces.mu);
+    for (uint32_t i = 0; i < g_faces.n && face < 0; i++) {
+        const Fallback *f = &g_faces.faces[i];
+        if (f->drawn && f->letters && FcCharSetHasChar(f->letters, cp)) face = (int32_t)i;
+    }
+    pthread_mutex_unlock(&g_faces.mu);
+    return face;
+}
+
 bool ui_fallback_has(uint32_t number, uint32_t cp) {
     pthread_mutex_lock(&g_faces.mu);
     bool has = number < g_faces.n && g_faces.faces[number].letters && FcCharSetHasChar(g_faces.faces[number].letters, cp);
@@ -282,7 +295,7 @@ bool ui_fallback_register(uint32_t slot, FT_Face face, const char *path) {
         size_t size = letters ? strlen(path) + 1u : 0u;
         if (letters && g_faces.n < UI_FALLBACK_CAP && size <= sizeof g_faces.faces[0].file.path) {
             Fallback *f = &g_faces.faces[g_faces.n++];
-            *f = (Fallback){ .letters = letters, .weight = ui_line_weight(face), .slot = slot };
+            *f = (Fallback){ .letters = letters, .weight = ui_line_weight(face), .slot = slot, .drawn = FT_HAS_COLOR(face) && !FT_IS_SCALABLE(face) };
             memcpy(f->file.path, path, size);
             next_epoch();
             kept = true;

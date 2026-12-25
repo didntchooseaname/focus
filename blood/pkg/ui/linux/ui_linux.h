@@ -180,6 +180,10 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// The same for the atlas of the drawings in colour, premultiplied and sRGB, four bytes a texel. It is
+// there from the first drawing on, and a glyph of it has the width of its texels below zero.
+bool           ui_text_take_drawn(UiText *t, uint32_t *y0, uint32_t *y1);
+const uint8_t *ui_text_drawings(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // What to add after each letter of a face, in ems: 'large' from the size 'large_from' on, in points.
 typedef struct { float small, large, large_from; } UiSpacing;

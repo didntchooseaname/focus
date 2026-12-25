@@ -1,7 +1,7 @@
 // Owned WGSL shaders for ui on Linux (libs/ui/linux/shaders.wgsl.inc), the port of mac/shaders.metal.inc:
 // - Instanced 80-byte QuadInst: continuous squircle corners, crisp 1px borders,
 //   Wallace analytical Gaussian box shadows (polynomial erf), rounded clip, Jimenez dither.
-// - Instanced 32-byte GlyphInst: FreeType R8 4-subpixel-bin atlas with linear-premultiplied blend.
+// - Instanced 32-byte GlyphInst: FreeType R8 4-subpixel-bin atlas, and one of drawings in colour, with linear-premultiplied blend.
 // - Instanced 64-byte StrokeInst: quadratic Bezier and circle-arc distance fields, an arc-length
 //   window with a feathered tail, dashes, and round caps, so a canvas line is one instance.
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture stretched over a rect, clipped and tinted.
@@ -77,6 +77,7 @@ struct ClipRect {
 @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(6) var atlas: texture_2d<f32>;
 @group(0) @binding(7) var atlas_samp: sampler;
+@group(0) @binding(9) var drawings: texture_2d<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -557,6 +558,8 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
+    // 1 for a drawing in colour, which has its texels in the other atlas.
+    @location(7) @interpolate(flat) drawn: u32,
 }
 
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
@@ -575,7 +578,8 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let frac = g.pos - px0;
     let grow = ceil(frac);
     let sz = unpack2x16float(g.size);
-    let uvs = unpack2x16float(g.uv_size);
+    let uv_size = unpack2x16float(g.uv_size);
+    let uvs = abs(uv_size);
     var out: GlyphVOut;
     out.cell = o * sz + o * grow;
     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
@@ -585,7 +589,14 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    out.drawn = select(0u, 1u, uv_size.x < 0.0);
     return out;
+}
+
+// The coverage of a letter in all four, or the premultiplied colour of a drawing.
+fn glyph_texel(drawn: u32, uv: vec2<f32>) -> vec4<f32> {
+    if (drawn != 0u) { return textureSampleLevel(drawings, atlas_samp, uv, 0.0); }
+    return vec4<f32>(textureSampleLevel(atlas, atlas_samp, uv, 0.0).r);
 }
 
 fn txb_srgb_encode(l: f32) -> f32 {
@@ -633,7 +644,7 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
+    var ink = glyph_texel(in.drawn, in.uv);
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
         // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
         // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
@@ -642,13 +653,15 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
         let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
         let here = step(in.cell, in.size);
         let back = step(vec2<f32>(1.0), in.cell);
-        let c00 = cov * here.x * here.y;
-        let c10 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
-        let c01 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
-        let c11 = textureSampleLevel(atlas, atlas_samp, in.uv - texel, 0.0).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+        let c00 = ink * here.x * here.y;
+        let c10 = glyph_texel(in.drawn, in.uv - vec2<f32>(texel.x, 0.0)) * back.x * here.y;
+        let c01 = glyph_texel(in.drawn, in.uv - vec2<f32>(0.0, texel.y)) * here.x * back.y;
+        let c11 = glyph_texel(in.drawn, in.uv - texel) * back.x * back.y;
+        ink = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
     }
+    let cov = ink.a;
     if (cov <= 0.002) { discard; }
+    if (in.drawn != 0u) { return ink * in.color.a * coverage_scale; }
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
     let lin = in.color;
     let alpha = max(lin.a, 1e-6);

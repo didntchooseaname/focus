@@ -142,6 +142,9 @@ struct UiGpu {
     WGPUBuffer          image_buf;
     WGPUTexture         atlas_tex;
     WGPUTextureView     atlas_view;
+    // The drawings in colour, a texel of nothing until there is one.
+    WGPUTexture         drawn_tex;
+    WGPUTextureView     drawn_view;
     WGPUSampler         nearest;
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
@@ -553,8 +556,8 @@ static bool make_pipelines(UiGpu *g) {
     g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
     if (!g->shader) return false;
 
-    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
-    WGPUBindGroupLayoutEntry fe[9];
+    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the two glyph atlases.
+    WGPUBindGroupLayoutEntry fe[10];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
         fe[b].binding = b;
@@ -566,7 +569,8 @@ static bool make_pipelines(UiGpu *g) {
     fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     fe[8] = fe[1]; fe[8].binding = 8;
-    fd.entryCount = 9; fd.entries = fe;
+    fe[9] = fe[6]; fe[9].binding = 9;
+    fd.entryCount = 10; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     // Group 1, images only: the image's texture and a linear sampler.
@@ -610,8 +614,18 @@ static bool make_pipelines(UiGpu *g) {
     return g->show_pso && g->flat_pso && g->solid_pso && g->frame_pso && g->wipe_pso && g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
 }
 
+static WGPUTexture make_atlas(UiGpu *g, uint32_t dim, WGPUTextureFormat format, WGPUTextureView *view) {
+    WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    ad.size = (WGPUExtent3D){ dim, dim, 1 };
+    ad.format = format;
+    WGPUTexture made = wgpuDeviceCreateTexture(g->device, &ad);
+    *view = made ? wgpuTextureCreateView(made, NULL) : NULL;
+    return made;
+}
+
 static WGPUBindGroup make_frame_group(UiGpu *g) {
-    WGPUBindGroupEntry be[9];
+    WGPUBindGroupEntry be[10];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (uint32_t b = 0; b < 6; b++) {
@@ -622,9 +636,44 @@ static WGPUBindGroup make_frame_group(UiGpu *g) {
     be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
     be[6].binding = 6; be[6].textureView = g->atlas_view;
     be[7].binding = 7; be[7].sampler = g->nearest;
+    be[9].binding = 9; be[9].textureView = g->drawn_view;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 10; bgd.entries = be;
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
+}
+
+// Whether the atlas of the drawings is there, which is made for the first one.
+static bool has_drawn_atlas(UiGpu *g) {
+    if (wgpuTextureGetWidth(g->drawn_tex) == UI_ATLAS_DIM) return true;
+    WGPUTexture small_tex = g->drawn_tex;
+    WGPUTextureView small_view = g->drawn_view;
+    g->drawn_tex = make_atlas(g, UI_ATLAS_DIM, WGPUTextureFormat_RGBA8UnormSrgb, &g->drawn_view);
+    WGPUBindGroup group = g->drawn_view ? make_frame_group(g) : NULL;
+    if (!group) {
+        if (g->drawn_view) wgpuTextureViewRelease(g->drawn_view);
+        if (g->drawn_tex) wgpuTextureRelease(g->drawn_tex);
+        g->drawn_tex = small_tex;
+        g->drawn_view = small_view;
+        return false;
+    }
+    wgpuBindGroupRelease(g->frame_bg);
+    g->frame_bg = group;
+    wgpuTextureViewRelease(small_view);
+    wgpuTextureRelease(small_tex);
+    return true;
+}
+
+// Uploads the rows [y0, y1) of an atlas of 'texel' bytes a texel.
+static void write_atlas(UiGpu *g, WGPUTexture to, const uint8_t *texels, uint32_t texel, uint32_t y0, uint32_t y1) {
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = to;
+    dst.origin = (WGPUOrigin3D){ 0, y0, 0 };
+    WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    lay.bytesPerRow = UI_ATLAS_DIM * texel;
+    lay.rowsPerImage = y1 - y0;
+    WGPUExtent3D ext = { UI_ATLAS_DIM, y1 - y0, 1 };
+    size_t row = (size_t)UI_ATLAS_DIM * texel;
+    wgpuQueueWriteTexture(g->queue, &dst, texels + (size_t)y0 * row, (size_t)(y1 - y0) * row, &lay, &ext);
 }
 
 // Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
@@ -754,12 +803,8 @@ static bool make_resources(UiGpu *g) {
     g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
     if (!g->tri_buf || !g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->stroke_buf || !g->image_buf) return false;
 
-    WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    ad.size = (WGPUExtent3D){ UI_ATLAS_DIM, UI_ATLAS_DIM, 1 };
-    ad.format = WGPUTextureFormat_R8Unorm;
-    g->atlas_tex = wgpuDeviceCreateTexture(g->device, &ad);
-    g->atlas_view = g->atlas_tex ? wgpuTextureCreateView(g->atlas_tex, NULL) : NULL;
+    g->atlas_tex = make_atlas(g, UI_ATLAS_DIM, WGPUTextureFormat_R8Unorm, &g->atlas_view);
+    g->drawn_tex = make_atlas(g, 1u, WGPUTextureFormat_RGBA8UnormSrgb, &g->drawn_view);
 
     WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
     sd.addressModeU = WGPUAddressMode_ClampToEdge;
@@ -768,7 +813,7 @@ static bool make_resources(UiGpu *g) {
     g->nearest = wgpuDeviceCreateSampler(g->device, &sd);
     sd.magFilter = WGPUFilterMode_Linear; sd.minFilter = WGPUFilterMode_Linear;
     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
-    if (!g->atlas_view || !g->nearest || !g->linear) return false;
+    if (!g->atlas_view || !g->drawn_view || !g->nearest || !g->linear) return false;
 
     g->frame_bg = make_frame_group(g);
 
@@ -1783,14 +1828,10 @@ uint64_t ui_gpu_render_scene(
     push_scopes(g);
     uint32_t dy0 = 0, dy1 = 0;
     if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
-        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        dst.texture = g->atlas_tex;
-        dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
-        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-        lay.bytesPerRow = UI_ATLAS_DIM;
-        lay.rowsPerImage = dy1 - dy0;
-        WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
-        wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
+        write_atlas(g, g->atlas_tex, ui_text_atlas(g->text), 1u, dy0, dy1);
+    }
+    if (ui_text_drawings(g->text) && has_drawn_atlas(g) && ui_text_take_drawn(g->text, &dy0, &dy1)) {
+        write_atlas(g, g->drawn_tex, ui_text_drawings(g->text), 4u, dy0, dy1);
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
@@ -2355,6 +2396,8 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
     if (g->linear) wgpuSamplerRelease(g->linear);
     if (g->nearest) wgpuSamplerRelease(g->nearest);
+    if (g->drawn_view) wgpuTextureViewRelease(g->drawn_view);
+    if (g->drawn_tex) wgpuTextureRelease(g->drawn_tex);
     if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
     WGPUBuffer bufs[] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
@@ -2728,24 +2771,8 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     FT_Face ft_face = NULL;
     const UiFallbackFace *from = ff->fallback != 0u ? ui_fallback_face(ff->fallback - 1u) : NULL;
     if ((from ? ui_fallback_open(g_measure.ft, from, &ft_face) : FT_New_Face(g_measure.ft, ff->path, ff->face_ix, &ft_face)) != 0) return NULL;
-    if (FT_Set_Char_Size(ft_face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
-        bool selected = false;
-        if (ft_face->num_fixed_sizes > 0 && ft_face->available_sizes) {
-            int best = 0;
-            double want_px = (double)px_q4 * 0.25;
-            double best_diff = fabs((double)ft_face->available_sizes[0].height - want_px);
-            for (int si = 1; si < ft_face->num_fixed_sizes; si++) {
-                double d = fabs((double)ft_face->available_sizes[si].height - want_px);
-                if (d < best_diff) { best_diff = d; best = si; }
-            }
-            selected = FT_Select_Size(ft_face, best) == 0;
-        }
-        if (!selected) {
-            FT_Done_Face(ft_face);
-            return NULL;
-        }
-    }
-    hb_font_t *hb = hb_ft_font_create_referenced(ft_face);
+    float shrink;
+    hb_font_t *hb = ui_line_size(ft_face, px_q4, &shrink);
     if (!hb) {
         FT_Done_Face(ft_face);
         return NULL;

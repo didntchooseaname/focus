@@ -63,6 +63,10 @@ UiLine   ui_line_shape(const UiLineFaces *faces, const UiLineFont *own, uint32_t
 bool     ui_line_offsets(const UiGlyph *g, const UiLine *line, uint32_t len,
                          const uint64_t *stops, uint64_t count, float *out);
 uint32_t ui_line_weight(FT_Face face);
+// Gives 'face' a size of 'px_q4' quarter pixels, and its letters to HarfBuzz at that size. A face of
+// drawings has them at a few sizes only: it takes the nearest one above, and '*shrink' says how much
+// smaller they are to be. It is 0 for a face of outlines. NULL when the face has no such size.
+hb_font_t *ui_line_size(FT_Face face, uint32_t px_q4, float *shrink);
 
 // The face slots from this one on are not for runs: they give the letters that other faces lack.
 #define UI_FACE_FALLBACK   240u
@@ -80,6 +84,8 @@ typedef struct {
 // can. UI_FALLBACK_WAITS while a thread asks Fontconfig: the windows draw again when it is done.
 int32_t               ui_fallback_for(uint32_t cp, uint32_t with, uint32_t weight);
 bool                  ui_fallback_has(uint32_t number, uint32_t cp);
+// The number of the face of the app that has a drawing in colour for 'cp'.
+int32_t               ui_fallback_drawn(uint32_t cp);
 // Never moves nor changes once it has been given out.
 const UiFallbackFace *ui_fallback_face(uint32_t number);
 FT_Error              ui_fallback_open(FT_Library ft, const UiFallbackFace *from, FT_Face *out);
