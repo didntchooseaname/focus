@@ -1,8 +1,11 @@
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wincred.h>
@@ -123,4 +126,37 @@ int32_t focus_windows_remove_secret(const uint8_t *name, uint64_t name_length) {
     DWORD why = gone ? 0u : GetLastError();
     free(target);
     return gone || why == ERROR_NOT_FOUND ? DONE : REFUSED;
+}
+
+static bool send_errors(HANDLE file) {
+    int end = _open_osfhandle((intptr_t)file, _O_APPEND | _O_BINARY);
+    if (end < 0) {
+        CloseHandle(file);
+        return false;
+    }
+    FILE *errors = NULL;
+    bool is_sent = freopen_s(&errors, "NUL", "w", stderr) == 0 && errors && _dup2(end, _fileno(errors)) == 0;
+    if (is_sent) {
+        setvbuf(errors, NULL, _IONBF, 0);
+        if (_fileno(errors) != 2) _dup2(end, 2);
+        SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(errors)));
+    }
+    _close(end);
+    return is_sent;
+}
+
+int32_t focus_windows_send_errors(const uint8_t *path, uint64_t path_length, const uint8_t *head, uint64_t head_length) {
+    wchar_t *target = wide(path, path_length);
+    if (!target) return REFUSED;
+    HANDLE file = CreateFileW(target, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(target);
+    if (file == INVALID_HANDLE_VALUE) return REFUSED;
+    DWORD written = 0u;
+    WriteFile(file, head, (DWORD)head_length, &written, NULL);
+    return send_errors(file) ? DONE : REFUSED;
+}
+
+int32_t focus_windows_stop_errors(void) {
+    HANDLE nowhere = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+    return nowhere != INVALID_HANDLE_VALUE && send_errors(nowhere) ? DONE : REFUSED;
 }
