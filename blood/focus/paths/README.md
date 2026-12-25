@@ -8,6 +8,8 @@ One form for the paths of every system: names with `/` between them, `C:/Users/d
 - `join`, `normalize`, `parent` and `is_whole` know the disks and the shares. `std.path.join` is enough below a folder that has the form already, for a name that is not a whole path.
 - `below` is the path of a file from a folder, or nothing when it is not in it.
 
+`name_fault` tells why a name is refused by a system or another, and `names_fault_in` looks at every name of a path: on Windows a name that comes from outside, a program or a repository, can hide a way out (`a\..\..\x`), a stream (`Note.md:x`) or a device (`CON`). It is asked before the disk is.
+
 Elsewhere than on Windows a backslash is a letter like any other, and nothing changes.
 
 The functions in `_in` take the system, so that the tests see Windows from Linux.
