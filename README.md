@@ -13,7 +13,7 @@ Your Obsidian vault in a native application: the same Markdown files, drawn with
 [![Release](https://img.shields.io/github/v/release/didntchooseaname/focus?style=flat-square&label=release&color=0b0b0c&labelColor=303033)](https://github.com/didntchooseaname/focus/releases/latest)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-0b0b0c?style=flat-square&labelColor=303033)](LICENSE)
 [![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-0b0b0c?style=flat-square&labelColor=303033)](blood/workspace.blood)
-[![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-0b0b0c?style=flat-square&labelColor=303033)](#state-of-the-project)
+[![Platforms: Linux and Windows, x86_64](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-0b0b0c?style=flat-square&labelColor=303033)](#state-of-the-project)
 [![Interface: English, French, Arabic, Chinese](https://img.shields.io/badge/interface-en%20%7C%20fr%20%7C%20ar%20%7C%20zh--CN-0b0b0c?style=flat-square&labelColor=303033)](#languages)
 
 </div>
@@ -65,13 +65,13 @@ Both open the same folder, so you do not have to choose: Focus on the desktop, O
 | Assistant | Built in: DeepSeek, OpenCode, OpenAI, Anthropic or a local model; one switch turns it off | None built in; community plugins |
 | Access for agents | `focus-mcp`, an MCP server shipped with Focus, read only by default | Obsidian CLI or community MCP plugins |
 | Penetration tests | Ops mode | Templates and community plugins |
-| Systems | Linux on x86_64 | Windows, macOS, Linux, iOS, Android |
+| Systems | Linux and Windows 11, on x86_64 | Windows, macOS, Linux, iOS, Android |
 | Extensions | None | Community plugins and themes |
 | Canvas | Read for its links, not drawn | Drawn and edited |
 | Sync | [Built in, through a private git repository](#sync-through-git), or any tool that syncs a folder | Obsidian Sync (paid) or any tool that syncs a folder |
 | Price | Free | Free; Sync, Publish and a commercial license are paid options |
 
-Obsidian is the better choice when you need a phone, Windows, macOS, canvases or a workflow built on plugins.
+Obsidian is the better choice when you need a phone, macOS, canvases or a workflow built on plugins.
 
 ## Performance
 
@@ -135,21 +135,31 @@ Every push runs `.github/workflows/ci.yml`: the check of the compiler, the lint,
 Not verified:
 
 - Blood is young, version 0.0.22. Its own TLS and ed25519 are not audited: `curl` carries every request, so no key goes through them.
-- Only Linux on x86_64 is built. The Rust version had builds for Windows that nobody had started; this one has none.
+- Windows is new in 0.11.0. It was driven by hand in one machine, a virtual Windows 11 without a graphics card: opening a vault, writing, searching, the graph, the assistant, a sync with a conflict, the keyring, the agents. The tests of the packages run on Linux only, and no real graphics card, screen reader or input method was tried on Windows.
+- Only x86_64 is built.
 - A real screen reader and a real input method: programs that speak as they do stood for them.
 - The online services of the search by meaning were never called with a real key.
 - The Arabic and Chinese translations are not reviewed by native speakers.
 
 ## Install
 
-Each [release](https://github.com/didntchooseaname/focus/releases/latest) from 0.7.0 on carries two files for Linux on x86_64, `SHA256SUMS.txt` and its signature:
+Each [release](https://github.com/didntchooseaname/focus/releases/latest) carries these files for x86_64, `SHA256SUMS.txt` and its signature:
 
 | File | Use |
 |---|---|
 | `Focus-<version>-x86_64.AppImage` | `chmod +x` the file and run it |
 | `focus-<version>-linux-x86_64.tar.gz` | `focus`, `focus-mcp`, the libraries they need, the desktop entry and the icon: unpack it and run `bin/focus` |
+| `focus-<version>-windows-x86_64.zip` | `focus.exe` and `focus-mcp.exe` for Windows 11, from 0.11.0 on: unpack the whole folder and run `focus.exe` |
 
-An AppImage of 0.6.0 offers the new version by itself when its update offers are on. A folder made from an archive of 0.6.0 does not: unpack the new archive in its place. 0.6.0 is the last version with files for Windows.
+An AppImage of 0.6.0 offers the new version by itself when its update offers are on. A folder made from an archive of 0.6.0 does not: unpack the new archive in its place.
+
+On Windows:
+
+- The programs are not signed, so SmartScreen warns at the first start: "More info", then "Run anyway". Compare the sum of the archive with `SHA256SUMS.txt` first: `Get-FileHash focus-<version>-windows-x86_64.zip`.
+- `focus.exe` looks for the `assets` folder beside it: keep them together. There is no installer, no entry in the Start menu, and links that start with `obsidian://` do not open Focus.
+- A new version is offered, not installed: unpack the new archive in place of the old folder. The settings are in `%APPDATA%\focus`, the versions of the notes and the caches in `%LOCALAPPDATA%\focus`.
+- Keys and tokens go to the Credential Manager of Windows. The sync needs [Git for Windows](https://git-scm.com/download/win); the assistant uses the `curl.exe` that Windows has.
+- Focus prints a PDF with its own engine, shows no notification of the system and draws emoji in one colour.
 
 ### From the source
 
@@ -180,7 +190,7 @@ In a NixOS configuration, the tag of a release keeps to that release, and `githu
 
 ```nix
 {
-  inputs.focus.url = "github:didntchooseaname/focus/v0.10.0";
+  inputs.focus.url = "github:didntchooseaname/focus/v0.11.0";
   inputs.focus.inputs.nixpkgs.follows = "nixpkgs";
 }
 ```
