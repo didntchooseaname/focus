@@ -213,7 +213,8 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_LAYER_OVERLAY      | \
     UI_CAP_SCREEN_SHARE_PRIV  | \
     UI_CAP_A11Y               | \
-    UI_CAP_IME                  \
+    UI_CAP_IME                | \
+    UI_CAP_FILE_DROP            \
 )
 
 typedef enum UiWinCursor {

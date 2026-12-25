@@ -9,7 +9,7 @@ fi
 CRT=14.44.17.14
 KIT=10.0.26100
 TARGET=x86_64-pc-windows-msvc
-SYSTEM='advapi32|api-ms-win-[a-z0-9-]+|bcrypt|d3d12|dcomp|dwmapi|dwrite|dxgi|gdi32|imm32|kernel32|ole32|oleaut32|shell32|uiautomationcore|user32|ws2_32'
+SYSTEM='advapi32|api-ms-win-[a-z0-9-]+|bcrypt|d3d12|dcomp|dwmapi|dwrite|dxgi|gdi32|imm32|kernel32|ole32|oleaut32|shell32|uiautomationcore|user32|windowscodecs|ws2_32'
 
 parts=$root/target/windows dist=$root/dist
 mkdir -p "$parts" "$dist"

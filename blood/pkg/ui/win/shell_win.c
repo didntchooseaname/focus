@@ -41,6 +41,8 @@
 #include "../ui_inbox.h"
 #include "../ui_clips.h"
 #include "ui_win.h"
+#include "clip_win.h"
+#include <shellapi.h>
 
 // -----------------------------------------------------------------------------
 // Constants & fallback SDK definitions
@@ -256,6 +258,12 @@ typedef struct WinHotkeySlot {
     uint32_t id;
 } WinHotkeySlot;
 
+typedef struct WinDrop {
+    struct WinDrop *next;
+    size_t          len;
+    uint8_t         paths[];
+} WinDrop;
+
 typedef struct WinShell {
     SRWLOCK           mu;
     // Serializes a11y readers/update/announce against adopt; lock order is always a11y_mu -> mu.
@@ -361,6 +369,9 @@ typedef struct WinShell {
     ClipRect         *icon_clips;
     size_t            icon_clips_cap;
     bool              clip_secret; // the last text that the window copied was one
+    HANDLE            clip_bell;   // rung while an answer waits
+    UiWinClip         clip;        // what is 0 while there is none
+    WinDrop          *drops;       // the oldest first
 } WinShell;
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
@@ -511,6 +522,31 @@ static bool push_event_shell(WinShell *s, HostEvent ev) {
     bool ok = push_locked(s, ev);
     ReleaseSRWLockExclusive(&s->mu);
     return ok;
+}
+
+// Windows tells of the files once they are dropped: they come over the window at the same time.
+static void drop_files(WinShell *s, HANDLE list, double x_pt, double y_pt) {
+    size_t len = 0u;
+    uint8_t *paths = ui_win_drop_paths(list, &len);
+    WinDrop *drop = paths ? malloc(sizeof(*drop) + len) : NULL;
+    if (drop) {
+        drop->next = NULL;
+        drop->len = len;
+        memcpy(drop->paths, paths, len);
+        HostEvent ev = { .kind = UI_EV_FILES, .mods = UI_FILES_OVER, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() };
+        AcquireSRWLockExclusive(&s->mu);
+        (void)push_locked(s, ev);
+        ev.mods = UI_FILES_DROPPED;
+        if (push_locked(s, ev)) {
+            WinDrop **last = &s->drops;
+            while (*last) last = &(*last)->next;
+            *last = drop;
+            drop = NULL;
+        }
+        ReleaseSRWLockExclusive(&s->mu);
+    }
+    free(drop);
+    free(paths);
 }
 
 static void signal_wake_post_hwnd(WinShell *s) {
@@ -1383,6 +1419,15 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
+        case WM_DROPFILES: {
+            POINT at = { 0, 0 };
+            (void)DragQueryPoint((HDROP)wp, &at);
+            float es = effective_scale(s);
+            drop_files(s, (HANDLE)wp, (double)at.x / (double)es, (double)at.y / (double)es);
+            DragFinish((HDROP)wp);
+            return 0;
+        }
+
         case WM_MOUSEWHEEL: {
             short delta = (short)HIWORD(wp);
             double dy = ((double)delta / (double)WHEEL_DELTA) * UI_WHEEL_NOTCH_PT;
@@ -1894,6 +1939,7 @@ static bool init_windowed_surface(WinShell *s) {
         }
 
         apply_dwm_attributes(s);
+        DragAcceptFiles(hwnd, TRUE);
 
         if (use_dcomp) {
             BloodDCompTarget *target = NULL;
@@ -2024,6 +2070,13 @@ static void destroy_shell(WinShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    free(s->clip.data);
+    if (s->clip_bell) (void)CloseHandle(s->clip_bell);
+    while (s->drops) {
+        WinDrop *next = s->drops->next;
+        free(s->drops);
+        s->drops = next;
+    }
     free(s);
 }
 
@@ -3544,19 +3597,80 @@ uint64_t blood_ui_font_spacing(uint64_t host, uint64_t face, float small, float 
     (void)host; (void)face; (void)small; (void)large; (void)large_from;
     return 0uLL;
 }
-uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0; }
-int32_t blood_ui_clipboard_ask(uint64_t host, uint32_t want) { (void)host; (void)want; return -1; }
-uint64_t blood_ui_clipboard_answer(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0; }
-uint64_t blood_ui_clipboard_write_png(uint64_t host, const uint8_t *png, uint64_t len) { (void)host; (void)png; (void)len; return 0; }
-uint64_t blood_ui_clipboard_write_page(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len) {
-    (void)host; (void)text; (void)text_len; (void)html; (void)html_len;
-    return 0;
+uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    AcquireSRWLockExclusive(&s->mu);
+    WinDrop *drop = s->drops;
+    uint64_t len = drop ? (uint64_t)drop->len : 0uLL;
+    if (drop && out && cap >= len) {
+        memcpy(out, drop->paths, drop->len);
+        s->drops = drop->next;
+        free(drop);
+    } else if (cap > 0uLL) {
+        len = 0uLL;
+    }
+    ReleaseSRWLockExclusive(&s->mu);
+    return len;
 }
+
+static void forget_clip(WinShell *s) {
+    free(s->clip.data);
+    s->clip = (UiWinClip){ 0 };
+    if (s->clip_bell) (void)ResetEvent(s->clip_bell);
+}
+
+// The answer is there at once: the descriptor is an event that is already rung.
+int32_t blood_ui_clipboard_ask(uint64_t host, uint32_t want) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || want == 0u) return -1;
+    if ((want & ~(UI_CLIPBOARD_PICTURE | UI_CLIPBOARD_FILES | UI_CLIPBOARD_PAGE)) != 0u) return -1;
+    if (!s->clip_bell) s->clip_bell = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!s->clip_bell) return -1;
+    forget_clip(s);
+    s->clip = ui_win_clip_read(s->hwnd, want);
+    (void)SetEvent(s->clip_bell);
+    return (int32_t)(intptr_t)s->clip_bell;
+}
+
+uint64_t blood_ui_clipboard_answer(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->clip.what == 0u) return 0uLL;
+    uint64_t len = (uint64_t)s->clip.len + 1uLL;
+    if (!out || cap == 0uLL) return len;
+    if (cap < len) return 0uLL;
+    if (s->clip.len > 0u) memcpy(out, s->clip.data, s->clip.len);
+    out[len - 1uLL] = (uint8_t)s->clip.what;
+    forget_clip(s);
+    return len;
+}
+
+static uint64_t clip_wrote(WinShell *s, bool ok) {
+    if (ok) s->clip_secret = false;
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_clipboard_write_png(uint64_t host, const uint8_t *png, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || !png || len == 0uLL || len > UI_CLIP_PICTURE_MAX) return 0uLL;
+    return clip_wrote(s, ui_win_clip_write_png(s->hwnd, png, (size_t)len));
+}
+
+uint64_t blood_ui_clipboard_write_page(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || !text || !html || text_len == 0uLL || html_len == 0uLL) return 0uLL;
+    if (text_len > UI_CLIP_TEXT_MAX || html_len > UI_CLIP_TEXT_MAX) return 0uLL;
+    return clip_wrote(s, ui_win_clip_write_page(s->hwnd, text, (size_t)text_len, html, (size_t)html_len));
+}
+
 uint64_t blood_ui_clipboard_write_files(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *uris, uint64_t uris_len,
                                         const uint8_t *gnome, uint64_t gnome_len) {
-    (void)host; (void)text; (void)text_len; (void)uris; (void)uris_len; (void)gnome; (void)gnome_len;
-    return 0;
+    BORROW_SHELL(s, host);
+    (void)uris; (void)uris_len; (void)gnome; (void)gnome_len;
+    if (!s || s->headless || !s->hwnd || !text || text_len == 0uLL || text_len > UI_CLIP_TEXT_MAX) return 0uLL;
+    return clip_wrote(s, ui_win_clip_write_files(s->hwnd, text, (size_t)text_len));
 }
+
 uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len) {
     return len > 0uLL && clipboard_set(host, text, len, true) ? 1 : 0;
 }
