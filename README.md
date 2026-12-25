@@ -135,7 +135,7 @@ Every push runs `.github/workflows/ci.yml`: the check of the compiler, the lint,
 Not verified:
 
 - Blood is young, version 0.0.22. Its own TLS and ed25519 are not audited: `curl` carries every request, so no key goes through them.
-- Windows is new in 0.11.0. It was driven by hand in one machine, a virtual Windows 11 without a graphics card: opening a vault, writing, searching, the graph, the assistant, a sync with a conflict, the keyring, the agents. The tests of the packages run on Linux only, and no real graphics card, screen reader or input method was tried on Windows.
+- Windows is new in 0.11.0. It was tried in one machine, a virtual Windows 11 without a graphics card: opening a vault, writing, also with a French keyboard, searching, pasting and dropping files, the graph, the assistant with a model that is made up, a sync with a conflict, the PDF export, the keyring, the agents. The tests of the packages run on Linux only, and no real graphics card, screen reader or input method was tried on Windows.
 - Only x86_64 is built.
 - A real screen reader and a real input method: programs that speak as they do stood for them.
 - The online services of the search by meaning were never called with a real key.
