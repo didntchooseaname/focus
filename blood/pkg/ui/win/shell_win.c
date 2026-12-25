@@ -1419,6 +1419,25 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            bool down = msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+            uint32_t button = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 1u : 2u; // ui.engine.BUTTON_SHIFT
+            if (down) SetCapture(hwnd);
+            else if (GetCapture() == hwnd && (wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ReleaseCapture();
+            float es = effective_scale(s);
+            (void)push_event_shell(s, (HostEvent){
+                .kind = down ? EV_DOWN : EV_UP,
+                .mods = win_current_mods() | button << 16u,
+                .a = clamp_fp16((double)win_lparam_x(lp) / (double)es),
+                .b = clamp_fp16((double)win_lparam_y(lp) / (double)es),
+                .t_ns = mono_ns(),
+            });
+            return 0;
+        }
+
         case WM_DROPFILES: {
             POINT at = { 0, 0 };
             (void)DragQueryPoint((HDROP)wp, &at);
