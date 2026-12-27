@@ -67,3 +67,7 @@ sed -i 's/toolchain: ".*"/toolchain: "X.Y.Z"/' workspace.blood && blood pkg upda
 ```
 
 Read its `UPGRADE.md`, merge `pkg/ui`, `pkg/abi` and `pkg/zip` with those of its tag, and write what is left of ours in `pkg/FOCUS-PATCHES.md`. A package that needs a newer `std` than the release waits for the next one.
+
+## Random tests
+
+A test that draws what it tries takes its seed: `test "..." (seed: u64)`, then `verify.TrialOptions { seed, trials: N }` or `std.rand.seeded(seed)`. `blood test` runs the seeds 0 to 7, always the same. Try others after a change of what they test: `blood test focus/NAME --seeds 1000:200`.
