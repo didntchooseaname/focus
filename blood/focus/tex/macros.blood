@@ -1,0 +1,136 @@
+namespace focus.tex
+
+priv const MOST_MACROS: u64 = 256
+priv const MOST_TRIES: u64 = 1_024
+priv const MOST_DEFINITION: u64 = 4_096
+
+pub fn defines(tex: view str) -> bool {
+    for name in ["\\newcommand", "\\renewcommand", "\\providecommand", "\\def", "\\DeclareMathOperator"] { if tex.contains(name) { return true } }
+    false
+}
+
+priv struct Definition { priv one: math.tex.Macro, priv after: u64 }
+
+priv fn definition_at(s: Source, at: u64, end: u64) -> Option<Definition> {
+    let bytes: [u8] = s.tex
+    let name = word_at(s.tex, at)
+    let is_starred = word_end(s.tex, at) < end && bytes[word_end(s.tex, at)] == '*'
+    let from = if is_starred { word_end(s.tex, at) + 1 } else { word_end(s.tex, at) }
+    match name {
+        "newcommand" | "renewcommand" | "providecommand" => {
+            let named = argument_at(s, from, end)?
+            let count = option_at(s, named.after, end)
+            let arity = if count is .Some(own) { digit_in(s.tex[own.from..own.to])? } else { 0 }
+            let body = group_at(s, if count is .Some(own) { own.after } else { named.after }, end)?
+            definition(s, named, arity, s.tex[body.from..body.to].clone(), body.after)
+        }
+        "def" => {
+            let named = argument_at(s, from, end)?
+            let (arity, open) = parameters_at(bytes, named.after, end)
+            let body = group_at(s, open, end)?
+            definition(s, named, arity, s.tex[body.from..body.to].clone(), body.after)
+        }
+        "DeclareMathOperator" => {
+            let named = argument_at(s, from, end)?
+            let body = group_at(s, named.after, end)?
+            definition(s, named, 0, "\\operatorname${if is_starred { "*" } else { "" }}{${s.tex[body.from..body.to]}}", body.after)
+        }
+        _ => .None
+    }
+}
+
+priv fn definition(s: Source, named: Argument, arity: u8, move body: str, after: u64) -> Option<Definition> {
+    let name = s.tex[named.from..named.to].trim()
+    if !name.starts_with("\\") { return .None }
+    let one = math.tex.Macro { name: name[1..].clone(), arity, body }
+    if (try math.tex.expand_macros("", [one.clone()])) is .Ok(_) { .Some(Definition { one, after }) } else { .None }
+}
+
+priv fn digit_in(text: view str) -> Option<u8> {
+    let bytes: [u8] = text.trim()
+    if bytes.len() == 1 && is_digit(bytes[0]) { .Some(bytes[0] - '0') } else { .None }
+}
+
+priv fn parameters_at(bytes: [u8], at: u64, end: u64) -> (u8, u64) {
+    let (count, here): (u8, u64) = (0, at)
+    while here + 1 < end && bytes[here] == '#' && bytes[here + 1] == '1' + count && count < 9 {
+        count += 1
+        here += 2
+    }
+    (count, here)
+}
+
+priv fn Labels.know(mut l: Labels, move one: math.tex.Macro) {
+    if l.macros.find_index({ known => known.name == one.name }) is .Some(at) { l.macros[at] = one } else if l.macros.len() < MOST_MACROS { l.macros.push(one) }
+}
+
+priv fn gather_macros(mut l: Labels, text: view str) {
+    let bytes: [u8] = text
+    let (at, tries) = (0u64, 0u64)
+    while at < bytes.len() && tries < MOST_TRIES {
+        if bytes[at] == '`' {
+            at = past_code(bytes, at)
+            continue
+        }
+        if bytes[at] != '\\' {
+            at = letter_end(text, at)
+            continue
+        }
+        let after = word_end(text, at)
+        if !defines(text[at..after]) {
+            at = after
+            continue
+        }
+        tries += 1
+        let piece: view str = text[at..math_end(text, after)]
+        let closings = closings_in(piece)
+        let none = Labels.new()
+        let found = definition_at(Source { tex: piece, labels: none, closings }, 0, piece.len())
+        at = if found is .Some(own) { at + own.after } else { after }
+        if move found is .Some(own) { l.know(own.one) }
+    }
+}
+
+priv fn math_end(text: view str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let most = std.num.min(bytes.len(), at + MOST_DEFINITION)
+    let end = at
+    while end < most && bytes[end] != '$' { end += 1 }
+    while end > at && !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+priv fn past_code(bytes: [u8], at: u64) -> u64 {
+    let open = ticks_at(bytes, at)
+    let here = at + open
+    while here < bytes.len() {
+        let ticks = ticks_at(bytes, here)
+        if ticks == open { return here + ticks }
+        here += std.num.max(ticks, 1)
+    }
+    at + open
+}
+
+priv fn ticks_at(bytes: [u8], at: u64) -> u64 {
+    let end = at
+    while end < bytes.len() && bytes[end] == '`' { end += 1 }
+    end - at
+}
+
+priv fn spread(tex: view str, labels: Labels) -> str fails { math.tex.ParseError } {
+    let known = Labels { macros: labels.macros.clone(), ..Labels.new() }
+    let (closings, out) = (closings_in(tex), "")
+    let s = Source { tex, labels, closings }
+    let (at, kept) = (0u64, 0u64)
+    while at < tex.len() {
+        let found: Option<Definition> = if tex[at..].starts_with("\\") { definition_at(s, at, tex.len()) } else { .None }
+        if move found is .Some(own) {
+            std.text.push(mut out, tex[kept..at])
+            at = own.after
+            kept = own.after
+            known.know(own.one)
+        } else { at = piece_end(tex, at) }
+    }
+    std.text.push(mut out, tex[kept..])
+    math.tex.expand_macros(out, known.macros)?
+}

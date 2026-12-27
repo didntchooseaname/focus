@@ -17,6 +17,7 @@ let piece = focus.tex.piece_at(tex, e.at)              // the command where a mi
 - Diagrams: `CD`. Its arrows take the width of their words.
 - Tables: `rcases`, `drcases`, `dcases`, the small matrices, `subarray`, `equation`, `gather`, `alignat`, `multline`, `eqnarray`, with their stars.
 - Numbers: `\tag`, `\label`, `\ref`, `\eqref`. A label has the number of the `\tag` of its row, and `???` stands for one that no row of the note has.
+- The commands that a note defines, with `\newcommand`, `\renewcommand`, `\providecommand`, `\def` and `\DeclareMathOperator`, in any of its formulas and for all of them. The last definition wins, and one in a formula wins there. `math.tex` writes them out (`expand_macros`), and `macros.blood` finds them.
 - The 196 signs of amssymb and others that `math.tex` does not name, `\mathop`, `\mathrel` and the like, `\limits` after them, every arrow after `\left` and `\big`, and the old `\rm`, `\bf`, `\it`.
 
 ## How
@@ -27,7 +28,7 @@ A formula has at most 16,384 bytes, 64 groups inside each other, and 65,536 byte
 
 ## What it does not do
 
-- `\def`, `\newcommand` and the like are refused, and so is every command that is not known.
+- A command that is not known is refused. So is a definition with a default argument (`\newcommand{\a}[1][x]{..}`), or a `\def` with other signs than `#1#2` between its name and its body.
 - A number stands after the formula and not at the edge of the page, and nothing is numbered without a `\tag`.
 - `\ce` reads the common part of mhchem: no `\pu`, no kerning, no arrow of two halves of different lengths.
 - A color of the note that is wholly transparent, with a red of 1 to 8, can be taken for a mark: nothing would show there anyway.
