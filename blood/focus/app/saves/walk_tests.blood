@@ -1,0 +1,237 @@
+namespace focus.app
+
+priv const ROOT: str = "/v"
+priv const NOTES: [str; 2] = ["a.md", "b.md"]
+priv const START: str = "one\n\ntwo\n\nthree\n"
+priv const MOST_ACTS: u64 = 16
+priv const MOST_ROUNDS: u64 = 60
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Types { line: u64 }
+    TimerEnds
+    Works(focus.desk.Worker)
+    Hears
+    OtherWrites { note: u64, line: u64 }
+    Ends
+    Opens { note: u64, place: focus.view.Place }
+    Splits
+    ChangesHalf
+    Reopens
+    Keeps(Side)
+    KeepsBoth
+    Rests
+    Closes
+}
+
+priv fn any_act(mut t: std.Tape) -> Act {
+    match t.pick(19) {
+        0 | 1 => .Types { line: t.pick(3) * 2 }
+        2 => .TimerEnds
+        3 => .Works(.Keeper)
+        4 => .Works(.Scout)
+        5 => .Works(.Clerk)
+        6 => .Hears
+        7 => .OtherWrites { note: t.pick(2), line: t.pick(3) * 2 }
+        8 => .Ends
+        9 => .Opens { note: t.pick(2), place: if t.bool() { .Here } else { .NewTab } }
+        10 => .Splits
+        11 => .ChangesHalf
+        12 => .Reopens
+        13 => .Keeps(.Mine)
+        14 => .Keeps(.Theirs)
+        15 => .KeepsBoth
+        16 => .Closes
+        _ => .Rests
+    }
+}
+
+priv linear struct Walk {
+    priv app: App
+    priv reach: Reach
+    priv hands: Hands
+    priv desk: focus.desk.Steps
+    priv timers: Vec<Msg>
+    priv owed: Vec<str>
+    priv words: u64
+    priv ends: Ends
+}
+
+@derive(Copy, Eq, Show)
+priv enum Ends { NotYet, Quit }
+
+priv fn Walk.release(move w: Walk) needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Walk { reach, hands, desk, .. } = move w
+    reach.release()
+    desk.release(hands.desk)
+    hands.release()
+}
+
+priv fn Walk.send(mut w: Walk, move msg: Msg)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let waiting: Vec<Msg> = [msg]
+    while (try waiting.remove(0)).ok() is .Some(next) {
+        let cmds = ui.Cmds.new<Msg>()
+        w.app.update(mut w.reach, w.hands, 0, next, mut cmds)
+        while cmds.pop() is .Some(effect) {
+            match effect {
+                .Send { msg: more } => waiting.push(more)
+                .After { msg: later, .. } => if later is .Autosave | .TryAgain { w.timers.push(later) }
+                .Quit => w.ends = .Quit
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn Walk.settle(mut w: Walk)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    w.send(.Room { size: ui.Size { w: 1300.0, h: 800.0 }, points: 1.0, front: .Here })
+}
+
+priv fn Walk.rest(mut w: Walk)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let quiet: u64 = 0
+    for _ in 0..MOST_ROUNDS {
+        quiet += 1
+        if (try w.timers.remove(0)).ok() is .Some(msg) { w.send(msg); quiet = 0 }
+        for worker in [focus.desk.Worker.Keeper, .Scout, .Clerk] { while w.desk.take(w.hands.desk, worker) { quiet = 0 } }
+        w.send(.Rang(.Desk))
+        if quiet == 2 && w.timers.is_empty() { return }
+    }
+}
+
+priv fn Walk.word(mut w: Walk) -> str {
+    w.words += 1
+    let word = "w${w.words}."
+    w.owed.push(word.clone())
+    word
+}
+
+priv fn with_word(text: str, word: str, line: u64) -> str {
+    let lines = [l.clone() for l in text.split("\n")]
+    let at = std.num.min(line, lines.len() - 1)
+    lines[at] = "${lines[at]} $word"
+    std.text.join(lines, "\n")
+}
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read("$ROOT/$path")).ok() ?? []) }
+
+priv fn refused_note(a: App) -> Option<focus.core.NoteId> {
+    let tab: view Tab = a.tabs.all[a.tabs.active?]
+    if !(tab.writing is .Refused(_)) { return .None }
+    if tab.sheet is .Note(note) { .Some(note) } else { .None }
+}
+
+priv fn Walk.keep(mut w: Walk, side: Side)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let (.Some(note), .Some(at)) = (refused_note(w.app), w.app.tabs.active) else { return }
+    let tab: view Tab = w.app.tabs.all[at]
+    let .Refused(disk) = tab.writing else { return }
+    let .Some(page) = tab.page else { return }
+    let mine = page.text().to_owned()
+    let (kept, left) = if side == .Mine { (mine, disk.clone()) } else { (disk.clone(), mine) }
+    w.owed.retain { word => !left.contains(word) || kept.contains(word) }
+    w.send(.Settle { note, side })
+}
+
+priv fn Walk.does(mut w: Walk, act: Act)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError } {
+    match act {
+        .Types { line } => {
+            let .Some(at) = shown_page(w.app) else { return }
+            let word = w.word()
+            with_page(mut w.app.tabs, at) { mut page => page.replace(with_word(page.text().to_owned(), word, line)) }
+            w.app.typing.count += 1
+        }
+        .TimerEnds => if (try w.timers.remove(0)).ok() is .Some(msg) { w.send(msg) }
+        .Works(worker) => { let _ = w.desk.take(w.hands.desk, worker) }
+        .Hears => w.send(.Rang(.Desk))
+        .OtherWrites { note, line } => {
+            let word = w.word()
+            std.sys.Fs.write("$ROOT/${NOTES[note]}", std.bytes.of_str(with_word(on_disk(NOTES[note]), word, line)))?
+            w.hands.desk.look_at([NOTES[note].clone()])
+        }
+        .Ends => if w.app.tabs.active is .Some(at) { w.send(.EndTab(at)) }
+        .Opens { note, place } => show_path(mut w.app, w.reach, w.hands, NOTES[note].clone(), place)
+        .Splits => w.send(.Do(.Split))
+        .ChangesHalf => w.send(.Do(.OtherHalf))
+        .Reopens => w.send(.Do(.ReopenTab))
+        .Keeps(side) => w.keep(side)
+        .KeepsBoth => if refused_note(w.app) is .Some(note) { w.send(.KeepBoth(note)) }
+        .Rests => w.rest()
+        .Closes => w.send(.Close)
+    }
+    w.settle()
+}
+
+priv fn Walk.opens(mut w: Walk)
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ROOT)?
+    for path in NOTES { std.sys.Fs.write("$ROOT/$path", std.bytes.of_str(START))? }
+    w.send(.Enter(ROOT.clone()))
+    w.rest()
+    for note in 0..NOTES.len() {
+        w.does(.Opens { note, place: .NewTab })?
+        w.rest()
+    }
+}
+
+priv fn Walk.closes(mut w: Walk) -> str
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    for _ in 0..MOST_ROUNDS {
+        if w.ends == .Quit { break }
+        w.rest()
+        if waiting_tab(w.app.tabs) is .None && waiting_tab(w.app.beside.tabs) is .Some(_) { w.send(.Do(.OtherHalf)) }
+        let .Some(at) = waiting_tab(w.app.tabs) else { break }
+        w.send(.ShowTab(at))
+        w.keep(.Mine)
+    }
+    let all = std.text.join([on_disk(entry.name) for entry in (try std.sys.Fs.list(ROOT)).ok() ?? [] if entry.name.ends_with(".md")], "")
+    let lost = [word.clone() for word in w.owed if !all.contains(word)]
+    if !lost.is_empty() { return "lost: $lost" }
+    w.send(.Close)
+    w.rest()
+    if w.ends == .Quit { "" } else { "the window stays open" }
+}
+
+priv fn walked(texts: focus.i18n.Messages, acts: Vec<Act>) -> str
+    needs { focus.windows.System, focus.wire.Events, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Unix, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.os.Errno, std.sys.IoError } {
+    let hands = Hands.new("")?
+    let w = Walk { app: App.new(texts), reach: Reach {}, hands, desk: focus.desk.Steps.new(), timers: [], owed: [], words: 0, ends: .NotYet }
+    defer w.release()
+    w.opens()?
+    if w.app.tabs.all.len() != NOTES.len() || w.app.tabs.all.any({ tab => tab.page is .None }) { return "the notes did not open" }
+    for act in acts { if w.ends == .NotYet { w.does(act)? } }
+    w.closes()
+}
+
+test "words typed while a save is on its way are kept, whichever tab or half is closed" {
+    let texts = provide { std.sys.Host } { focus.i18n.Messages.load(.None)?.messages }
+    let told: [Vec<Act>; 4] = [
+        [.Types { line: 0 }, .TimerEnds, .Types { line: 2 }, .Ends]
+        [.Types { line: 0 }, .TimerEnds, .OtherWrites { note: 1, line: 0 }, .Types { line: 0 }, .Ends]
+        [.Ends, .Types { line: 0 }, .Splits, .Ends, .Types { line: 0 }, .TimerEnds]
+        [.Types { line: 0 }, .OtherWrites { note: 1, line: 0 }, .Rests, .KeepsBoth, .Types { line: 2 }]
+    ]
+    for acts in told {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks.Deterministic, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, focus.wire.Events, focus.windows.System } {
+            provide { std.sys.MemFs } { assert walked(texts, acts)? == "" }
+        }
+    }
+}
+
+test "no word is lost, whatever the reader, the disk and another program do first" {
+    let texts = provide { std.sys.Host } { focus.i18n.Messages.load(.None)?.messages }
+    verify.property(verify.TrialOptions { trials: 200, shrink_replays: 1500 }) { t =>
+        let acts = t.vec(MOST_ACTS) { mut t => any_act(mut t) }
+        t.show("acts", acts)
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks.Deterministic, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, focus.wire.Events, focus.windows.System } {
+            provide { std.sys.MemFs } {
+                let why = walked(texts, acts)?
+                t.show("why", why)
+                why == ""
+            }
+        }
+    }
+}
