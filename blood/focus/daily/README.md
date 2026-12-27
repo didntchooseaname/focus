@@ -4,7 +4,7 @@ The names of the daily notes, and what templates become. It reads and writes not
 
 - `pattern.blood`: `Pattern.parse(text).write(at)`, dates in the letters of Moment that Obsidian uses. A `Moment` is the time on the wall and how far it is from Greenwich, for `Z` and `ZZ`.
 - `days.blood`: `Days.new(folder, pattern)`, then `path(date)`. The text of a new one is its template, `filled` for that day.
-- `template.blood`: `filled` for `{{title}}`, `{{date}}` and `{{time}}`, `captured` for the line of quick capture, `appended` for a line at the end of a note, `templates` for the notes that can be chosen.
+- `template.blood`: `filled` for `{{title}}`, `{{date}}` and `{{time}}`, with the `Formats` of those that say none, `captured` for the line of quick capture, `appended` for a line at the end of a note, `templates` for the notes that can be chosen.
 
 To put a template in a note that exists, fill it, then call `focus.core.inserted(note, at, text)`: it joins the properties of both.
 
