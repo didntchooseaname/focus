@@ -12,7 +12,7 @@ Your Obsidian vault in a native application: the same Markdown files, drawn with
 [![CI](https://img.shields.io/github/actions/workflow/status/didntchooseaname/focus/ci.yml?branch=main&style=flat-square&label=ci&labelColor=303033)](https://github.com/didntchooseaname/focus/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/didntchooseaname/focus?style=flat-square&label=release&color=0b0b0c&labelColor=303033)](https://github.com/didntchooseaname/focus/releases/latest)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-0b0b0c?style=flat-square&labelColor=303033)](LICENSE)
-[![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-0b0b0c?style=flat-square&labelColor=303033)](blood/workspace.blood)
+[![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-0b0b0c?style=flat-square&labelColor=303033)](blood/workspace.blood)
 [![Platforms: Linux and Windows, x86_64](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-0b0b0c?style=flat-square&labelColor=303033)](#state-of-the-project)
 [![Interface: English, French, Arabic, Chinese](https://img.shields.io/badge/interface-en%20%7C%20fr%20%7C%20ar%20%7C%20zh--CN-0b0b0c?style=flat-square&labelColor=303033)](#languages)
 
@@ -134,7 +134,7 @@ Every push runs `.github/workflows/ci.yml`: the check of the compiler, the lint,
 
 Not verified:
 
-- Blood is young, version 0.0.22. Its own TLS and ed25519 are not audited: `curl` carries every request, so no key goes through them.
+- Blood is young, version 0.0.25. Its own TLS and ed25519 are not audited: `curl` carries every request, so no key goes through them.
 - Windows is new in 0.11.0. It was tried in one machine, a virtual Windows 11 without a graphics card: opening a vault, writing, also with a French keyboard, searching, pasting and dropping files, the graph, the assistant with a model that is made up, a sync with a conflict, the PDF export, the keyring, the agents. The tests of the packages run on Linux only, and no real graphics card, screen reader or input method was tried on Windows.
 - Only x86_64 is built.
 - A real screen reader and a real input method: programs that speak as they do stood for them.
@@ -163,7 +163,7 @@ On Windows:
 
 ### From the source
 
-Linux on x86_64, with [Nix](https://nixos.org/download/) and Blood 0.0.22, which [its installer](https://github.com/anomalyco/blood/blob/v0.0.22/tools/install/install.sh) brings. The flake has the rest, and `tools/build.sh` enters it by itself:
+Linux on x86_64, with [Nix](https://nixos.org/download/) and Blood 0.0.25, which [its installer](https://github.com/anomalyco/blood/blob/v0.0.25/tools/install/install.sh) brings. The flake has the rest, and `tools/build.sh` enters it by itself:
 
 ```sh
 tools/build.sh                 # target/focus: bin/, lib/ and share/

@@ -20,14 +20,14 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-VERSION_FILES = tuple(ROOT / "blood" / "focus" / name for name in ("app/version.blood", "mcp/command.blood"))
+VERSION_FILES = tuple(ROOT / "blood" / "focus" / name for name in ("app/package.blood", "app/version.blood", "mcp/command.blood", "mcp/package.blood"))
 PRODUCT = "Focus"
 TYPES = ("feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "style", "chore", "revert")
 SUBJECT = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<scope>[a-z0-9-]+)\))?(?P<breaking>!)?: (?P<description>.+)$")
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
 BREAKING_TEXT = re.compile(r"^BREAKING[ -]CHANGE: (.+?)(?=\n\n|\Z)", re.MULTILINE | re.DOTALL)
 VERSION_FIELD = re.compile(
-    r'(?m)^((?:pub|priv) const VERSION: str = "|@cli\.Command\(name: "focus-mcp", version: ")([0-9]+\.[0-9]+\.[0-9]+)(")'
+    r'(?m)^((?:pub|priv) const VERSION: str = "|@cli\.Command\(name: "focus-mcp", version: "|    version: ")([0-9]+\.[0-9]+\.[0-9]+)(")'
 )
 SECTIONS = (("breaking", "Breaking changes"), ("feat", "Features"), ("fix", "Fixes"), ("perf", "Performance"))
 SYSTEMS = (

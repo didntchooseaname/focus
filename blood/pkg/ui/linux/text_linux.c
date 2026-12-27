@@ -27,7 +27,7 @@ UI_LINUX_DEP_LIB("freetype");
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
 #define GLYPH_BITS   14u
 #define GLYPH_CAP    (1u << GLYPH_BITS)
-#define SHAPE_CAP    4096u
+#define SHAPE_INIT_CAP 4096u
 // A window shows two hundred lines and more: with four ways some sets get a fifth one, and shape it
 // again every frame.
 #define SHAPE_CACHE_SETS       128u
@@ -36,11 +36,15 @@ UI_LINUX_DEP_LIB("freetype");
 #define SHAPE_CACHE_MAX_BYTES  512u
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
-_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_CAP");
+_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
 _Static_assert(UI_FACE_SLOTS + UI_FALLBACK_CAP <= 512u, "a face slot must fit 9 bits of a glyph key");
 #define MAX_LINES    64u
 #define PATH_CAP     1024u
-#define GLYPH_MAX_PX 256u
+// Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
+// so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
+#define GLYPH_MAX_PX        (UI_ATLAS_DIM - 3u)
+// Above 128 px, keep one raster per glyph instead of four subpixel bins (matches metal_mac.m).
+#define GLYPH_SINGLE_BIN_PX 128u
 // The fallback faces take the slots after the last registrable one.
 #define FALLBACK_SLOT UI_FACE_SLOTS
 
@@ -108,9 +112,10 @@ struct UiText {
     // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     UiLineFaces  line_faces;
-    UiGlyph      shaped[SHAPE_CAP];
+    UiGlyph     *shaped;
     // The glyphs of a line in the order of its bytes, when that is not how they are drawn.
-    UiGlyph      written[SHAPE_CAP];
+    UiGlyph     *written;
+    uint32_t     shaped_cap;
     ShapeEntry   shapes[SHAPE_CACHE_CAP];
     uint64_t     fallback_epoch;
     UiSpacing    spacing[UI_FACE_SLOTS];
@@ -141,16 +146,18 @@ static void forget_glyphs(UiText *t) {
 
 // Never wipes: glyphs this frame already placed name texels of it.
 static bool find_room(Atlas *a, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y) {
-    if (a->shelf_x + w + 1u >= UI_ATLAS_DIM) {
-        a->shelf_x = 1u;
-        a->shelf_y += a->shelf_h + 1u;
-        a->shelf_h = 0u;
+    uint32_t left = a->shelf_x, top = a->shelf_y, high = a->shelf_h;
+    if (left + w + 1u >= UI_ATLAS_DIM) {
+        left = 1u;
+        top += high + 1u;
+        high = 0u;
     }
-    if (a->shelf_y + h + 1u >= UI_ATLAS_DIM) return false;
-    *x = a->shelf_x;
-    *y = a->shelf_y;
-    a->shelf_x += w + 1u;
-    if (h > a->shelf_h) a->shelf_h = h;
+    if (top + h + 1u >= UI_ATLAS_DIM) return false;
+    *x = left;
+    *y = top;
+    a->shelf_x = left + w + 1u;
+    a->shelf_y = top;
+    a->shelf_h = h > high ? h : high;
     if (*y < a->dirty_y0) a->dirty_y0 = *y;
     if (*y + h > a->dirty_y1) a->dirty_y1 = *y + h;
     return true;
@@ -188,6 +195,25 @@ static bool has_face(UiText *t, uint32_t slot) {
     return t->faces[slot].set;
 }
 
+// Makes room for 'need' glyphs, or keeps the room there is.
+static void reserve_shaped(UiText *t, uint32_t need) {
+    uint32_t next = SHAPE_INIT_CAP;
+    while (next < need && next <= UINT32_MAX / 2u) next *= 2u;
+    if (next < need || (size_t)next > SIZE_MAX / sizeof(UiGlyph)) return;
+    UiGlyph *shaped = malloc((size_t)next * sizeof(UiGlyph));
+    UiGlyph *written = malloc((size_t)next * sizeof(UiGlyph));
+    if (!shaped || !written) {
+        free(shaped);
+        free(written);
+        return;
+    }
+    free(t->shaped);
+    free(t->written);
+    t->shaped = shaped;
+    t->written = written;
+    t->shaped_cap = next;
+}
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -200,6 +226,11 @@ UiText *ui_text_create(float scale) {
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     if (!has_face(t, 0)) {
         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
+        ui_text_destroy(t);
+        return NULL;
+    }
+    reserve_shaped(t, SHAPE_INIT_CAP);
+    if (!t->shaped) {
         ui_text_destroy(t);
         return NULL;
     }
@@ -216,6 +247,8 @@ void ui_text_destroy(UiText *t) {
     if (t->ft) FT_Done_FreeType(t->ft);
     free(t->letters.texels);
     free(t->drawings.texels);
+    free(t->shaped);
+    free(t->written);
     forget_shapes(t);
     free(t);
 }
@@ -463,8 +496,12 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     uint32_t gw = err ? 0u : bm->width;
     uint32_t gh = err ? 0u : bm->rows;
     size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
-    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
-        // Nothing to draw (a space, a colour bitmap): remember that, so it is not loaded again.
+    FT_Int bl = err ? 0 : f->ft->glyph->bitmap_left;
+    FT_Int bt = err ? 0 : f->ft->glyph->bitmap_top;
+    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX ||
+        bl < INT16_MIN || bl > INT16_MAX || bt < INT16_MIN || bt > INT16_MAX ||
+        !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
+        // Nothing to draw (a space, a colour bitmap, or larger than the atlas): remember that, so it is not loaded again.
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
@@ -479,7 +516,7 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
-        .bx = (int16_t)f->ft->glyph->bitmap_left, .by = (int16_t)f->ft->glyph->bitmap_top,
+        .bx = (int16_t)bl, .by = (int16_t)bt,
         .used = true,
     };
     return e;
@@ -529,9 +566,15 @@ static UiLine shape(UiText *t, SizedFont *f, UiLineDir dir, const uint8_t *s, ui
         }
     }
     UiLineFont own = { .ft = f->ft, .hb = f->hb, .weight = f->weight, .spacing = ui_text_spacing(t, f->key >> 16u, f->key & 0xFFFFu) };
-    UiLine line = ui_line_shape(&t->line_faces, &own, f->key & 0xFFFFu, s, len, dir, t->shaped, SHAPE_CAP);
-    if (line.count > SHAPE_CAP) line.count = SHAPE_CAP;
-    if (cacheable && victim && line.count <= SHAPE_CACHE_MAX_GLYPHS) {
+    UiLine line = ui_line_shape(&t->line_faces, &own, f->key & 0xFFFFu, s, len, dir, t->shaped, t->shaped_cap);
+    if (line.count > t->shaped_cap) {
+        reserve_shaped(t, line.count);
+        *out_glyphs = t->shaped;
+        line = ui_line_shape(&t->line_faces, &own, f->key & 0xFFFFu, s, len, dir, t->shaped, t->shaped_cap);
+    }
+    bool whole = line.count <= t->shaped_cap;
+    if (!whole) line.count = t->shaped_cap;
+    if (cacheable && victim && whole && line.count <= SHAPE_CACHE_MAX_GLYPHS) {
         size_t glyph_bytes = (size_t)line.count * sizeof(UiGlyph);
         void *raw = malloc(glyph_bytes + (size_t)len);
         if (raw) {
@@ -577,8 +620,9 @@ typedef struct {
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
-    float fl = floorf(gx);
-    uint32_t subbin = f->shrink > 0.0f ? 0u : (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    bool single_bin = f->shrink > 0.0f || (f->key & 0xFFFFu) > GLYPH_SINGLE_BIN_PX * 4u;
+    float fl = single_bin && f->shrink <= 0.0f ? roundf(gx) : floorf(gx);
+    uint32_t subbin = single_bin ? 0u : ((uint32_t)floorf((gx - fl) * 4.0f) & 3u);
     const GlyphEntry *e = raster(t, f, gid, subbin);
     if (!e || e->w == 0 || e->h == 0) return;
     float inv = 1.0f / (float)UI_ATLAS_DIM;

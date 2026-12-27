@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Writes a Windows icon that holds PNG pictures: icon.py OUT.ico PNG..."""
+"""Draws the icon of the Windows programs again, to run in `nix develop .#windows` when the picture changes:
+icon.py assets/icons/focus.svg blood/focus/app/focus.ico blood/focus/mcp/focus.ico"""
 import struct
+import subprocess
 import sys
+
+SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 
 
 def main():
-    out, *pictures = sys.argv[1:]
-    held = [open(name, "rb").read() for name in pictures]
-    at = 6 + 16 * len(held)
-    head = struct.pack("<HHH", 0, 1, len(held))
-    for data in held:
-        width, height = struct.unpack(">II", data[16:24])
-        head += struct.pack("<BBBBHHII", width % 256, height % 256, 0, 0, 1, 32, len(data), at)
+    picture, *icons = sys.argv[1:]
+    drawn = [
+        subprocess.run(["rsvg-convert", "--width", str(size), "--height", str(size), picture], check=True, capture_output=True).stdout
+        for size in SIZES
+    ]
+    at = 6 + 16 * len(drawn)
+    head = struct.pack("<HHH", 0, 1, len(drawn))
+    for size, data in zip(SIZES, drawn):
+        head += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), at)
         at += len(data)
-    with open(out, "wb") as file:
-        file.write(head + b"".join(held))
+    for icon in icons:
+        with open(icon, "wb") as file:
+            file.write(head + b"".join(drawn))
 
 
 main()

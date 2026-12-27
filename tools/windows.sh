@@ -27,54 +27,12 @@ if [ ! -d "$WINDOWS_SDK/VC/Tools/MSVC/$CRT" ] || [ ! -d "$WINDOWS_SDK/Windows Ki
     mv "$parts/sdk.new" "$WINDOWS_SDK"
 fi
 
-sizes=()
-for size in 16 20 24 32 40 48 64 256; do
-    rsvg-convert --width "$size" --height "$size" --output "$parts/$size.png" "$root/assets/icons/focus.svg"
-    sizes+=("$parts/$size.png")
-done
-python3 "$root/tools/windows/icon.py" "$parts/focus.ico" "${sizes[@]}"
-
-describe() {
-    cat > "$parts/$1.rc" <<RC
-1 ICON "focus.ico"
-1 VERSIONINFO
-FILEVERSION ${version//./,},0
-PRODUCTVERSION ${version//./,},0
-FILEFLAGSMASK 0x3f
-FILEOS 0x40004
-FILETYPE 0x1
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904b0"
-        BEGIN
-            VALUE "FileDescription", "$2"
-            VALUE "FileVersion", "$version"
-            VALUE "InternalName", "$1"
-            VALUE "LegalCopyright", "GNU Affero General Public License, version 3 or later"
-            VALUE "OriginalFilename", "$1.exe"
-            VALUE "ProductName", "Focus"
-            VALUE "ProductVersion", "$version"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x409, 1200
-    END
-END
-RC
-    (cd "$parts" && llvm-rc -no-preprocess /FO "$1.res" "$1.rc")
-}
-describe focus "Focus"
-describe focus-mcp "Focus for agents"
-
-install -m 0755 "$root/tools/windows/cc" "$root/tools/windows/resources.py" "$parts/"
 out=$parts/$name
 rm -rf "$out"
 mkdir -p "$out/licenses"
 "$root/tools/fetch.sh"
 for program in focus:focus/app focus-mcp:focus/mcp; do
-    (cd "$root/blood" && BLOOD_CC=$parts/cc BLOOD_JOBS=${BLOOD_JOBS:-4} \
+    (cd "$root/blood" && BLOOD_CC=$root/tools/windows/cc BLOOD_JOBS=${BLOOD_JOBS:-4} \
         blood build "${program#*:}" --release --target "$TARGET" -o "$out/${program%%:*}.exe")
 done
 

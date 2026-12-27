@@ -13,13 +13,13 @@
 let
   written = lib.splitString "\"" (builtins.readFile ../blood/focus/app/version.blood);
   version = builtins.elemAt written 1;
-  bloodVersion = "0.0.22";
+  bloodVersion = "0.0.25";
   toolchain = stdenvNoCC.mkDerivation {
     pname = "blood";
     version = bloodVersion;
     src = fetchurl {
       url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-linux-x86_64.tar.gz";
-      hash = "sha256-8hiUUldZZ/ANdU6KnGfcapFfnY6BELZVFNz1JUfiC3s=";
+      hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
     };
     sourceRoot = ".";
     dontConfigure = true;
@@ -72,7 +72,7 @@ let
     '';
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-2Yyl2qH3ybsBvOWmcv/mFEK8pdU5t6QRSSlcKEw+AFg=";
+    outputHash = "sha256-iQuznTl+74/NfF6MghmStRbvgC24JbOYDWjOWtH1Fj0=";
   };
 in
 stdenvNoCC.mkDerivation {
