@@ -10,6 +10,7 @@ asks, goes on, and hears the news when they come.
   tools of the assistant. The window hears what changed, not that it was asked.
 - `helpers.blood`: the tasks that own nothing: one looks at the disk and cares for the versions, one reads
   notes, one waits for what other programs change. None of them holds up a save.
+- `steps.blood`: `Steps`, the same work one thing at a time, for a test that chooses what is done first.
 - `carrier.blood`: the task that copies what is given to the vault, by `Attach` and `BringIn`. The keeper only
   gives the copies their names, so that a long one holds up no save. `News.Copying` says how far it is, `halt`
   stops it, and the opening of another vault gives it up. `Acted.Arrived` has what became of each thing;
