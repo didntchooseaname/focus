@@ -159,7 +159,7 @@ On Windows:
 - `focus.exe` looks for the `assets` folder beside it: keep them together. There is no installer, no entry in the Start menu, and links that start with `obsidian://` do not open Focus.
 - A new version is offered, not installed: unpack the new archive in place of the old folder. The settings are in `%APPDATA%\focus`, the versions of the notes and the caches in `%LOCALAPPDATA%\focus`.
 - Keys and tokens go to the Credential Manager of Windows. The sync needs [Git for Windows](https://git-scm.com/download/win); the assistant uses the `curl.exe` that Windows has.
-- Focus prints a PDF with its own engine, shows no notification of the system and draws emoji in one colour.
+- Focus prints a PDF with its own engine, shows no notification of the system and draws emoji in one colour in its window, not in a PDF.
 
 ### From the source
 
@@ -184,7 +184,7 @@ nix profile add github:didntchooseaname/focus
 nix run github:didntchooseaname/focus#focus-mcp -- --vault <path>
 ```
 
-No binary cache serves it. `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: update with `nix profile upgrade --all`.
+No binary cache serves it. `overlays.default` adds the package to nixpkgs as `focus-notes`. On NixOS the Vulkan driver comes from `hardware.graphics.enable = true`. Focus cannot replace files in the Nix store: its banner says so when a new version is out, and `nix profile upgrade --all` or your configuration brings it.
 
 In a NixOS configuration, the tag of a release keeps to that release, and `github:didntchooseaname/focus` follows `main`:
 

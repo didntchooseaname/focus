@@ -19,6 +19,7 @@ banner(mut v, t, m, "update", p)           // over the notes; draws nothing when
 - A version that is put away says so in a message with "Undo". It was hidden for good without a word.
 - Where Focus cannot install a version, or could not write it, the button says that it opens the download
   page. It said "Download" and "Try again".
+- Where Nix brought Focus, the banner says that its configuration brings the new version too, and its button shows what is new.
 - A download has a bar beside its numbers.
 - A failure is written on as many as three lines. It was cut at the end of the first.
 - The button that goes on keeps the keyboard from one step to the next: Enter installs, then Enter restarts.

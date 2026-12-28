@@ -34,7 +34,8 @@ it looks for `focus` at the root of the archive, does not find it, says so and s
 An archive is one folder, `focus-VERSION-linux-x86_64`: `bin`, `lib`, `share`, with its version in `share/focus/version`
 and the list of its files in `share/focus/files`. A program that runs from `bin/focus` of a folder with that list can be
 replaced, with the whole folder. Any other one was put there by a distribution or a build: the reader hears of the new
-version and gets the address of its page, and nothing is written.
+version and gets the address of its page, and nothing is written. One that runs from the store of Nix is told apart
+(`is_from_nix`): the page has nothing for it, its configuration does.
 
 The folder may also hold something of the reader, which would go away with the version before: the update is refused
 before the download, with the name of that file (`Error.Foreign`).
