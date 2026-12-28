@@ -28,10 +28,12 @@ value is a view, so an interpolated text needs a name first: `let shown = "$a/$b
 
 ## Changing a text
 
-After a change in `locales/`, run `embed ../locales focus/i18n/embedded` with `focus.i18n.tool.main`,
-build it again and run `name focus/i18n/embedded`. A test fails until both are done.
+After a change in `locales/`, run these two from `blood/`. A test fails until both are done.
 
-`focus.i18n.tool.main` also has `check`, `lengths`, `unused FOLDER...` and `bench`.
+    blood run focus/i18n/tool -- embed ../locales focus/i18n/embedded
+    blood run focus/i18n/tool -- name focus/i18n/embedded
+
+`focus.i18n.tool` is a package of its own, so the texts ask for nothing but files. It also has `check`, `lengths`, `unused FOLDER...` and `bench`.
 
 ## Plurals
 
