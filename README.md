@@ -130,7 +130,7 @@ All images show `fixtures/demo-vault`, an invented vault in English (the method 
 
 The version in Blood replaced the Rust one on `main` on 24 December 2026. It opens the same vaults, settings, histories and conversations.
 
-Every push runs `.github/workflows/ci.yml`: the check of the compiler, the lint, the tests in four parts and the text checks of `tools/check.sh`, then the archive and the AppImage, which are started on a machine without Nix, and the Nix package. `blood/focus/app/check.sh` drives the window itself, with a keyboard and a pointer, on a desktop without a screen; it stays on the development machine.
+Every push runs `.github/workflows/ci.yml`: the check of the compiler, the lint, the tests in four parts and the text checks of `tools/check.sh`, then the archive and the AppImage, which are started on a machine without Nix, the Nix package, and the archive of Windows, which `tools/try-windows.ps1` starts on Windows: it writes a note with the keyboard, prints a PDF, asks the server of the agents and closes the window. `blood/focus/app/check.sh` drives the window itself, with a keyboard and a pointer, on a desktop without a screen; it stays on the development machine.
 
 Not verified:
 
@@ -320,7 +320,7 @@ If Focus stops on an error, its next start says so. The report is `crash.log` in
 
 ```sh
 nix develop                                          # .#software on a machine without a graphics card
-tools/check.sh                                       # everything but the window
+tools/check.sh                                       # everything but the window; its step `windows` compiles for Windows
 FOCUS_CHECK_PATH=focus/search tools/check.sh test    # one package
 blood/focus/app/check.sh PROGRAM POINTER [FOLDER]    # the window; its pictures go to FOLDER
 ```

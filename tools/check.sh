@@ -97,11 +97,20 @@ tests() {
     [ ${#packages[@]} -gt 0 ] && (cd blood && blood test "${packages[@]}")
 }
 
+windows() {
+    local program failed=0
+    for program in focus/app focus/mcp; do
+        (cd blood && blood build "$program" --target x86_64-pc-windows-msvc --emit ir -o "$log/windows") || failed=1
+        rm -rf "$log/windows"
+    done
+    return $failed
+}
+
 build() { if [ "$scope" = . ]; then tools/build.sh; else blood_at build; fi; }
 
 uses_blood() {
     local s
-    for s in check lint test build; do want "$s" && return 0; done
+    for s in check lint windows test build; do want "$s" && return 0; done
     return 1
 }
 if uses_blood && ! tools/fetch.sh > "$log/fetch.txt" 2>&1; then
@@ -116,6 +125,7 @@ step versions check_versions
 step rules python3 tools/blood_rules.py ${FOCUS_CHECK_PATH:-}
 step check blood_at check
 step lint blood_at lint
+step windows windows
 step test tests
 step build build
 exit $failed
