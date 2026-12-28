@@ -103,11 +103,10 @@ typedef struct {
 // none. Each answer takes milliseconds, so a face is asked for when it is first used, and once for
 // all windows. Never moves nor changes once it has been given out.
 const UiFontFile *ui_system_face(uint32_t face);
-// The file Fontconfig gives for the family 'name', or for the PostScript name when no family is called
-// so, at system weight 'weight': 0 regular, 1 medium, 2 semibold, 3 bold or UI_FACE_LIGHT. With 'exact',
-// only a face whose own name is 'name' counts: Fontconfig always answers something, so a substitute
-// would otherwise pass for the family asked.
-bool              ui_find_font(const char *name, uint32_t weight, bool exact, UiFontFile *out);
+// The file Fontconfig gives for the family 'name', for a generic one such as "monospace", or for the PostScript
+// name when no family is called so, at system weight 'weight': 0 regular, 1 medium, 2 semibold, 3 bold or
+// UI_FACE_LIGHT. Only a face whose own name is 'name' counts, but for a generic one.
+bool              ui_find_font(const char *name, uint32_t weight, UiFontFile *out);
 
 // Changes when the same text may be drawn in other faces than before.
 extern _Atomic uint64_t ui_fallback_epoch;

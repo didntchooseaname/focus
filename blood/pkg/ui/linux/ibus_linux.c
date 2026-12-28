@@ -172,14 +172,12 @@ static void ibus_tell_content(UiIbus *b, bool is_secret) {
 }
 
 static void ibus_show(LinuxShell *s, const char *text, uint32_t caret) {
-    size_t len = ui_utf8_clamp((const uint8_t *)text, strlen(text), UI_IME_BUF_CAP - 1u);
+    size_t len = strlen(text);
+    len = ui_utf8_clamp((const uint8_t *)text, len, len);
     size_t at = 0u;
     for (; at < len && caret > 0u; caret--) for (at++; at < len && ((uint8_t)text[at] & 0xC0u) == 0x80u; at++) {}
     pthread_mutex_lock(&s->mu);
-    if (len > 0u || s->ime_preedit_len > 0u) {
-        memcpy(s->ime_preedit, text, len);
-        s->ime_preedit[len] = '\0';
-        s->ime_preedit_len = (uint32_t)len;
+    if ((len > 0u || s->ime_preedit.len > 0u) && ui_ime_buf_set(&s->ime_preedit, (const uint8_t *)text, len)) {
         (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = (uint32_t)len, .a = (int32_t)at, .b = (int32_t)at, .t_ns = mono_ns() });
     }
     pthread_mutex_unlock(&s->mu);
@@ -189,12 +187,8 @@ static void ibus_show(LinuxShell *s, const char *text, uint32_t caret) {
 static void ibus_write(LinuxShell *s, const char *text) {
     size_t len = strlen(text);
     pthread_mutex_lock(&s->mu);
-    for (size_t at = 0u; at < len;) {
-        size_t piece = ui_utf8_clamp((const uint8_t *)text + at, len - at, UI_IME_BUF_CAP - 1u);
-        if (piece == 0u) break;
-        ui_linux_ime_queue_commit_locked(s, (const uint8_t *)text + at, (uint32_t)piece, s->ibus->composed, mono_ns());
-        at += piece;
-    }
+    len = ui_utf8_clamp((const uint8_t *)text, len, len);
+    if (len > 0u && len <= (size_t)INT32_MAX) (void)ui_linux_ime_queue_commit_locked(s, (const uint8_t *)text, (uint32_t)len, s->ibus->composed, mono_ns());
     pthread_mutex_unlock(&s->mu);
     s->ibus->composed = false;
 }
@@ -213,12 +207,14 @@ static const char *ibus_text(DBusMessageIter *args) {
 }
 
 static void ibus_keep_composed(LinuxShell *s) {
-    if (s->compose_shows || s->ime_preedit_len == 0u) return;
-    char shown[UI_IME_BUF_CAP];
-    memcpy(shown, s->ime_preedit, s->ime_preedit_len);
-    shown[s->ime_preedit_len] = '\0';
-    ibus_show(s, "", 0u);
-    ibus_write(s, shown);
+    if (s->compose_shows || s->ime_preedit.len == 0u) return;
+    pthread_mutex_lock(&s->mu);
+    UiImeBuf shown = s->ime_preedit;
+    s->ime_preedit = (UiImeBuf){ 0 };
+    (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .t_ns = mono_ns() });
+    pthread_mutex_unlock(&s->mu);
+    ibus_write(s, ui_ime_buf_data(&shown));
+    ui_ime_buf_free(&shown);
 }
 
 static void ibus_let_go(LinuxShell *s, UiIbusKey next) {

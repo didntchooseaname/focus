@@ -138,6 +138,7 @@ struct UiGpu {
     WGPUBuffer          tri_buf;
     WGPURenderPipeline  tri_pso;
     TriInst            *tris;
+    WGPUBuffer          target_px_buf;
     WGPUBuffer          stroke_buf;
     WGPUBuffer          image_buf;
     WGPUTexture         atlas_tex;
@@ -557,8 +558,8 @@ static bool make_pipelines(UiGpu *g) {
     g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
     if (!g->shader) return false;
 
-    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the two glyph atlases.
-    WGPUBindGroupLayoutEntry fe[10];
+    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the two glyph atlases, the size of the target.
+    WGPUBindGroupLayoutEntry fe[11];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
         fe[b].binding = b;
@@ -571,7 +572,8 @@ static bool make_pipelines(UiGpu *g) {
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     fe[8] = fe[1]; fe[8].binding = 8;
     fe[9] = fe[6]; fe[9].binding = 9;
-    fd.entryCount = 10; fd.entries = fe;
+    fe[10] = fe[0]; fe[10].binding = 10;
+    fd.entryCount = 11; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     // Group 1, images only: the image's texture and a linear sampler.
@@ -626,7 +628,7 @@ static WGPUTexture make_atlas(UiGpu *g, uint32_t dim, WGPUTextureFormat format, 
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
-    WGPUBindGroupEntry be[10];
+    WGPUBindGroupEntry be[11];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (uint32_t b = 0; b < 6; b++) {
@@ -638,8 +640,9 @@ static WGPUBindGroup make_frame_group(UiGpu *g) {
     be[6].binding = 6; be[6].textureView = g->atlas_view;
     be[7].binding = 7; be[7].sampler = g->nearest;
     be[9].binding = 9; be[9].textureView = g->drawn_view;
+    be[10].binding = 10; be[10].buffer = g->target_px_buf; be[10].size = wgpuBufferGetSize(g->target_px_buf);
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 10; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 11; bgd.entries = be;
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
 }
 
@@ -831,6 +834,8 @@ static bool make_resources(UiGpu *g) {
     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
     if (!g->atlas_view || !g->drawn_view || !g->nearest || !g->linear) return false;
 
+    g->target_px_buf = make_buffer(g, WGPUBufferUsage_Uniform, 2u * sizeof(float));
+    if (!g->target_px_buf) return false;
     g->frame_bg = make_frame_group(g);
 
     g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
@@ -1031,7 +1036,9 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         ui_text_set_scale(g->text, next_sc);
     }
     g->surface_ok = false;
-    configure_targets(g);
+    // Windowed surfaces reconfigure once in ui_gpu_render_scene so bursts of resize events
+    // coalesce instead of recreating the swapchain on every configure.
+    if (g->headless) configure_targets(g);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
@@ -1864,6 +1871,11 @@ uint64_t ui_gpu_render_scene(
     // never accumulate pending_writes staging buffers; OOM or loss here latches device_lost.
     bool failed = false;
     push_scopes(g);
+    float target_px[2] = {
+        (float)(frame_tex ? wgpuTextureGetWidth(frame_tex) : g->px_w),
+        (float)(frame_tex ? wgpuTextureGetHeight(frame_tex) : g->px_h),
+    };
+    wgpuQueueWriteBuffer(g->queue, g->target_px_buf, 0, target_px, sizeof(target_px));
     uint32_t dy0 = 0, dy1 = 0;
     if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
         write_atlas(g, g->atlas_tex, ui_text_atlas(g->text), 1u, dy0, dy1);
@@ -2430,6 +2442,7 @@ void ui_gpu_destroy(UiGpu *g) {
     drop_kept(g);
     free(g->tris);
     if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
+    if (g->target_px_buf) wgpuBufferRelease(g->target_px_buf);
     if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
     free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
     if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
@@ -2561,15 +2574,15 @@ void ui_gpu_destroy(UiGpu *g) {
 // Matches ui.engine.size_pt_to_milli (pkg/ui/gpu/abi.blood) for finite sizes and ft_size_milli (text_linux.c); invalid/non-finite sizes return 0.
 static uint16_t ui_linux_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
 
 // Matches get_font (text_linux.c) quarter-pixel sizing from size_milli.
 static uint32_t ui_linux_px_q4(uint16_t size_milli, float sc) {
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * sc * 4.0f);
     return q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
@@ -2746,7 +2759,7 @@ static const MeasureFaceFile *ui_measure_system_locked(uint32_t face) {
     return ff;
 }
 
-static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
+static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, MeasureFaceFile *out) {
     memset(out, 0, sizeof(*out));
     if (memchr(name, '/', len) != NULL) {
         FT_Face probe = NULL;
@@ -2764,7 +2777,7 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
         return false;
     }
     UiFontFile found;
-    if (!ui_find_font(name, weight == UI_FACE_LIGHT || weight <= 3u ? weight : 3u, !allow_alias, &found)) return false;
+    if (!ui_find_font(name, weight == UI_FACE_LIGHT || weight <= 3u ? weight : 3u, &found)) return false;
     ui_measure_take_file(&found, out);
     return true;
 }
@@ -2909,7 +2922,7 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         memcpy(name, spec, (size_t)spec_len);
         name[spec_len] = '\0';
         MeasureFaceFile ff;
-        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, false, &ff)) {
+        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, &ff)) {
             uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
             if (dst_ix < MEASURE_REG_CAP) {
                 uint64_t id = ++g_measure.next_reg_id;
@@ -2993,9 +3006,7 @@ float ui_text_measure(
         memcpy(fname, family, (size_t)family_len);
         fname[family_len] = '\0';
         uint32_t cw = weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight <= 3u ? weight : 0u);
-        bool is_generic = strcasecmp(fname, "monospace") == 0 || strcasecmp(fname, "sans-serif") == 0 ||
-                          strcasecmp(fname, "serif") == 0 || strcasecmp(fname, "system-ui") == 0;
-        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, is_generic, &custom_ff)) {
+        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, &custom_ff)) {
             const MeasureSizedFont *f = ui_measure_get_sized_locked(&custom_ff, px_q4);
             found = f != NULL;
             if (f) font = (UiLineFont){ .ft = f->ft, .hb = f->hb, .weight = f->weight };
@@ -3091,10 +3102,10 @@ static bool ui_linux_measure_visible(
     UiText *t, float sc, uint8_t face, uint16_t size_milli,
     const uint8_t *s, uint32_t len, float *out_pt
 ) {
-    // Clamp size_milli >= 96 (6.0 pt, matching text_linux.c's get_font floor) so box_h = 1.5 * real_pt
-    // stays strictly below (size_milli / 16.0) * 2.2 even when caller passes size_pt <= 4.09 pt.
-    uint16_t eff_sm = size_milli < 96u ? 96u : size_milli;
-    float real_pt = (float)eff_sm / 16.0f;
+    // Clamp size_milli >= 384 (6.0 pt, matching text_linux.c's get_font floor) so box_h = 1.5 * real_pt
+    // stays strictly below (size_milli / 64.0) * 2.2 even when caller passes size_pt <= 4.09 pt.
+    uint16_t eff_sm = size_milli < 384u ? 384u : size_milli;
+    float real_pt = (float)eff_sm / 64.0f;
     double need_w = (double)len * (double)real_pt * 2.0 + 512.0;
     float box_w = need_w > 1048576.0 ? 1048576.0f : (float)need_w;
     float box_h = real_pt * 1.5f;
@@ -3148,7 +3159,7 @@ float ui_text_measure(
     float sc = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
-    if (size_milli < 96u) size_milli = 96u;
+    if (size_milli < 384u) size_milli = 384u;
     uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
     if (family && family_len == 9u && memcmp(family, "monospace", 9u) == 0) {
         face = UI_FACE_MONO;

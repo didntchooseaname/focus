@@ -38,7 +38,6 @@ UI_LINUX_DEP_LIB("freetype");
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
 _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
 _Static_assert(UI_FACE_SLOTS + UI_FALLBACK_CAP <= 512u, "a face slot must fit 9 bits of a glyph key");
-#define MAX_LINES    64u
 #define PATH_CAP     1024u
 // Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
 // so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
@@ -294,7 +293,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
             found.set = true;
         }
     } else {
-        (void)ui_find_font(name, weight > 3 ? 3 : weight, true, &found);
+        (void)ui_find_font(name, weight > 3 ? 3 : weight, &found);
     }
     // Whatever the slot held before, no glyph or sized face made from it is used again.
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
@@ -385,7 +384,7 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
     // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
     if (!t || size_milli == 0u) return NULL;
     if (slot >= UI_FACE_SLOTS || !has_face(t, slot)) slot = 0;
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * t->scale * 4.0f);
     return sized_font(t, slot, q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4));
@@ -614,7 +613,8 @@ typedef struct {
     uint32_t    cap;
     // The run's TextRun.shift in pixels and its TextRun.loose: zero for a run at rest.
     float       shift_x, shift_y, loose, zoom, zoom_y;
-    // The rows that the letters of other faces than the run's own can be in. Top is under bottom without any.
+    // The rows that may be out of the run's box: those of the letters of other faces, and of a line that is set
+    // closer than its font asks. Top is under bottom without any.
     float       top, bottom;
 } Emit;
 
@@ -675,21 +675,19 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, const UiLine *line, co
     }
 }
 
-// How far the baselines of a run's lines are from each other, in pixels, as Font.run_style packs it: 0 when the font
-// says it. 'edges' tells that the first and the last line have their part of what is added too.
-static float asked_pitch(const TextRun *tr, float sc, bool *edges) {
-    *edges = false;
-    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 0.0f;
-    uint32_t style = 0u;
-    memcpy(&style, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(style));
-    *edges = (style >> 31u) != 0u;
-    return (float)((style >> 19u) & 4095u) / 16.0f * sc;
+// Matches ui_text_font_metrics and FontMetrics.{line_h,base} (pkg/ui/text/metrics.blood).
+static void norm_line_metrics(const SizedFont *f, float *nat_px, float *nat_base) {
+    float desc = f->descent_px > 0.0f ? f->descent_px : 0.0f;
+    float sum = f->ascent_px + desc;
+    float line = f->line_px > sum ? f->line_px : sum;
+    *nat_px = line;
+    *nat_base = (line + f->ascent_px - desc) * 0.5f;
 }
 
-// ui.line_inset: where a line of the font stands in one that is 'pitch' high.
-static float line_inset(const SizedFont *f, float pitch) {
-    float ratio = (f->line_px - f->descent_px) / f->line_px, extra = pitch - f->line_px;
-    return extra * (extra >= 0.0f ? ratio : 1.0f - ratio);
+// The letters of a line that is set closer than its font asks go out of its box.
+static void reach_line(Emit *em, float top, float high) {
+    em->top = fminf(em->top, floorf(top));
+    em->bottom = fmaxf(em->bottom, ceilf(top + high));
 }
 
 static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint32_t len, const TextRun *tr) {
@@ -725,16 +723,19 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint3
     else if (al == 2 && tw < box_w) ox += box_w - tw;
     // What is read from the right goes out of a box that is too narrow at its left.
     else if (line.rtl && tw > box_w) ox += box_w - tw;
+    bool untrimmed;
+    float pitch = ui_run_line_pitch(tr, &untrimmed) * sc;
     float top = tr->rect[1] * sc, high = tr->rect[3] * sc;
-    bool edges;
-    float asked = asked_pitch(tr, sc, &edges);
-    if (edges && asked > 0.0f) {
-        top += (high - asked) * 0.5f + line_inset(f, asked);
-        high = f->line_px;
+    float base = top + (high + f->ascent_px - f->descent_px) * 0.5f;
+    if ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f) {
+        base = top + (high + f->cap_px) * 0.5f;
+    } else if (untrimmed) {
+        float nat_px, nat_base;
+        norm_line_metrics(f, &nat_px, &nat_base);
+        float line_y = top + (high - pitch) * 0.5f + ui_line_inset(pitch, nat_px, nat_base);
+        base = line_y + nat_base;
+        reach_line(em, line_y, nat_px);
     }
-    float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
-        ? (top + (high + f->cap_px) * 0.5f)
-        : (top + (high + f->ascent_px - f->descent_px) * 0.5f);
     emit_range(t, em, f, &line, shaped, 0, line.count, line.rtl ? ox + ell_adv : ox, base);
     if (ell) emit_glyph(t, em, f, ell, line.rtl ? ox : ox + tw - ell_adv, base, 0.0f);
 }
@@ -744,25 +745,38 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint3
 static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
+    float top = tr->rect[1] * sc;
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
-    bool edges;
-    float asked = asked_pitch(tr, sc, &edges);
+    double rel_bottom = (double)tr->rect[3] * (double)sc + 0.5;
+    bool untrimmed;
+    float asked = ui_run_line_pitch(tr, &untrimmed) * sc;
     float pitch = asked > 0.0f ? asked : f->line_px;
-    float base = tr->rect[1] * sc + f->line_px - f->descent_px + (edges ? line_inset(f, pitch) : 0.0f);
+    float nat_px, nat_base;
+    norm_line_metrics(f, &nat_px, &nat_base);
+    float base0 = asked > 0.0f ? top + nat_base + (untrimmed ? ui_line_inset(pitch, nat_px, nat_base) : 0.0f) : top + pitch - f->descent_px;
+    float base = base0;
     uint8_t al = tr->align & 0x03u;
     float share = al == 1u ? 0.5f : (al == 2u ? 1.0f : 0.0f); // of the free width, left of a line
     uint32_t lines = 0;
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
-        while (p1 < len && s[p1] != '\n') p1++;
+        while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
         const UiGlyph *shaped = NULL;
         UiLine para = shape(t, f, UI_LINE_AUTO, s + p0, p1 - p0, &shaped);
         const UiGlyph *written = as_written(t, &para, shaped);
         uint32_t n = para.count;
         uint32_t start = 0;
         do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (em->n >= em->cap) return;
+            if (asked > 0.0f) {
+                double end = untrimmed ? ((double)lines + 1.0) * (double)pitch : (double)lines * (double)pitch + (double)nat_px;
+                if (!(end <= rel_bottom)) return;
+                base = base0 + (float)lines * pitch;
+                if (untrimmed) reach_line(em, base - nat_base, nat_px);
+            } else if (base + f->descent_px > bottom + 0.5f) {
+                return;
+            }
             float w = 0.0f;
             uint32_t i = start, cut = start, after = start;
             bool in_space = false;
@@ -801,11 +815,11 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, ui
                 emit_range(t, em, f, &line, part, 0, line.count, box_x + room * (para.rtl && share == 0.0f ? 1.0f : share), base);
             }
             lines++;
-            base += pitch;
+            if (!(asked > 0.0f)) base += pitch;
             start = next;
         } while (start < n);
         if (p1 >= len) break;
-        p0 = p1 + 1;
+        p0 = p1 + ((s[p1] == '\r' && p1 + 1u < len && s[p1 + 1u] == '\n') ? 2u : 1u);
     }
 }
 
@@ -890,7 +904,7 @@ uint32_t ui_text_shape_band(
         bool fades = isfinite(tr->fade_y) && tr->fade_y > 0.0f && has_ref && ref_clip.rect[2] > 0.0f && ref_clip.rect[3] > 0.0f;
         // How far the letters reach out is known once they are placed: until then it is the size of the font.
         ClipRect reach;
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         em.zoom = ui_run_scale(tr);
         em.zoom_y = ui_run_scale_y(tr, em.zoom);
         if (!clip_of_run(tr, shift_x, shift_y, has_ref ? &ref_clip : NULL, fades, size_pt * em.zoom_y, size_pt * em.zoom_y, &reach)) continue;
@@ -952,8 +966,8 @@ const uint8_t *ui_text_drawings(const UiText *t) {
 // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
 static uint16_t ft_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }

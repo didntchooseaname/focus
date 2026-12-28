@@ -13,13 +13,13 @@
 let
   written = lib.splitString "\"" (builtins.readFile ../blood/focus/app/version.blood);
   version = builtins.elemAt written 1;
-  bloodVersion = "0.0.25";
+  bloodVersion = "0.0.26";
   toolchain = stdenvNoCC.mkDerivation {
     pname = "blood";
     version = bloodVersion;
     src = fetchurl {
       url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-linux-x86_64.tar.gz";
-      hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+      hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
     };
     sourceRoot = ".";
     dontConfigure = true;
@@ -72,7 +72,7 @@ let
     '';
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-sNwalbaToergR9nA2XiP1fNTJb/MnbVn39E2Vmi2IIc=";
+    outputHash = "sha256-Vm6+S0ZUk8RgIoh/gK9w/VtH9M/Uif8kcaGzxcFi1W0=";
   };
 in
 stdenvNoCC.mkDerivation {
@@ -95,6 +95,7 @@ stdenvNoCC.mkDerivation {
   nativeBuildInputs = shell.nativeBuildInputs ++ [ bubblewrap ];
   inherit (shell)
     BLOOD_CC
+    CLANG_NO_DEFAULT_CONFIG
     WGPU_NATIVE_LIB
     VULKAN_LOADER_LIB
     WAYLAND_PROTOCOLS

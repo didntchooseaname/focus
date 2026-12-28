@@ -72,10 +72,19 @@ Supported: stored (0) and raw DEFLATE (8); single-disk archives; ZIP64 end/locat
 central/local ZIP64 extra fields; data descriptors (bit 3 must match in both local and central
 headers per APPNOTE 4.4.4; the local header's CRC-32 and sizes are zero or repeat the central
 directory values, with Zip64 sentinels resolved from the local extra
-field); archive comments; unknown extra fields (ignored unless central fields require ZIP64);
-entry names without NUL bytes, in UTF-8 (said by flag 11, or read as such), in the Info-ZIP Unicode
-Path field (0x7075) when its CRC-32 is the one of the name in the header, or else in CP437.
-`Entry.path` is always UTF-8, and `to_bytes` writes it with the UTF-8 flag.
+field); archive comments; trailing zero (`0x00`) padding after the archive comment (such as piped
+`tar --format=zip` output, still counted toward `max_archive_bytes`); unknown extra fields
+(ignored unless central fields require ZIP64); entry names without NUL bytes, in UTF-8 (said by
+flag 11, or read as such), in the Info-ZIP Unicode Path field (0x7075) when its CRC-32 is the one
+of the name in the header, or else in CP437. `Entry.path` is always UTF-8, and `to_bytes` writes
+it with the UTF-8 flag. When an input ends in `0x00`, exact-EOF primary EOCD candidates (exact, non-empty ZIP64 fallback, and
+coincidental-locator classic fallback) resolve first under the usual same-EOF precedence, so
+unpadded archives (including `comment_len == 0` and NUL-terminated comments) keep their result.
+Only when none ends at exact EOF does the reader fall back to primary candidates ending strictly
+before EOF in the trailing-zero region, resolving a single shared end offset with the same
+precedence (so a padded primary candidate such as a padded exact EOCD beats an exact-EOF empty
+fallback or split-archive EOCD); with no primary candidate anywhere, exact-EOF split and
+empty-fallback candidates resolve before padded ones.
 
 Refused explicitly instead of being misparsed:
 
@@ -89,8 +98,11 @@ Refused explicitly instead of being misparsed:
   are UTF-8 and are not: `InvalidName`; duplicate names: `DuplicateEntry`.
 - Overlapping local-header/payload regions: `Overlap`; inconsistent headers (including a local
   header CRC-32 or size that disagrees with the central directory), a gap between the central
-  directory and EOCD, trailing directory bytes, trailing compressed bytes inside a deflated stream,
-  or missing EOCD: `Malformed`; buffers too short for the EOCD: `Truncated`.
+  directory and EOCD, trailing directory bytes, non-zero trailing bytes after the EOCD comment,
+  competing padded primary EOCD candidates (exact, non-empty ZIP64 fallback, or coincidental-locator
+  classic fallback) at distinct end offsets in the trailing-zero region when no primary candidate
+  ends at exact EOF, trailing compressed bytes inside a deflated stream, or missing EOCD:
+  `Malformed`; buffers too short for the EOCD: `Truncated`.
 - Payload length or CRC-32 mismatch on access: `SizeMismatch`, `CrcMismatch`.
 
 Foreign local/central metadata (timestamps, internal attributes, extra fields, comments) is not

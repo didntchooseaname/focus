@@ -63,6 +63,7 @@ mkShellNoCC {
     (lib.getBin dbus)
   ];
   BLOOD_CC = "${clang}/bin/blood-clang";
+  CLANG_NO_DEFAULT_CONFIG = "1";
   WGPU_NATIVE_LIB = "${lib.getLib wgpu-native}/lib";
   VULKAN_LOADER_LIB = "${lib.getLib vulkan-loader}/lib";
   WAYLAND_PROTOCOLS = "${wayland-protocols}/share/wayland-protocols";

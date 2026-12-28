@@ -187,6 +187,24 @@ static bool cuts_before(const uint8_t *s, uint32_t len, uint32_t at) {
     return blood_ui_line_cuts_between(ui_utf8_scalar_at(s, len, before), ui_utf8_scalar_at(s, len, at)) != 0u;
 }
 
+// Fixed-width fonts such as Nimbus Mono PS fold "fi" into a single-cell glyph under liga/clig.
+// Disable both for fixed-width faces while keeping rlig, calt, and proportional faces intact.
+static void shape_buffer(const UiLineFont *font, hb_buffer_t *buf) {
+    static const hb_feature_t APART[2] = {
+        { HB_TAG('l', 'i', 'g', 'a'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('c', 'l', 'i', 'g'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+    };
+    bool fixed = FT_IS_FIXED_WIDTH(font->ft);
+    hb_shape(font->hb, buf, fixed ? APART : NULL, fixed ? 2u : 0u);
+}
+
+// A tab is as wide as a space, and the end of a line takes no room: no face has a letter for either.
+static float blank_width(const Shaping *sh, uint8_t c) {
+    hb_codepoint_t space = 0u;
+    if (c != '\t' || !hb_font_get_nominal_glyph(sh->own->hb, ' ', &space)) return 0.0f;
+    return (float)hb_font_get_glyph_h_advance(sh->own->hb, space) / 64.0f;
+}
+
 static void put(Shaping *sh, UiGlyph g) {
     if (sh->n < sh->cap) sh->out[sh->n] = g;
     if (g.font != 0u || g.gid == UI_GLYPH_BLANK) sh->plain = false;
@@ -211,8 +229,12 @@ static bool put_shaped(Shaping *sh, uint8_t font, uint8_t level) {
             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
             .font = font, .level = level,
         };
-        if (g.gid == 0u) {
-            if (sh->s[at] < 0x20u) g.gid = UI_GLYPH_BLANK;
+        uint8_t c = sh->s[at];
+        if (c == '\t' || c == '\r' || c == '\n') {
+            // The marks on it are of its cluster: they have no letter to be on.
+            g = (UiGlyph){ .gid = UI_GLYPH_BLANK, .cluster = at, .adv = at != last ? blank_width(sh, c) : 0.0f, .font = font, .level = level };
+        } else if (g.gid == 0u) {
+            if (c < 0x20u) g.gid = UI_GLYPH_BLANK;
             else whole = false;
         }
         if (sh->s[at] == ' ') g.flags = UI_GLYPH_SPACE;
@@ -252,10 +274,10 @@ static void put_part(Shaping *sh, Part p, uint8_t level) {
         return;
     }
     UiLineFont other;
-    hb_font_t *hb = sh->own->hb;
+    const UiLineFont *of = sh->own;
     uint8_t font = 0u;
     if (p.face >= 0 && sh->faces->open(sh->faces->owner, (uint32_t)p.face, sh->px_q4, &other)) {
-        hb = other.hb;
+        of = &other;
         font = (uint8_t)(p.face + 1);
     }
     hb_buffer_t *buf = sh->faces->buf;
@@ -265,7 +287,7 @@ static void put_part(Shaping *sh, Part p, uint8_t level) {
     hb_buffer_set_direction(buf, (level & 1u) != 0u ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     if (p.script != HB_SCRIPT_INVALID) hb_buffer_set_script(buf, p.script);
     hb_buffer_guess_segment_properties(buf);
-    hb_shape(hb, buf, NULL, 0);
+    shape_buffer(of, buf);
     (void)put_shaped(sh, font, level);
 }
 
@@ -301,7 +323,7 @@ UiLine ui_line_shape(const UiLineFaces *faces, const UiLineFont *own, uint32_t p
         hb_buffer_clear_contents(faces->buf);
         hb_buffer_add_utf8(faces->buf, (const char *)s, (int)len, 0, (int)len);
         hb_buffer_guess_segment_properties(faces->buf);
-        hb_shape(own->hb, faces->buf, NULL, 0);
+        shape_buffer(own, faces->buf);
         if (!put_shaped(&sh, 0u, 0u)) {
             sh.n = 0u;
             sh.width = 0.0;

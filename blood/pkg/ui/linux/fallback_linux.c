@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <fontconfig/fontconfig.h>
+#include "fc_linux.h"
 #include <fontconfig/fcfreetype.h>
 #include FT_MULTIPLE_MASTERS_H
 
@@ -307,44 +308,15 @@ bool ui_fallback_register(uint32_t slot, FT_Face face, const char *path) {
     return kept;
 }
 
-static bool is_named(FcPattern *m, const char *object, const char *want) {
-    FcChar8 *got = NULL;
-    for (int i = 0; FcPatternGetString(m, object, i, &got) == FcResultMatch; i++) {
-        if (got && strcasecmp((const char *)got, want) == 0) return true;
-    }
-    return false;
-}
-
 static int fc_weight(uint32_t weight) {
     if (weight == UI_FACE_LIGHT) return FC_WEIGHT_LIGHT;
     return weight == 0u ? FC_WEIGHT_REGULAR : (weight == 1u ? FC_WEIGHT_MEDIUM : (weight == 2u ? FC_WEIGHT_SEMIBOLD : FC_WEIGHT_BOLD));
 }
 
-static bool find_by(const char *object, const char *name, uint32_t weight, bool exact, UiFontFile *out) {
-    FcPattern *pat = FcPatternCreate();
-    if (!pat) return false;
-    FcPatternAddString(pat, object, (const FcChar8 *)name);
-    FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
-    FcConfigSubstitute(NULL, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
-    FcResult res = FcResultNoMatch;
-    FcPattern *m = FcFontMatch(NULL, pat, &res);
-    FcChar8 *file = NULL;
-    bool ok = m && FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file && strlen((const char *)file) < sizeof out->path &&
-              (!exact || is_named(m, object, name));
-    if (ok) {
-        *out = (UiFontFile){ .set = true };
-        memcpy(out->path, file, strlen((const char *)file) + 1u);
-        if (FcPatternGetInteger(m, FC_INDEX, 0, &out->index) != FcResultMatch) out->index = 0;
-    }
-    if (m) FcPatternDestroy(m);
-    FcPatternDestroy(pat);
-    return ok;
-}
-
-bool ui_find_font(const char *name, uint32_t weight, bool exact, UiFontFile *out) {
-    return find_by(FC_FAMILY, name, weight, true, out) || find_by(FC_POSTSCRIPT_NAME, name, weight, true, out) ||
-           (!exact && find_by(FC_FAMILY, name, weight, false, out));
+bool ui_find_font(const char *name, uint32_t weight, UiFontFile *out) {
+    *out = (UiFontFile){ 0 };
+    out->set = ui_fc_resolve_name(name, fc_weight(weight), out->path, sizeof out->path, &out->index, NULL);
+    return out->set;
 }
 
 const UiFontFile *ui_system_face(uint32_t face) {
@@ -357,7 +329,7 @@ const UiFontFile *ui_system_face(uint32_t face) {
     if (!asked[face]) {
         asked[face] = true;
         bool mono = face == UI_FACE_MONO;
-        (void)find_by(FC_FAMILY, mono ? "monospace" : "sans-serif", mono ? 0u : face, false, &faces[face]);
+        faces[face].set = ui_fc_find_family(mono ? "monospace" : "sans-serif", fc_weight(mono ? 0u : face), false, faces[face].path, sizeof faces[face].path, &faces[face].index, NULL);
     }
     pthread_mutex_unlock(&mu);
     return faces[face].set ? &faces[face] : NULL;

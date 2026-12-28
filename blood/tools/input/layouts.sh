@@ -55,7 +55,7 @@ expect ru <<'W'
 key 3 63 55
 key 1 55 0
 text 6 1054 1086
-key 3 1054 1086
+key 3 106 1086
 key 7 63 55
 text 4 1054 1086
 text 6 1086 0
