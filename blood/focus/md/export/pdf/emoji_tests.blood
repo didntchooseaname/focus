@@ -1,0 +1,77 @@
+namespace focus.md
+
+priv fn colored() -> Option<PdfFont> needs { std.sys.Fs } fails { std.sys.IoError } {
+    pdf_font(FontFile { family: "Noto Color Emoji", bytes: std.sys.Fs.read("../assets/fonts/NotoColorEmoji.ttf")? })
+}
+
+priv fn colored_paper(source: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    let options = paper_options("")?
+    for (name, family) in [("NotoEmoji-Regular", "Noto Emoji"), ("NotoColorEmoji", "Noto Color Emoji")] {
+        options.fonts.files.push(FontFile { family: family.clone(), bytes: std.sys.Fs.read("../assets/fonts/$name.ttf")? })
+    }
+    provide { Nearby.InTests } { to_pdf(NoteFile { path: "Note.md", text: source.clone() }, options)? }
+}
+
+test "an emoji is one picture, whatever it is made of" {
+    provide { std.sys.Host } {
+        let font = colored()? ?? fail NotFound {}
+        for text in ["😀", "☺️", "❤️", "👍🏽", "👨‍👩‍👧‍👦", "👩🏽‍💻", "🏳️‍🌈", "🏴‍☠️", "🇫🇷", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "🧑🏻‍🤝‍🧑🏿"] {
+            let whole = Span { start: 0, end: text.len() }
+            let glyphs = shaped(font, text, whole, .Ltr)
+            assert glyphs.len() == 1
+            assert glyphs[0].from == 0 && glyphs[0].to.to_u64() == text.len()
+            assert font.picture_of(glyphs[0].glyph) is .Some(found) && found.width > 1.0 && found.width < 1.5
+        }
+    }
+}
+
+test "a sign stays a letter until its emoji is asked for" {
+    for (text, end) in [("😀a", 4u64), ("❤️ b", 6), ("1️⃣2", 7), ("🇫🇷", 4), ("👍🏽👍", 8), ("👩‍⚕", 10)] {
+        assert emoji_end(text, Span { start: 0, end: text.len() }) == .Some(end)
+    }
+    for text in ["a", "1", "1a", "é", "e\u{301}", "❤", "☎ b", "→", "©", "😀\u{fe0e}", "中"] {
+        assert emoji_end(text, Span { start: 0, end: text.len() }) is .None
+    }
+}
+
+test "the emoji of a page are pictures in color, kept once, that are read as text" {
+    provide { std.sys.Host } {
+        let made = colored_paper("One 😀 and 😀 again, 👩🏽‍💻 too, and a heart ❤.\n")?
+        assert count_in(made, "/Subtype/Type3") == 1
+        assert count_in(made, "/SMask") == 2
+        let page = text_of_pages(made)?[0].clone()
+        assert page.contains("One😀and😀again,👩🏽‍💻too,andaheart❤.")
+        assert count_in(colored_paper("no emoji\n")?, "/Subtype/Type3") == 0
+    }
+}
+
+test "a page may have more emoji than a font of pictures holds" {
+    provide { std.sys.Host } {
+        let source = ""
+        for c in 0x1f300u32..0x1f321 { source.push_scalar(c) }
+        for c in 0x1f400u32..0x1f43f { source.push_scalar(c) }
+        for c in 0x1f442u32..0x1f4fd { source.push_scalar(c) }
+        let made = colored_paper("$source\n")?
+        assert count_in(made, "/Subtype/Type3") == 2
+        let page = text_of_pages(made)?[0].clone()
+        assert page.starts_with(source)
+    }
+}
+
+test "a damaged font of pictures never stops the reader" (seed: u64) {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("../assets/fonts/NotoColorEmoji.ttf")?
+        let text = "😀 ❤️ 👨‍👩‍👧‍👦 🇫🇷 1️⃣"
+        let tables = [table_in(whole, 0, tag) ?? Span { start: 0, end: 12 } for tag in ["CBLC", "GSUB", "cmap", "maxp", "hhea"]]
+        verify.property(verify.TrialOptions { seed, trials: 13 }) { tape =>
+            let bytes = whole.clone()
+            for _ in 0..1 + tape.pick(6) {
+                let table = tables[tape.pick(tables.len())]
+                bytes[table.start + tape.pick(std.num.min(table.len(), 64))] = tape.pick(256).to_u8()
+            }
+            let size = bytes.len()
+            let .Some(font) = pdf_font(FontFile { family: "x", bytes: move bytes }) else { return true }
+            shaped(font, text, Span { start: 0, end: text.len() }, .Ltr).all({ g => if font.picture_of(g.glyph) is .Some(found) { found.file.end <= size } else { true } })
+        }
+    }
+}
