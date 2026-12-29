@@ -675,15 +675,6 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, const UiLine *line, co
     }
 }
 
-// Matches ui_text_font_metrics and FontMetrics.{line_h,base} (pkg/ui/text/metrics.blood).
-static void norm_line_metrics(const SizedFont *f, float *nat_px, float *nat_base) {
-    float desc = f->descent_px > 0.0f ? f->descent_px : 0.0f;
-    float sum = f->ascent_px + desc;
-    float line = f->line_px > sum ? f->line_px : sum;
-    *nat_px = line;
-    *nat_base = (line + f->ascent_px - desc) * 0.5f;
-}
-
 // The letters of a line that is set closer than its font asks go out of its box.
 static void reach_line(Emit *em, float top, float high) {
     em->top = fminf(em->top, floorf(top));
@@ -717,24 +708,16 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint3
         }
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1 && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2 && tw < box_w) ox += box_w - tw;
+    float ox = box_x + ui_align_offset(tr->align, box_w, tw);
     // What is read from the right goes out of a box that is too narrow at its left.
-    else if (line.rtl && tw > box_w) ox += box_w - tw;
-    bool untrimmed;
-    float pitch = ui_run_line_pitch(tr, &untrimmed) * sc;
-    float top = tr->rect[1] * sc, high = tr->rect[3] * sc;
-    float base = top + (high + f->ascent_px - f->descent_px) * 0.5f;
-    if ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f) {
-        base = top + (high + f->cap_px) * 0.5f;
-    } else if (untrimmed) {
-        float nat_px, nat_base;
-        norm_line_metrics(f, &nat_px, &nat_base);
-        float line_y = top + (high - pitch) * 0.5f + ui_line_inset(pitch, nat_px, nat_base);
-        base = line_y + nat_base;
-        reach_line(em, line_y, nat_px);
+    if (line.rtl && tw > box_w) ox += box_w - tw;
+    float base = ui_single_line_baseline(tr, sc, f->ascent_px, f->descent_px, f->line_px, f->cap_px);
+    bool untrimmed = false;
+    ui_run_line_pitch(tr, &untrimmed);
+    if (untrimmed && !((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)) {
+        float nat_px = 0.0f, nat_base = 0.0f;
+        ui_norm_line_metrics(f->ascent_px, f->descent_px, f->line_px, &nat_px, &nat_base);
+        reach_line(em, base - nat_base, nat_px);
     }
     emit_range(t, em, f, &line, shaped, 0, line.count, line.rtl ? ox + ell_adv : ox, base);
     if (ell) emit_glyph(t, em, f, ell, line.rtl ? ox : ox + tw - ell_adv, base, 0.0f);
@@ -752,7 +735,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, ui
     float asked = ui_run_line_pitch(tr, &untrimmed) * sc;
     float pitch = asked > 0.0f ? asked : f->line_px;
     float nat_px, nat_base;
-    norm_line_metrics(f, &nat_px, &nat_base);
+    ui_norm_line_metrics(f->ascent_px, f->descent_px, f->line_px, &nat_px, &nat_base);
     float base0 = asked > 0.0f ? top + nat_base + (untrimmed ? ui_line_inset(pitch, nat_px, nat_base) : 0.0f) : top + pitch - f->descent_px;
     float base = base0;
     uint8_t al = tr->align & 0x03u;
@@ -799,15 +782,19 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, ui
             if (!para.bidi || n == 0u) {
                 float ox = box_x;
                 if (share > 0.0f) {
+                    // The spaces where a line is cut do not count: they are not seen.
+                    uint32_t seen = end;
+                    while (seen > start && (shaped[seen - 1u].flags & UI_GLYPH_SPACE) != 0u) seen--;
                     float wide = 0.0f;
-                    for (uint32_t k = start; k < end; k++) wide += shaped[k].adv;
-                    if (wide < box_w) ox += (box_w - wide) * share;
+                    for (uint32_t k = start; k < seen; k++) wide += shaped[k].adv;
+                    ox += ui_align_offset(al, box_w, wide);
                 }
                 emit_range(t, em, f, &para, shaped, start, end, ox, base);
             } else {
                 // Glyphs of one letter stay together: a line is a stretch of bytes.
                 while (end < n && end > start + 1u && written[end].cluster == written[end - 1u].cluster) end = next = end - 1u;
                 uint32_t b0 = written[start].cluster, b1 = end < n ? written[end].cluster : p1 - p0;
+                while (b1 > b0 && s[p0 + b1 - 1u] == ' ') b1--;
                 const UiGlyph *part = NULL;
                 UiLine line = shape(t, f, para.rtl ? UI_LINE_RTL : UI_LINE_LTR, s + p0 + b0, b1 - b0, &part);
                 float room = box_w - line.width;
