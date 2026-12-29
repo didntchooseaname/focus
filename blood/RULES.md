@@ -5,7 +5,7 @@ Focus is written in Blood, to get the most out of it: where Blood has a way, a p
 ## Layout
 
 - `focus/NAME/` is the package `focus.NAME`, in the namespace `focus.NAME`. `focus.text` holds what several packages need about words.
-- `pkg/ui`, `pkg/abi`: Blood's own packages, patched (`pkg/FOCUS-PATCHES.md`). Everything else of Blood comes with `Dep { name: "NAME", source: .Blood }`, then `blood pkg lock`.
+- `pkg/ui`, `pkg/abi`: Blood's own packages, patched (`pkg/FOCUS-PATCHES.md`). Everything else of Blood comes with a `Dep` that has a `source`, which `tools/pin.py` writes, then `blood pkg lock`.
 - Fixtures, templates and tables a package needs are in its own folder, with their license.
 - One file per subject, tests beside it in `NAME_tests.blood`.
 
@@ -60,10 +60,10 @@ blood guide TOPIC                # language, ownership, effects, traps, perf, ..
 
 ## The version of Blood
 
-The compiler, `std` and the packages of Blood are those of one release. `workspace.blood` names it (`toolchain`), and `README.md`, `NOTICE` and `nix/package.nix` say it again, which `tools/check.sh versions` compares. A `Dep` on a package of Blood says `source: .Blood`, the tag of the compiler, and `package.lock` keeps what it was. To move to another release:
+The compiler and `std` are those of the last release. `workspace.blood` names it (`toolchain`), and `README.md`, `NOTICE` and `nix/package.nix` say it again, which `tools/check.sh versions` compares. The packages of Blood follow its branch `dev` between two releases, as long as they build with that compiler: `tools/pin.py COMMIT` writes the commit in each `Dep`, `tools/pin.py release` goes back to the tag of the compiler, and `package.lock` keeps what it was. `pkg/ui`, `pkg/abi` and `pkg/zip` are of the same commit, which `tools/upstream.txt` says. To move to another release:
 
 ```sh
-sed -i 's/toolchain: ".*"/toolchain: "X.Y.Z"/' workspace.blood && blood pkg update && blood pkg lock
+../tools/pin.py release && sed -i 's/toolchain: ".*"/toolchain: "X.Y.Z"/' workspace.blood && blood pkg update && blood pkg lock
 ```
 
 Read its `UPGRADE.md`, merge `pkg/ui`, `pkg/abi` and `pkg/zip` with those of its tag, and write what is left of ours in `pkg/FOCUS-PATCHES.md`. A package that needs a newer `std` than the release waits for the next one.
