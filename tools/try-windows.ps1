@@ -10,6 +10,7 @@ $vault = "$work\vault"
 $utf8 = New-Object Text.UTF8Encoding $false
 $script:failed = 0
 [Console]::OutputEncoding = $utf8
+[Console]::InputEncoding = $utf8
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @"
