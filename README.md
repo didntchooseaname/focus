@@ -190,7 +190,7 @@ In a NixOS configuration, the tag of a release keeps to that release, and `githu
 
 ```nix
 {
-  inputs.focus.url = "github:didntchooseaname/focus/v0.12.0";
+  inputs.focus.url = "github:didntchooseaname/focus/v0.13.0";
   inputs.focus.inputs.nixpkgs.follows = "nixpkgs";
 }
 ```
