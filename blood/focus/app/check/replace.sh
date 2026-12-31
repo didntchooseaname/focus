@@ -30,4 +30,13 @@ type_in -M ctrl -k a -m ctrl -s 20 OMEGA -s 200 -M ctrl -k Return -m ctrl
 becomes "all of them are replaced at once" Quatre.md '# Find\n\nOMEGA one, OMEGA two.\n\nOMEGA three.\n'
 type_in -k Escape -s 200 -M ctrl -k z -m ctrl
 becomes "and one undo brings them all back" Quatre.md '# Find\n\nalpha one, alpha two.\n\nalpha three.\n'
+
+type_in -k Escape -s 200 -M ctrl -k f -m ctrl -s 300 -M ctrl -k a -m ctrl -s 20 'gras italique' -s 300
+printf 'move 237 69\nwait 200\nclick left\nclick left\nwait 300\n' | "$pointer" > /dev/null 2>&1
+type_in -M ctrl -k c -m ctrl
+holds "two clicks in a field take the word under them" test "$(wl-paste -n)" = italique
+printf 'move 202 69\nwait 200\npress\nwait 100\nmove 215 69\nwait 100\nmove 300 69\nwait 100\nrelease\nwait 300\n' | "$pointer" > /dev/null 2>&1
+type_in -M ctrl -k c -m ctrl
+look field-dragged
+holds "a drag in a field takes what it goes over" test "$(wl-paste -n)" = "ras italique"
 end
