@@ -616,6 +616,8 @@ typedef struct {
     // The rows that may be out of the run's box: those of the letters of other faces, and of a line that is set
     // closer than its font asks. Top is under bottom without any.
     float       top, bottom;
+    // Per-run baseline-snap range (snap_min_px <= 0 <= snap_max_px) and emitted quad Y bounds (px).
+    float       snap_min_px, snap_max_px, glyph_y0_px, glyph_y1_px;
 } Emit;
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
@@ -630,12 +632,13 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its baseline is
     // on a whole pixel. A run in motion is that same raster moved by its shift, between pixels
     // (glyph_fs), plus the share of the rest's rounding it has let go of.
-    float snap_y = roundf(base_px - dy);
+    float raw_y = base_px - dy;
+    float snap_y = roundf(raw_y);
     g->pos = (blood_f32x2){ fl + (float)e->bx, snap_y - (float)e->by };
     if (em->shift_x != 0.0f || em->shift_y != 0.0f || em->loose != 0.0f) {
         g->pos = (blood_f32x2){
             g->pos[0] + em->shift_x + em->loose * (gx - fl - 0.25f * (float)subbin),
-            g->pos[1] + em->shift_y + em->loose * (base_px - dy - snap_y),
+            g->pos[1] + em->shift_y + em->loose * (raw_y - snap_y),
         };
     }
     if (em->zoom != 1.0f || em->zoom_y != 1.0f) {
@@ -643,6 +646,15 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     }
     g->color = em->color;
     g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
+    if (em->loose < 1.0f && isfinite(raw_y) && isfinite(g->pos[1])) {
+        float snap_off = (1.0f - em->loose) * (snap_y - raw_y) * em->zoom_y;
+        if (snap_off < em->snap_min_px) em->snap_min_px = snap_off;
+        if (snap_off > em->snap_max_px) em->snap_max_px = snap_off;
+        float gy0 = floorf(g->pos[1]);
+        float gy1 = gy0 + (float)g->size[1] + ceilf(g->pos[1] - gy0);
+        if (isfinite(gy0) && gy0 < em->glyph_y0_px) em->glyph_y0_px = gy0;
+        if (isfinite(gy1) && gy1 > em->glyph_y1_px) em->glyph_y1_px = gy1;
+    }
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
     g->uv_size = (blood_f16x2){ (_Float16)((e->drawn ? -(float)e->w : (float)e->w) * inv), (_Float16)((float)e->h * inv) };
     g->clip_ix = em->clip_ix;
@@ -920,12 +932,20 @@ uint32_t ui_text_shape_band(
         }
         em.top = INFINITY;
         em.bottom = -INFINITY;
+        em.snap_min_px = 0.0f;
+        em.snap_max_px = 0.0f;
+        em.glyph_y0_px = INFINITY;
+        em.glyph_y1_px = -INFINITY;
         uint32_t first = em.n;
         if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, s, tr->byte_len, tr);
         else emit_line(t, &em, f, s, tr->byte_len, tr);
         // From the pixels of the natural run to the points of the one that is drawn.
         float pt = em.zoom_y / t->scale;
         float above = fmaxf(0.0f, runs[i].rect[1] - em.top * pt), below = fmaxf(0.0f, em.bottom * pt - runs[i].rect[1] - runs[i].rect[3]);
+        // A baseline goes to a whole pixel, and a letter at the edge of the box with it.
+        float edge = (runs[i].rect[1] + shift_y) * t->scale;
+        above = fmaxf(above, fminf(-em.snap_min_px, edge - em.glyph_y0_px) / t->scale);
+        below = fmaxf(below, fminf(em.snap_max_px, em.glyph_y1_px - edge - runs[i].rect[3] * t->scale) / t->scale);
         if (!clip_of_run(&runs[i], shift_x, shift_y, has_ref ? &ref_clip : NULL, fades, above, below, &clips[slot])) {
             em.n = first;
             (*clip_count)--;
