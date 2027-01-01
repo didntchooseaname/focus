@@ -1,6 +1,6 @@
 # Focus patches to the Blood packages
 
-`ui` and `abi` are copied from https://github.com/anomalyco/blood (MIT, `LICENSE-blood.txt`) at v0.0.29. They are members of this workspace and not dependencies because `ui` does not build on Linux as a dependency (Blood issue 229), and because Focus needs the changes below.
+`ui` and `abi` are copied from https://github.com/anomalyco/blood (MIT, `LICENSE-blood.txt`) at v0.0.30. They are members of this workspace and not dependencies because `ui` does not build on Linux as a dependency (Blood issue 229), and because Focus needs the changes below.
 
 `zip` is copied from the same version, because Blood takes only one package of a name and Focus needs the change below: every package here that reads an archive uses this copy.
 
